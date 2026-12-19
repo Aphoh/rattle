@@ -7,7 +7,7 @@ Each row names the mode that it covers.
 
 ## Progress
 
-**11 of 18 cases (61%) have a regression.** Each row counts once.
+**12 of 18 cases (67%) have a regression.** Each row counts once.
 This percentage measures the checklist below. It does not measure the share of
 all MIR that the backend can compile, or the share that has a formal proof.
 A gap can have some code and still need a test for the full case.
@@ -31,7 +31,7 @@ the file format and Grace runs the resulting file.
 | ARM-09 | Tested | Whole-program zlib on 64 KiB pages | [Zlib tests](tests/zlib-run.sh) run both codecs at levels 0–10. [Interop tests](tests/zlib-interop.py) check streams with independent zlib. |
 | ARM-10 | Tested | Whole-program integer widths and traps | The [integer program](tests/diff/ints.rt) prints wrapping, checked, overflowing, carrying and saturating arithmetic, shifts, rotates, division, comparisons and bit counts for every width up to 64 bits. Its 11,817 lines match the MIR interpreter. Six [trap programs](tests/diff) abort as the interpreter does. See [run-diff.sh](tests/run-diff.sh). Modal arm64. |
 | ARM-11 | Tested | Whole-program memory and layouts | The [layout program](tests/diff/layouts.rt) prints sizes, field offsets, alignment, enum tags and niches, indexed writes, frame offsets beyond 4 KiB, and overlapping copies below and above 64 bytes. Its output matches the MIR interpreter. Both sides use the same layout engine, so the test checks how the backend uses a layout, not the layout itself. Modal arm64. |
-| ARM-12 | Gap | Whole-program floating point and NEON | Add tests for rounding, NaNs, lane order, and scalar fallback. Record the supported instructions. |
+| ARM-12 | Tested | Whole-program floating point and NEON | The [float program](tests/diff/floats.rt) prints the bits of Binary32 and Binary64 arithmetic, fused multiply-add, min/max, sign handling, rounding, square roots, comparisons, and casts to and from integers and between formats, over signed zeros, subnormals, extremes and infinities. NaNs go through `MaybeNan`. Its 1,692 lines match the MIR interpreter. The [lane program](tests/diff/lanes.rt) prints integer and float vectors in lane order: 128-bit groups use NEON (`add`, `sub`, bitwise ops, `cmeq`, `cmgt`/`cmhi`, `ushl`/`sshl`, `fadd`, `fsub`, `fmul`, `fdiv`, `fcmeq`, `fcmgt`), and other widths and operations take the scalar lane path. Its 16 lines match. Float `%` and printing a float in decimal (which needs `u128`) are still unsupported. Modal arm64. |
 | ARM-13 | Gap | Whole-program generic calls and dynamic traits | Add tests for generic instances and dynamic dispatch. Check the selected implementation and cross-crate layout. |
 | ARM-14 | Gap | Whole-program foreign calls | Define the C boundary and test calls in both directions against a compiler that uses AAPCS64. Track the Rust boundary separately. |
 | ARM-15 | Gap | Whole-program coroutine resume | Add a test that suspends and resumes a coroutine. Check saved values and cleanup against MIR. |
