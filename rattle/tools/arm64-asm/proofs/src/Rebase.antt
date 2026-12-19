@@ -5,7 +5,12 @@ use AArch64.Eval.{execInstPure}
 use AArch64.Memory.{Mem, Mem-allPerm, Mem-perm, Perm, cellPerm, vmMetaUnit}
 use AArch64.Linux.Process.{inRange, isFree}
 use AArch64.Proofs.Mem.{add_zero, add_one_add}
-use Arm64.Mapped.{Hf}
+use Arm64.Mapped.{Hf, fits_map}
+use AArch64.Linux.Process.{LinuxState, Proc, mapAnon}
+use AArch64.Ops.{MemWidth}
+use AArch64.Memory.{Mem-readSized, Option-r, Perm-rw}
+use AArch64.Proofs.Sym.{AllKnown, AllOut, AllRo, AllRw, Fits, Plan}
+use AArch64.Proofs.Mem.{allPerm_of}
 use X86.Proofs.Basics.{by_cases}
 from native.Bool use leb, ltb
 use AArch64.Proofs.Sym.{Sym, Val, Wr, and_true, applyW, arg, gam, lit, rel, tls, val}
@@ -14,7 +19,7 @@ use AArch64.Syntax.{gpr, sysReg}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Std.BitVec
-use X86.Init.{Bool, List, Nat, Option, some, addNat, eqNat, modNat, inl, inr, none, suc, zero, subNat, ◌<◌, ◌≤◌, ◌-◌, ◌⊎◌, ◌^◌, [], addBits, false, refl, true, ◌#◌, ◌&&◌, ◌+◌, ◌∷◌, ◌≡◌}
+use X86.Init.{◌++◌, subBits, if◌then◌else◌, Bool, List, Nat, Option, some, addNat, eqNat, modNat, inl, inr, none, suc, zero, subNat, ◌<◌, ◌≤◌, ◌-◌, ◌⊎◌, ◌^◌, [], addBits, false, refl, true, ◌#◌, ◌&&◌, ◌+◌, ◌∷◌, ◌≡◌}
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- No value read off `tpidr_el0`.
@@ -97,3 +102,98 @@ free_apart M p a r n k z y pn H A =
             let pr = subst (λ x. p (Mem-perm M x) ≡ true) (back r a (grind (g)))
                 (perm_at M p r k A (Bits.toNat a - Bits.toNat r) (grind (f, g))) in
             absurd (cc (sym pn ∙ ap p (sym fr) ∙ pr)))))
+
+-- The ranges of positive length.
+unfoldable pub nz : List (Bits 64 × Nat) → List (Bits 64 × Nat)
+nz [] = []
+nz (r ∷ rs) = if ltb 0 r.1 then r ∷ nz rs else nz rs
+
+-- A plan that also knows `sz` bytes at `tpidr_el0`, apart from the stack and from its own ranges.
+unfoldable pub tlsP : Plan → Nat → Plan
+tlsP P sz = record P { tls_size = sz; floor = P.low; fixed = nz P.rws ++ nz P.ros }
+
+unfoldable pub noTlsK : List (Val × MemWidth × Bits 64) → Bool
+noTlsK [] = true
+noTlsK (k ∷ ks) = noTlsV k.0 && noTlsK ks
+
+pub known_tp : {OsExt : Type 0} (c : CpuState OsExt (Unit {0})) (t : Bits 64) (ks : List (Val × MemWidth × Bits 64))
+    → AllKnown c ks → noTlsK ks ≡ true → AllKnown (record c { tpidrEl0 = t }) ks
+unfolding AllKnown noTlsK
+known_tp c t [] h e = tt
+known_tp c t (k ∷ ks) h e =
+    let q = and_true (noTlsV k.0) (noTlsK ks) e in
+    (rw (valT c t k.0 q.0) h.0, known_tp c t ks h.1 q.1)
+
+pub out_tp : (a t r : Bits 64) (n sz k : Nat) → Bits.toNat a ≤ Bits.toNat t → Bits.toNat t + sz ≤ Bits.toNat a + n
+    → (Bits.toNat a + n ≤ Bits.toNat r) ⊎ (Bits.toNat r + k ≤ Bits.toNat a)
+    → (Bits.toNat t + sz ≤ Bits.toNat r) ⊎ (Bits.toNat r + k ≤ Bits.toNat t)
+out_tp a t r n sz k l u (inl e) = inl (grind (l, u, e))
+out_tp a t r n sz k l u (inr e) = inr (grind (l, u, e))
+
+module _ (M : Mem (Unit {0})) (a t : Bits 64) (n sz : Nat) (z : 0 < n) (H : Hf a n M)
+    (l : Bits.toNat a ≤ Bits.toNat t) (u : Bits.toNat t + sz ≤ Bits.toNat a + n) where
+  pub allOut_rw : (rs : List (Bits 64 × Nat)) → AllRw M rs → AllOut (Bits.toNat t) sz (nz rs)
+  unfolding AllRw AllOut nz Option-r
+  allOut_rw [] h = tt
+  allOut_rw (r ∷ rs) h = by_cases (ltb 0 r.1)
+      (λ e. rw (e) (out_tp a t r.0 n sz r.1 l u (free_apart M Option-r a r.0 n r.1 z (grind (e)) refl H h.1),
+        allOut_rw rs h.2))
+      (λ e. rw (e) (allOut_rw rs h.2))
+
+  pub allOut_ro : (rs : List (Bits 64 × Nat)) → AllRo M rs → AllOut (Bits.toNat t) sz (nz rs)
+  unfolding AllRo AllOut nz Option-r
+  allOut_ro [] h = tt
+  allOut_ro (r ∷ rs) h = by_cases (ltb 0 r.1)
+      (λ e. rw (e) (out_tp a t r.0 n sz r.1 l u (free_apart M Option-r a r.0 n r.1 z (grind (e)) refl H h.0),
+        allOut_ro rs h.1))
+      (λ e. rw (e) (allOut_ro rs h.1))
+
+pub allOut_app : (t sz : Nat) (xs ys : List (Bits 64 × Nat)) → AllOut t sz xs → AllOut t sz ys → AllOut t sz (xs ++ ys)
+unfolding AllOut
+allOut_app t sz [] ys h g = g
+allOut_app t sz (x ∷ xs) ys h g = (h.0, allOut_app t sz xs ys h.1 g)
+
+pub map_rw : (M : Mem (Unit {0})) (a b : Bits 64) (n : Nat) → inRange a n b ≡ true
+    → Mem-perm (mapAnon M a n) b ≡ some Perm-rw
+unfolding mapAnon Mem-perm cellPerm
+map_rw M a b n h = rw (h) refl
+
+pub in_tls : (a t : Bits 64) (n sz i : Nat) → Bits.toNat a ≤ Bits.toNat t → Bits.toNat t + sz ≤ Bits.toNat a + n
+    → Bits.toNat a + n < 2 ^ 64 → i < sz → inRange a n (t + i # 64) ≡ true
+unfolding inRange BitVec.toNat BitVec.ofNat BitVec.add
+in_tls a t n sz i l u b h = grind (l, u, b, h, BitVec.toNat_lt t)
+
+pub sub_nat : (s : Bits 64) (k : Nat) → k ≤ Bits.toNat s → Bits.toNat (s - k # 64) ≡ Bits.toNat s - k
+unfolding BitVec.toNat BitVec.ofNat BitVec.sub
+sub_nat s k h = grind (h, BitVec.toNat_lt s)
+
+pub frame_apart : (P : Plan) (c : LinuxState) (a t : Bits 64) (n sz : Nat) → Fits P c → Hf a n c.mem → 0 < n
+    → 0 < P.below + P.above → Bits.toNat a ≤ Bits.toNat t → Bits.toNat t + sz ≤ Bits.toNat a + n
+    → (Bits.toNat t + sz + P.below ≤ Bits.toNat c.sp) ⊎ (Bits.toNat c.sp + P.above ≤ Bits.toNat t)
+unfolding Option-r Perm-rw
+frame_apart P c a t n sz f H z e l u =
+    let A = allPerm_of c.mem Option-r (c.sp - P.below # 64) (P.below + P.above) (λ i h. rw (f.frame i h) refl) in
+    let d = sub_nat c.sp P.below (grind (f.room)) in
+    elim (free_apart c.mem Option-r a (c.sp - P.below # 64) n (P.below + P.above) z e refl H A) [
+      inl g ↦ inl (grind (g, d, l, u, f.room))
+    | inr g ↦ inr (grind (g, d, l, u, f.room)) ]
+
+-- A granted map at `a`, and `tpidr_el0` set to `t` inside it.
+pub tls_fits : (P : Plan) (c : LinuxState) (a t : Bits 64) (n sz : Nat) (o : Proc)
+    → Fits P c → Hf a n c.mem → 0 < n → 0 < P.below + P.above → noTlsK P.known ≡ true
+    → Bits.toNat a ≤ Bits.toNat t → Bits.toNat t + sz ≤ Bits.toNat a + n → Bits.toNat a + n < 2 ^ 64
+    → (Bits.toNat a + n ≤ P.low) ⊎ (P.low ≤ Bits.toNat a)
+    → Fits (tlsP P sz) (record c { mem = mapAnon c.mem a n; os = o; tpidrEl0 = t })
+unfolding tlsP
+tls_fits P c a t n sz o f H z fz hk l u b hl =
+    let F = fits_map P c n a o H f in
+    record {
+      aligned = F.aligned; room = F.room; roof = F.roof; frame = F.frame; code = F.code; rws = F.rws; ros = F.ros;
+      known = known_tp (record c { mem = mapAnon c.mem a n; os = o }) t P.known F.known hk;
+      tls_roof = grind (u, b);
+      tls_rw = λ i h. map_rw c.mem a (t + i # 64) n (in_tls a t n sz i l u b h);
+      tls_low = λ _. elim hl [ inl e ↦ inl (grind (e, u)) | inr e ↦ inr (grind (e, l)) ];
+      tls_frame = λ _. frame_apart P c a t n sz f H z fz l u;
+      tls_out = λ _. allOut_app (Bits.toNat t) sz (nz P.rws) (nz P.ros)
+          (allOut_rw c.mem a t n sz z H l u P.rws f.rws) (allOut_ro c.mem a t n sz z H l u P.ros f.ros);
+    }
