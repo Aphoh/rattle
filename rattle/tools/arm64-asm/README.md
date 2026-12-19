@@ -170,16 +170,18 @@ Copy `build/arm64-diff` to AArch64 Linux and run `./run-diff.sh`.
   `std::env::consts::ARCH` still reports x86-64. Avoid target-specific
   source and layout assumptions. The example's AMD64 assembly codec is
   outside the scope of this tool.
-* Whole programs have a single thread. The runtime supplies argument and
-  environment ranges, memory mapping, bulk memory helpers, futex operations,
-  basic input and output, and process exit. Thread-local storage uses a
-  single static instance. There is no thread creation, general TLS teardown,
-  stack overflow handling, or full standard library syscall support.
-* The whole-program ABI is internal. It has no C or Rust FFI, dynamic
-  trait dispatch, or general coroutine support. Floating point, 128-bit
-  arithmetic, SIMD and intrinsics have partial coverage. The backend
-  rejects unsupported MIR forms. Passing the tests covers the programs
-  and inputs exercised, without establishing AMD64 parity.
+* The runtime supplies argument and environment ranges, memory mapping,
+  bulk memory helpers, futex operations, thread creation with per-thread
+  local-exec TLS, and the system calls of at most three arguments listed
+  in `linux_call`. There is no stack overflow handling beyond a spawned
+  thread's guard. A spawned thread's block is laid out for Rattle's thread
+  locals only, so C code that uses its own thread state should run on the
+  main thread.
+* The whole-program ABI is internal. C calls in both directions follow
+  AAPCS64; Rust FFI is unsupported. Floating point, 128-bit arithmetic,
+  SIMD and intrinsics have partial coverage. The backend rejects
+  unsupported MIR forms. Passing the tests covers the programs and inputs
+  exercised, without establishing AMD64 parity.
 
 The MIR reader and some fixtures build on
 [wcygan's arm64-asm experiment](https://github.com/wcygan/rattle/tree/87db766366990ce8b995706337026b2a4839e549/rattle/tools/arm64-asm).
