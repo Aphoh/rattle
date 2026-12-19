@@ -1,0 +1,83 @@
+# ARM64 backend coverage
+
+The checklist defines the cases we want to support on AArch64 Linux.
+The initial goal is to run ordinary Rattle programs on NVIDIA Grace.
+The current backend has two modes with different calling conventions.
+Each row names the mode that it covers.
+
+## Progress
+
+**9 of 18 cases (50%) have a regression.** Each row counts once.
+This percentage measures the checklist below. It does not measure the share of
+all MIR that the backend can compile, or the share that has a formal proof.
+A gap can have some code and still need a test for the full case.
+
+A regression needs a test in the repo, a result from Grace, and a reference
+result. A reference can come from the MIR interpreter, independent code, or
+an expected result written in the test. For an ELF-only case, the host checks
+the file format and Grace runs the resulting file.
+
+| ID | Status | Case | Evidence or next test |
+|---|---|---|---|
+| ARM-01 | Tested | Whole-program scalar arithmetic | [Arithmetic smoke test](tests/arith.rt) returns 42 after integer arithmetic and a loop. |
+| ARM-02 | Tested | Whole-program branches and bit masks | [KV predicate](tests/kv.rt) agrees with the [shell oracle](tests/run.sh) on all 64 input states. |
+| ARM-03 | Tested | Whole-program direct and indirect calls | [Call fixture](tests/whole.rt) runs both indirect call targets. |
+| ARM-04 | Tested | Whole-program stack arguments and large values | [Call fixture](tests/whole.rt) passes a large copy, uses stack arguments, and returns a large result. |
+| ARM-05 | Tested | Separate objects and archives | [Link tests](tests/link.sh) build separate objects and link an archive. [Native tests](tests/run.sh) run both forms. |
+| ARM-06 | Tested | Separate-object integer AAPCS64 | [Assembly caller](tests/caller.s) calls a Rattle function. The [native suite](tests/run.sh) runs it. |
+| ARM-07 | Tested | Static ELF, PIE, and long calls in separate-object mode | [Link tests](tests/link.sh) check layout, relative relocations, veneers, and relocation overflow. The [native suite](tests/run.sh) runs the valid files. |
+| ARM-08 | Tested | Whole-program startup and basic I/O | [Hello fixture](tests/hello.rt) prints the expected line. The [zlib tests](tests/zlib-run.sh) cover arguments and I/O errors in two programs. |
+| ARM-09 | Tested | Whole-program zlib on 64 KiB pages | [Zlib tests](tests/zlib-run.sh) run both codecs at levels 0–10. [Interop tests](tests/zlib-interop.py) check streams with independent zlib. |
+| ARM-10 | Gap | Whole-program integer widths and traps | Compare signed and unsigned operations with MIR. Cover wide values, overflow, shifts, division, and traps in each supported width. |
+| ARM-11 | Gap | Whole-program memory and layouts | Compare field offsets, enum tags, and memory writes with MIR. Include alignment and overlapping copies. |
+| ARM-12 | Gap | Whole-program floating point and NEON | Add tests for rounding, NaNs, lane order, and scalar fallback. Record the supported instructions. |
+| ARM-13 | Gap | Whole-program generic calls and dynamic traits | Add tests for generic instances and dynamic dispatch. Check the selected implementation and cross-crate layout. |
+| ARM-14 | Gap | Whole-program foreign calls | Define the C boundary and test calls in both directions against a compiler that uses AAPCS64. Track the Rust boundary separately. |
+| ARM-15 | Gap | Whole-program coroutine resume | Add a test that suspends and resumes a coroutine. Check saved values and cleanup against MIR. |
+| ARM-16 | Gap | Whole-program target and runtime | Check target constants, TLS, stack limits, and supported system calls against AArch64 Linux. |
+| ARM-17 | Gap | Thread creation and join | Implement thread creation, per-thread TLS, and cleanup. Run a native test that starts and joins multiple threads. |
+| ARM-18 | Gap | Atomic ordering between threads | Check the emitted acquire, release, and sequentially consistent operations with litmus tests. Run publication and wakeup stress tests on Grace. |
+
+The [link tests](tests/link.sh) already check some atomic instruction names.
+ARM-18 also needs tests of how threads observe each other's memory operations.
+[Arm documents the litmus test tools](https://learn.arm.com/learning-paths/servers-and-cloud-computing/memory_consistency/arm_mem_model/).
+
+## Pick a task
+
+1. Choose a gap by ID.
+2. State the exact operation, mode, and expected result.
+3. Search the AMD64 backend for code or proofs that can serve both targets.
+4. Add a test. If the backend rejects the case, record the error.
+5. Run the test on Grace. Compare the result with the reference.
+6. Update the row and its evidence. Recount the percentages if the rows change.
+
+To print the current count from this file, run this command in its directory.
+
+```sh
+awk -F '|' '/^\| ARM-[0-9]+ / {total++; if ($3 ~ /Tested/) done++}
+    END {printf "%d of %d cases (%.0f%%)\n", done, total, 100*done/total}' COVERAGE.md
+```
+
+## Reuse Rattle code
+
+The emitter already uses the MIR optimizer, generic instance selection, and
+the layout engine. See [whole-program lowering](src/whole.rt).
+
+Start with the generic [processor interface](../../compiler/backend/refinement/function/src/Processor.antt)
+and its [function theorem](../../compiler/backend/refinement/function/src/Function.antt).
+Audit frame layout, call lowering, and ELF layout for shareable code.
+Give each target its own register rules, calling convention, and relocations.
+If code moves out of the AMD64 backend, run the AMD64 tests for that code.
+
+## Formal proof work
+
+1. Use the [DeepMind ARM64 model](https://github.com/google-deepmind/code-verification/tree/main/arm64-semantics) as a reference for sequential instructions.
+2. Port the instruction forms that the first AnTT checker needs.
+3. Check the same MIR rules on several small functions, including the KV predicate.
+4. Bind the proof to the linked bytes. State the assumptions about the loaded image.
+5. Extend the checker by MIR operation. Record proof coverage separately from the test percentage.
+
+The DeepMind model covers one thread. ARM64 threading needs separate rules for
+shared memory. Rattle's [thread refinement](../../compiler/backend/refinement/threads/src/Theorem.antt)
+uses an x86-style store-buffer model. [ArchSem](https://github.com/rems-project/archsem)
+provides a reference for ARM weak memory.

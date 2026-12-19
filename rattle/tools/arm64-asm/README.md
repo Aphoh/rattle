@@ -11,6 +11,8 @@ and `rattle link`. Use trusted MIR from the same compiler with matching
 interfaces. The tool does not check proofs, compiler versions or signatures
 across object files. The AMD64 backend theorem does not apply.
 
+See the [coverage checklist](COVERAGE.md) for tested cases and open work.
+
 ## Build
 
 Run the host commands from the `rattle/` directory with Bash 4 or later,
