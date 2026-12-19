@@ -7,7 +7,7 @@ Each row names the mode that it covers.
 
 ## Progress
 
-**16 of 18 cases (89%) have a regression.** Each row counts once.
+**17 of 18 cases (94%) have a regression.** Each row counts once.
 This percentage measures the checklist below. It does not measure the share of
 all MIR that the backend can compile, or the share that has a formal proof.
 A gap can have some code and still need a test for the full case.
@@ -37,10 +37,10 @@ the file format and Grace runs the resulting file.
 | ARM-15 | Tested | Whole-program coroutine resume | The [coroutine program](tests/diff/coroutines.rt) polls `async fn`s and an `async` block that suspend in loops, branches and nested awaits, keeping integers, floats, strings and vectors across awaits. It also drops futures after one, two or three polls, and their locals' drops run in order. The backend rewrites each coroutine as a plain function with the same `resume` pass that the other backends use. Its 27 lines match the MIR interpreter. Modal arm64. |
 | ARM-16 | Gap | Whole-program target and runtime | Thread locals use AArch64's local-exec model: the runtime finds `PT_TLS` from the auxiliary vector and gives each thread a block at `tpidr_el0`, and C's startup does the same for the main thread when the program links C. System calls with at most three arguments that are the same on every target map to AArch64 numbers (`nanosleep`, `clock_gettime`, `getrandom` and others). Still to check: target constants, stack limits (a spawned thread has a 64 KiB guard, but nothing checks the limit), and calls with more arguments. |
 | ARM-17 | Tested | Thread creation and join | `__rt_spawn` in the [runtime](runtime.s) maps a region with a guard, a stack and a thread-local block, then calls `clone` with `CLONE_SETTLS`. The thread unmaps its region and exits when its function returns. [diff.sh](tests/diff.sh) runs the repo's [thread programs](../../tests/library/threads) (scoped and detached threads, joins, `Mutex`, `Condvar`, `OnceLock`, `LazyLock`, parking, timeouts and atomics) and the [destructor programs](../../tests/programs/destructors), whose threads each keep an `Rc` in a thread local. Their output and status match the MIR interpreter, and each passed 40 repeated runs. Modal arm64, 4 vCPUs. |
-| ARM-18 | Gap | Atomic ordering between threads | Check the emitted acquire, release, and sequentially consistent operations with litmus tests. Run publication and wakeup stress tests on Grace. |
+| ARM-18 | Tested | Atomic ordering between threads | The backend lowers every ordering to its strongest form: `ldar`, `stlr`, `casal`, `swpal`, `ldaddal` and the other `al` read-modify-writes, and `dmb ish` for fences. [litmus.rt](tests/diff/litmus.rt) checks message passing with release/acquire and with fences, store buffering with seq-cst operations and with seq-cst fences, a four-thread compare-exchange counter, and mutex and condition-variable wakeups. It matches the MIR interpreter, and five runs of a million rounds each saw no forbidden outcome. Modal arm64, 4 vCPUs. Since `Relaxed` is never weaker, these tests can't catch a wrong weak lowering until one exists. |
 
 The [link tests](tests/link.sh) already check some atomic instruction names.
-ARM-18 also needs tests of how threads observe each other's memory operations.
+Arm's litmus tools could check `Relaxed` once it gets a weaker lowering.
 [Arm documents the litmus test tools](https://learn.arm.com/learning-paths/servers-and-cloud-computing/memory_consistency/arm_mem_model/).
 
 ## Pick a task
