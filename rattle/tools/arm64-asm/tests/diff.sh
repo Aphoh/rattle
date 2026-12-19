@@ -76,8 +76,8 @@ done
 # argument. A REASON is why gVisor, which Modal uses, can't run it as Linux does.
 golden() {
     local name=$1 source=$2 output
-    output=${source%.rt}.stdout
-    [[ -e $output ]] || output=${source%.rt}.output
+    output=${source%.*}.stdout
+    [[ -e $output ]] || output=${source%.*}.output
     if [[ -e $output ]]; then cp "$output" "$out/$name.expected"; else : > "$out/$name.expected"; fi
     echo 0 > "$out/$name.status"
     : > "$out/$name.scratch"
@@ -92,6 +92,8 @@ for name in io/descriptors io/extensions io/failed_writes io/pipes io/threads ne
     golden "${name/\//_}" "$repo/tests/library/$name.rt"
 done
 golden target "$tests/diff/target.rt"
+# Only a `.rs` file may test `cfg(target_arch)`.
+golden target_arch "$tests/diff/target_arch.rs"
 golden net_sockets "$repo/tests/library/net/sockets.rt" "it has no IPv6 loopback address"
 golden net_options "$repo/tests/library/net/options.rt" "its multicast options differ from Linux's"
 golden paths_attributes "$repo/tests/library/paths/attributes.rt" "it keeps times before 1970 wrongly"

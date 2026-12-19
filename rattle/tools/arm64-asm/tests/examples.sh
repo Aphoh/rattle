@@ -17,15 +17,7 @@ mkdir -p "$2"
 out=$(cd "$2" && pwd)
 tests=$(cd "$(dirname "$0")" && pwd)
 cd "$tests/../../.."
-source bootstrap/steps.sh
-# A crate's logic libraries are in its build file too, but have no root.
-eval "all_$(declare -f dependencies)"
-dependencies() {
-    local dep
-    for dep in $(all_dependencies "$1"); do
-        [[ -z $(root "$dep") ]] || echo "$dep"
-    done
-}
+source "$tests/crates.sh"
 host=${RATTLE:-$PWD/build/rattle}
 export RATTLE=$host
 rattle=$tests/rattle-aarch64
