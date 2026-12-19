@@ -5,18 +5,19 @@ use AArch64.Linux.Abi.{PageSize}
 use AArch64.Linux.Facts.{
     Str, nat_at, cstr_app, getD_app, getD_lt, layout, length_app, length_ptrs, ne0, ofNat_add, room, str_of, vec_env, vec_length
 }
-use AArch64.Linux.Load.{Launch, cStrings, launchOk, pointers, spAt, strAt, vector}
+use AArch64.Linux.Load.{Launch, cStrings, launchOk, pointers, spAt, start, strAt, vector}
 use AArch64.Memory.{vmMetaUnit, Mem-canRead, Mem-read64, Mem-read8}
 use AArch64.Ops.{W64, X64}
 use AArch64.Syntax.{Offset, gpr, ldr}
 use AArch64.State.{CpuState}
-use AArch64.Linux.Process.{Proc}
-use AArch64.Semantics.{Step, SvcRel, Steps, step}
+use AArch64.Linux.Process.{LinuxState, LinuxSvc, Proc, exit_group, exited}
+use AArch64.State.{Exited}
+use AArch64.Semantics.{Step, SvcRel, Steps, exec_svc, stay, step, wrapSvcState}
 use AArch64.Proofs.Loop.{Keeps, Last, gam_pin, gam_rest, gam_set, m1415, orv, orv_id, pinR, rest, scan, zOff, zOn, m3, walk, walkB, walkL, walkM, walkZ, scanB, scanJ}
-use AArch64.Proofs.Sym.{Sym, Val, Wr, adv, exec_ok, jump, ldr_by, run_ok, step_by, steps_app, symTo, wrv, add_assoc, applyW, fetchV, gam, lit, rel}
+use AArch64.Proofs.Sym.{Sym, Val, Wr, adv, bind_some, fetch_ok, exec_ok, jump, ldr_by, run_ok, step_by, steps_app, symTo, wrv, add_assoc, applyW, fetchV, gam, lit, rel}
 use Arm64.AddImage.{image}
-use Arm64.AddLaunch.{base, base_sp, fits, get, plan, stack_rd, str_w, vec_w}
-use Arm64.AddRun.{atMain, wr}
+use Arm64.AddLaunch.{base, base_sp, entry, fits, get, plan, stack_rd, start_eq, str_w, vec_w}
+use Arm64.AddRun.{atMain, main_run, wr}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Std.BitVec
@@ -336,3 +337,75 @@ module _ (p : PageSize) (l : Launch) (e : launchOk p image l ≡ true) (svc : Sv
       (T.0, τ.regs (12 # 5), T.1,
         subst (λ z. Steps svc z X) (sym g0) (steps_app W.1 (subst (λ z. Steps svc z X) (sym g1)
           (steps_app R6 (subst (λ z. Steps svc z X) (sym g7) (step L T.2))))))
+
+-- Any launch is one of these.
+unfoldable pub la : Nat → Nat → List (List (Bits 8)) → List (List (Bits 8)) → List (Bits 8) → Launch
+la t s xs es r = record { top = t; size = s; args = xs; env = es; random = r }
+
+pub la_eta : (l : Launch) → l ≡ la l.top l.size l.args l.env l.random
+unfolding la
+la_eta l = refl
+
+pub add0 : (x : Bits 64) → x + 0 # 64 ≡ x
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+add0 x = BitVec.ext _ _ (grind (BitVec.toNat_lt x))
+
+pub gam_entry : (p : PageSize) (l : Launch) → gam (base p l) entry ≡ base p l
+unfolding gam base entry start AArch64.Proofs.Sym.val AArch64.Proofs.Sym.applyW AArch64.Proofs.Sym.flagsOf image
+gam_entry p l = ap (λ v. record (base p l) { sp = v }) (add0 _)
+
+unfoldable pub pick : {A : Type 0} → A → Option A → A
+pick d none = d
+pick d (some x) = x
+
+module _ (p : PageSize) (l : Launch) (e : launchOk p image l ≡ true) where
+  -- From the call of `__rt_main`, whatever `_start` left, to `exit_group(42)`.
+  pub finish : (rs : Bits 5 → Val) (fl : Option AArch64.Ops.PState) (v1 v2 v3 v4 v5 v6 : Val)
+      → Steps LinuxSvc (gam (base p l) entry) (gam (base p l) (atMain rs fl v1 v2 v3 v4 v5 v6))
+      → (t : LinuxState) × Steps LinuxSvc (start p image l) t × (t.status ≡ Exited (42 # 64))
+  unfolding AArch64.Linux.Process.x AArch64.Linux.Process.exited AArch64.Semantics.wrapSvcState AArch64.State.setStatus gam
+      AArch64.Proofs.Sym.val AArch64.Linux.Abi.sys_exit_group BitVec.toNat BitVec.ofNat BitVec.◌&&&◌ AArch64.Proofs.Sym.fetchV pick
+  finish rs fl v1 v2 v3 v4 v5 v6 h =
+      let c = base p l in
+      let B = bind_some _ _ _ (main_run p l rs fl v1 v2 v3 v4 v5 v6) in
+      let M = B.0 in
+      let q = ap (pick (0x41008c # 64, lit (42 # 64), lit (94 # 64), some (AArch64.Syntax.system false (0 # 16)))) B.2 in
+      let R = run_ok (fits p l e) LinuxSvc 420 (0x41008c # 64) (atMain rs fl v1 v2 v3 v4 v5 v6) M B.1 in
+      let S = gam c M in
+      let f = fetch_ok (fits p l e) M.ws M.pc _ (ap (λ z. z.3) q) in
+      let ex : Step LinuxSvc S (wrapSvcState S (exited S)) =
+          exec_svc refl f (exited S, exit_group (rw (ap (λ z. z.2) q) refl), refl) in
+      (wrapSvcState S (exited S),
+        subst (λ z. Steps LinuxSvc z (wrapSvcState S (exited S))) (gam_entry p l ∙ sym (start_eq p l e))
+          (steps_app h (steps_app R (step ex (stay _)))),
+        rw (ap (λ z. z.1) q) refl)
+
+unfoldable pub g0 : PageSize → Nat → Nat → List (List (Bits 8)) → List (Bits 8) → Sym
+g0 p t s es r = get (symTo (plan p (la t s [] es r)) 15 (0x410054 # 64) entry)
+
+module _ (p : PageSize) (t s : Nat) (es : List (List (Bits 8))) (r : List (Bits 8)) where
+  pub run0 : symTo (plan p (la t s [] es r)) 15 (0x410054 # 64) entry ≡ some (g0 p t s es r)
+  unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan Arm64.AddLaunch.words Arm64.AddLaunch.word bss4 wr
+      image AArch64.Linux.Load.runsByte Arm64.AddImage.runs get entry la g0 AArch64.Linux.Load.vector AArch64.Linux.Load.pointers
+  run0 = refl
+
+  pub at0 : ((g0 p t s es r).regs (9 # 5) ≡ lit (0x440428 # 64)) × ((g0 p t s es r).sp ≡ rel (0 # 64))
+      × ((g0 p t s es r).pc ≡ 0x410054 # 64)
+      × ((g0 p t s es r).ws ≡ bss4 (rel (8 # 64)) (rel (16 # 64)) ((g0 p t s es r).regs (14 # 5)) ((g0 p t s es r).regs (14 # 5)))
+      × ((g0 p t s es r).regs (12 # 5) ≡ rel (16 # 64))
+  unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan Arm64.AddLaunch.words Arm64.AddLaunch.word bss4 wr
+      image AArch64.Linux.Load.runsByte Arm64.AddImage.runs get entry la g0 AArch64.Linux.Load.vector AArch64.Linux.Load.pointers
+  at0 = (refl, refl, refl, refl, refl)
+
+  -- argc = 0.
+  pub start0 : launchOk p image (la t s [] es r) ≡ true
+      → (t' : LinuxState) × Steps LinuxSvc (start p image (la t s [] es r)) t' × (t'.status ≡ Exited (42 # 64))
+  unfolding la
+  start0 e =
+      let L = la t s [] es r in
+      let G = g0 p t s es r in
+      let A = at0 in
+      let X = G.regs (14 # 5) in
+      let E = envs p L e LinuxSvc G (16 # 64) (rel (8 # 64)) X X A.0 A.1 A.2 A.3 A.4 (ofNat_add _ 16) in
+      finish p L e E.0 G.flags (rel (8 # 64)) (rel (16 # 64)) X X E.1 E.2
+        (steps_app (run_ok (fits p L e) LinuxSvc 15 (0x410054 # 64) entry G run0) E.3)
