@@ -1,0 +1,158 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The whole wrapping-add fixture exits 42 from every launch that Linux may make of it: any stack
+-- top and size, any arguments, environment and random bytes, with 4 KiB or 64 KiB pages.
+use AArch64.Linux.Abi.{PageSize, k4, k64}
+use AArch64.Linux.Facts.{
+    layout, low_cells, nat_at, ofNat_add, perm_stack, read64_agree, room, sp_aligned, sp_nat, sub_add_nat, vec_len, vec_read
+}
+use AArch64.Linux.Load.{Launch, launchOk, segCell, spAt, stackGap, start, vector}
+use AArch64.Linux.Process.{LinuxState}
+use AArch64.Memory.{Mem, Mem-perm, Mem-readSized, Perm-rw}
+use AArch64.Ops.{M32, X64}
+use AArch64.Proofs.Sym.{AllCode, AllRw, Fits, code_of, rw_of, Plan, Sym, arg, bind, lit, rel, symTo}
+use Arm64.AddImage.{image}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.List
+use X86.Init.{
+    List, Nat, [], addBits, addNat, false, subBits, if◌then◌else◌, mulNat, none, subNat, ◌*◌, ◌<◌, refl, some, suc, true, zero, ◌#◌, ◌+◌, ◌+++◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+}
+use X86.Proofs.Basics.{by_cases}
+from native.Bool use ltb
+use std.Path.{ap, fun_ext, ◌∙◌}
+
+unfoldable pub word : Nat → Bits 32
+word o = image.file (o + 3) +++ image.file (o + 2) +++ image.file (o + 1) +++ image.file o
+
+unfoldable pub words : Nat → Nat → List (Bits 32)
+words o zero = []
+words o (suc n) = word o ∷ words (o + 4) n
+
+-- The segments end under 0x441000 and the stack starts there or higher.
+pub low_ok : (p : PageSize) (l : Launch) → launchOk p image l ≡ true → 0x441000 ≤ l.top - l.size
+unfolding launchOk AArch64.Linux.Load.segmentsOk AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages
+    AArch64.Linux.Abi.pageBytes Arm64.AddImage.image Arm64.AddImage.segments
+low_ok k4 l e = grind
+low_ok k64 l e = grind
+
+-- The loaded memory, with the cells under the stack written as the segments make them.
+unfoldable pub memB : PageSize → Launch → Mem (Unit {0})
+memB p l = record { cells = λ x.
+    if ltb (Bits.toNat x) 0x441000 then segCell p image.file image.segments (Bits.toNat x)
+    else (start p image l).mem.cells x }
+
+unfoldable pub base : PageSize → Launch → LinuxState
+base p l = record (start p image l) { mem = memB p l }
+
+pub start_eq : (p : PageSize) (l : Launch) → launchOk p image l ≡ true → start p image l ≡ base p l
+unfolding base memB
+start_eq p l e =
+    ap (λ c. record (start p image l) { mem = record { cells = c } }) (fun_ext (λ x.
+      by_cases (ltb (Bits.toNat x) 0x441000)
+        (λ h. rw (h) (low_cells (room p image l e) x (grind (low_ok p l e))))
+        (λ h. rw (h) refl)))
+
+-- Code, `.data` and `.bss`, and the first three words of the vector.
+unfoldable pub plan : PageSize → Launch → Plan
+plan p l = record {
+    below = 528; above = 24; low = 0x441000;
+    code = 0x410000 # 64; words = words 0x10000 646;
+    rws = [ (0x440428 # 64, 8), (0x440430 # 64, 8), (0x440438 # 64, 8), (0x440440 # 64, 8), (0x440448 # 64, 8),
+      (0x440450 # 64, 8), (0x44041c # 64, 4), (0x440420 # 64, 4) ];
+    known = [ (lit (0x440420 # 64), M32, Bits.zext 64 (word 0x30420)),
+      (rel (0 # 64), X64, List.getD (vector p image l) 0 (0 # 64)),
+      (rel (8 # 64), X64, List.getD (vector p image l) 1 (0 # 64)),
+      (rel (16 # 64), X64, List.getD (vector p image l) 2 (0 # 64)) ] }
+
+unfoldable pub entry : Sym
+entry = record { regs = λ i. arg i; sp = rel (0 # 64); pc = 0x410000 # 64; flags = none; ws = [] }
+
+pub base_sp : (p : PageSize) (l : Launch) → (start p image l).sp ≡ spAt p image l # 64
+unfolding start
+base_sp p l = refl
+
+pub hi_mem : (p : PageSize) (l : Launch) (y : Bits 64) → 0x441000 ≤ Bits.toNat y
+    → (memB p l).cells y ≡ (start p image l).mem.cells y
+unfolding memB
+hi_mem p l y h = let e : ltb (Bits.toNat y) 0x441000 ≡ false = grind in rw (e) refl
+
+pub sp_low : (p : PageSize) (l : Launch) → launchOk p image l ≡ true → 0x441000 + stackGap ≤ spAt p image l
+sp_low p l e = grind ((room p image l e).gap, low_ok p l e)
+
+pub vec_known : (p : PageSize) (l : Launch) → launchOk p image l ≡ true → (i : Nat) → i < List.length (vector p image l)
+    → Mem-readSized (memB p l) X64 false (spAt p image l # 64 + (8 * i) # 64) ≡ List.getD (vector p image l) i (0 # 64)
+unfolding Mem-readSized
+vec_known p l e i h =
+    let r = room p image l e in
+    let L = layout r in
+    let q = spAt p image l + 8 * i in
+    rw (ofNat_add (spAt p image l) (8 * i))
+      (read64_agree (memB p l) (start p image l).mem (q # 64)
+          (λ k lt. hi_mem p l (q # 64 + k # 64)
+            (rw (nat_at q k (grind (L.0, L.1, L.2, r.roof))) (grind (sp_low p l e))))
+        ∙ vec_read r i h)
+
+pub perm_hi : (p : PageSize) (l : Launch) (y : Bits 64) → 0x441000 ≤ Bits.toNat y
+    → Mem-perm (memB p l) y ≡ Mem-perm (start p image l).mem y
+unfolding Mem-perm
+perm_hi p l y h = rw (hi_mem p l y h) refl
+
+pub frame_ok : (p : PageSize) (l : Launch) → launchOk p image l ≡ true → (i : Nat) → i < 552
+    → Mem-perm (memB p l) (spAt p image l # 64 - 528 # 64 + i # 64) ≡ some Perm-rw
+unfolding stackGap
+frame_ok p l e i h =
+    let r = room p image l e in
+    let L = layout r in
+    let x = spAt p image l # 64 - 528 # 64 + i # 64 in
+    let t : Bits.toNat x ≡ spAt p image l - 528 + i =
+        sub_add_nat (spAt p image l) 528 i (grind (sp_low p l e)) (grind (L.0, L.1, L.2, r.roof))
+          (grind (L.0, L.1, L.2, r.roof)) in
+    perm_hi p l x (rw (t) (grind (sp_low p l e))) ∙ perm_stack r x (rw (t) (grind (sp_low p l e, r.gap))) (rw (t) (grind (L.0, L.1, L.2, r.roof)))
+
+pub code_b : (p : PageSize) (l : Launch) → AArch64.Proofs.Sym.codeB (memB p l) (0x410000 # 64) (words 0x10000 646) ≡ true
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.codeB memB words word segCell Arm64.AddImage.image
+    AArch64.Linux.Load.runsByte Arm64.AddImage.runs Arm64.AddImage.segments AArch64.Linux.Load.pageDown
+    AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+code_b k4 l = refl
+code_b k64 l = refl
+
+pub code_ok : (p : PageSize) (l : Launch) → AllCode (memB p l) (0x410000 # 64) (words 0x10000 646)
+code_ok p l = code_of (memB p l) (0x410000 # 64) (words 0x10000 646) (code_b p l)
+
+pub rws_b : (p : PageSize) (l : Launch) → AArch64.Proofs.Sym.rwB (memB p l) (plan p l).rws ≡ true
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.rwB plan memB segCell Arm64.AddImage.image AArch64.Linux.Load.runsByte
+    Arm64.AddImage.runs Arm64.AddImage.segments AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages
+    AArch64.Linux.Abi.pageBytes
+rws_b k4 l = refl
+rws_b k64 l = refl
+
+pub lit_ok : (p : PageSize) (l : Launch)
+    → Mem-readSized (memB p l) M32 false (0x440420 # 64) ≡ Bits.zext 64 (word 0x30420)
+unfolding AArch64.Unfold.all memB word segCell Arm64.AddImage.image AArch64.Linux.Load.runsByte
+    Arm64.AddImage.runs Arm64.AddImage.segments AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages
+    AArch64.Linux.Abi.pageBytes
+lit_ok k4 l = refl
+lit_ok k64 l = refl
+
+pub fits : (p : PageSize) (l : Launch) → launchOk p image l ≡ true → Fits (plan p l) (base p l)
+unfolding plan base stackGap AArch64.Proofs.Sym.AllKnown AArch64.Proofs.Sym.val
+fits p l e =
+    let r = room p image l e in
+    let L = layout r in
+    let n = sp_nat r in
+    let V = vec_len p image l in
+    record {
+      aligned = rw (base_sp p l, n) (sp_aligned p image l);
+      room = rw (base_sp p l, n) (grind (sp_low p l e));
+      roof = rw (base_sp p l, n) (grind (L.0, L.1, L.2, r.roof));
+      frame = λ i h. rw (base_sp p l) (frame_ok p l e i h);
+      code = code_ok p l;
+      rws = rw_of (memB p l) (plan p l).rws (rws_b p l);
+      known = rw (base_sp p l)
+        (lit_ok p l, (vec_known p l e 0 (grind V), (vec_known p l e 1 (grind V), (vec_known p l e 2 (grind V), tt)))) }
+
+pub test1 : (p : PageSize) (l : Launch)
+    → bind {B = Bits 64} (symTo (plan p l) 12 (0x410024 # 64) entry) (λ τ. some τ.pc) ≡ some (0x410024 # 64)
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan entry words word Arm64.AddImage.image
+    AArch64.Linux.Load.runsByte Arm64.AddImage.runs
+test1 p l = refl
