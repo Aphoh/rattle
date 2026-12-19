@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Flatten aggregate initializers using MIR field offsets. Keep addresses
+//! symbolic so the assembler produces ABS64 relocations for the linker.
+
+use super::{Context, resolve};
+use base::ItemId;
+use layout::Concrete;
+use mir::{Constant, Declaration, Generics};
+use std::collections::HashMap;
+
+#[derive(Drop)]
+struct Image {
+    bytes: Vec<u8>,
+    refs: HashMap<usize, (ItemId, u64)>,
+}
+
+impl Image {
+    fn store(&mut self, start: usize, size: u64, mut n: u128) {
+        for i in 0..size as usize {
+            self.bytes[start + i] = n as u8;
+            n >>= 8;
+        }
+    }
+}
+
+impl<'a> Context<'a> {
+    pub(crate) fn global(&mut self, id: ItemId) -> Result<String, String> {
+        if id == ItemId::input_bounds() {
+            return Ok("__rt_bounds".to_string());
+        }
+        let name = crate::symbol(id);
+        if !self.declared.insert(id) {
+            return Ok(name);
+        }
+        let (terms, ty, writable, initial) = match self.types.declaration(id) {
+            Some(Declaration::Static(s)) => (s.terms, s.ty, s.writable, Some(s.initial)),
+            // Freestanding programs have exactly one thread. No spawn
+            // intrinsic is accepted by this backend.
+            Some(Declaration::ThreadLocal(s)) => (s.terms, s.ty, true, None),
+            _ => return Err(format!("missing static {name}")),
+        };
+        let g = Generics {
+            parameter_count: 0,
+            terms,
+        };
+        let env = self
+            .types
+            .instantiate(&g, &[])
+            .map_err(|e| format!("static {name}: {e:?}"))?;
+        let ty = resolve(&env, ty)?;
+        let layout = self
+            .types
+            .layout(ty)
+            .map_err(|e| format!("static layout: {e:?}"))?;
+        let size = layout.size() as usize;
+        let align = layout.align();
+        let mut image = Image {
+            bytes: vec![0u8;size],
+            refs: HashMap::new(),
+        };
+        if let Some(value) = initial {
+            self.initialize(&mut image, ty, 0, value)?;
+        }
+        let zero = image.refs.is_empty() && image.bytes.iter().all(|b| *b == 0);
+        let section = if !writable {
+            ".section .rodata,\"a\",%progbits"
+        } else if zero {
+            ".bss"
+        } else {
+            ".data"
+        };
+        self.head.push_str(&format!("{section}\n.balign {align}\n.type {name},%object\n{name}:\n"));
+        let mut i = 0;
+        while i < size {
+            if let Some((target, offset)) = image.refs.get(&i) {
+                self.head
+                    .push_str(&format!(".xword {}+{offset}\n",crate::symbol(*target)));
+                i += 8;
+            } else if image.bytes[i] == 0 {
+                let start = i;
+                while i < size && image.bytes[i] == 0 && !image.refs.contains_key(&i) {
+                    i += 1;
+                }
+                self.head.push_str(&format!(".zero {}\n",i-start));
+            } else {
+                self.head.push_str(&format!(".byte {}\n",image.bytes[i]));
+                i += 1;
+            }
+        }
+        self.head.push_str(&format!(".size {name},.-{name}\n"));
+        Ok(name)
+    }
+
+    fn initialize(
+        &mut self,
+        image: &mut Image,
+        ty: Concrete,
+        start: usize,
+        value: Constant<'_>,
+    ) -> Result<(), String> {
+        match value {
+            Constant::Scalar(_, n) => image.store(start, self.size(ty)?, n),
+            Constant::Static(id, offset) => {
+                self.global(id)?;
+                image.refs.insert(start, (id, offset));
+            }
+            Constant::Aggregate(_, v, fields) => {
+                let shape = self.shape(ty)?;
+                let tag = shape.tag();
+                if let Some(n) = shape.tag_of_variant(v) {
+                    image.store(start + tag.offset() as usize, tag.size(), n as u128);
+                }
+                if let Some(bytes) = fields.as_bytes() {
+                    image.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+                } else {
+                    for (i, item) in fields.enumerate() {
+                        let (off, t) = self.field(ty, v, i as u64)?;
+                        self.initialize(image, t, start + off as usize, item)?;
+                    }
+                }
+            }
+            Constant::Repeat(_, count, item) => {
+                if count != 0 {
+                    let (_, elem) = self.field(ty, 0, 0)?;
+                    let stride = self.size(elem)? as usize;
+                    if stride != 0 {
+                        for i in 0..count as usize {
+                            self.initialize(image, elem, start + i * stride, item.get())?;
+                        }
+                    }
+                }
+            }
+            _ => return Err(format!("unsupported initializer {value:?}")),
+        }
+        Ok(())
+    }
+}

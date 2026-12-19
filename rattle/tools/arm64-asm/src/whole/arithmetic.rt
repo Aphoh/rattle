@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{abi, ops};
+use mir::{BinaryOp, Mode, Ty, UnaryOp};
+
+// Input is canonical in x9. Integer narrowing takes effect when the
+// result is next read or copied to a field.
+pub(crate) fn cast(out: &mut String, from: Ty, to: Ty) -> Result<(), String> {
+    abi::width(from)?;
+    if to == Ty::Float(mir::Format::Binary32) {
+        if abi::signed(from) {
+            out.push_str("scvtf s0,x9\n");
+        } else {
+            out.push_str("ucvtf s0,x9\n");
+        }
+        out.push_str("fmov w9,s0\n");
+    } else {
+        abi::width(to)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn unary(out: &mut String, op: UnaryOp, ty: Ty) -> Result<(), String> {
+    let b = abi::width(ty)?;
+    match op {
+        UnaryOp::Not if ty == Ty::Bool => out.push_str("eor x9,x9,#1\n"),
+        UnaryOp::Not => out.push_str("mvn x9,x9\n"),
+        UnaryOp::Neg => out.push_str("neg x9,x9\n"),
+        UnaryOp::SwapBytes if b == 16 => out.push_str("rev16 w9,w9\n"),
+        UnaryOp::SwapBytes if b == 32 => out.push_str("rev w9,w9\n"),
+        UnaryOp::SwapBytes if b == 64 => out.push_str("rev x9,x9\n"),
+        UnaryOp::LeadingZeros => {
+            if b < 64 {
+                out.push_str(&format!("ubfx x9,x9,#0,#{b}\n"));
+            }
+            out.push_str(&format!("clz x9,x9\nsub x9,x9,#{}\n",64-b));
+        }
+        UnaryOp::TrailingZeros => {
+            if b < 64 {
+                out.push_str(&format!("orr x9,x9,#{}\n",1u64<<b));
+            }
+            out.push_str("rbit x9,x9\nclz x9,x9\n");
+        }
+        _ => return Err(format!("unsupported unary op {op:?} on {ty:?}")),
+    }
+    Ok(())
+}
+
+pub(crate) fn binary(out: &mut String, op: BinaryOp, ty: Ty) -> Result<(), String> {
+    let b = abi::width(ty)?;
+    let sign = abi::signed(ty);
+    match op {
+        BinaryOp::Min(_) | BinaryOp::Max(_) => {
+            let cond = match (sign, matches!(op,BinaryOp::Min(_))) {
+                (true, true) => "lt",
+                (false, true) => "lo",
+                (true, false) => "gt",
+                (false, false) => "hi",
+            };
+            out.push_str(&format!("cmp x9,x10\ncsel x9,x9,x10,{cond}\n"));
+        }
+        BinaryOp::Sub(Mode::Saturating) if !sign => out.push_str(
+            "subs x9,x9,x10\ncsel x9,x9,xzr,hs\n",
+        ),
+        BinaryOp::Add(Mode::Saturating) if !sign && b == 64 => out.push_str(
+            "adds x9,x9,x10\ncsinv x9,x9,xzr,lo\n",
+        ),
+        BinaryOp::Mul(Mode::Saturating) if !sign && b == 64 => out.push_str(
+            "umulh x11,x9,x10\nmul x9,x9,x10\ncmp x11,#0\ncsinv x9,x9,xzr,eq\n",
+        ),
+        BinaryOp::Add(Mode::Saturating) | BinaryOp::Mul(Mode::Saturating) if !sign => {
+            if matches!(op,BinaryOp::Add(_)) {
+                out.push_str("add x9,x9,x10\n");
+            } else {
+                out.push_str("mul x9,x9,x10\n");
+            }
+            out.push_str(&format!("lsr x11,x9,#{b}\ncmp x11,#0\ncsinv x9,x9,xzr,eq\n"));
+        }
+        _ => return ops::binary(out, op, ty),
+    }
+    Ok(())
+}
+
+// Select three-register instructions directly, including the common
+// immediate forms. Only shifts to the right depend on the high bits of
+// a narrow integer. Other operations here preserve the low bits exactly.
+pub(crate) fn direct(
+    out: &mut String,
+    frame: &super::Frame,
+    dest: super::Slot,
+    op: BinaryOp,
+    ty: Ty,
+    a: mir::Operand,
+    b: mir::Operand,
+) -> Result<bool, String> {
+    let bits = abi::width(ty)?;
+    let mnemonic = match op {
+        BinaryOp::Add(Mode::Strict | Mode::Wrapping) => "add",
+        BinaryOp::Sub(Mode::Strict | Mode::Wrapping) => "sub",
+        BinaryOp::Mul(Mode::Strict | Mode::Wrapping) => "mul",
+        BinaryOp::BitOr => "orr",
+        BinaryOp::BitAnd => "and",
+        BinaryOp::BitXor => "eor",
+        BinaryOp::Shl(Mode::Strict | Mode::Wrapping) if matches!(b,mir::Operand::Constant(..)) =>
+            "lsl",
+        BinaryOp::Shr(Mode::Strict | Mode::Wrapping) if matches!(b,mir::Operand::Constant(..)) => {
+            if abi::signed(ty) { "asr" } else { "lsr" }
+        }
+        _ => return Ok(false),
+    };
+    let left = frame.input(out, a, 9, !matches!(op,BinaryOp::Shr(_)))?;
+    let result = dest.register.unwrap_or(9);
+    let immediate = if let mir::Operand::Constant(_, n) = b {
+        match op {
+            BinaryOp::Add(_) | BinaryOp::Sub(_) if n < 4096 => Some((mnemonic, n)),
+            BinaryOp::Mul(_) if n.is_power_of_two() => Some(("lsl", n.trailing_zeros() as u64)),
+            BinaryOp::Shr(_) | BinaryOp::Shl(_) => Some((mnemonic, n % bits as u64)),
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor
+                if n != 0 && n != u64::MAX && (n + 1).is_power_of_two() => Some((mnemonic, n)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((op, k)) = immediate {
+        out.push_str(&format!("{op} x{result},x{left},#{k}\n"));
+    } else {
+        let right = frame.input(out, b, 10, true)?;
+        out.push_str(&format!("{mnemonic} x{result},x{left},x{right}\n"));
+    }
+    dest.save(out, 0, result);
+    Ok(true)
+}

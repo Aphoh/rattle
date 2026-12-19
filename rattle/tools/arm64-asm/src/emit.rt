@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{abi, ops, symbol};
+use base::ItemId;
+use mir::{
+    AllStatements, Body, Entry, Function, FunctionRef, List, Operand, Place, Rvalue, Statement,
+    Term, Ty, UnaryOp,
+};
+
+#[derive(Drop)]
+struct Frame<'a, 'm> {
+    out: &'a mut String,
+    pending: &'a mut Vec<ItemId>,
+    terms: Vec<Term<'m>>,
+    locals: Vec<Ty>,
+    base: u64,
+    name: String,
+    next_label: u32,
+    targets: Vec<u32>,
+}
+
+pub fn function(
+    out: &mut String,
+    pending: &mut Vec<ItemId>,
+    id: ItemId,
+    f: Function<'_>,
+) -> Result<(), String> {
+    if f.generics.parameter_count != 0 || !matches!(f.entry, Entry::Start) {
+        return Err("expected a non-generic function with a normal entry".to_string());
+    }
+    let mut locals: Vec<Ty> = f.parameters.clone().collect();
+    locals.extend(f.variables);
+    let mut frame = Frame {
+        out,
+        pending,
+        terms: f.generics.terms.collect(),
+        locals,
+        base: 0,
+        name: symbol(id),
+        next_label: 0,
+        targets: Vec::new(),
+    };
+    abi::words(&frame.terms, f.result)?;
+
+    // Reserve the maximum outgoing argument area once. SP is 16-byte
+    // aligned and fixed for every load, store and call in this function.
+    for stmt in AllStatements::new(f.body.clone()) {
+        if let Statement::Call(_, _, args) = stmt {
+            let mut next = 0;
+            for arg in args {
+                abi::place(&mut next, frame.words(arg)?);
+            }
+            if next > 8 {
+                let bytes = ((next as u64 - 8 + 1) / 2) * 16;
+                frame.base = frame.base.max(bytes);
+            }
+        }
+    }
+    let size = frame.base + frame.locals.len() as u64 * 16;
+    let name = &frame.name;
+    frame.out.push_str(&format!(
+        ".text\n.balign 4\n.globl {name}\n.hidden {name}\n.type {name},%function\n{name}:\n\
+         .cfi_startproc\nstp x29,x30,[sp,#-16]!\n.cfi_def_cfa_offset 16\n\
+         .cfi_offset 29,-16\n.cfi_offset 30,-8\nmov x29,sp\n.cfi_def_cfa_register 29\n"
+    ));
+    abi::immediate(frame.out, 15, size);
+    frame.out.push_str("sub sp,sp,x15\n");
+    let mut next = 0;
+    for (i, ty) in f.parameters.enumerate() {
+        let n = abi::words(&frame.terms, ty)?;
+        let first = abi::place(&mut next, n);
+        for word in 0..n {
+            let arg = first + word;
+            let reg = if arg < 8 {
+                arg
+            } else {
+                abi::memory(frame.out, "ldr", 9, "x29", 16 + (arg as u64 - 8) * 8);
+                9
+            };
+            frame.save(i as u32, word, reg)?;
+        }
+    }
+    frame.body(f.body)?;
+    let name = &frame.name;
+    frame.out.push_str(&format!(
+        "brk #0\n.Lret_{name}:\nmov sp,x29\n.cfi_def_cfa 31,16\n\
+         ldp x29,x30,[sp],#16\n.cfi_restore 29\n.cfi_restore 30\n\
+         .cfi_def_cfa_offset 0\nret\n.cfi_endproc\n.size {name},.-{name}\n"
+    ));
+    Ok(())
+}
+
+impl<'a, 'm> Frame<'a, 'm> {
+    fn ty(&self, arg: Operand) -> Result<Ty, String> {
+        match arg {
+            Operand::Copy(i) => self
+                .locals
+                .get(i as usize)
+                .copied()
+                .ok_or_else(|| format!("invalid local {i}")),
+            Operand::Constant(ty, _) => Ok(ty),
+            _ => Err("wide constants are unsupported".to_string()),
+        }
+    }
+
+    fn words(&self, arg: Operand) -> Result<u32, String> {
+        abi::words(&self.terms, self.ty(arg)?)
+    }
+
+    fn offset(&self, i: u32, word: u32) -> u64 {
+        self.base + 16 * i as u64 + 8 * word as u64
+    }
+
+    fn load(&mut self, arg: Operand, word: u32, reg: u32) -> Result<(), String> {
+        if word >= self.words(arg)? {
+            return Err(format!("invalid word {word} of {arg:?}"));
+        }
+        match arg {
+            Operand::Copy(i) => {
+                let offset = self.offset(i, word);
+                abi::memory(self.out, "ldr", reg, "sp", offset);
+            }
+            Operand::Constant(ty, bits) => {
+                abi::immediate(self.out, reg, bits);
+                abi::extend(self.out, reg, ty)?;
+            }
+            _ => return Err("unsupported operand".to_string()),
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, i: u32, word: u32, reg: u32) -> Result<(), String> {
+        let ty = self.ty(Operand::Copy(i))?;
+        let n = abi::words(&self.terms, ty)?;
+        if word >= n {
+            return Err(format!("invalid word {word} of local {i}"));
+        }
+        if n == 1 {
+            abi::extend(self.out, reg, ty)?;
+        }
+        let offset = self.offset(i, word);
+        abi::memory(self.out, "str", reg, "sp", offset);
+        Ok(())
+    }
+
+    fn call(&mut self, dest: u32, id: ItemId, args: List<'m, Operand>) -> Result<(), String> {
+        let mut next = 0;
+        for arg in args {
+            let n = self.words(arg)?;
+            let first = abi::place(&mut next, n);
+            for word in 0..n {
+                let index = first + word;
+                if index < 8 {
+                    self.load(arg, word, index)?;
+                } else {
+                    self.load(arg, word, 9)?;
+                    abi::memory(self.out, "str", 9, "sp", (index as u64 - 8) * 8);
+                }
+            }
+        }
+        let rt = ItemId::root("std").child("rt");
+        let linux = ItemId::root("std").child("os").child("linux");
+        if id == rt.child("enter_main") {
+            // No runtime state for these freestanding binaries.
+        } else if id == rt.child("leave_main") {
+            // The status is already in x0.
+        } else if id == linux.child("write") {
+            self.out.push_str("mov x8,#64\nsvc #0\n");
+        } else if id == linux.child("exit_group") {
+            self.out.push_str("mov x8,#94\nsvc #0\nbrk #0\n");
+            return Ok(());
+        } else {
+            self.pending.push(id);
+            self.out.push_str(&format!("bl {}\n", symbol(id)));
+        }
+        for word in 0..self.words(Operand::Copy(dest))? {
+            self.save(dest, word, word)?;
+        }
+        Ok(())
+    }
+
+    fn address(&mut self, place: Place<'m>) -> Result<(), String> {
+        if place.projections.len() != 0 {
+            return Err("unsupported place projection".to_string());
+        }
+        self.load(place.pointer, 0, 9)
+    }
+
+    fn assign(&mut self, dest: u32, value: Rvalue<'m>) -> Result<(), String> {
+        let n = self.words(Operand::Copy(dest))?;
+        match value {
+            Rvalue::Operand(arg) => {
+                for word in 0..n {
+                    self.load(arg, word, 9 + word)?;
+                }
+            }
+            Rvalue::StaticPointer(id) => {
+                self.pending.push(id);
+                let name = symbol(id);
+                self.out
+                    .push_str(&format!("adrp x9,{name}\nadd x9,x9,:lo12:{name}\n"));
+            }
+            Rvalue::ConstValue(i) => {
+                let Some(Term::Const(bits)) = self.terms.get(i as usize) else {
+                    return Err("expected constant term".to_string());
+                };
+                abi::immediate(self.out, 9, *bits);
+            }
+            Rvalue::Construct(_, 0, fields) if n == 2 && fields.len() == 2 => {
+                for (index, field) in fields.enumerate() {
+                    self.load(field, 0, 9 + index as u32)?;
+                }
+            }
+            Rvalue::Extract(arg, 0, field) if self.words(arg)? == 2 => {
+                self.load(arg, field, 9)?;
+            }
+            Rvalue::AddressOf(place) => self.address(place)?,
+            Rvalue::Load(place) => {
+                let ty = place.ty;
+                self.address(place)?;
+                ops::access(self.out, ty, true)?;
+            }
+            Rvalue::Cast(from, to, arg)
+            | Rvalue::TruncatingCast(from, to, arg)
+            | Rvalue::BitCast(from, to, arg) => {
+                abi::width(from)?;
+                abi::width(to)?;
+                self.load(arg, 0, 9)?;
+            }
+            Rvalue::Unary(op, ty, arg) => {
+                self.load(arg, 0, 9)?;
+                match op {
+                    UnaryOp::Neg => self.out.push_str("neg x9,x9\n"),
+                    UnaryOp::Not if ty == Ty::Bool => self.out.push_str("eor x9,x9,#1\n"),
+                    UnaryOp::Not => self.out.push_str("mvn x9,x9\n"),
+                    _ => return Err(format!("unsupported unary operation {op:?}")),
+                }
+            }
+            Rvalue::Binary(op, ty, a, b) => {
+                self.load(a, 0, 9)?;
+                self.load(b, 0, 10)?;
+                ops::binary(self.out, op, ty)?;
+            }
+            Rvalue::Intrinsic(op, args) => {
+                let count = args.len();
+                if count > 3 {
+                    return Err(format!("unsupported intrinsic {op:?}"));
+                }
+                for (i, arg) in args.enumerate() {
+                    self.load(arg, 0, 9 + i as u32)?;
+                }
+                ops::intrinsic(self.out, op, count)?;
+            }
+            _ => return Err(format!("unsupported rvalue {value:?}")),
+        }
+        for word in 0..n {
+            self.save(dest, word, 9 + word)?;
+        }
+        Ok(())
+    }
+
+    fn label(&mut self) -> u32 {
+        self.next_label += 1;
+        self.next_label
+    }
+
+    fn mark(&mut self, label: u32) {
+        self.out.push_str(&format!(".L{}_{label}:\n", self.name));
+    }
+
+    fn jump(&mut self, label: u32) {
+        self.out.push_str(&format!("b .L{}_{label}\n", self.name));
+    }
+
+    fn body(&mut self, body: Body<'m>) -> Result<(), String> {
+        for stmt in body {
+            match stmt {
+                Statement::Block(inner) => {
+                    let end = self.label();
+                    self.targets.push(end);
+                    self.body(inner)?;
+                    self.targets.pop();
+                    self.mark(end);
+                }
+                Statement::Loop(inner) => {
+                    let top = self.label();
+                    self.mark(top);
+                    self.targets.push(top);
+                    self.body(inner)?;
+                    self.targets.pop();
+                    self.jump(top);
+                }
+                Statement::Exit(depth) => {
+                    let len = self.targets.len();
+                    if depth as usize >= len {
+                        return Err(format!("invalid exit depth {depth}"));
+                    }
+                    self.jump(self.targets[len - 1 - depth as usize]);
+                }
+                Statement::Cond(test, yes, no) => {
+                    let other = self.label();
+                    let end = self.label();
+                    self.load(test, 0, 9)?;
+                    // The short conditional branch only skips one instruction.
+                    self.out.push_str("cbnz x9,1f\n");
+                    self.jump(other);
+                    self.out.push_str("1:\n");
+                    self.body(yes)?;
+                    self.jump(end);
+                    self.mark(other);
+                    self.body(no)?;
+                    self.mark(end);
+                }
+                Statement::WithStorage(i, ty, inner) => {
+                    // A pointer occupies one word. The second word in its
+                    // slot is reserved for the addressed scalar.
+                    abi::width(ty)?;
+                    let offset = self.offset(i, 1);
+                    abi::immediate(self.out, 9, offset);
+                    self.out.push_str("add x9,sp,x9\n");
+                    self.save(i, 0, 9)?;
+                    self.body(inner)?;
+                }
+                Statement::Store(place, arg) => {
+                    let ty = place.ty;
+                    self.address(place)?;
+                    self.load(arg, 0, 10)?;
+                    ops::access(self.out, ty, false)?;
+                }
+                Statement::Assign(i, value) => self.assign(i, value)?,
+                Statement::Call(i, FunctionRef::Function(id, types), args) => {
+                    if types.len() != 0 {
+                        return Err(format!("unsupported generic call to {}", symbol(id)));
+                    }
+                    self.call(i, id, args)?;
+                }
+                Statement::Return(arg) => {
+                    for word in 0..self.words(arg)? {
+                        self.load(arg, word, word)?;
+                    }
+                    self.out.push_str(&format!("b .Lret_{}\n", self.name));
+                }
+                Statement::Unreachable | Statement::Abort(_) => self.out.push_str("brk #0\n"),
+                _ => return Err(format!("unsupported statement {stmt:?}")),
+            }
+        }
+        Ok(())
+    }
+}

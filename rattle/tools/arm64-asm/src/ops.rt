@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Integer instructions. Inputs use x9, x10 and x11. Results go in x9.
+
+use crate::abi::{signed, width};
+use mir::{BinaryOp, Intrinsic, Mode, Ty};
+
+pub fn binary(out: &mut String, op: BinaryOp, ty: Ty) -> Result<(), String> {
+    let bits = width(ty)?;
+    let sign = signed(ty);
+    let mnemonic = match op {
+        BinaryOp::Add(Mode::Strict | Mode::Wrapping) => "add",
+        BinaryOp::Sub(Mode::Strict | Mode::Wrapping) => "sub",
+        BinaryOp::Mul(Mode::Strict | Mode::Wrapping) => "mul",
+        BinaryOp::BitAnd => "and",
+        BinaryOp::BitOr => "orr",
+        BinaryOp::BitXor => "eor",
+        BinaryOp::Shl(Mode::Strict | Mode::Wrapping)
+        | BinaryOp::Shr(Mode::Strict | Mode::Wrapping) => {
+            if bits < 64 {
+                out.push_str(&format!("and x10,x10,#{}\n", bits - 1));
+            }
+            if matches!(op, BinaryOp::Shl(_)) {
+                "lsl"
+            } else if sign {
+                "asr"
+            } else {
+                "lsr"
+            }
+        }
+        BinaryOp::Div(Mode::Strict | Mode::Wrapping)
+        | BinaryOp::Rem(Mode::Strict | Mode::Wrapping) => {
+            let div = if sign { "sdiv" } else { "udiv" };
+            if matches!(op, BinaryOp::Rem(_)) {
+                out.push_str(&format!("{div} x11,x9,x10\nmsub x9,x11,x10,x9\n"));
+                return Ok(());
+            }
+            div
+        }
+        _ => {
+            let cond = match op {
+                BinaryOp::Eq => "eq",
+                BinaryOp::Ne => "ne",
+                BinaryOp::Lt => if sign { "lt" } else { "lo" },
+                BinaryOp::Le => if sign { "le" } else { "ls" },
+                BinaryOp::Gt => if sign { "gt" } else { "hi" },
+                BinaryOp::Ge => if sign { "ge" } else { "hs" },
+                _ => return Err(format!("unsupported binary operation {op:?}")),
+            };
+            out.push_str(&format!("cmp x9,x10\ncset x9,{cond}\n"));
+            return Ok(());
+        }
+    };
+    out.push_str(&format!("{mnemonic} x9,x9,x10\n"));
+    Ok(())
+}
+
+fn memory_parts(ty: Ty) -> Result<(&'static str, &'static str), String> {
+    Ok(match width(ty)? {
+        8 => ("b", "w"),
+        16 => ("h", "w"),
+        32 => ("", "w"),
+        _ => ("", "x"),
+    })
+}
+
+pub fn access(out: &mut String, ty: Ty, load: bool) -> Result<(), String> {
+    let (suffix, reg) = memory_parts(ty)?;
+    if load {
+        out.push_str(&format!("ldr{suffix} {reg}9,[x9]\n"));
+    } else {
+        out.push_str(&format!("str{suffix} {reg}10,[x9]\n"));
+    }
+    Ok(())
+}
+
+// Use acquire loads, release stores and acquire-release read-modify-writes
+// for both MIR orderings. CAS writes the observed value back to its expected
+// operand. The result register must not be ZR or the acquire would be lost.
+pub fn intrinsic(out: &mut String, op: Intrinsic<'_>, argc: usize) -> Result<(), String> {
+    let ty = match op {
+        Intrinsic::AtomicLoad(_, ty) if argc == 1 => ty,
+        Intrinsic::AtomicStore(_, ty) | Intrinsic::Swap(_, ty) | Intrinsic::Fetch(_, _, ty)
+            if argc == 2 => ty,
+        Intrinsic::CompareExchange(_, ty) if argc == 3 => ty,
+        Intrinsic::Fence if argc == 0 => {
+            out.push_str("dmb ish\n");
+            return Ok(());
+        }
+        _ => return Err(format!("unsupported intrinsic {op:?}")),
+    };
+    let (s, r) = memory_parts(ty)?;
+    match op {
+        Intrinsic::AtomicLoad(_, _) => out.push_str(&format!("ldar{s} {r}9,[x9]\n")),
+        Intrinsic::AtomicStore(_, _) => out.push_str(&format!("stlr{s} {r}10,[x9]\n")),
+        Intrinsic::CompareExchange(_, _) => {
+            out.push_str(&format!("casal{s} {r}10,{r}11,[x9]\nmov x9,x10\n"));
+        }
+        _ => {
+            let insn = match op {
+                Intrinsic::Swap(_, _) => "swpal",
+                Intrinsic::Fetch(BinaryOp::Add(Mode::Wrapping), _, _) => "ldaddal",
+                Intrinsic::Fetch(BinaryOp::Sub(Mode::Wrapping), _, _) => {
+                    out.push_str("neg x10,x10\n");
+                    "ldaddal"
+                }
+                Intrinsic::Fetch(BinaryOp::BitAnd, _, _) => {
+                    out.push_str("mvn x10,x10\n");
+                    "ldclral"
+                }
+                Intrinsic::Fetch(BinaryOp::BitOr, _, _) => "ldsetal",
+                Intrinsic::Fetch(BinaryOp::BitXor, _, _) => "ldeoral",
+                _ => return Err(format!("unsupported atomic update {op:?}")),
+            };
+            out.push_str(&format!("{insn}{s} {r}10,{r}11,[x9]\nmov x9,x11\n"));
+        }
+    }
+    Ok(())
+}

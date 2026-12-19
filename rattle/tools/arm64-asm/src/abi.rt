@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Integer subset of AAPCS64. Only pairs of eight-byte fields are supported.
+//! Callers and callees use the same cursor, including the last-register case.
+
+use base::ItemId;
+use mir::{Term, Ty};
+
+pub fn width(ty: Ty) -> Result<u32, String> {
+    match ty {
+        Ty::Bool => Ok(8),
+        Ty::Int(t) if t.width() <= 64 => Ok(t.width()),
+        Ty::Usize | Ty::Isize | Ty::RawPointer | Ty::NonNull => Ok(64),
+        _ => Err(format!("unsupported scalar {ty:?}")),
+    }
+}
+
+pub fn signed(ty: Ty) -> bool {
+    match ty {
+        Ty::Int(t) => t.is_signed(),
+        Ty::Isize => true,
+        _ => false,
+    }
+}
+
+pub fn words(terms: &[Term<'_>], ty: Ty) -> Result<u32, String> {
+    match ty {
+        Ty::Unit => Ok(0),
+        Ty::Term(i) => {
+            if let Some(Term::Named(id, args)) = terms.get(i as usize) {
+                if *id == ItemId::root("core").child("slice").child("RefSlice") {
+                    return Ok(2);
+                }
+                if *id == ItemId::root("{tuple}").child("_").child("_") && args.len() == 2 {
+                    for field in args.clone() {
+                        let Some(Term::Type(t)) = terms.get(field as usize) else {
+                            return Err("expected scalar tuple field".to_string());
+                        };
+                        if width(*t)? != 64 {
+                            return Err("expected word-sized tuple field".to_string());
+                        }
+                    }
+                    return Ok(2);
+                }
+            }
+            Err(format!("unsupported aggregate {ty:?}"))
+        }
+        _ => {
+            width(ty)?;
+            Ok(1)
+        }
+    }
+}
+
+// Word indices 0..7 denote x0..x7. Index 8 is the first stack word.
+// Rule C.12 requires both registers of a pair, otherwise the entire
+// argument and all subsequent arguments are passed on the stack.
+pub fn place(next: &mut u32, n: u32) -> u32 {
+    if n == 2 && *next == 7 {
+        *next = 8;
+    }
+    let first = *next;
+    *next += n;
+    first
+}
+
+pub fn immediate(out: &mut String, reg: u32, mut value: u64) {
+    let mut shift = 0;
+    loop {
+        let chunk = value & 65535;
+        if shift == 0 {
+            out.push_str(&format!("movz x{reg},#{chunk}\n"));
+        } else if chunk != 0 {
+            out.push_str(&format!("movk x{reg},#{chunk},lsl #{shift}\n"));
+        }
+        value >>= 16;
+        if value == 0 {
+            break;
+        }
+        shift += 16;
+    }
+}
+
+// Keep narrow integers canonical in every local, even for incoming
+// registers whose high bits AAPCS64 leaves unspecified.
+pub fn extend(out: &mut String, reg: u32, ty: Ty) -> Result<(), String> {
+    let op = match (width(ty)?, signed(ty)) {
+        (8, true) => "sxtb",
+        (8, false) => "uxtb",
+        (16, true) => "sxth",
+        (16, false) => "uxth",
+        (32, true) => "sxtw",
+        (32, false) => "mov",
+        _ => return Ok(()),
+    };
+    let dst = if signed(ty) { "x" } else { "w" };
+    out.push_str(&format!("{op} {dst}{reg},w{reg}\n"));
+    Ok(())
+}
+
+// x15 is reserved as the address scratch register. In the register form
+// involving SP, GNU as selects ADD/SUB (extended register).
+pub fn memory(out: &mut String, op: &str, reg: u32, base: &str, offset: u64) {
+    if offset <= 32760 {
+        out.push_str(&format!("{op} x{reg},[{base},#{offset}]\n"));
+    } else {
+        immediate(out, 15, offset);
+        out.push_str(&format!("add x15,{base},x15\n{op} x{reg},[x15]\n"));
+    }
+}

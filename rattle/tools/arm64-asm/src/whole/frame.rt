@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Frames and the private calling convention between concrete instances.
+//! SP addresses the outgoing arguments, then local slots, then WithStorage
+//! regions. x29 stays at the frame record even when SP needs extra alignment.
+
+use super::{Context, abi};
+use layout::{Concrete, Environment, View};
+use mir::{AllStatements, Function, Operand, Statement, Ty};
+use std::collections::HashMap;
+
+pub(crate) fn resolve(env: &Environment, ty: Ty) -> Result<Concrete, String> {
+    env.resolve(ty)
+        .map_err(|e| format!("resolving {ty:?}: {e:?}"))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Slot {
+    pub ty: Concrete,
+    pub size: u64,
+    pub align: u64,
+    pub offset: u64,
+    pub scalar: Option<Ty>,
+    pub register: Option<u32>,
+}
+
+fn rounded(n: u64, align: u64) -> u64 {
+    (n + align - 1) & !(align - 1)
+}
+
+impl Slot {
+    pub fn words(self) -> u32 {
+        if self.size > 16 {
+            1
+        } else {
+            ((self.size + 7) / 8) as u32
+        }
+    }
+
+    // Small values use one or two words. Larger values are passed by
+    // address and copied on entry. Results larger than 16 bytes use x8.
+    pub fn allocate(self, next: &mut u32) -> u32 {
+        if self.align >= 16 && self.size > 0 && self.size <= 16 {
+            *next = (*next + 1) & !1;
+        }
+        abi::place(next, self.words())
+    }
+
+    pub fn address(self, out: &mut String, reg: u32) {
+        assert!(self.register.is_none());
+        address(out, reg, self.offset);
+    }
+
+    pub fn save(self, out: &mut String, word: u32, reg: u32) {
+        if let Some(r) = self.register {
+            if r != reg {
+                out.push_str(&format!("mov x{r},x{reg}\n"));
+            }
+        } else if self.size != 0 {
+            abi::memory(out, "str", reg, "sp", self.offset + 8 * word as u64);
+        }
+    }
+}
+
+pub(crate) fn address(out: &mut String, reg: u32, offset: u64) {
+    if offset < 4096 {
+        out.push_str(&format!("add x{reg},sp,#{offset}\n"));
+    } else {
+        abi::immediate(out, reg, offset);
+        out.push_str(&format!("add x{reg},sp,x{reg}\n"));
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Frame {
+    pub env: Environment,
+    pub targets: Vec<u32>,
+    pub end: u32,
+    slots: Vec<Slot>,
+    storage: HashMap<(u32, Ty), u64>,
+    pub size: u64,
+    pub align: u64,
+    pub result: Slot,
+    pub pairs: u32,
+}
+
+impl Frame {
+    pub fn local(&self, i: u32) -> Slot {
+        self.slots[i as usize]
+    }
+
+    pub fn storage(&self, i: u32, ty: Ty) -> u64 {
+        *self.storage.get(&(i, ty)).unwrap()
+    }
+
+    pub fn arg(&self, a: Operand) -> Result<Slot, String> {
+        match a {
+            Operand::Copy(i) => Ok(self.local(i)),
+            Operand::Constant(t, _) => {
+                let size = if t == Ty::Unit {
+                    0
+                } else {
+                    abi::width(t)? as u64 / 8
+                };
+                Ok(Slot {
+                    ty: Concrete::scalar(t),
+                    size,
+                    align: size.max(1),
+                    offset: 0,
+                    scalar: Some(t),
+                    register: None,
+                })
+            }
+            _ => Err(format!("unsupported argument {a:?}")),
+        }
+    }
+
+    // When only the low bits matter, an operation can use a narrow register
+    // directly. A widening use must sign- or zero-extend it first.
+    pub fn input(
+        &self,
+        out: &mut String,
+        a: Operand,
+        scratch: u32,
+        low: bool,
+    ) -> Result<u32, String> {
+        let arg = self.arg(a)?;
+        if let Some(r) = arg.register
+            && (low || arg.size == 8)
+        {
+            return Ok(r);
+        }
+        self.load(out, a, scratch)?;
+        Ok(scratch)
+    }
+
+    pub fn load(&self, out: &mut String, a: Operand, reg: u32) -> Result<(), String> {
+        let arg = self.arg(a)?;
+        if arg.size == 0 || arg.size > 8 {
+            return Err(format!("expected one word, got {} bytes",arg.size));
+        }
+        match a {
+            Operand::Copy(_) => {
+                if let Some(r) = arg.register {
+                    out.push_str(&format!("mov x{reg},x{r}\n"));
+                } else if let Some(t) = arg.scalar
+                    && arg.size < 8
+                    && arg.offset < 4096 * arg.size
+                {
+                    let (op, dst) = match (arg.size, abi::signed(t)) {
+                        (1, false) => ("ldrb", "w"),
+                        (1, true) => ("ldrsb", "x"),
+                        (2, false) => ("ldrh", "w"),
+                        (2, true) => ("ldrsh", "x"),
+                        (_, true) => ("ldrsw", "x"),
+                        _ => ("ldr", "w"),
+                    };
+                    out.push_str(&format!("{op} {dst}{reg},[sp,#{}]\n",arg.offset));
+                    return Ok(());
+                } else {
+                    abi::memory(out, "ldr", reg, "sp", arg.offset);
+                }
+            }
+            Operand::Constant(t, n) => {
+                abi::immediate(out, reg, n);
+                if !abi::signed(t) || n < 1u64 << (8 * arg.size - 1) {
+                    return Ok(());
+                }
+            }
+            _ => return Err("wide constant".to_string()),
+        }
+        if let Some(t) = arg.scalar {
+            abi::extend(out, reg, t)?;
+        }
+        Ok(())
+    }
+
+    pub fn word(&self, out: &mut String, a: Operand, w: u32, reg: u32) -> Result<(), String> {
+        let slot = self.arg(a)?;
+        if slot.size > 16 {
+            slot.address(out, reg);
+        } else if slot.size > 8 {
+            abi::memory(out, "ldr", reg, "sp", slot.offset + 8 * w as u64);
+        } else {
+            self.load(out, a, reg)?;
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, n: u64, align: u64) -> Result<u64, String> {
+        self.align = self.align.max(align);
+        if n > u32::MAX as u64 || self.align > (1 << 30) || self.size > u32::MAX as u64 {
+            return Err("excessive stack frame".to_string());
+        }
+        let offset = rounded(self.size, align);
+        self.size = offset + n;
+        if self.size > u32::MAX as u64 {
+            return Err("excessive stack frame".to_string());
+        }
+        Ok(offset)
+    }
+}
+
+impl<'a> Context<'a> {
+    fn slot(&mut self, ty: Concrete) -> Result<Slot, String> {
+        let l = self.types.layout(ty).map_err(|e| format!("layout: {e:?}"))?;
+        let scalar = match self.types.view(ty) {
+            View::Scalar(Ty::Float(mir::Format::Binary32)) => Some(Ty::Int(mir::IntTy::U32)),
+            View::Scalar(t) => Some(t),
+            _ => None,
+        };
+        Ok(Slot {
+            ty,
+            size: l.size(),
+            align: l.align(),
+            scalar,
+            offset: 0,
+            register: None,
+        })
+    }
+
+    pub(crate) fn frame(&mut self, f: &Function<'_>, env: Environment) -> Result<Frame, String> {
+        let result = self.slot(resolve(&env, f.result)?)?;
+        let mut slots = Vec::new();
+        for ty in f.parameters.clone().chain(f.variables.clone()) {
+            slots.push(self.slot(resolve(&env, ty)?)?);
+        }
+        let mut frame = Frame {
+            env,
+            slots,
+            result,
+            targets: Vec::new(),
+            end: self.label(),
+            storage: HashMap::new(),
+            size: 0,
+            align: 16,
+            pairs: 0,
+        };
+        let mut storage = Vec::new();
+        for stmt in AllStatements::new(f.body.clone()) {
+            match stmt {
+                Statement::Call(_, _, args) => {
+                    let mut next = 0;
+                    for arg in args {
+                        frame.arg(arg)?.allocate(&mut next);
+                    }
+                    if next > 8 {
+                        frame.size = frame.size.max(8 * (next as u64 - 8));
+                    }
+                }
+                Statement::WithStorage(i, ty, _) => storage.push((i, ty)),
+                _ => {}
+            }
+        }
+        if frame.result.size > 16 {
+            frame.result.offset = frame.reserve(8, 8)?;
+        }
+        frame.pairs = super::registers::assign(&mut frame.slots, f);
+        for i in 0..frame.slots.len() {
+            let s = frame.slots[i];
+            if s.register.is_some() {
+                continue;
+            }
+            let offset = frame.reserve(rounded(s.size, 8), s.align.max(8))?;
+            frame.slots[i].offset = offset;
+        }
+        for (i, ty) in storage {
+            let s = self.slot(resolve(&frame.env, ty)?)?;
+            let offset = frame.reserve(s.size, s.align)?;
+            frame.storage.insert((i, ty), offset);
+        }
+        frame.size = rounded(frame.size, 16);
+        Ok(frame)
+    }
+}

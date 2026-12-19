@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Allocate x0..x7 to short scalar intervals inside straight-line code.
+//! Give x19..x28 to the remaining scalars with the most weighted reads.
+//! These have one home on every path, including across calls and backedges.
+
+use super::Slot;
+use mir::{Body, Function, FunctionRef, Operand, Place, Projection, Rvalue, Statement, VectorOp};
+
+#[derive(Clone, Copy)]
+struct Usage {
+    region: Option<u32>,
+    last: usize,
+    weight: u64,
+}
+
+#[derive(Drop)]
+struct Scan {
+    usage: Vec<Usage>,
+    order: Vec<u32>,
+    region: u32,
+}
+
+impl Scan {
+    fn read(&mut self, a: Operand, weight: u64) {
+        if let Operand::Copy(i) = a {
+            let u = &mut self.usage[i as usize];
+            if u.region != Some(self.region) {
+                u.region = None;
+            }
+            u.last = self.order.len();
+            u.weight += weight;
+        }
+    }
+
+    fn write(&mut self, i: u32, local: bool) {
+        let u = &mut self.usage[i as usize];
+        u.region = if local && u.last == 0 && u.weight == 0 {
+            Some(self.region)
+        } else {
+            None
+        };
+        self.order.push(i);
+        u.last = self.order.len();
+    }
+
+    fn place(&mut self, p: Place<'_>, weight: u64) {
+        self.read(p.pointer, weight);
+        for step in p.projections {
+            if let Projection::Element(a) | Projection::Further(a) = step {
+                self.read(a, weight);
+            }
+        }
+    }
+
+    fn value(&mut self, value: Rvalue<'_>, w: u64) -> Option<()> {
+        match value {
+            Rvalue::Binary(_, _, a, b) => {
+                self.read(a, w);
+                self.read(b, w);
+            }
+            Rvalue::Operand(a)
+            | Rvalue::Unary(_, _, a)
+            | Rvalue::Cast(_, _, a)
+            | Rvalue::TruncatingCast(_, _, a)
+            | Rvalue::BitCast(_, _, a)
+            | Rvalue::VariantOf(a)
+            | Rvalue::Extract(a, _, _) => self.read(a, w),
+            Rvalue::Load(p) | Rvalue::AddressOf(p) | Rvalue::VariantAt(p) => self.place(p, w),
+            Rvalue::Construct(_, _, args) | Rvalue::Intrinsic(_, args) => {
+                for a in args {
+                    self.read(a, w);
+                }
+            }
+            Rvalue::FunctionPointer(_)
+            | Rvalue::StaticPointer(_)
+            | Rvalue::ThreadLocalPointer(_)
+            | Rvalue::SizeOf(_)
+            | Rvalue::AlignOf(_)
+            | Rvalue::ConstValue(_) => {}
+            _ => return None,
+        }
+        Some(())
+    }
+
+    // Start a fresh region around calls and at every control-flow boundary.
+    // A region cannot overlap a function's argument or result registers.
+    fn body(&mut self, body: Body<'_>, w: u64) -> Option<()> {
+        self.region += 1;
+        for stmt in body {
+            match stmt {
+                Statement::Assign(i, value) => {
+                    if matches!(&value,Rvalue::Intrinsic(_,_)) {
+                        self.region += 1;
+                    }
+                    self.value(value, w)?;
+                    self.write(i, true);
+                }
+                Statement::Store(p, a) => {
+                    self.place(p, w);
+                    self.read(a, w);
+                }
+                Statement::Call(i, target, args) => {
+                    self.region += 1;
+                    if let FunctionRef::Indirect(a) = target {
+                        self.read(a, w);
+                    }
+                    for a in args {
+                        self.read(a, w);
+                    }
+                    self.write(i, false);
+                }
+                Statement::Vector(i, op) => {
+                    self.region += 1;
+                    match op {
+                        VectorOp::EachLane(v) | VectorOp::AllOnesIf(v) => self.value(v, w)?,
+                        VectorOp::FromArray(a)
+                        | VectorOp::ToArray(a)
+                        | VectorOp::Reinterpret(a)
+                        | VectorOp::ToBitmask(a) => self.read(a, w),
+                        _ => return None,
+                    }
+                    self.write(i, false);
+                }
+                Statement::Bulk(i, _, args) => {
+                    self.region += 1;
+                    for a in args {
+                        self.read(a, w);
+                    }
+                    self.write(i, false);
+                }
+                Statement::Loop(inner) => self.body(inner, (w * 8).min(512))?,
+                Statement::Block(inner) => self.body(inner, w)?,
+                Statement::WithStorage(i, _, inner) => {
+                    self.write(i, false);
+                    self.body(inner, w)?;
+                }
+                Statement::Cond(a, yes, no) => {
+                    self.read(a, w);
+                    self.body(yes, w)?;
+                    self.body(no, w)?;
+                }
+                Statement::Switch(a, arms, other) => {
+                    self.read(a, w);
+                    for arm in arms {
+                        self.body(arm.body, w)?;
+                    }
+                    self.body(other, w)?;
+                }
+                Statement::Return(a) => {
+                    self.region += 1;
+                    self.read(a, w);
+                }
+                Statement::Exit(_) | Statement::Abort(_) | Statement::Unreachable => self.region +=
+                    1,
+                _ => return None,
+            }
+        }
+        self.region += 1;
+        Some(())
+    }
+}
+
+fn scalar(s: Slot) -> bool {
+    s.scalar.is_some() && s.size > 0 && s.size <= 8
+}
+
+pub(crate) fn assign(slots: &mut [Slot], f: &Function<'_>) -> u32 {
+    let empty = Usage {
+        region: None,
+        last: 0,
+        weight: 0,
+    };
+    let mut scan = Scan {
+        usage: vec![empty;slots.len()],
+        order: Vec::new(),
+        region: 0,
+    };
+    if scan.body(f.body.clone(), 1).is_none() {
+        // New MIR forms require an operand walk before registers can be shared.
+        return 0;
+    }
+    let mut busy = [0usize; 8];
+    for (position, i) in scan.order.iter().enumerate() {
+        let index = *i as usize;
+        let u = scan.usage[index];
+        if index < f.parameters.len() || u.region.is_none() || !scalar(slots[index]) {
+            continue;
+        }
+        for r in 0..8 {
+            if busy[r] <= position {
+                slots[index].register = Some(r as u32);
+                busy[r] = u.last;
+                break;
+            }
+        }
+    }
+    let mut taken = 0;
+    while taken < 10 {
+        let mut best = 2;
+        let mut found = None;
+        for (i, s) in slots.iter().enumerate() {
+            let weight = scan.usage[i].weight;
+            if weight > best && s.register.is_none() && scalar(*s) {
+                best = weight;
+                found = Some(i);
+            }
+        }
+        let Some(i) = found else { break };
+        slots[i].register = Some(19 + taken);
+        taken += 1;
+    }
+    (taken + 1) / 2
+}

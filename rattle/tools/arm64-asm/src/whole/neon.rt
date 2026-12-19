@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lower complete 128-bit groups together. Other widths and operations
+//! use the scalar lane path, which is also the fallback for changing widths.
+
+use super::{Context, Frame, Slot};
+use crate::abi;
+use layout::View;
+use mir::{BinaryOp, Mode, Rvalue};
+
+impl<'a> Context<'a> {
+    pub(crate) fn neon(
+        &mut self,
+        frame: &Frame,
+        dest: Slot,
+        stride: u64,
+        value: &Rvalue<'_>,
+        mask: bool,
+    ) -> Result<bool, String> {
+        if dest.size == 0 || dest.size % 16 != 0 || dest.size > 65536 {
+            return Ok(false);
+        }
+        let suffix = match stride {
+            1 => "16b",
+            2 => "8h",
+            4 => "4s",
+            8 => "2d",
+            _ => return Ok(false),
+        };
+        let chunks = dest.size / 16;
+        if let Rvalue::Operand(arg) = value {
+            let src = frame.arg(*arg)?;
+            if mask || src.size != stride || !matches!(self.types.view(src.ty), View::Scalar(_)) {
+                return Ok(false);
+            }
+            frame.load(&mut self.code, *arg, 9)?;
+            let reg = if stride == 8 { "x9" } else { "w9" };
+            self.code.push_str(&format!("dup v0.{suffix},{reg}\n"));
+            dest.address(&mut self.code, 12);
+            for k in 0..chunks {
+                self.code.push_str(&format!("str q0,[x12,#{}]\n",16*k));
+            }
+            return Ok(true);
+        }
+        let Rvalue::Binary(op, ty, a, b) = value else {
+            return Ok(false);
+        };
+        let (lhs, rhs) = (frame.arg(*a)?, frame.arg(*b)?);
+        if lhs.size != dest.size || rhs.size != dest.size || abi::width(*ty)? as u64 != stride * 8 {
+            return Ok(false);
+        }
+        let insn = match op {
+            BinaryOp::Add(Mode::Strict | Mode::Wrapping) if !mask =>
+                format!("add v0.{suffix},v0.{suffix},v1.{suffix}"),
+            BinaryOp::Sub(Mode::Strict | Mode::Wrapping) if !mask =>
+                format!("sub v0.{suffix},v0.{suffix},v1.{suffix}"),
+            BinaryOp::BitAnd if !mask => "and v0.16b,v0.16b,v1.16b".to_string(),
+            BinaryOp::BitOr if !mask => "orr v0.16b,v0.16b,v1.16b".to_string(),
+            BinaryOp::BitXor if !mask => "eor v0.16b,v0.16b,v1.16b".to_string(),
+            BinaryOp::Eq if mask => format!("cmeq v0.{suffix},v0.{suffix},v1.{suffix}"),
+            BinaryOp::Lt if mask => {
+                let cmp = if abi::signed(*ty) { "cmgt" } else { "cmhi" };
+                format!("{cmp} v0.{suffix},v1.{suffix},v0.{suffix}")
+            }
+            BinaryOp::Shl(Mode::Wrapping) | BinaryOp::Shr(Mode::Wrapping) if !mask && stride == 4 =>
+                {
+                    let shift = if matches!(op,BinaryOp::Shl(_)) {
+                        "ushl v0.4s,v0.4s,v1.4s"
+                    } else if abi::signed(*ty) {
+                        "neg v1.4s,v1.4s\nsshl v0.4s,v0.4s,v1.4s"
+                    } else {
+                        "neg v1.4s,v1.4s\nushl v0.4s,v0.4s,v1.4s"
+                    };
+                    self.code.push_str("movi v2.4s,#31\n");
+                    format!("and v1.16b,v1.16b,v2.16b\n{shift}")
+                }
+            _ => return Ok(false),
+        };
+        dest.address(&mut self.code, 12);
+        lhs.address(&mut self.code, 13);
+        rhs.address(&mut self.code, 14);
+        for k in 0..chunks {
+            let off = k * 16;
+            self.code.push_str(
+                &format!("ldr q0,[x13,#{off}]\nldr q1,[x14,#{off}]\n{insn}\nstr q0,[x12,#{off}]\n"),
+            );
+        }
+        Ok(true)
+    }
+}

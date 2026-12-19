@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Memory operations use x12 for the destination and x13 for the source.
+//! x14-x17 are scratch. A copy never clobbers live argument registers.
+
+use super::{Context, Frame, abi, resolve};
+use layout::{Concrete, Shape, View};
+use mir::{Operand, Place, Projection};
+
+pub(crate) fn add(out: &mut String, reg: u32, offset: u64) {
+    if offset != 0 {
+        if offset < 4096 {
+            out.push_str(&format!("add x{reg},x{reg},#{offset}\n"));
+        } else {
+            abi::immediate(out, 15, offset);
+            out.push_str(&format!("add x{reg},x{reg},x15\n"));
+        }
+    }
+}
+
+// A single access must never read or overwrite bytes beyond the field.
+// Use ordinary A64 loads and stores, which permit unaligned addresses.
+pub(crate) fn access(
+    out: &mut String,
+    op: &str,
+    reg: u32,
+    base: u32,
+    n: u64,
+) -> Result<(), String> {
+    let (size, r) = match n {
+        1 => ("b", "w"),
+        2 => ("h", "w"),
+        4 => ("", "w"),
+        8 => ("", "x"),
+        _ => return Err(format!("unsupported word size {n}")),
+    };
+    out.push_str(&format!("{op}{size} {r}{reg},[x{base}]\n"));
+    Ok(())
+}
+
+impl<'a> Context<'a> {
+    pub(crate) fn shape(&mut self, ty: Concrete) -> Result<&Shape, String> {
+        self.types.layout(ty).map_err(|e| format!("layout: {e:?}"))?;
+        self.types
+            .try_shape(ty)
+            .ok_or_else(|| format!("no fields for {ty:?}"))
+    }
+
+    pub(crate) fn size(&mut self, ty: Concrete) -> Result<u64, String> {
+        Ok(
+            self.types
+                .layout(ty)
+                .map_err(|e| format!("size: {e:?}"))?
+                .size(),
+        )
+    }
+
+    pub(crate) fn field(
+        &mut self,
+        ty: Concrete,
+        v: u32,
+        i: u64,
+    ) -> Result<(u64, Concrete), String> {
+        self.shape(ty)?
+            .field(v, i)
+            .ok_or_else(|| format!("no field {v}.{i} of {ty:?}"))
+    }
+
+    pub(crate) fn address(&mut self, frame: &Frame, place: Place<'_>) -> Result<Concrete, String> {
+        frame.load(&mut self.code, place.pointer, 12)?;
+        let mut ty = resolve(&frame.env, place.ty)?;
+        let mut offset = 0u64;
+        for p in place.projections {
+            match p {
+                Projection::Field(v, i) => {
+                    let (off, t) = self.field(ty, v, i as u64)?;
+                    offset = offset.wrapping_add(off);
+                    ty = t;
+                }
+                Projection::Element(i) | Projection::Further(i) => {
+                    if matches!(p,Projection::Element(_)) {
+                        let View::Array(element, _) = self.types.view(ty) else {
+                            return Err("expected array".to_string());
+                        };
+                        ty = element;
+                    }
+                    let size = self.size(ty)?;
+                    if let Operand::Constant(mir::Ty::Usize, n) = i {
+                        offset = offset.wrapping_add(size.wrapping_mul(n));
+                        continue;
+                    }
+                    frame.load(&mut self.code, i, 10)?;
+                    if size != 0 && size.is_power_of_two() {
+                        self.code.push_str(
+                            &format!("add x12,x12,x10,lsl #{}\n",size.trailing_zeros()),
+                        );
+                    } else if size > 1 {
+                        abi::immediate(&mut self.code, 11, size);
+                        self.code.push_str("madd x12,x10,x11,x12\n");
+                    }
+                }
+                Projection::Unaligned => {}
+            }
+        }
+        add(&mut self.code, 12, offset);
+        Ok(ty)
+    }
+
+    pub(crate) fn copy(&mut self, size: u64) {
+        if size > 64 {
+            abi::immediate(&mut self.code, 14, size);
+            self.code.push_str("bl __rt_copy\n");
+            return;
+        }
+        let mut off = 0;
+        while off + 16 <= size {
+            self.code.push_str(&format!("ldp x16,x17,[x13,#{off}]\nstp x16,x17,[x12,#{off}]\n"));
+            off += 16;
+        }
+        for (n, s, r) in [(8, "", "x"), (4, "", "w"), (2, "h", "w"), (1, "b", "w")] {
+            if off + n <= size {
+                self.code.push_str(
+                    &format!("ldr{s} {r}16,[x13,#{off}]\nstr{s} {r}16,[x12,#{off}]\n"),
+                );
+                off += n;
+            }
+        }
+    }
+
+    pub(crate) fn put(&mut self, frame: &Frame, arg: Operand) -> Result<(), String> {
+        let slot = frame.arg(arg)?;
+        if matches!(slot.size,1 | 2 | 4 | 8) {
+            frame.load(&mut self.code, arg, 9)?;
+            access(&mut self.code, "str", 9, 12, slot.size)?;
+        } else if slot.size != 0 {
+            slot.address(&mut self.code, 13);
+            self.copy(slot.size);
+        }
+        Ok(())
+    }
+
+    // x12 points to an aggregate. Read the tag only when it exists.
+    // An untagged (niche-filling) variant matches every remaining pattern.
+    pub(crate) fn variant(&mut self, ty: Concrete) -> Result<(), String> {
+        let shape = self.shape(ty)?;
+        let tag = shape.tag();
+        let default = shape.untagged().unwrap_or(0);
+        let mut cases = Vec::new();
+        for v in 0..shape.variant_count() {
+            if let Some(n) = shape.tag_of_variant(v) {
+                cases.push((v, n));
+            }
+        }
+        abi::immediate(&mut self.code, 9, default as u64);
+        if tag.size() > 0 {
+            add(&mut self.code, 12, tag.offset());
+            access(&mut self.code, "ldr", 10, 12, tag.size())?;
+            for (v, n) in cases {
+                abi::immediate(&mut self.code, 11, n);
+                abi::immediate(&mut self.code, 13, v as u64);
+                self.code.push_str("cmp x10,x11\ncsel x9,x13,x9,eq\n");
+            }
+        }
+        Ok(())
+    }
+}

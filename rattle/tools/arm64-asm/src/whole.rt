@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whole-program lowering. Resolve generic calls with Rattle's type evaluator
+//! and emit Linux AArch64 assembly for each reachable instance.
+
+mod arithmetic;
+mod frame;
+mod memory;
+mod neon;
+mod registers;
+mod statics;
+mod values;
+
+use base::ItemId;
+use crate::abi;
+use frame::{Frame, Slot, resolve};
+use layout::{Concrete, Environment, ItemMap, Types};
+use limits::CompilationConfig;
+use mir::{Body, BulkOp, Entry, Function, FunctionRef, GenericArg, Statement, Ty};
+use mir_library::{Bodies, Library};
+use codegen::{Named, Unit};
+use mir_optimizer::Budget;
+use pool::Pool;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+
+#[unconfined]
+pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
+    let mut crates = Vec::new();
+    let mut main = None;
+    for path in paths {
+        let b = crate::load_rtb(path)?;
+        for def in b.functions() {
+            if let Some(prefix) = def.name.as_str().strip_suffix("::main") {
+                if !prefix.contains("::") {
+                    if main.is_some() {
+                        return Err("multiple mains".to_string());
+                    }
+                    main = Some(def.id);
+                }
+            }
+        }
+        crates.push(b);
+    }
+    let entry = main.ok_or_else(|| "missing main".to_string())?;
+    let b = Bodies::program(crates, vec![entry]).map_err(
+        |name| format!("duplicate definition of {}", name.as_str()),
+    )?;
+    let mut items = ItemMap::new(CompilationConfig::default());
+    for decl in b.declarations() {
+        items.insert(decl.id, &decl.declaration.get());
+    }
+    let units = optimize(b)?;
+    let mut functions = HashMap::new();
+    for unit in &units {
+        for def in unit.functions() {
+            functions.insert(def.id(), def);
+        }
+    }
+    let mut cx = Context {
+        types: Types::new(&items),
+        instances: HashMap::new(),
+        queue: Vec::new(),
+        declared: HashSet::new(),
+        head: String::from(".arch armv8.1-a+lse\n.section .note.GNU-stack,\"\",%progbits\n"),
+        code: String::new(),
+        next_label: 0,
+    };
+    cx.intern(entry, Vec::new());
+    while let Some((id, args, number)) = cx.queue.pop() {
+        let def = functions
+            .get(&id)
+            .ok_or_else(|| format!("missing function {id:?}"))?;
+        let name = def.name().as_str();
+        let f = def.item().get();
+        let env = cx
+            .types
+            .instantiate(&f.generics, &args)
+            .map_err(|e| format!("{name}: {e:?}"))?;
+        cx.function(number, id, f, env)
+            .map_err(|e| format!("{name}: {e}"))?;
+    }
+    cx.head
+        .push_str(".text\n.global __rt_main\n.set __rt_main,rt_f0\n");
+    cx.head.push_str(&cx.code);
+    fs::write(output, cx.head.as_bytes()).map_err(|e| format!("{output}: {e}"))
+}
+
+// Run the same MIR inliner and simplifier used by the optimizing backend.
+// The emitter specializes any remaining generic calls during graph traversal.
+fn optimize(b: Bodies) -> Result<Vec<Unit>, String> {
+    let mut funcs = Vec::new();
+    let mut decls = Vec::new();
+    for def in b.functions() {
+        if let Some(body) = &def.source {
+            funcs.push(Named::new(def.id, def.name.clone(), body.function.clone()));
+        }
+    }
+    for d in b.declarations() {
+        decls.push(Named::new(d.id, d.name.clone(), d.declaration.clone()));
+    }
+    let units = [Unit::new(funcs, decls)];
+    let limits = CompilationConfig::default();
+    let program = [b];
+    let lib = Library::new(&program, limits);
+    let budget = Budget {
+        sees_all_calls: true,
+        specializes_pointers: false,
+        ..Budget::large()
+    };
+    let pool = Pool::new(1);
+    let run = mir_optimizer::rewrite(
+        ItemId::root("the whole program"),
+        &program[0],
+        lib.lend(),
+        lib.lend(),
+        budget,
+        &pool,
+    );
+    apply::apply(&units, &[run], limits).map_err(|e| format!("MIR optimization: {e:?}"))
+}
+
+#[derive(Drop)]
+struct Context<'a> {
+    types: Types<'a>,
+    instances: HashMap<(ItemId, Vec<Concrete>), usize>,
+    queue: Vec<(ItemId, Vec<Concrete>, usize)>,
+    declared: HashSet<ItemId>,
+    head: String,
+    code: String,
+    next_label: u32,
+}
+
+fn argument(env: &Environment, arg: GenericArg) -> Result<Concrete, String> {
+    let GenericArg::Known(index) = arg else {
+        return Err(format!("dynamic argument {arg:?}"));
+    };
+    env.lookup(index)
+        .map_err(|e| format!("argument {index}: {e:?}"))
+}
+
+impl<'a> Context<'a> {
+    fn intern(&mut self, id: ItemId, args: Vec<Concrete>) -> usize {
+        let key = (id, args);
+        if let Some(n) = self.instances.get(&key) {
+            return *n;
+        }
+        let n = self.instances.len();
+        self.queue.push((id, key.1.clone(), n));
+        self.instances.insert(key, n);
+        n
+    }
+
+    fn callee(&mut self, env: &Environment, target: FunctionRef<'_>) -> Result<usize, String> {
+        let (id, mut params, args) = match target {
+            FunctionRef::Function(id, args) => (id, Vec::new(), args),
+            FunctionRef::Method(w, trait_id, slot, args) => {
+                let witness = argument(env, w)?;
+                let (id, first) = self
+                    .types
+                    .method(witness, trait_id, slot)
+                    .map_err(|e| format!("method {slot}: {e:?}"))?;
+                (id, first, args)
+            }
+            _ => return Err(format!("unsupported call {target:?}")),
+        };
+        for arg in args {
+            params.push(argument(env, arg)?);
+        }
+        Ok(self.intern(id, params))
+    }
+
+    fn label(&mut self) -> u32 {
+        self.next_label += 1;
+        self.next_label
+    }
+
+    fn function(
+        &mut self,
+        n: usize,
+        id: ItemId,
+        f: Function<'_>,
+        env: Environment,
+    ) -> Result<(), String> {
+        if !matches!(f.entry, Entry::Start) {
+            return Err("unsupported coroutine".to_string());
+        }
+        if n == 0 && (f.parameters.len() != 0 || f.result != Ty::Int(mir::IntTy::U8)) {
+            return Err("expected main returning u8".to_string());
+        }
+        let mut frame = self.frame(&f, env)?;
+        self.code.push_str(&format!(
+            "\n// item {:016x}\n.balign 4\n.type rt_f{n},%function\nrt_f{n}:\n\
+             .cfi_startproc\nstp x29,x30,[sp,#-16]!\n.cfi_def_cfa_offset 16\n\
+             .cfi_offset 29,-16\n.cfi_offset 30,-8\nmov x29,sp\n.cfi_def_cfa_register 29\n",
+            id.to_bits()
+        ));
+        for pair in 0..frame.pairs {
+            let (a, b) = (19 + 2 * pair, 20 + 2 * pair);
+            let depth = 32 + 16 * pair;
+            self.code.push_str(
+                &format!("stp x{a},x{b},[sp,#-16]!\n.cfi_offset {a},-{depth}\n.cfi_offset {b},-{}\n",depth-8),
+            );
+        }
+        if frame.size != 0 {
+            if frame.size < 4096 {
+                self.code.push_str(&format!("sub sp,sp,#{}\n",frame.size));
+            } else {
+                abi::immediate(&mut self.code, 15, frame.size);
+                self.code.push_str("sub sp,sp,x15\n");
+            }
+        }
+        if frame.align > 16 {
+            self.code.push_str(&format!("mov x15,sp\nand x15,x15,#-{}\nmov sp,x15\n",frame.align));
+        }
+        if frame.result.size > 16 {
+            abi::memory(&mut self.code, "str", 8, "sp", frame.result.offset);
+        }
+        let mut next = 0;
+        for (i, _) in f.parameters.enumerate() {
+            let slot = frame.local(i as u32);
+            let start = slot.allocate(&mut next);
+            for w in 0..slot.words() {
+                let mut reg = start + w;
+                if reg >= 8 {
+                    abi::memory(&mut self.code, "ldr", 9, "x29", 16 + 8 * (reg as u64 - 8));
+                    reg = 9;
+                }
+                if slot.size > 16 {
+                    self.code.push_str(&format!("mov x13,x{reg}\n"));
+                    slot.address(&mut self.code, 12);
+                    self.copy(slot.size);
+                } else {
+                    slot.save(&mut self.code, w, reg);
+                }
+            }
+        }
+        self.body(&mut frame, f.body)?;
+        self.code.push_str(&format!("brk #0\n.L{}:\n",frame.end));
+        let mut pair = frame.pairs;
+        while pair > 0 {
+            pair -= 1;
+            let (a, b) = (19 + 2 * pair, 20 + 2 * pair);
+            self.code.push_str(
+                &format!("ldp x{a},x{b},[x29,#-{}]\n.cfi_restore {a}\n.cfi_restore {b}\n",16+16*pair),
+            );
+        }
+        self.code.push_str(&format!(
+            "mov sp,x29\n.cfi_def_cfa 31,16\n\
+             ldp x29,x30,[sp],#16\n.cfi_restore 29\n.cfi_restore 30\n\
+             .cfi_def_cfa_offset 0\nret\n.cfi_endproc\n.size rt_f{n},.-rt_f{n}\n"
+        ));
+        Ok(())
+    }
+
+    fn body(&mut self, frame: &mut Frame, body: Body<'_>) -> Result<(), String> {
+        for stmt in body {
+            match stmt {
+                Statement::Assign(i, value) => self.assign(frame, i, value)?,
+                Statement::Vector(i, op) => self.vector(frame, i, op)?,
+                Statement::Store(place, arg) => {
+                    self.address(frame, place)?;
+                    self.put(frame, arg)?;
+                }
+                Statement::Bulk(i, op, args) => {
+                    let name = match op {
+                        BulkOp::CompareBytes => "compare",
+                        BulkOp::CopyNonoverlapping => "copy",
+                        BulkOp::CopyBytes => "move",
+                        BulkOp::FillBytes => "fill",
+                    };
+                    if args.len() != 3 {
+                        return Err(format!("invalid bulk operation {op:?}"));
+                    }
+                    for (j, arg) in args.enumerate() {
+                        frame.load(&mut self.code, arg, 12 + j as u32)?;
+                    }
+                    self.code.push_str(&format!("bl __rt_{name}\n"));
+                    if op == BulkOp::CompareBytes {
+                        frame.local(i).save(&mut self.code, 0, 9);
+                    }
+                }
+                Statement::Call(i, target, args) => {
+                    let mut next = 0;
+                    for arg in args {
+                        let slot = frame.arg(arg)?;
+                        let start = slot.allocate(&mut next);
+                        for w in 0..slot.words() {
+                            let reg = start + w;
+                            if reg < 8 {
+                                frame.word(&mut self.code, arg, w, reg)?;
+                            } else {
+                                frame.word(&mut self.code, arg, w, 9)?;
+                                abi::memory(&mut self.code, "str", 9, "sp", 8 * (reg as u64 - 8));
+                            }
+                        }
+                    }
+                    let dest = frame.local(i);
+                    if dest.size > 16 {
+                        dest.address(&mut self.code, 8);
+                    }
+                    match target {
+                        // Function pointers name concrete instances and use
+                        // the same private convention as a direct call.
+                        FunctionRef::Indirect(ptr) => {
+                            frame.load(&mut self.code, ptr, 16)?;
+                            self.code.push_str("blr x16\n");
+                        }
+                        named => {
+                            let callee = self.callee(&frame.env, named)?;
+                            self.code.push_str(&format!("bl rt_f{callee}\n"));
+                        }
+                    }
+                    if dest.size <= 16 {
+                        for w in 0..dest.words() {
+                            dest.save(&mut self.code, w, w);
+                        }
+                    }
+                }
+                Statement::WithStorage(i, ty, inner) => {
+                    frame::address(&mut self.code, 9, frame.storage(i, ty));
+                    frame.local(i).save(&mut self.code, 0, 9);
+                    self.body(frame, inner)?;
+                }
+                Statement::Block(inner) => {
+                    let end = self.label();
+                    frame.targets.push(end);
+                    self.body(frame, inner)?;
+                    frame.targets.pop();
+                    self.code.push_str(&format!(".L{end}:\n"));
+                }
+                Statement::Loop(inner) => {
+                    let l = self.label();
+                    self.code.push_str(&format!(".L{l}:\n"));
+                    frame.targets.push(l);
+                    self.body(frame, inner)?;
+                    frame.targets.pop();
+                    self.code.push_str(&format!("b .L{l}\n"));
+                }
+                Statement::Cond(test, yes, no) => {
+                    let other = self.label();
+                    let end = self.label();
+                    frame.load(&mut self.code, test, 9)?;
+                    self.code
+                        .push_str(&format!("cbnz x9,1f\nb .L{other}\n1:\n"));
+                    self.body(frame, yes)?;
+                    self.code.push_str(&format!("b .L{end}\n.L{other}:\n"));
+                    self.body(frame, no)?;
+                    self.code.push_str(&format!(".L{end}:\n"));
+                }
+                Statement::Switch(arg, arms, other) => {
+                    let end = self.label();
+                    frame.load(&mut self.code, arg, 9)?;
+                    let bits = frame.arg(arg)?.size * 8;
+                    if bits < 64 {
+                        self.code.push_str(&format!("ubfx x9,x9,#0,#{bits}\n"));
+                    }
+                    let mut branches = Vec::new();
+                    for arm in arms {
+                        let l = self.label();
+                        for key in arm.keys {
+                            if key > u64::MAX as u128 {
+                                return Err("wide switch".to_string());
+                            }
+                            abi::immediate(&mut self.code, 10, key as u64);
+                            self.code
+                                .push_str(&format!("cmp x9,x10\nb.ne 1f\nb .L{l}\n1:\n"));
+                        }
+                        branches.push((l, arm.body));
+                    }
+                    self.body(frame, other)?;
+                    for (l, branch) in branches {
+                        self.code.push_str(&format!("b .L{end}\n.L{l}:\n"));
+                        self.body(frame, branch)?;
+                    }
+                    self.code.push_str(&format!(".L{end}:\n"));
+                }
+                Statement::Exit(depth) => {
+                    let len = frame.targets.len();
+                    if depth as usize >= len {
+                        return Err(format!("invalid exit {depth}"));
+                    }
+                    let l = frame.targets[len - 1 - depth as usize];
+                    self.code.push_str(&format!("b .L{l}\n"));
+                }
+                Statement::Return(arg) => {
+                    if frame.result.size > 16 {
+                        abi::memory(&mut self.code, "ldr", 12, "sp", frame.result.offset);
+                        self.put(frame, arg)?;
+                    } else {
+                        for w in 0..frame.result.words() {
+                            frame.word(&mut self.code, arg, w, w)?;
+                        }
+                    }
+                    self.code.push_str(&format!("b .L{}\n",frame.end));
+                }
+                Statement::Abort(_) | Statement::Unreachable => self.code.push_str("brk #0\n"),
+                _ => return Err(format!("unsupported statement {stmt:?}")),
+            }
+        }
+        Ok(())
+    }
+}
