@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+if [ "$#" -ne 1 ]; then
+    echo "usage: sh $0 ADD_ELF" >&2
+    exit 2
+fi
+
+verify=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+python3 -B "$verify/bind-add.py" "$1"
+
+cache=$(mktemp -d)
+trap 'rm -rf "$cache"' EXIT
+ANTT_CACHE_DIR="$cache/arm64"
+export ANTT_CACHE_DIR
+cd "$verify/../proofs"
+antt check -j 4 src
+antt-core --kernel both -j 4 --allow-native-ext nat \
+    --show Arm64.Add.add_returns "$ANTT_CACHE_DIR"
+
+cd mir
+ANTT_CACHE_DIR="$cache/mir"
+antt check -j 4 src
+antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
+    --show Arm64Mir.add_agrees "$ANTT_CACHE_DIR"
