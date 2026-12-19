@@ -158,7 +158,7 @@ reaches undefined behavior in the interpreter fails the build.
 ```sh
 # Run after build.sh and tests/bodies.sh. diff.sh needs each library's MIR.
 source bootstrap/steps.sh
-for crate in $(crates library/std); do source_step rattle build/arm64-test "$crate" mir; done
+for crate in $(crates library/std); do source_step tools/arm64-asm/tests/rattle-aarch64 build/arm64-test "$crate" mir; done
 tools/arm64-asm/tests/diff.sh build/arm64-test build/arm64-diff
 ```
 
@@ -166,18 +166,20 @@ Copy `build/arm64-diff` to AArch64 Linux and run `./run-diff.sh`.
 
 ## Current limits
 
-* The front end and library still assume x86-64 Linux. For example,
-  `std::env::consts::ARCH` still reports x86-64. Avoid target-specific
-  source and layout assumptions. The example's AMD64 assembly codec is
+* The front end still assumes x86-64 Linux: `cfg(target_arch)` means
+  x86-64. A `std` built through `tests/rattle-aarch64` reports `aarch64`
+  as `std::env::consts::ARCH`. Avoid target-specific source and layout
+  assumptions. The example's AMD64 assembly codec is
   outside the scope of this tool.
 * The runtime supplies argument and environment ranges, memory mapping,
   bulk memory helpers, futex operations, thread creation with per-thread
   local-exec TLS, and the system calls that the x86-64 runtime allows
   and AArch64 Linux has, or does as other calls (`open` as `openat`).
   `epoll`, `select` and the old time calls are refused. Each function checks its frame against
-  the thread's stack limit, except on stacks of C's own. A spawned thread's block is laid out for Rattle's thread
-  locals only, so C code that uses its own thread state should run on the
-  main thread.
+  the thread's stack limit. A call that C makes on a stack of its own
+  borrows a stack for its duration. With C, threads start through
+  `pthread_create`, and a thread that C started drops its Rattle thread
+  locals as it ends.
 * The whole-program ABI is internal. C calls in both directions follow
   AAPCS64; Rust FFI is unsupported. Floating point, 128-bit arithmetic,
   SIMD and intrinsics have partial coverage. The backend rejects

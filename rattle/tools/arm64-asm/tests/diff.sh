@@ -86,6 +86,7 @@ for name in io/descriptors io/extensions io/failed_writes io/pipes io/threads ne
     paths/shared paths/to_end paths/tree; do
     golden "${name/\//_}" "$repo/tests/library/$name.rt"
 done
+golden target "$tests/diff/target.rt"
 golden net_sockets "$repo/tests/library/net/sockets.rt" "it has no IPv6 loopback address"
 golden net_options "$repo/tests/library/net/options.rt" "its multicast options differ from Linux's"
 golden paths_attributes "$repo/tests/library/paths/attributes.rt" "it keeps times before 1970 wrongly"

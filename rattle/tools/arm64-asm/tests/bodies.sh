@@ -6,11 +6,12 @@ source bootstrap/steps.sh
 export PATH="$PWD/build:$PATH"
 out=build/arm64-test
 mkdir -p "$out"
+rattle=tools/arm64-asm/tests/rattle-aarch64
 for crate in $(crates library/std); do
-    source_step rattle "$out" "$crate" interface &
-    source_step rattle "$out" "$crate" codegen-interface
+    source_step $rattle "$out" "$crate" interface &
+    source_step $rattle "$out" "$crate" codegen-interface
     wait $!
-    source_step rattle "$out" "$crate" bodies
+    source_step $rattle "$out" "$crate" bodies
     mv "$out/$(name "$crate").bodies" "$out/$(name "$crate").rtb"
 done
 common=(--library-crates core,os,access,heap,global,alloc,std)
