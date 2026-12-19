@@ -1,0 +1,245 @@
+-- Copyright 2026 Google LLC
+-- SPDX-License-Identifier: Apache-2.0
+-- Translated from Lean to AnTT, 2026.
+-- Mirrors `AsmCore/Pure/BitVecOps.lean` of google-deepmind/code-verification at d0650dd: widths,
+-- condition codes, flags, `AddWithCarry`, bitfield moves and the bit-manipulation and atomic
+-- evaluators that the integer A64 instructions use. Also the few `BitVec` operations of Lean's
+-- library that the X86 mirror does not define (`rotateRight`, `sdiv`).
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Init.{
+    Bool, DecidableEq, Nat, [], addBits, addNat, divBits, divNat, eqBits, eqBool, eqNat, eqOption,
+    eqPair, false, if◌then◌else◌, modBits, modNat, mulBits, mulNat, ofDiscrete, subBits,
+    subNat, suc, true, zero, !◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌-◌, ◌<<<◌, ◌==◌,
+    ◌>>>◌, ◌^^^◌, ◌^◌, ◌|||◌, ◌∷◌
+}
+use X86.Std.BitVec
+use X86.Std.List
+
+-- Lean's `BitVec.rotateRight`.
+unfoldable pub rotateRight : {n : Nat} (x : Bits n) (r : Nat) → Bits n
+rotateRight {n} x r = let k = r % n in (x >>> k) ||| (x <<< (n - k))
+
+unfoldable pub sdivBySigns : {n : Nat} (sx sy : Bool) (x y : Bits n) → Bits n
+sdivBySigns false false x y = BitVec.udiv x y
+sdivBySigns false true x y = BitVec.neg (BitVec.udiv x (BitVec.neg y))
+sdivBySigns true false x y = BitVec.neg (BitVec.udiv (BitVec.neg x) y)
+sdivBySigns true true x y = BitVec.udiv (BitVec.neg x) (BitVec.neg y)
+
+-- Lean's `BitVec.sdiv`: division rounding toward zero, `x / 0 = 0`.
+unfoldable pub sdiv : {n : Nat} (x y : Bits n) → Bits n
+sdiv x y = sdivBySigns (Bits.msb x) (Bits.msb y) x y
+
+pub data RegWidth : Type 0 where
+  W32 W64 : RegWidth
+
+instance abbrev pub eqRegWidth : DecidableEq RegWidth
+eqRegWidth = ofDiscrete hlevel
+
+unfoldable pub RegWidth-ofBool : Bool → RegWidth
+RegWidth-ofBool sf = if sf then W64 else W32
+
+unfoldable pub RegWidth-bits : RegWidth → Nat
+RegWidth-bits W32 = 32
+RegWidth-bits W64 = 64
+
+-- Lean's `MemWidth.W32` is `M32` here, apart from `RegWidth.W32`.
+pub data MemWidth : Type 0 where
+  B8 H16 M32 X64 : MemWidth
+
+instance abbrev pub eqMemWidth : DecidableEq MemWidth
+eqMemWidth = ofDiscrete hlevel
+
+unfoldable pub MemWidth-bytes : MemWidth → Nat
+MemWidth-bytes B8 = 1
+MemWidth-bytes H16 = 2
+MemWidth-bytes M32 = 4
+MemWidth-bytes X64 = 8
+
+unfoldable pub MemWidth-ofBits : Bits 2 → MemWidth
+MemWidth-ofBits b = List.getD [ B8, H16, M32 ] (Bits.toNat b) X64
+
+unfoldable pub MemWidth-isAligned : MemWidth → Bits 64 → Bool
+MemWidth-isAligned B8 ea = true
+MemWidth-isAligned H16 ea = (ea &&& 1 # 64) == 0 # 64
+MemWidth-isAligned M32 ea = (ea &&& 3 # 64) == 0 # 64
+MemWidth-isAligned X64 ea = (ea &&& 7 # 64) == 0 # 64
+
+-- The coercion `RegWidth → MemWidth`.
+unfoldable pub RegWidth-toMemWidth : RegWidth → MemWidth
+RegWidth-toMemWidth W32 = M32
+RegWidth-toMemWidth W64 = X64
+
+pub data CondCode : Type 0 where
+  EQ NE CS CC MI PL VS VC HI LS GE LT GT LE AL NV : CondCode
+
+unfoldable pub CondCode-ofBits : Bits 4 → CondCode
+CondCode-ofBits b =
+    List.getD [ EQ, NE, CS, CC, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE, AL ] (Bits.toNat b) NV
+
+pub data BitfieldOp : Type 0 where
+  SBFM BFM UBFM : BitfieldOp
+
+instance abbrev pub eqBitfieldOp : DecidableEq BitfieldOp
+eqBitfieldOp = ofDiscrete hlevel
+
+-- Lean's `AtomicOp`, with the constructors named by their `LD<op>` mnemonics apart from
+-- `AddSubOp.ADD` and `LogicalOp.EOR`.
+pub data AtomicOp : Type 0 where
+  LDADD LDCLR LDEOR LDSET LDSMAX LDSMIN LDUMAX LDUMIN SWP : AtomicOp
+
+unfoldable pub AtomicOp-ofBits : Bits 3 → AtomicOp
+AtomicOp-ofBits b =
+    List.getD [ LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX ] (Bits.toNat b) LDUMIN
+
+pub record PState : Type 0 where
+  pub n : Bool
+  pub z : Bool
+  pub c : Bool
+  pub v : Bool
+
+unfoldable pub PState-zero : PState
+PState-zero = record { n = false; z = false; c = false; v = false }
+
+unfoldable pub PState-ofBits4 : Bits 4 → PState
+PState-ofBits4 b = record { n = Bits.bit b 3; z = Bits.bit b 2; c = Bits.bit b 1; v = Bits.bit b 0 }
+
+unfoldable pub AddWithCarry32 : (x y : Bits 32) (carryIn : Bool) → Bits 32 × PState
+AddWithCarry32 x y carryIn =
+  let cin : Bits 33 = if carryIn then 1 # 33 else 0 # 33 in
+  let usum : Bits 33 = cin + (Bits.zext 33 y + Bits.zext 33 x) in
+  let ssum : Bits 33 = cin + (Bits.sext 33 y + Bits.sext 33 x) in
+  let res : Bits 32 = Bits.zext 32 usum in
+  (res, record {
+    n = Bits.msb res; z = res == 0 # 32; c = Bits.msb usum; v = Bits.msb ssum != Bits.msb res })
+
+unfoldable pub AddWithCarry64 : (x y : Bits 64) (carryIn : Bool) → Bits 64 × PState
+AddWithCarry64 x y carryIn =
+  let cin : Bits 65 = if carryIn then 1 # 65 else 0 # 65 in
+  let usum : Bits 65 = cin + (Bits.zext 65 y + Bits.zext 65 x) in
+  let ssum : Bits 65 = cin + (Bits.sext 65 y + Bits.sext 65 x) in
+  let res : Bits 64 = Bits.zext 64 usum in
+  (res, record {
+    n = Bits.msb res; z = res == 0 # 64; c = Bits.msb usum; v = Bits.msb ssum != Bits.msb res })
+
+unfoldable pub ConditionHolds : CondCode → PState → Bool
+ConditionHolds EQ ps = ps.z
+ConditionHolds NE ps = ! ps.z
+ConditionHolds CS ps = ps.c
+ConditionHolds CC ps = ! ps.c
+ConditionHolds MI ps = ps.n
+ConditionHolds PL ps = ! ps.n
+ConditionHolds VS ps = ps.v
+ConditionHolds VC ps = ! ps.v
+ConditionHolds HI ps = ps.c && ! ps.z
+ConditionHolds LS ps = ! (ps.c && ! ps.z)
+ConditionHolds GE ps = ps.n == ps.v
+ConditionHolds LT ps = ps.n != ps.v
+ConditionHolds GT ps = ! ps.z && (ps.n == ps.v)
+ConditionHolds LE ps = ! (! ps.z && (ps.n == ps.v))
+ConditionHolds AL ps = true
+ConditionHolds NV ps = true
+
+-- At width `w`, the low `w` bits zero-extended.
+unfoldable pub atWidth : RegWidth → Bits 64 → Bits 64
+atWidth W32 x = Bits.zext 64 (Bits.zext 32 x)
+atWidth W64 x = x
+
+unfoldable pub bitfieldMove : BitfieldOp → (dstW extracted fieldMask : Bits 64) → (signed : Bits 64) → Bits 64
+bitfieldMove UBFM dstW extracted fieldMask signed = extracted
+bitfieldMove SBFM dstW extracted fieldMask signed = signed
+bitfieldMove BFM dstW extracted fieldMask signed = (dstW &&& ~~~ fieldMask) ||| extracted
+
+unfoldable pub evalBitfield :
+    (w : RegWidth) (op : BitfieldOp) (dst src : Bits 64) (immr imms : Nat) → Bits 64
+evalBitfield w op dst src immr0 imms0 =
+  let bigN : Nat = RegWidth-bits w in
+  let srcW = atWidth w src in
+  let dstW = atWidth w dst in
+  let immr = immr0 % bigN in
+  let imms = imms0 % bigN in
+  if op == UBFM && imms + 1 == bigN then
+    atWidth w (srcW >>> immr)
+  else if op == SBFM && imms + 1 == bigN then
+    elim w [
+      W32 ↦ Bits.zext 64 (Bits.sshiftRight (Bits.zext 32 src) immr)
+    | W64 ↦ Bits.sshiftRight src immr ]
+  else if op == UBFM && imms <ᵇ immr && imms + 1 == immr then
+    atWidth w (srcW <<< (bigN - immr))
+  else (
+    let res64 : Bits 64 =
+      if immr ≤ᵇ imms then (
+        let len = imms - immr + 1 in
+        let fieldMask = (2 ^ len - 1) # 64 in
+        let extracted = (srcW >>> immr) &&& fieldMask in
+        let signFill = if Bits.bit srcW imms then 0xffffffffffffffff # 64 else 0 # 64 in
+        bitfieldMove op dstW extracted fieldMask (extracted ||| (signFill &&& ~~~ fieldMask)))
+      else
+        let len = imms + 1 in
+        let pos = bigN - immr in
+        let lowMask = (2 ^ len - 1) # 64 in
+        let fieldMask = lowMask <<< pos in
+        let positioned = (srcW &&& lowMask) <<< pos in
+        let signFill = if Bits.bit srcW imms then 0xffffffffffffffff # 64 else 0 # 64 in
+        let topMask =
+            if 64 ≤ᵇ pos + len then 0 # 64 else ~~~ ((2 ^ (pos + len) - 1) # 64) in
+        bitfieldMove op dstW positioned fieldMask (positioned ||| (signFill &&& topMask)) in
+    atWidth w res64)
+
+unfoldable pub clzLoop : {n : Nat} (bv : Bits n) (k : Nat) → Nat
+clzLoop {n} bv zero = n
+clzLoop {n} bv (suc k) = if Bits.bit bv k then n - 1 - k else clzLoop bv k
+
+unfoldable pub countLeadingZeros : {n : Nat} (bv : Bits n) → Nat
+countLeadingZeros {n} bv = clzLoop bv n
+
+unfoldable pub clsLoop : {n : Nat} (bv : Bits n) (sign : Bool) (k : Nat) → Nat
+clsLoop {n} bv sign zero = n - 1
+clsLoop {n} bv sign (suc k) = if Bits.bit bv k != sign then n - 1 - 1 - k else clsLoop bv sign k
+
+unfoldable pub countLeadingSigns : {n : Nat} (bv : Bits n) → Nat
+countLeadingSigns {n} bv = if n ≤ᵇ 1 then 0 else clsLoop bv (Bits.msb bv) (n - 1)
+
+unfoldable pub reverseBits : {n : Nat} (bv : Bits n) → Bits n
+reverseBits {n} bv =
+    List.foldl (λ acc i. if Bits.bit bv i then acc ||| ((1 # n) <<< (n - 1 - i)) else acc)
+      (0 # n) (List.range n)
+
+unfoldable pub byteOf : (v : Bits 64) (i : Nat) → Bits 8
+byteOf v i = Bits.slice v (8 * i) 8
+
+unfoldable pub rev16_64 : Bits 64 → Bits 64
+rev16_64 v =
+    byteOf v 6 +++ byteOf v 7 +++ byteOf v 4 +++ byteOf v 5 +++ byteOf v 2 +++ byteOf v 3
+      +++ byteOf v 0 +++ byteOf v 1
+
+unfoldable pub rev32_64 : Bits 64 → Bits 64
+rev32_64 v =
+    byteOf v 4 +++ byteOf v 5 +++ byteOf v 6 +++ byteOf v 7 +++ byteOf v 0 +++ byteOf v 1
+      +++ byteOf v 2 +++ byteOf v 3
+
+unfoldable pub rev64 : Bits 64 → Bits 64
+rev64 v =
+    byteOf v 0 +++ byteOf v 1 +++ byteOf v 2 +++ byteOf v 3 +++ byteOf v 4 +++ byteOf v 5
+      +++ byteOf v 6 +++ byteOf v 7
+
+unfoldable pub atomicResult : AtomicOp → (a b : Bits 64) → (sLt : Bits 64 → Bits 64 → Bool) → Bits 64
+atomicResult LDADD a b sLt = a + b
+atomicResult LDCLR a b sLt = a &&& ~~~ b
+atomicResult LDEOR a b sLt = a ^^^ b
+atomicResult LDSET a b sLt = a ||| b
+atomicResult LDSMAX a b sLt = if sLt a b then b else a
+atomicResult LDSMIN a b sLt = if sLt b a then b else a
+atomicResult LDUMAX a b sLt = if Bits.ult a b then b else a
+atomicResult LDUMIN a b sLt = if Bits.ult b a then b else a
+atomicResult SWP a b sLt = b
+
+unfoldable pub evalAtomicOp : (op : AtomicOp) (sz : MemWidth) (old rs : Bits 64) → Bits 64
+evalAtomicOp op sz old rs =
+  let bits = MemWidth-bytes sz * 8 in
+  let mask = if 64 ≤ᵇ bits then Bits.allOnes 64 else ((1 # 64) <<< bits) - 1 # 64 in
+  let a = old &&& mask in
+  let b = rs &&& mask in
+  let signBit = (1 # 64) <<< (bits - 1) in
+  atomicResult op a b (λ x y. Bits.ult (x ^^^ signBit) (y ^^^ signBit)) &&& mask

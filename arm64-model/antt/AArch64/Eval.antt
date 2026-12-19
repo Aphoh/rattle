@@ -1,0 +1,644 @@
+-- Copyright 2026 Google LLC
+-- SPDX-License-Identifier: Apache-2.0
+-- Translated from Lean to AnTT, 2026.
+-- Mirrors `execInstPure` and its helpers in `Arm64/Trusted/ISA/Eval.lean` of
+-- google-deepmind/code-verification at d0650dd, for the instructions of `Syntax`. Barriers,
+-- hints and prefetches only advance the PC: this is the sequential semantics.
+-- `unmodelled` instructions fault.
+use AArch64.Memory.{
+    Mem-canRead, Mem-canWrite, Mem-readSized, Mem-writeSized, VmMeta
+}
+use AArch64.Ops.{
+    AddWithCarry32, AddWithCarry64, AtomicOp, BitfieldOp, CondCode, ConditionHolds, MemWidth,
+    MemWidth-bytes, MemWidth-isAligned, PState, PState-ofBits4, RegWidth, RegWidth-toMemWidth, B8, H16, M32,
+    X64, W32, W64, countLeadingSigns, countLeadingZeros, evalAtomicOp, evalBitfield, rev16_64, rev32_64, rev64,
+    reverseBits, rotateRight, sdiv
+}
+use AArch64.State.{
+    CpuState, Exception, Exited, Fault, Halted, advancePC, alignmentFault, exclWillFail, fpsrMask, permissionFault,
+    readReg, readReg32, readReg64, setDit, setFpsr, setMem, setPC, setPState, setStatus, spAligned,
+    spAlignmentFault, stepExclOracle, udfFault, unmodeledSvc, unmodeledSysreg, unmodelledInstr,
+    unsupportedFpcr, writeReg, writeReg64
+}
+use AArch64.Syntax.{
+    ADD, ADDS, AND, ANDS, ASR, ASRV, AddSubOp, AddrMode, BIC, BICS, CLS, CLZ, CSEL, CSINC, CSINV, CSNEG,
+    CondSelectOp, DataProc1Op, DataProc2Op, DataProc3Op, EON, EOR, ExtendType, Instr, LSL, LSLV, LSR,
+    LSRV, LogicalOp, MADD, MOVK, MOVN, MOVZ, MSUB, MoveWideOp, ORN, ORR, Offset, PostIndex, PreIndex,
+    RBIT, REV, REV16, REV32, ROR, RORV, Reg, RegOffset, Reg-lr, SDIV, SMADDL, SMSUBL, SMULH, SUB, SUBS,
+    SXTB, SXTH, SXTW, SXTX, ShiftType, UDIV, UMADDL, UMSUBL, UMULH, UXTB, UXTH, UXTW, UXTX, UnscaledOffset,
+    addSubCarry, addSubExt, addSubImm, addSubShift, adr, atomicRmw, b, bCond, barrier, bitfield, bl, blr,
+    br, cas, casp, cbz, condCompareImm, condCompareReg, condSelect, dataProc1, dataProc2, dataProc3, extr,
+    hint, ldapr, ldapurStlur, ldarStlr, ldnp, ldp, ldr, ldrLit, ldxp, ldxr, logicalImm, logicalShift,
+    moveWide, msrDitImm, nop, prfm, prfmLit, ret, sp, stnp, stp, str, stxp, stxr, sysReg, system, tbz,
+    udf, unmodelled, xzr
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, Nat, Option, addBits, addNat, divBits, eqBits, eqBool, false, if◌then◌else◌, modNat, mulBits,
+    mulNat, none, some, subBits, true, !◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<<<◌, ◌==◌, ◌>>>◌, ◌^^^◌, ◌|||◌
+}
+
+unfoldable pub shift32 : (val : Bits 32) (op : ShiftType) (amount : Nat) → Bits 32
+shift32 val LSL amount = val <<< (amount % 32)
+shift32 val LSR amount = val >>> (amount % 32)
+shift32 val ASR amount = Bits.sshiftRight val (amount % 32)
+shift32 val ROR amount = rotateRight val (amount % 32)
+
+unfoldable pub shift64 : (val : Bits 64) (op : ShiftType) (amount : Nat) → Bits 64
+shift64 val LSL amount = val <<< (amount % 64)
+shift64 val LSR amount = val >>> (amount % 64)
+shift64 val ASR amount = Bits.sshiftRight val (amount % 64)
+shift64 val ROR amount = rotateRight val (amount % 64)
+
+unfoldable pub shiftVal : (w : RegWidth) (val : Bits 64) (op : ShiftType) (amount : Nat) → Bits 64
+shiftVal W32 val op amount = Bits.zext 64 (shift32 (Bits.zext 32 val) op amount)
+shiftVal W64 val op amount = shift64 val op amount
+
+unfoldable pub extend64 : (val : Bits 64) (ext : ExtendType) → Bits 64
+extend64 val UXTB = Bits.zext 64 (Bits.zext 8 val)
+extend64 val UXTH = Bits.zext 64 (Bits.zext 16 val)
+extend64 val UXTW = Bits.zext 64 (Bits.zext 32 val)
+extend64 val UXTX = val
+extend64 val SXTB = Bits.sext 64 (Bits.zext 8 val)
+extend64 val SXTH = Bits.sext 64 (Bits.zext 16 val)
+extend64 val SXTW = Bits.sext 64 (Bits.zext 32 val)
+extend64 val SXTX = val
+
+-- At width `w`, the low `w` bits zero-extended.
+unfoldable pub narrow : (w : RegWidth) (v : Bits 64) → Bits 64
+narrow W32 v = Bits.zext 64 (Bits.zext 32 v)
+narrow W64 v = v
+
+unfoldable pub extendVal : (w : RegWidth) (val : Bits 64) (ext : ExtendType) (amount : Nat) → Bits 64
+extendVal w val ext amount = narrow w (extend64 val ext <<< amount)
+
+unfoldable pub AddSubOp-isSub : AddSubOp → Bool
+AddSubOp-isSub ADD = false
+AddSubOp-isSub ADDS = false
+AddSubOp-isSub SUB = true
+AddSubOp-isSub SUBS = true
+
+unfoldable pub AddSubOp-setFlags : AddSubOp → Bool
+AddSubOp-setFlags ADD = false
+AddSubOp-setFlags ADDS = true
+AddSubOp-setFlags SUB = false
+AddSubOp-setFlags SUBS = true
+
+unfoldable pub optionGetD : Option Bool → Bool → Bool
+optionGetD none d = d
+optionGetD (some c) d = c
+
+unfoldable pub flagsIf : Bool → PState → Option PState
+flagsIf setFlags ps = if setFlags then some ps else none
+
+unfoldable pub evalAddSubAt :
+    (w : RegWidth) (setFlags isSub cIn : Bool) (x y : Bits 64) → Bits 64 × Option PState
+evalAddSubAt W32 setFlags isSub cIn x y =
+  let y32 = if isSub then ~~~ (Bits.zext 32 y) else Bits.zext 32 y in
+  let r = AddWithCarry32 (Bits.zext 32 x) y32 cIn in
+  (Bits.zext 64 r.0, flagsIf setFlags r.1)
+evalAddSubAt W64 setFlags isSub cIn x y =
+  let y64 = if isSub then ~~~ y else y in
+  let r = AddWithCarry64 x y64 cIn in
+  (r.0, flagsIf setFlags r.1)
+
+unfoldable pub evalAddSub :
+    (w : RegWidth) (op : AddSubOp) (x y : Bits 64) (carryIn : Option Bool) → Bits 64 × Option PState
+evalAddSub w op x y carryIn =
+    evalAddSubAt w (AddSubOp-setFlags op) (AddSubOp-isSub op)
+      (optionGetD carryIn (AddSubOp-isSub op)) x y
+
+unfoldable pub logicalRaw : LogicalOp → (x y : Bits 64) → Bits 64
+logicalRaw AND x y = x &&& y
+logicalRaw BIC x y = x &&& ~~~ y
+logicalRaw ANDS x y = x &&& y
+logicalRaw BICS x y = x &&& ~~~ y
+logicalRaw ORR x y = x ||| y
+logicalRaw ORN x y = x ||| ~~~ y
+logicalRaw EOR x y = x ^^^ y
+logicalRaw EON x y = x ^^^ ~~~ y
+
+unfoldable pub LogicalOp-setFlags : LogicalOp → Bool
+LogicalOp-setFlags ANDS = true
+LogicalOp-setFlags BICS = true
+LogicalOp-setFlags _ = false
+
+unfoldable pub evalLogical :
+    (w : RegWidth) (op : LogicalOp) (x y : Bits 64) (psOld : PState) → Bits 64 × Option PState
+evalLogical W32 op x y psOld =
+  let res32 : Bits 32 = Bits.zext 32 (logicalRaw op x y) in
+  (Bits.zext 64 res32,
+    flagsIf (LogicalOp-setFlags op)
+      (record { n = Bits.msb res32; z = res32 == 0 # 32; c = false; v = false }))
+evalLogical W64 op x y psOld =
+  let raw = logicalRaw op x y in
+  (raw, flagsIf (LogicalOp-setFlags op) (record { n = Bits.msb raw; z = raw == 0 # 64; c = false; v = false }))
+
+unfoldable pub AddrMode-baseReg : AddrMode → Reg
+AddrMode-baseReg (Offset base off) = base
+AddrMode-baseReg (UnscaledOffset base off) = base
+AddrMode-baseReg (PreIndex base off) = base
+AddrMode-baseReg (PostIndex base off) = base
+AddrMode-baseReg (RegOffset base index ext amount) = base
+
+-- The width of the register an exclusive or atomic access of `sz` bytes reads or writes.
+unfoldable pub MemWidth-regWidth : MemWidth → RegWidth
+MemWidth-regWidth X64 = W64
+MemWidth-regWidth _ = W32
+
+unfoldable pub flagBit : Bool → Nat → Bits 64
+flagBit x i = if x then (1 # 64) <<< i else 0 # 64
+
+module _ {OsExt VmExt : Type 0} where
+  unfoldable pub setPStateOpt : CpuState OsExt VmExt → Option PState → CpuState OsExt VmExt
+  setPStateOpt s none = s
+  setPStateOpt s (some ps) = setPState s ps
+
+  unfoldable pub applyWb : CpuState OsExt VmExt → Option (Reg × Bits 64) → CpuState OsExt VmExt
+  applyWb s none = s
+  applyWb s (some p) = writeReg64 s p.0 p.1
+
+  unfoldable pub checkRegSPAligned : CpuState OsExt VmExt → Reg → Bool
+  checkRegSPAligned s sp = spAligned s
+  checkRegSPAligned s _ = true
+
+  unfoldable pub checkAddrSPAligned : CpuState OsExt VmExt → AddrMode → Bool
+  checkAddrSPAligned s addr = checkRegSPAligned s (AddrMode-baseReg addr)
+
+  unfoldable pub evalAddrMode : CpuState OsExt VmExt → AddrMode → Bits 64 × Option (Reg × Bits 64)
+  evalAddrMode s (Offset base off) = (readReg64 s base + off, none)
+  evalAddrMode s (UnscaledOffset base off) = (readReg64 s base + off, none)
+  evalAddrMode s (PreIndex base off) =
+      let ea = readReg64 s base + off in (ea, some (base, ea))
+  evalAddrMode s (PostIndex base off) =
+      let baseVal = readReg64 s base in (baseVal, some (base, baseVal + off))
+  evalAddrMode s (RegOffset base index ext amount) =
+      (readReg64 s base + extendVal W64 (readReg64 s index) ext amount, none)
+
+  unfoldable pub finishFlags :
+      CpuState OsExt VmExt → RegWidth → Reg → Bits 64 × Option PState → CpuState OsExt VmExt
+  finishFlags s w rd r = advancePC (setPStateOpt (writeReg s w rd r.0) r.1)
+
+  unfoldable pub execAddSubImm :
+      RegWidth → AddSubOp → (rd rn : Reg) → Bits 12 → Bool → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execAddSubImm w op rd rn imm12 shift12 s =
+    let imm : Bits 64 = if shift12 then Bits.zext 64 imm12 <<< 12 else Bits.zext 64 imm12 in
+    finishFlags s w rd (evalAddSub w op (readReg s w rn) imm none)
+
+  unfoldable pub execAddSubExt :
+      RegWidth → AddSubOp → (rd rn rm : Reg) → ExtendType → Nat → CpuState OsExt VmExt
+        → CpuState OsExt VmExt
+  execAddSubExt w op rd rn rm ext amount s =
+    finishFlags s w rd
+      (evalAddSub w op (readReg s w rn) (extendVal w (readReg64 s rm) ext amount) none)
+
+  unfoldable pub execAddSubShift :
+      RegWidth → AddSubOp → (rd rn rm : Reg) → ShiftType → Nat → CpuState OsExt VmExt
+        → CpuState OsExt VmExt
+  execAddSubShift w op rd rn rm shift amount s =
+    finishFlags s w rd
+      (evalAddSub w op (readReg s w rn) (shiftVal w (readReg s w rm) shift amount) none)
+
+  unfoldable pub execAddSubCarry :
+      RegWidth → AddSubOp → (rd rn rm : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execAddSubCarry w op rd rn rm s =
+    finishFlags s w rd (evalAddSub w op (readReg s w rn) (readReg s w rm) (some s.pstate.c))
+
+  unfoldable pub execLogicalImm :
+      RegWidth → LogicalOp → (rd rn : Reg) → Bits 64 → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execLogicalImm w op rd rn mask s = finishFlags s w rd (evalLogical w op (readReg s w rn) mask s.pstate)
+
+  unfoldable pub execLogicalShift :
+      RegWidth → LogicalOp → (rd rn rm : Reg) → ShiftType → Nat → CpuState OsExt VmExt
+        → CpuState OsExt VmExt
+  execLogicalShift w op rd rn rm shift amount s =
+    finishFlags s w rd
+      (evalLogical w op (readReg s w rn) (shiftVal w (readReg s w rm) shift amount) s.pstate)
+
+  unfoldable pub moveWideResult : MoveWideOp → (old shifted : Bits 64) → Nat → Bits 64
+  moveWideResult MOVZ old shifted hw = shifted
+  moveWideResult MOVN old shifted hw = ~~~ shifted
+  moveWideResult MOVK old shifted hw = (old &&& ~~~ ((0xffff # 64) <<< hw)) ||| shifted
+
+  unfoldable pub execMoveWide :
+      RegWidth → MoveWideOp → Reg → Bits 16 → Nat → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execMoveWide w op rd imm16 hw s =
+    advancePC (writeReg s w rd (moveWideResult op (readReg s w rd) (Bits.zext 64 imm16 <<< hw) hw))
+
+  unfoldable pub execBitfield :
+      RegWidth → BitfieldOp → (rd rn : Reg) → (immr imms : Nat) → CpuState OsExt VmExt
+        → CpuState OsExt VmExt
+  execBitfield w op rd rn immr imms s =
+    advancePC (writeReg s w rd (evalBitfield w op (readReg s w rd) (readReg s w rn) immr imms))
+
+  unfoldable pub condSelectResult : CondSelectOp → Bits 64 → Bits 64
+  condSelectResult CSEL mVal = mVal
+  condSelectResult CSINC mVal = mVal + 1 # 64
+  condSelectResult CSINV mVal = ~~~ mVal
+  condSelectResult CSNEG mVal = 0 # 64 - mVal
+
+  unfoldable pub execCondSelect :
+      RegWidth → CondSelectOp → (rd rn rm : Reg) → CondCode → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execCondSelect w op rd rn rm cond s =
+    let res : Bits 64 =
+        if ConditionHolds cond s.pstate then readReg s w rn
+        else condSelectResult op (readReg s w rm) in
+    advancePC (writeReg s w rd res)
+
+  unfoldable pub execCondCompare :
+      RegWidth → (isSub isImm : Bool) → (rn : Reg) → (rhs : Bits 64) → (rm : Reg) → Bits 4 → CondCode
+        → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execCondCompare w isSub isImm rn rhs rm nzcv cond s =
+    if ConditionHolds cond s.pstate then (
+      let y = if isImm then rhs else readReg s w rm in
+      let op : AddSubOp = if isSub then SUBS else ADDS in
+      advancePC (setPStateOpt s (evalAddSub w op (readReg s w rn) y none).1))
+    else advancePC (setPState s (PState-ofBits4 nzcv))
+
+  unfoldable pub dataProc1Result : RegWidth → DataProc1Op → Bits 64 → Bits 64
+  dataProc1Result W32 RBIT v = Bits.zext 64 (reverseBits (Bits.zext 32 v))
+  dataProc1Result W64 RBIT v = reverseBits v
+  dataProc1Result W32 REV16 v = Bits.zext 64 (Bits.zext 32 (rev16_64 v))
+  dataProc1Result W64 REV16 v = rev16_64 v
+  dataProc1Result W32 REV32 v = Bits.zext 64 (Bits.zext 32 (rev32_64 v))
+  dataProc1Result W64 REV32 v = rev32_64 v
+  dataProc1Result W32 REV v = Bits.zext 64 (Bits.zext 32 (rev32_64 v))
+  dataProc1Result W64 REV v = rev64 v
+  dataProc1Result W32 CLZ v = countLeadingZeros (Bits.zext 32 v) # 64
+  dataProc1Result W64 CLZ v = countLeadingZeros v # 64
+  dataProc1Result W32 CLS v = countLeadingSigns (Bits.zext 32 v) # 64
+  dataProc1Result W64 CLS v = countLeadingSigns v # 64
+
+  unfoldable pub execDataProc1 :
+      RegWidth → DataProc1Op → (rd rn : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execDataProc1 w op rd rn s = advancePC (writeReg s w rd (dataProc1Result w op (readReg s w rn)))
+
+  unfoldable pub dataProc2Result : RegWidth → DataProc2Op → (x y : Bits 64) → Bits 64
+  dataProc2Result W32 UDIV x y =
+    let x32 : Bits 32 = Bits.zext 32 x in
+    let y32 : Bits 32 = Bits.zext 32 y in
+    Bits.zext 64 (if y32 == 0 # 32 then 0 # 32 else x32 / y32)
+  dataProc2Result W64 UDIV x y = if y == 0 # 64 then 0 # 64 else x / y
+  dataProc2Result W32 SDIV x y =
+    let x32 : Bits 32 = Bits.zext 32 x in
+    let y32 : Bits 32 = Bits.zext 32 y in
+    Bits.zext 64 (if y32 == 0 # 32 then 0 # 32 else sdiv x32 y32)
+  dataProc2Result W64 SDIV x y = if y == 0 # 64 then 0 # 64 else sdiv x y
+  dataProc2Result W32 LSLV x y = Bits.zext 64 (shift32 (Bits.zext 32 x) LSL (Bits.field y 0 32))
+  dataProc2Result W64 LSLV x y = shift64 x LSL (Bits.toNat y)
+  dataProc2Result W32 LSRV x y = Bits.zext 64 (shift32 (Bits.zext 32 x) LSR (Bits.field y 0 32))
+  dataProc2Result W64 LSRV x y = shift64 x LSR (Bits.toNat y)
+  dataProc2Result W32 ASRV x y = Bits.zext 64 (shift32 (Bits.zext 32 x) ASR (Bits.field y 0 32))
+  dataProc2Result W64 ASRV x y = shift64 x ASR (Bits.toNat y)
+  dataProc2Result W32 RORV x y = Bits.zext 64 (shift32 (Bits.zext 32 x) ROR (Bits.field y 0 32))
+  dataProc2Result W64 RORV x y = shift64 x ROR (Bits.toNat y)
+
+  unfoldable pub execDataProc2 :
+      RegWidth → DataProc2Op → (rd rn rm : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execDataProc2 w op rd rn rm s =
+    advancePC (writeReg s w rd (dataProc2Result w op (readReg s w rn) (readReg s w rm)))
+
+  unfoldable pub dataProc3Result :
+      RegWidth → DataProc3Op → CpuState OsExt VmExt → (rn rm ra : Reg) → Bits 64
+  dataProc3Result W32 MADD s rn rm ra =
+      Bits.zext 64 (readReg32 s ra + readReg32 s rn * readReg32 s rm)
+  dataProc3Result W64 MADD s rn rm ra = readReg64 s ra + readReg64 s rn * readReg64 s rm
+  dataProc3Result W32 MSUB s rn rm ra =
+      Bits.zext 64 (readReg32 s ra - readReg32 s rn * readReg32 s rm)
+  dataProc3Result W64 MSUB s rn rm ra = readReg64 s ra - readReg64 s rn * readReg64 s rm
+  dataProc3Result w SMADDL s rn rm ra =
+      readReg64 s ra + Bits.sext 64 (readReg32 s rn) * Bits.sext 64 (readReg32 s rm)
+  dataProc3Result w SMSUBL s rn rm ra =
+      readReg64 s ra - Bits.sext 64 (readReg32 s rn) * Bits.sext 64 (readReg32 s rm)
+  dataProc3Result w UMADDL s rn rm ra =
+      readReg64 s ra + Bits.zext 64 (readReg32 s rn) * Bits.zext 64 (readReg32 s rm)
+  dataProc3Result w UMSUBL s rn rm ra =
+      readReg64 s ra - Bits.zext 64 (readReg32 s rn) * Bits.zext 64 (readReg32 s rm)
+  dataProc3Result w SMULH s rn rm ra =
+      let p : Bits 128 = Bits.sext 128 (readReg64 s rn) * Bits.sext 128 (readReg64 s rm) in
+      Bits.zext 64 (p >>> 64)
+  dataProc3Result w UMULH s rn rm ra =
+      let p : Bits 128 = Bits.zext 128 (readReg64 s rn) * Bits.zext 128 (readReg64 s rm) in
+      Bits.zext 64 (p >>> 64)
+
+  unfoldable pub execDataProc3 :
+      RegWidth → DataProc3Op → (rd rn rm ra : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execDataProc3 w op rd rn rm ra s = advancePC (writeReg s w rd (dataProc3Result w op s rn rm ra))
+
+  unfoldable pub fault : CpuState OsExt VmExt → Fault → CpuState OsExt VmExt
+  fault s f = setStatus s (Exception f)
+
+  unfoldable pub execLdr :
+      ⦃vm : VmMeta VmExt⦄ → RegWidth → MemWidth → (signed : Bool) → (rt : Reg) → AddrMode
+        → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execLdr w size signed rt addr s =
+    if ! checkAddrSPAligned s addr then fault s spAlignmentFault
+    else (
+      let r = evalAddrMode s addr in
+      if ! Mem-canRead s.mem r.0 (MemWidth-bytes size) then fault s permissionFault
+      else advancePC (writeReg (applyWb s r.1) w rt (Mem-readSized s.mem size signed r.0)))
+
+  unfoldable pub execLdrLit :
+      ⦃vm : VmMeta VmExt⦄ → RegWidth → MemWidth → (signed : Bool) → (rt : Reg) → Bits 64
+        → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execLdrLit w size signed rt offset s =
+    let ea = s.pc + offset in
+    if ! Mem-canRead s.mem ea (MemWidth-bytes size) then fault s permissionFault
+    else advancePC (writeReg s w rt (Mem-readSized s.mem size signed ea))
+
+  unfoldable pub execStr :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → (rt : Reg) → AddrMode → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execStr size rt addr s =
+    if ! checkAddrSPAligned s addr then fault s spAlignmentFault
+    else (
+      let r = evalAddrMode s addr in
+      if ! Mem-canWrite s.mem r.0 (MemWidth-bytes size) then fault s permissionFault
+      else advancePC (applyWb (setMem s (Mem-writeSized s.mem size r.0 (readReg64 s rt))) r.1))
+
+  unfoldable pub execLdp :
+      ⦃vm : VmMeta VmExt⦄ → RegWidth → (signed : Bool) → (rt1 rt2 : Reg) → AddrMode
+        → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execLdp w signed rt1 rt2 addr s =
+    if ! checkAddrSPAligned s addr then fault s spAlignmentFault
+    else (
+      let r = evalAddrMode s addr in
+      let ea = r.0 in
+      let sz : MemWidth = if signed then M32 else RegWidth-toMemWidth w in
+      let stepBytes : Bits 64 = MemWidth-bytes sz # 64 in
+      if ! (Mem-canRead s.mem ea (MemWidth-bytes sz) && Mem-canRead s.mem (ea + stepBytes) (MemWidth-bytes sz))
+      then fault s permissionFault
+      else (
+        let v1 = Mem-readSized s.mem sz signed ea in
+        let v2 = Mem-readSized s.mem sz signed (ea + stepBytes) in
+        let outW : RegWidth = if signed then W64 else w in
+        advancePC (writeReg (writeReg (applyWb s r.1) outW rt1 v1) outW rt2 v2)))
+
+  unfoldable pub execStp :
+      ⦃vm : VmMeta VmExt⦄ → RegWidth → (rt1 rt2 : Reg) → AddrMode → CpuState OsExt VmExt
+        → CpuState OsExt VmExt
+  execStp w rt1 rt2 addr s =
+    if ! checkAddrSPAligned s addr then fault s spAlignmentFault
+    else (
+      let r = evalAddrMode s addr in
+      let ea = r.0 in
+      let sz : MemWidth = RegWidth-toMemWidth w in
+      let stepBytes : Bits 64 = MemWidth-bytes sz # 64 in
+      if ! (Mem-canWrite s.mem ea (MemWidth-bytes sz) && Mem-canWrite s.mem (ea + stepBytes) (MemWidth-bytes sz))
+      then fault s permissionFault
+      else (
+        let m1 = Mem-writeSized s.mem sz ea (readReg64 s rt1) in
+        let m2 = Mem-writeSized m1 sz (ea + stepBytes) (readReg64 s rt2) in
+        advancePC (applyWb (setMem s m2) r.1)))
+
+  unfoldable pub execExtr : RegWidth → (rd rn rm : Reg) → Nat → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execExtr W32 rd rn rm lsb s =
+    let pair64 : Bits 64 = readReg32 s rn +++ readReg32 s rm in
+    advancePC (writeReg s W32 rd (Bits.zext 64 (Bits.zext 32 (pair64 >>> (lsb % 32)))))
+  execExtr W64 rd rn rm lsb s =
+    let pair128 : Bits 128 = readReg64 s rn +++ readReg64 s rm in
+    advancePC (writeReg s W64 rd (Bits.zext 64 (pair128 >>> (lsb % 64))))
+
+  unfoldable pub execSystem : (isHalt : Bool) → Bits 16 → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execSystem isHalt imm s =
+    if isHalt then (if imm == 1 # 16 then setStatus s (Exited (101 # 64)) else setStatus s Halted)
+    else fault s unmodeledSvc
+
+  unfoldable pub execLdarStlr :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → (isLoad : Bool) → (rn rt : Reg) → CpuState OsExt VmExt
+        → CpuState OsExt VmExt
+  execLdarStlr sz isLoad rn rt s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn in
+      if ! MemWidth-isAligned sz ea then fault s alignmentFault
+      else if isLoad then (
+        if ! Mem-canRead s.mem ea (MemWidth-bytes sz) then fault s permissionFault
+        else advancePC (writeReg s (MemWidth-regWidth sz) rt (Mem-readSized s.mem sz false ea)))
+      else (
+        if ! Mem-canWrite s.mem ea (MemWidth-bytes sz) then fault s permissionFault
+        else advancePC (setMem s (Mem-writeSized s.mem sz ea (readReg64 s rt)))))
+
+  unfoldable pub execLdxr :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → (rn rt : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execLdxr sz rn rt s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn in
+      if ! MemWidth-isAligned sz ea then fault s alignmentFault
+      else if ! Mem-canRead s.mem ea (MemWidth-bytes sz) then fault s permissionFault
+      else advancePC (writeReg s (MemWidth-regWidth sz) rt (Mem-readSized s.mem sz false ea)))
+
+  unfoldable pub execStxr :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → (rs rn rt : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execStxr sz rs rn rt s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn in
+      if ! MemWidth-isAligned sz ea then fault s alignmentFault
+      else if ! Mem-canWrite s.mem ea (MemWidth-bytes sz) then fault s permissionFault
+      else if exclWillFail s then advancePC (writeReg (stepExclOracle s) W32 rs (1 # 64))
+      else
+        advancePC
+          (writeReg (setMem (stepExclOracle s) (Mem-writeSized s.mem sz ea (readReg64 s rt))) W32 rs (0 # 64)))
+
+  unfoldable pub execSysReg : (isRead : Bool) → Bits 15 → Reg → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execSysReg isRead sysreg rt s =
+    if sysreg == 0x5e82 # 15 then (
+      if isRead then advancePC (writeReg64 s rt s.tpidrEl0)
+      else advancePC (record s { tpidrEl0 = readReg64 s rt }))
+    else if sysreg == 0x5a10 # 15 then (
+      if isRead then
+        advancePC (writeReg64 s rt
+          (flagBit s.pstate.n 31 ||| flagBit s.pstate.z 30 ||| flagBit s.pstate.c 29 ||| flagBit s.pstate.v 28))
+      else advancePC (setPState s (PState-ofBits4 (Bits.slice (readReg64 s rt) 28 4))))
+    else if sysreg == 0x5a20 # 15 then (
+      if isRead then advancePC (writeReg64 s rt (0 # 64))
+      else if readReg64 s rt == 0 # 64 then advancePC s
+      else fault s unsupportedFpcr)
+    else if sysreg == 0x5a21 # 15 then (
+      if isRead then advancePC (writeReg64 s rt (Bits.zext 64 s.fpsr))
+      else advancePC (setFpsr s (Bits.zext 32 (readReg64 s rt) &&& fpsrMask)))
+    else if sysreg == 0x5807 # 15 then (
+      if isRead then advancePC (writeReg64 s rt (4 # 64)) else fault s unmodeledSysreg)
+    else if sysreg == 0x5a15 # 15 then (
+      if isRead then advancePC (writeReg64 s rt (flagBit s.dit 24))
+      else advancePC (setDit s (Bits.bit (readReg64 s rt) 24)))
+    else fault s unmodeledSysreg
+
+  unfoldable pub execLdxp :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → (rn rt rt2 : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execLdxp sz rn rt rt2 s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn in
+      let step : Bits 64 = MemWidth-bytes sz # 64 in
+      if (ea &&& (step + step - 1 # 64)) != 0 # 64 then fault s alignmentFault
+      else if ! Mem-canRead s.mem ea (2 * MemWidth-bytes sz) then fault s permissionFault
+      else (
+        let w = MemWidth-regWidth sz in
+        advancePC (writeReg (writeReg s w rt (Mem-readSized s.mem sz false ea)) w rt2
+          (Mem-readSized s.mem sz false (ea + step)))))
+
+  unfoldable pub execStxp :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → (rs rn rt rt2 : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execStxp sz rs rn rt rt2 s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn in
+      let step : Bits 64 = MemWidth-bytes sz # 64 in
+      if (ea &&& (step + step - 1 # 64)) != 0 # 64 then fault s alignmentFault
+      else if ! Mem-canWrite s.mem ea (2 * MemWidth-bytes sz) then fault s permissionFault
+      else if exclWillFail s then advancePC (writeReg (stepExclOracle s) W32 rs (1 # 64))
+      else (
+        let m1 = Mem-writeSized s.mem sz ea (readReg64 s rt) in
+        let m2 = Mem-writeSized m1 sz (ea + step) (readReg64 s rt2) in
+        advancePC (writeReg (setMem (stepExclOracle s) m2) W32 rs (0 # 64))))
+
+  unfoldable pub casExpected : MemWidth → Bits 64 → Bits 64
+  casExpected B8 rsv = Bits.zext 64 (Bits.zext 8 rsv)
+  casExpected H16 rsv = Bits.zext 64 (Bits.zext 16 rsv)
+  casExpected M32 rsv = Bits.zext 64 (Bits.zext 32 rsv)
+  casExpected X64 rsv = rsv
+
+  unfoldable pub execCas :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → (rs rn rt : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execCas sz rs rn rt s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn in
+      if ! MemWidth-isAligned sz ea then fault s alignmentFault
+      else if ! (Mem-canRead s.mem ea (MemWidth-bytes sz) && Mem-canWrite s.mem ea (MemWidth-bytes sz))
+      then fault s permissionFault
+      else (
+        let old = Mem-readSized s.mem sz false ea in
+        let s1 =
+            if old == casExpected sz (readReg64 s rs)
+            then setMem s (Mem-writeSized s.mem sz ea (readReg64 s rt)) else s in
+        advancePC (writeReg s1 (MemWidth-regWidth sz) rs old)))
+
+  unfoldable pub execCasp :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → (rs rs2 rn rt rt2 : Reg) → CpuState OsExt VmExt
+        → CpuState OsExt VmExt
+  execCasp sz rs rs2 rn rt rt2 s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn in
+      let step : Bits 64 = MemWidth-bytes sz # 64 in
+      if (ea &&& (step + step - 1 # 64)) != 0 # 64 then fault s alignmentFault
+      else if ! (Mem-canRead s.mem ea (2 * MemWidth-bytes sz) && Mem-canWrite s.mem ea (2 * MemWidth-bytes sz))
+      then fault s permissionFault
+      else (
+        let w = MemWidth-regWidth sz in
+        let old1 = Mem-readSized s.mem sz false ea in
+        let old2 = Mem-readSized s.mem sz false (ea + step) in
+        let s1 =
+            if old1 == readReg s w rs && old2 == readReg s w rs2
+            then setMem s (Mem-writeSized (Mem-writeSized s.mem sz ea (readReg64 s rt)) sz (ea + step) (readReg64 s rt2))
+            else s in
+        advancePC (writeReg (writeReg s1 w rs old1) w rs2 old2)))
+
+  unfoldable pub execAtomicRmw :
+      ⦃vm : VmMeta VmExt⦄ → AtomicOp → MemWidth → (rs rn rt : Reg) → CpuState OsExt VmExt
+        → CpuState OsExt VmExt
+  execAtomicRmw op sz rs rn rt s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn in
+      if ! MemWidth-isAligned sz ea then fault s alignmentFault
+      else if ! (Mem-canRead s.mem ea (MemWidth-bytes sz) && Mem-canWrite s.mem ea (MemWidth-bytes sz))
+      then fault s permissionFault
+      else (
+        let old = Mem-readSized s.mem sz false ea in
+        let new = evalAtomicOp op sz old (readReg64 s rs) in
+        advancePC (writeReg (setMem s (Mem-writeSized s.mem sz ea new)) (MemWidth-regWidth sz) rt old)))
+
+  unfoldable pub execLdapr :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → (rn rt : Reg) → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execLdapr sz rn rt s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn in
+      if ! MemWidth-isAligned sz ea then fault s alignmentFault
+      else if ! Mem-canRead s.mem ea (MemWidth-bytes sz) then fault s permissionFault
+      else advancePC (writeReg s (MemWidth-regWidth sz) rt (Mem-readSized s.mem sz false ea)))
+
+  unfoldable pub execLdapurStlur :
+      ⦃vm : VmMeta VmExt⦄ → MemWidth → Bits 2 → (rn rt : Reg) → Bits 64 → CpuState OsExt VmExt
+        → CpuState OsExt VmExt
+  execLdapurStlur sz opc rn rt offset s =
+    if ! checkRegSPAligned s rn then fault s spAlignmentFault
+    else (
+      let ea = readReg64 s rn + offset in
+      if ! MemWidth-isAligned sz ea then fault s alignmentFault
+      else if opc == 0 # 2 then (
+        if ! Mem-canWrite s.mem ea (MemWidth-bytes sz) then fault s permissionFault
+        else advancePC (setMem s (Mem-writeSized s.mem sz ea (readReg64 s rt))))
+      else if ! Mem-canRead s.mem ea (MemWidth-bytes sz) then fault s permissionFault
+      else if opc == 1 # 2 then
+        advancePC (writeReg s (MemWidth-regWidth sz) rt (Mem-readSized s.mem sz false ea))
+      else if opc == 2 # 2 then advancePC (writeReg s W64 rt (Mem-readSized s.mem sz true ea))
+      else advancePC (writeReg s W32 rt (Mem-readSized s.mem sz true ea)))
+
+  unfoldable pub execInstPure : ⦃vm : VmMeta VmExt⦄ → Instr → CpuState OsExt VmExt → CpuState OsExt VmExt
+  execInstPure (ldr w sz signed rt addr) s = execLdr w sz signed rt addr s
+  execInstPure (ldrLit w signed rt offset) s =
+      execLdrLit w (if signed then M32 else RegWidth-toMemWidth w) signed rt offset s
+  execInstPure (str sz rt addr) s = execStr sz rt addr s
+  execInstPure (ldp w signed rt1 rt2 addr) s = execLdp w signed rt1 rt2 addr s
+  execInstPure (stp w rt1 rt2 addr) s = execStp w rt1 rt2 addr s
+  execInstPure (adr page rd offset) s =
+      let base = if page then s.pc &&& 0xfffffffffffff000 # 64 else s.pc in
+      advancePC (writeReg64 s rd (base + offset))
+  execInstPure (addSubImm w op rd rn imm12 shift12) s = execAddSubImm w op rd rn imm12 shift12 s
+  execInstPure (logicalImm w op rd rn mask) s = execLogicalImm w op rd rn mask s
+  execInstPure (moveWide w op rd imm16 hw) s = execMoveWide w op rd imm16 hw s
+  execInstPure (bitfield w op rd rn immr imms) s = execBitfield w op rd rn immr imms s
+  execInstPure (extr w rd rn rm lsb) s = execExtr w rd rn rm lsb s
+  execInstPure (logicalShift w op rd rn rm shift amount) s = execLogicalShift w op rd rn rm shift amount s
+  execInstPure (addSubShift w op rd rn rm shift amount) s = execAddSubShift w op rd rn rm shift amount s
+  execInstPure (addSubExt w op rd rn rm ext amount) s = execAddSubExt w op rd rn rm ext amount s
+  execInstPure (addSubCarry w op rd rn rm) s = execAddSubCarry w op rd rn rm s
+  execInstPure (condCompareReg w isSub rn rm nzcv cond) s =
+      execCondCompare w isSub false rn (0 # 64) rm nzcv cond s
+  execInstPure (condCompareImm w isSub rn imm5 nzcv cond) s =
+      execCondCompare w isSub true rn (Bits.zext 64 imm5) xzr nzcv cond s
+  execInstPure (condSelect w op rd rn rm cond) s = execCondSelect w op rd rn rm cond s
+  execInstPure (dataProc1 w op rd rn) s = execDataProc1 w op rd rn s
+  execInstPure (dataProc2 w op rd rn rm) s = execDataProc2 w op rd rn rm s
+  execInstPure (dataProc3 w op rd rn rm ra) s = execDataProc3 w op rd rn rm ra s
+  execInstPure (b offset) s = setPC s (s.pc + offset)
+  execInstPure (bl offset) s = setPC (writeReg64 s Reg-lr (s.pc + 4 # 64)) (s.pc + offset)
+  execInstPure (bCond cond offset) s =
+      if ConditionHolds cond s.pstate then setPC s (s.pc + offset) else advancePC s
+  execInstPure (br rn) s = setPC s (readReg64 s rn)
+  execInstPure (blr rn) s = setPC (writeReg64 s Reg-lr (s.pc + 4 # 64)) (readReg64 s rn)
+  execInstPure (ret rn) s = setPC s (readReg64 s rn)
+  execInstPure (cbz w isNonZero rt offset) s =
+      let isZero = readReg s w rt == 0 # 64 in
+      if (if isNonZero then isZero != true else isZero) then setPC s (s.pc + offset) else advancePC s
+  execInstPure (tbz w isNonZero rt bitPos offset) s =
+      if Bits.bit (readReg64 s rt) bitPos == isNonZero then setPC s (s.pc + offset) else advancePC s
+  execInstPure nop s = advancePC s
+  execInstPure (system isHalt imm) s = execSystem isHalt imm s
+  execInstPure (ldarStlr sz isLoad rn rt) s = execLdarStlr sz isLoad rn rt s
+  execInstPure (ldxr sz acq rn rt) s = execLdxr sz rn rt s
+  execInstPure (stxr sz rel rs rn rt) s = execStxr sz rs rn rt s
+  execInstPure (sysReg isRead sysreg rt) s = execSysReg isRead sysreg rt s
+  execInstPure (msrDitImm imm4) s = advancePC (setDit s (Bits.bit imm4 0))
+  execInstPure (barrier crm op2) s = advancePC s
+  execInstPure (ldxp sz acq rn rt rt2) s = execLdxp sz rn rt rt2 s
+  execInstPure (stxp sz rel rs rn rt rt2) s = execStxp sz rs rn rt rt2 s
+  execInstPure (cas sz acq rel rs rn rt) s = execCas sz rs rn rt s
+  execInstPure (casp sz acq rel rs rs2 rn rt rt2) s = execCasp sz rs rs2 rn rt rt2 s
+  execInstPure (atomicRmw op sz acq rel rs rn rt) s = execAtomicRmw op sz rs rn rt s
+  execInstPure (ldapr sz rn rt) s = execLdapr sz rn rt s
+  execInstPure (ldapurStlur sz opc rn rt offset) s = execLdapurStlur sz opc rn rt offset s
+  execInstPure (hint imm) s = advancePC s
+  execInstPure (prfm prfop addr) s = advancePC s
+  execInstPure (prfmLit prfop offset) s = advancePC s
+  execInstPure (ldnp sz rn rt rt2 offset) s = execLdp (MemWidth-regWidth sz) false rt rt2 (Offset rn offset) s
+  execInstPure (stnp sz rn rt rt2 offset) s = execStp (MemWidth-regWidth sz) rt rt2 (Offset rn offset) s
+  execInstPure (udf imm) s = fault s udfFault
+  execInstPure (unmodelled word) s = fault s unmodelledInstr
