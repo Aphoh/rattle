@@ -2,23 +2,28 @@
 -- AArch64 as a `Processor` of `compiler/backend/refinement/function`, by the AnTT mirror of
 -- DeepMind's A64 model. A thread runs alone there, so this is the model's sequential semantics. The
 -- instruction sees just the bytes that its rights grant, and the image's code. The backend supplies
--- the ABI. Limits: atomic rights allow no instruction yet, and `SVC` is not a step, as Linux calls
--- are routines that the linker supplies.
+-- the ABI. Under atomic rights only an atomic instruction may run, and only on the word granted: its
+-- base register must point there, and the model's permissions fault any other access. How these
+-- order against other threads is the weak-memory layer's, not this one's. `SVC` is not a step, as
+-- Linux calls are routines that the linker supplies.
 use AArch64.Eval.{execInstPure}
 use AArch64.Memory.{Mem-read8, Perm, vmMetaUnit}
 use AArch64.Ops.{PState}
 use AArch64.Semantics.{exec, fetchMem, isSvc0}
 use AArch64.Semantics as Model
 use AArch64.State.{CpuState, Running}
-use AArch64.Syntax.{Instr}
+use AArch64.Ops.{MemWidth-bytes}
+use AArch64.State.{readReg64}
+use AArch64.Syntax.{Instr, atomicRmw, cas, casp, ldapr, ldarStlr, ldxp, ldxr, stxp, stxr}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
-from Prim.Native.Nat use ℕ, ◌^◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌^◌
 from RattleDenotation.Program use Program
 from RattleFunction.Cache use Cache
 from RattleFunction.Processor use
-    Cpu, Encoding, Image, Processor, Rights, Routine, Setting, atomic, plain, reads, updates, writes
-from RattleLanguage.Bytes use in_range
+    Access, Cpu, Encoding, Image, Processor, Rights, Routine, Setting, atomic, plain, reads, updates,
+    writes
+from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use is_some
 from RattleLanguage.Value use Value
 from native.Bool use ltb
@@ -102,12 +107,32 @@ lower rights cpu s = record {
 unfoldable pub fetched : Image → Rights → Cpu Registers → Option Instr
 fetched image rights cpu = fetchMem {OsExt = Unit {0}} (lift image rights cpu []).mem cpu.registers.pc
 
--- The instruction at pc is in the image, isn't `SVC`, and doesn't fault under any schedule.
+-- The one access an atomic instruction makes: `width` bytes from its base register.
+abbrev pub access_of : Instr → CpuState (Unit {0}) (Unit {0}) → Option Access
+access_of (ldarStlr sz true rn _) s = some (reads (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (ldarStlr sz false rn _) s = some (writes (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (ldapr sz rn _) s = some (reads (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (ldxr sz _ rn _) s = some (reads (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (ldxp sz _ rn _ _) s = some (reads (range (Bits.toNat (readReg64 s rn)) (2 * MemWidth-bytes sz)))
+access_of (stxr sz _ _ rn _) s = some (writes (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (stxp sz _ _ rn _ _) s = some (writes (range (Bits.toNat (readReg64 s rn)) (2 * MemWidth-bytes sz)))
+access_of (cas sz _ _ _ rn _) s = some (updates (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (casp sz _ _ _ _ rn _ _) s = some (updates (range (Bits.toNat (readReg64 s rn)) (2 * MemWidth-bytes sz)))
+access_of (atomicRmw _ sz _ _ _ rn _) s = some (updates (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of _ _ = none
+
+-- Plain rights let any instruction run; atomic ones only the instruction that makes that access.
+abbrev pub Fits : Rights → Instr → CpuState (Unit {0}) (Unit {0}) → Type 0
+Fits (plain _ _) _ _ = Unit
+Fits (atomic access) inst s = access_of inst s ≡ some access
+
+-- The instruction at pc is in the image, isn't `SVC`, doesn't fault under any schedule, and fits
+-- the rights.
 abbrev pub MayRun : Image → Rights → Cpu Registers → Type 0
 MayRun image rights cpu =
-    (is_plain rights ≡ true)
-    × (inst : Instr) × (fetched image rights cpu ≡ some inst) × (isSvc0 inst ≡ false)
+    (inst : Instr) × (fetched image rights cpu ≡ some inst) × (isSvc0 inst ≡ false)
     × ((fails : List Bool) → (execInstPure inst (lift image rights cpu fails)).status ≡ Running)
+    × Fits rights inst (lift image rights cpu [])
 
 abbrev pub after : Image → Rights → Cpu Registers → Instr → List Bool → Cpu Registers
 after image rights cpu inst fails = lower rights cpu (execInstPure inst (lift image rights cpu fails))
@@ -146,8 +171,8 @@ aarch64 abi = record {
 
 -- Code that may run can take a step, for any schedule.
 pub runs : (image : Image) (rights : Rights) (cpu : Cpu Registers) (m : MayRun image rights cpu)
-    → (fails : List Bool) → Step image rights cpu (after image rights cpu m.1 fails)
-runs image rights cpu m fails = (m.1, m.2, m.3, fails, m.4 fails, refl)
+    → (fails : List Bool) → Step image rights cpu (after image rights cpu m.0 fails)
+runs image rights cpu m fails = (m.0, m.1, m.2, fails, m.3 fails, refl)
 
 -- A step leaves the bytes that it may not write.
 pub keeps : (image : Image) (rights : Rights) (before next : Cpu Registers) (n : ℕ)

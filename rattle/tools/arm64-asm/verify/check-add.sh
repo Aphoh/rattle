@@ -38,4 +38,6 @@ antt check -j 4 src
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show Arm64Refinement.Processor.aarch64 --show Arm64Refinement.Processor.is_model_step \
     --show Arm64Refinement.Tests.adds --show Arm64Refinement.Tests.steps \
-    --show Arm64Refinement.AddFunction.add_implements "$ANTT_CACHE_DIR"
+    --show Arm64Refinement.AddFunction.add_implements --show Arm64Refinement.Atomic.steps \
+    --show Arm64Refinement.Atomic.swaps --show Arm64Refinement.Atomic.needs_update \
+    --show Arm64Refinement.Atomic.needs_its_word "$ANTT_CACHE_DIR"
