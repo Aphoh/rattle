@@ -127,6 +127,8 @@ pub record Plan : Type 0 where
   pub code : Bits 64
   pub words : List (Bits 32)
   pub rws : List (Bits 64 × Nat)
+  -- Read-only ranges under `low`: loaded headers and constants.
+  pub ros : List (Bits 64 × Nat)
   pub known : List (Val × MemWidth × Bits 64)
   -- The `tls_size` bytes from `tpidr_el0` are read-write, apart from the stack and from the
   -- constants from `floor` up to `low`.
@@ -142,6 +144,10 @@ module _ (m : Mem (Unit {0})) where
   AllRw [] = Unit {0}
   AllRw (r ∷ rs) = (Mem-canWrite m r.0 r.1 ≡ true) × (Mem-allPerm m Option-r r.0 r.1 ≡ true) × AllRw rs
 
+  unfoldable pub AllRo : List (Bits 64 × Nat) → Type 0
+  AllRo [] = Unit {0}
+  AllRo (r ∷ rs) = (Mem-allPerm m Option-r r.0 r.1 ≡ true) × AllRo rs
+
 module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
   unfoldable pub AllKnown : List (Val × MemWidth × Bits 64) → Type 0
   AllKnown [] = Unit {0}
@@ -154,6 +160,7 @@ pub record Fits {OsExt : Type 0} (P : Plan) (b : CpuState OsExt (Unit {0})) : Ty
   pub frame : (i : Nat) → i < P.below + P.above → Mem-perm b.mem (b.sp - P.below # 64 + i # 64) ≡ some Perm-rw
   pub code : AllCode b.mem P.code P.words
   pub rws : AllRw b.mem P.rws
+  pub ros : AllRo b.mem P.ros
   pub known : AllKnown b P.known
   pub tls_roof : Bits.toNat b.tpidrEl0 + P.tls_size < 2 ^ 64
   pub tls_rw : (i : Nat) → i < P.tls_size → Mem-perm b.mem (b.tpidrEl0 + i # 64) ≡ some Perm-rw
@@ -315,6 +322,16 @@ permV P (rel c) n = inFrame P c n
 permV P (tls c) n = inTls P c n
 permV P (arg i) n = false
 
+unfoldable pub roV : Plan → Val → Nat → Bool
+roV P (lit y) n = inRws P.ros y n
+roV P (rel c) n = false
+roV P (tls c) n = false
+roV P (arg i) n = false
+
+-- Where a load may read: anywhere a store may write, and the read-only ranges.
+unfoldable pub rdV : Plan → Val → Nat → Bool
+rdV P a n = permV P a n || roV P a n
+
 pub rw_facts : (m : Mem (Unit {0})) (rs : List (Bits 64 × Nat)) → AllRw m rs → (a : Bits 64) (n : Nat)
     → inRws rs a n ≡ true → (Mem-canWrite m a n ≡ true) × (Mem-allPerm m Option-r a n ≡ true)
 unfolding inRws AllRw
@@ -328,6 +345,19 @@ rw_facts m (r ∷ rs) h a n e =
         subst (λ z. (Mem-canWrite m z n ≡ true) × (Mem-allPerm m Option-r z n ≡ true)) ea
           (subst (λ k. (Mem-canWrite m r.0 k ≡ true) × (Mem-allPerm m Option-r r.0 k ≡ true)) en (h.0, h.1)))
       (λ q. rw_facts m rs h.2 a n (rw q at e))
+
+pub ro_facts : (m : Mem (Unit {0})) (rs : List (Bits 64 × Nat)) → AllRo m rs → (a : Bits 64) (n : Nat)
+    → inRws rs a n ≡ true → Mem-allPerm m Option-r a n ≡ true
+unfolding inRws AllRo
+ro_facts m [] h a n e = absurd cc
+ro_facts m (r ∷ rs) h a n e =
+    by_cases (r.0 == a && eqb r.1 n)
+      (λ q.
+        let ab = and_true _ _ q in
+        let ea : r.0 ≡ a = eq_of_beq r.0 a ab.0 in
+        let en : r.1 ≡ n = grind (ab.1) in
+        subst (λ z. Mem-allPerm m Option-r z n ≡ true) ea (subst (λ k. Mem-allPerm m Option-r r.0 k ≡ true) en h.0))
+      (λ q. ro_facts m rs h.1 a n (rw q at e))
 
 module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
   pub apart_ok : (x y : Val) (n k : Nat) → apartV P x n y k ≡ true → Apart (val b x) n (val b y) k
@@ -397,6 +427,20 @@ module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P
       canRead_unit _ (b.tpidrEl0 + c) n ∙ allPerm_applyW b ws _ (b.tpidrEl0 + c) n
         ∙ allPerm_of b.mem _ (b.tpidrEl0 + c) n (λ i lt. rw (tls_perm f c n e i lt) refl)
   canRead_ok ws (arg j) n e = absurd cc
+
+  pub canRead_ro : (ws : List Wr) (a : Val) (n : Nat) → roV P a n ≡ true
+      → Mem-canRead (applyW b ws) (val b a) n ≡ true
+  unfolding roV val
+  canRead_ro ws (lit y) n e = canRead_unit _ y n ∙ allPerm_applyW b ws _ y n ∙ ro_facts b.mem P.ros f.ros y n e
+  canRead_ro ws (rel c) n e = absurd cc
+  canRead_ro ws (tls c) n e = absurd cc
+  canRead_ro ws (arg j) n e = absurd cc
+
+  pub canRead_rd : (ws : List Wr) (a : Val) (n : Nat) → rdV P a n ≡ true
+      → Mem-canRead (applyW b ws) (val b a) n ≡ true
+  unfolding rdV
+  canRead_rd ws a n e =
+      by_cases (permV P a n) (λ q. canRead_ok ws a n q) (λ q. canRead_ro ws a n (rw q at e))
 
 unfoldable pub bind : {A B : Type 0} → Option A → (A → Option B) → Option B
 bind none f = none
@@ -776,7 +820,7 @@ unfoldable pub ldrV : Plan → Sym → RegWidth → MemWidth → Reg → AddrMod
 ldrV P σ w sz rt am =
     if spOkV σ (AddrMode-baseReg am) then
       bind (eamV σ am) (λ r.
-        if permV P r.0 (MemWidth-bytes sz) then
+        if rdV P r.0 (MemWidth-bytes sz) then
           bind (look P σ.ws sz r.0) (λ u. bind (wrW (wbV σ r.1) w rt u) (λ σ1. some (adv σ1)))
         else none)
     else none
@@ -793,7 +837,7 @@ ldpV P σ w rt1 rt2 am =
     if spOkV σ (AddrMode-baseReg am) then
       bind (eamV σ am) (λ r.
         bind (addV r.0 (MemWidth-bytes (RegWidth-toMemWidth w) # 64)) (λ a2.
-          if permV P r.0 (MemWidth-bytes (RegWidth-toMemWidth w)) && permV P a2 (MemWidth-bytes (RegWidth-toMemWidth w))
+          if rdV P r.0 (MemWidth-bytes (RegWidth-toMemWidth w)) && rdV P a2 (MemWidth-bytes (RegWidth-toMemWidth w))
           then
             bind (look P σ.ws (RegWidth-toMemWidth w) r.0) (λ v1.
               bind (look P σ.ws (RegWidth-toMemWidth w) a2) (λ v2.
@@ -1163,7 +1207,7 @@ module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P
       let l = bind_some _ _ σ' c2.1 in
       let m = bind_some _ _ σ' l.2 in
       ldr_gen (gam b σ) w sz rt am (val b k.0.0) (wbB b k.0.1) (spOk_ok σ _ c1.0) (eam_ok b σ am k.0 k.1)
-          (canRead_ok f σ.ws k.0.0 _ c2.0)
+          (canRead_rd f σ.ws k.0.0 _ c2.0)
         ∙ ap (λ v. advancePC (writeReg (applyWb (gam b σ) (wbB b k.0.1)) w rt v)) (look_ok f σ.ws sz k.0.0 l.0 l.1)
         ∙ ap (λ t. advancePC (writeReg t w rt (val b l.0))) (wb_ok b σ k.0.1)
         ∙ ap advancePC (wrW_ok b (wbV σ k.0.1) m.0 w rt l.0 m.1) ∙ ap (gam b) (inj m.2)
@@ -1196,8 +1240,8 @@ module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P
       let m2 = bind_some _ _ σ' m1.2 in
       let ea = add_ok b k.0.0 _ a2.0 a2.1 in
       ldp_gen (gam b σ) w rt1 rt2 am (val b k.0.0) (wbB b k.0.1) (spOk_ok σ _ c1.0) (eam_ok b σ am k.0 k.1)
-          (canRead_ok f σ.ws k.0.0 _ pp.0)
-          (subst (λ z. Mem-canRead (applyW b σ.ws) z (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true) ea (canRead_ok f σ.ws a2.0 _ pp.1))
+          (canRead_rd f σ.ws k.0.0 _ pp.0)
+          (subst (λ z. Mem-canRead (applyW b σ.ws) z (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true) ea (canRead_rd f σ.ws a2.0 _ pp.1))
         ∙ ap (λ v. advancePC (writeReg (writeReg (applyWb (gam b σ) (wbB b k.0.1)) w rt1 v) w rt2
               (Mem-readSized (applyW b σ.ws) (RegWidth-toMemWidth w) false
                 (val b k.0.0 + MemWidth-bytes (RegWidth-toMemWidth w) # 64))))
@@ -1509,6 +1553,9 @@ unfolding
   AArch64.Proofs.Sym.apartV
   AArch64.Proofs.Sym.inRws
   AArch64.Proofs.Sym.permV
+  AArch64.Proofs.Sym.roV
+  AArch64.Proofs.Sym.rdV
+  AArch64.Proofs.Sym.inTls
   AArch64.Proofs.Sym.bind
   AArch64.Proofs.Sym.narrowV
   AArch64.Proofs.Sym.rdW
@@ -1540,6 +1587,8 @@ unfolding
   AArch64.Proofs.Sym.ldpV
   AArch64.Proofs.Sym.stpV
   AArch64.Proofs.Sym.ldarV
+  AArch64.Proofs.Sym.rmwV
+  AArch64.Proofs.Sym.casV
   AArch64.Proofs.Sym.symExec
   AArch64.Proofs.Sym.selV
   AArch64.Proofs.Sym.wbB
