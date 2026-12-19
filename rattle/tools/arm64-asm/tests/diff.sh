@@ -14,7 +14,8 @@ fi
 tests=$(cd "$(dirname "$0")" && pwd)
 library=$1
 out=$2
-rattle=${RATTLE:-rattle}
+# Each step sees the target as AArch64.
+rattle=("$tests/rattle-aarch64")
 driver=$tests/../arm64
 crates=(core os access global alloc heap std)
 
@@ -36,8 +37,8 @@ done
 # NAME SOURCE
 check() {
     local name=$1 source=$2 status
-    "$rattle" mir "${args[@]}" --crate-name "$name" --output "$out/$name.mir" "$source"
-    "$rattle" interpret "${args[@]}" --crate-name "$name" --output "$out/$name.outcome" \
+    "${rattle[@]}" mir "${args[@]}" --crate-name "$name" --output "$out/$name.mir" "$source"
+    "${rattle[@]}" interpret "${args[@]}" --crate-name "$name" --output "$out/$name.outcome" \
         "${mirs[@]}" "$out/$name.mir" \
         > "$out/$name.expected" 2> /dev/null
     case $(head -n 1 "$out/$name.outcome") in
@@ -46,7 +47,7 @@ check() {
         *) echo "$name: the interpreter ended with: $(cat "$out/$name.outcome")" >&2; exit 1 ;;
     esac
     echo "$status" > "$out/$name.status"
-    "$rattle" bodies "${args[@]}" --crate-name "$name" --output "$out/$name.rtb" "$source"
+    "${rattle[@]}" bodies "${args[@]}" --crate-name "$name" --output "$out/$name.rtb" "$source"
     "$driver" --whole -o "$out/$name" "$out/$name.rtb" "${bodies[@]}"
 }
 
@@ -57,6 +58,10 @@ done
 repo=$tests/../../..
 for name in atomics deferred detaching handles lazy locks orphans parking pointers timeouts turns widths; do
     check "threads_$name" "$repo/tests/library/threads/$name.rt"
+done
+# 128-bit arithmetic and the Rust dialect's casts between floats and 128-bit integers.
+for name in dialect/numbers language/wide; do
+    check "${name/\//_}" "$repo/tests/$name/src/main.rt"
 done
 for name in branch counted late; do
     check "destructors_$name" "$repo/tests/programs/destructors/$name/src/main.rt"
@@ -77,7 +82,7 @@ golden() {
     echo 0 > "$out/$name.status"
     : > "$out/$name.scratch"
     [[ -z ${3-} ]] || echo "$3" > "$out/$name.gvisor"
-    "$rattle" bodies "${args[@]}" --crate-name "$name" --output "$out/$name.rtb" "$source"
+    "${rattle[@]}" bodies "${args[@]}" --crate-name "$name" --output "$out/$name.rtb" "$source"
     "$driver" --whole -o "$out/$name" "$out/$name.rtb" "${bodies[@]}"
 }
 for name in io/descriptors io/extensions io/failed_writes io/pipes io/threads net/empty \
@@ -94,7 +99,7 @@ golden paths_attributes "$repo/tests/library/paths/attributes.rt" "it keeps time
 # The interpreter has no stack limit, so the stack programs from tests/config
 # expect what the x86-64 backend gives under each `ulimit -s`.
 for program in in_main in_thread deeper; do
-    "$rattle" bodies "${args[@]}" --crate-name "$program" --output "$out/$program.rtb" \
+    "${rattle[@]}" bodies "${args[@]}" --crate-name "$program" --output "$out/$program.rtb" \
         "$repo/tests/config/$program.rt"
     "$driver" --whole -o "$out/$program.bin" "$out/$program.rtb" "${bodies[@]}"
 done

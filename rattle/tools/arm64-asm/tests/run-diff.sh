@@ -15,13 +15,15 @@ for expected in *.expected; do
     fi
     variables=()
     [[ -e $name.variables ]] && read -ra variables < "$name.variables"
+    stdin=/dev/null
+    [[ -e $name.stdin ]] && stdin=$name.stdin
     if [[ -e $name.scratch ]]; then
         scratch=$(mktemp -d)
-        (cd "$scratch" && exec env "${variables[@]}" "$OLDPWD/$name" "$scratch") > "$name.actual" 2> /dev/null
+        (cd "$scratch" && exec env "${variables[@]}" "$OLDPWD/$name" "$scratch") < "$stdin" > "$name.actual" 2> /dev/null
     elif [[ -e $name.ulimit ]]; then
-        (ulimit -s "$(cat "$name.ulimit")" && exec env "${variables[@]}" "./$name") > "$name.actual" 2> /dev/null
+        (ulimit -s "$(cat "$name.ulimit")" && exec env "${variables[@]}" "./$name") < "$stdin" > "$name.actual" 2> /dev/null
     else
-        env "${variables[@]}" "./$name" > "$name.actual" 2> /dev/null
+        env "${variables[@]}" "./$name" < "$stdin" > "$name.actual" 2> /dev/null
     fi
     status=$?
     [[ -e $name.scratch ]] && rm -rf "$scratch"
