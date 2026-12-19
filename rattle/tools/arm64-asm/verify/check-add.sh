@@ -17,7 +17,7 @@ export ANTT_CACHE_DIR
 cd "$verify/../proofs"
 antt check -j 4 src
 antt-core --kernel both -j 4 --allow-native-ext nat \
-    --show Arm64.Add.add_returns "$ANTT_CACHE_DIR"
+    --show AArch64.Proofs.Add.add_returns "$ANTT_CACHE_DIR"
 
 cd mir
 ANTT_CACHE_DIR="$cache/mir"

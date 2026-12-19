@@ -9,7 +9,7 @@ import re
 from elf import load_elf
 
 
-PROOF = Path(__file__).resolve().parents[1] / "proofs/src/Add.antt"
+PROOF = Path(__file__).resolve().parents[4] / "arm64-model/antt/AArch64/Proofs/Add.antt"
 CALL = 0x4102A0
 HEX = r"0x[0-9a-f]+"
 
@@ -19,15 +19,15 @@ def proof_fixture(source: str) -> tuple[int, tuple[int, ...]]:
     # otherwise contain a definition that the AnTT parser ignores.
     if "{-" in source:
         raise ValueError("block comments are unsupported in the fixture proof")
-    entries = re.findall(rf"^entry = ({HEX})[ \t]*$", source, re.MULTILINE)
+    entries = re.findall(rf"^entry = ({HEX}) # 64[ \t]*$", source, re.MULTILINE)
     lists = re.findall(
-        rf"^words = \[\s*({HEX}(?:\s*,\s*{HEX})*)\s*\][ \t]*$",
+        rf"^wordAt k = List\.getD \[\s*({HEX} # 32(?:\s*,\s*{HEX} # 32)*)\s*\] k \(0 # 32\)[ \t]*$",
         source,
         re.MULTILINE,
     )
     if len(entries) != 1 or len(lists) != 1:
-        raise ValueError("expected one literal entry and one words definition in Add.antt")
-    return int(entries[0], 16), tuple(int(word, 16) for word in lists[0].split(","))
+        raise ValueError("expected one literal entry and one wordAt definition in Add.antt")
+    return int(entries[0], 16), tuple(int(word.replace("# 32", ""), 16) for word in lists[0].split(","))
 
 
 def verify(data: bytes, source: str) -> tuple[int, int]:

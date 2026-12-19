@@ -5,7 +5,7 @@ if [ "$#" -gt 1 ]; then
     exit 2
 fi
 if [ "$#" -eq 1 ]; then
-    python3 -B "$(dirname "$0")/bind-add.py" "$1"
+    python3 -B "$(dirname "$0")/../rattle/tools/arm64-asm/verify/bind-add.py" "$1"
 fi
 cd "$(CDPATH='' cd "$(dirname "$0")" && pwd)/antt"
 cache=$(mktemp -d)

@@ -60,6 +60,12 @@ class BindAddTest(unittest.TestCase):
         result = self.check_image(linked_fixture())
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_definitions_alone(self):
+        words = ", ".join(f"{word:#x} # 32" for word in WORDS)
+        source = f"entry = {ENTRY:#x} # 64\nwordAt k = List.getD [ {words} ] k (0 # 32)\n"
+        result = self.check_image(linked_fixture(), source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_mutated_instructions(self):
         for name, address, replacement in (
             ("SUB in place of ADD", ENTRY + 28, 0xCB0A0129),
@@ -82,7 +88,8 @@ class BindAddTest(unittest.TestCase):
         self.assertIn(f"{CALL:#x}: BL targets {ENTRY + 4:#x}", result.stderr)
 
     def test_ignores_neither_commented_nor_duplicate_definitions(self):
-        definitions = f"entry = {ENTRY:#x}\nwords = [{', '.join(map(hex, WORDS))}]\n"
+        words = ", ".join(f"{word:#x} # 32" for word in WORDS)
+        definitions = f"entry = {ENTRY:#x} # 64\nwordAt k = List.getD [ {words} ] k (0 # 32)\n"
         for source in (f"{{-\n{definitions}-}}\n{definitions}", definitions * 2):
             with self.subTest(source=source):
                 result = self.check_image(linked_fixture(), source)

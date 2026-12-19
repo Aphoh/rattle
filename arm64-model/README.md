@@ -36,9 +36,12 @@ the PC: this is the single-threaded semantics, and the ARMv8 memory model is a s
   readable, writable, not executable and clear of the code), `Steps` runs 14 steps to a state
   that `Returns`: x0 is the wrapping sum of x0 and x1, PC is the caller's x30, SP, x29 and the flags
   are restored, every register other than x0, x9 and x10 is kept, and memory outside the frame and
-  every permission are unchanged. The loaded-image premise stays explicit; `bind-add.py ADD_ELF`
-  checks that `entry` and the words in `Add.antt` are what the linked ELF holds and that `main`
-  calls `entry` with a BL.
+  every permission are unchanged. The loaded-image premise stays explicit;
+  `rattle/tools/arm64-asm/verify/bind-add.py ADD_ELF` checks that `entry` and the words in
+  `Add.antt` are what the linked ELF holds and that `main` calls `entry` with a BL. The regressions
+  and the MIR operator theorem `Arm64Mir.add_agrees` are in `rattle/tools/arm64-asm/proofs`.
+- `Run`: `run n s`, an executable runner of at most `n` steps that stops at an SVC, and
+  `run_sound`, that each run is a `Steps` trace.
 
 ## Checking
 
