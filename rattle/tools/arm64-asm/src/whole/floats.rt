@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A float lives in an integer register as its bits. Each operation moves
+//! its inputs to v0..v2, and its result back to x9.
+
+use crate::abi;
+use mir::{BinaryOp, Format, Mode, Rounding, Ty, UnaryOp};
+
+pub(crate) fn format(ty: Ty) -> Option<Format> {
+    match ty {
+        Ty::Float(f) | Ty::MaybeNan(f) => Some(f),
+        _ => None,
+    }
+}
+
+// The scalar register prefix and the matching integer register prefix.
+fn names(f: Format) -> (&'static str, &'static str) {
+    match f {
+        Format::Binary32 => ("s", "w"),
+        Format::Binary64 => ("d", "x"),
+    }
+}
+
+fn sign(f: Format) -> &'static str {
+    match f {
+        Format::Binary32 => "0x80000000",
+        Format::Binary64 => "0x8000000000000000",
+    }
+}
+
+fn inputs(out: &mut String, f: Format, n: u32) {
+    let (s, r) = names(f);
+    for k in 0..n {
+        out.push_str(&format!("fmov {s}{k},{r}{}\n",9 + k));
+    }
+}
+
+fn result(out: &mut String, f: Format) {
+    let (s, r) = names(f);
+    out.push_str(&format!("fmov {r}9,{s}0\n"));
+}
+
+pub(crate) fn unary(out: &mut String, op: UnaryOp, f: Format) -> Result<(), String> {
+    let (s, r) = names(f);
+    match op {
+        UnaryOp::Neg => out.push_str(&format!("eor {r}9,{r}9,#{}\n",sign(f))),
+        UnaryOp::Abs(Mode::Strict) => {
+            let mask = if f == Format::Binary32 { "0x7fffffff" } else { "0x7fffffffffffffff" };
+            out.push_str(&format!("and {r}9,{r}9,#{mask}\n"));
+        }
+        UnaryOp::Canonical => {}
+        UnaryOp::IsNan => {
+            inputs(out, f, 1);
+            out.push_str(&format!("fcmp {s}0,{s}0\ncset x9,vs\n"));
+        }
+        UnaryOp::Sqrt(Mode::Strict | Mode::AnyNan) | UnaryOp::ToWhole(Mode::Strict | Mode::AnyNan, _) => {
+            let insn = match op {
+                UnaryOp::ToWhole(_, Rounding::TowardZero) => "frintz",
+                UnaryOp::ToWhole(_, Rounding::TowardNegative) => "frintm",
+                UnaryOp::ToWhole(_, Rounding::TowardPositive) => "frintp",
+                UnaryOp::ToWhole(_, Rounding::TiesAway) => "frinta",
+                UnaryOp::ToWhole(_, Rounding::TiesEven) => "frintn",
+                _ => "fsqrt",
+            };
+            inputs(out, f, 1);
+            out.push_str(&format!("{insn} {s}0,{s}0\n"));
+            result(out, f);
+        }
+        _ => return Err(format!("unsupported unary op {op:?} on {f:?}")),
+    }
+    Ok(())
+}
+
+pub(crate) fn binary(out: &mut String, op: BinaryOp, f: Format) -> Result<(), String> {
+    let (s, r) = names(f);
+    if op == BinaryOp::CopySign {
+        let top = if f == Format::Binary32 { 31 } else { 63 };
+        out.push_str(&format!("bfxil {r}10,{r}9,#0,#{top}\nmov {r}9,{r}10\n"));
+        return Ok(());
+    }
+    inputs(out, f, 2);
+    let arithmetic = match op {
+        BinaryOp::Add(Mode::Strict | Mode::AnyNan) => Some("fadd"),
+        BinaryOp::Sub(Mode::Strict | Mode::AnyNan) => Some("fsub"),
+        BinaryOp::Mul(Mode::Strict | Mode::AnyNan) => Some("fmul"),
+        BinaryOp::Div(Mode::Strict | Mode::AnyNan) => Some("fdiv"),
+        // Both take a NaN over a number, and order -0 below +0.
+        BinaryOp::Minimum(Mode::Strict | Mode::AnyNan) => Some("fmin"),
+        BinaryOp::Maximum(Mode::Strict | Mode::AnyNan) => Some("fmax"),
+        _ => None,
+    };
+    if let Some(insn) = arithmetic {
+        out.push_str(&format!("{insn} {s}0,{s}0,{s}1\n"));
+        result(out, f);
+        return Ok(());
+    }
+    out.push_str(&format!("fcmp {s}0,{s}1\n"));
+    match op {
+        // `min` gives the right operand when the left is a NaN or above it.
+        // Unordered sets C and clears Z, so HI covers both. Equal operands give the left.
+        BinaryOp::Min(Mode::Strict | Mode::AnyNan) => {
+            out.push_str(&format!("fcsel {s}0,{s}1,{s}0,hi\n"));
+            result(out, f);
+        }
+        // Unordered sets V and clears N, so LT covers a NaN on the left too.
+        BinaryOp::Max(Mode::Strict | Mode::AnyNan) => {
+            out.push_str(&format!("fcsel {s}0,{s}1,{s}0,lt\n"));
+            result(out, f);
+        }
+        // MI, LS, GT and GE are all false when the operands are unordered.
+        _ => {
+            let cond = match op {
+                BinaryOp::Eq => "eq",
+                BinaryOp::Ne => "ne",
+                BinaryOp::Lt => "mi",
+                BinaryOp::Le => "ls",
+                BinaryOp::Gt => "gt",
+                BinaryOp::Ge => "ge",
+                _ => return Err(format!("unsupported binary op {op:?} on {f:?}")),
+            };
+            out.push_str(&format!("cset x9,{cond}\n"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn mul_add(out: &mut String, mode: Mode, f: Format) -> Result<(), String> {
+    if !matches!(mode, Mode::Strict | Mode::AnyNan) {
+        return Err(format!("unsupported mul_add mode {mode:?}"));
+    }
+    let (s, _) = names(f);
+    inputs(out, f, 3);
+    out.push_str(&format!("fmadd {s}0,{s}0,{s}1,{s}2\n"));
+    result(out, f);
+    Ok(())
+}
+
+/// How a float becomes an integer. Exact and truncating casts only see values
+/// that fit, which the saturating conversions keep.
+pub(crate) fn cast(out: &mut String, from: Ty, to: Ty, saturate: bool) -> Result<(), String> {
+    match (format(from), format(to)) {
+        (None, Some(t)) => {
+            let (s, _) = names(t);
+            let insn = if abi::signed(from) { "scvtf" } else { "ucvtf" };
+            out.push_str(&format!("{insn} {s}0,x9\n"));
+            result(out, t);
+        }
+        (Some(f), Some(t)) => {
+            if f != t {
+                let (a, _) = names(f);
+                let (b, _) = names(t);
+                inputs(out, f, 1);
+                out.push_str(&format!("fcvt {b}0,{a}0\n"));
+                result(out, t);
+            }
+        }
+        (Some(f), None) => {
+            let (s, _) = names(f);
+            let bits = abi::width(to)?;
+            let sign = abi::signed(to);
+            let insn = if sign { "fcvtzs" } else { "fcvtzu" };
+            let r = if bits == 64 { "x" } else { "w" };
+            inputs(out, f, 1);
+            out.push_str(&format!("{insn} {r}9,{s}0\n"));
+            if bits < 32 && saturate {
+                if sign {
+                    abi::immediate(out, 11, (1u64 << (bits - 1)) - 1);
+                    out.push_str("cmp w9,w11\ncsel w9,w9,w11,lt\n");
+                    abi::immediate(out, 11, (1u64 << (bits - 1)).wrapping_neg() & 0xffff_ffff);
+                    out.push_str("cmp w9,w11\ncsel w9,w9,w11,gt\n");
+                } else {
+                    abi::immediate(out, 11, (1u64 << bits) - 1);
+                    out.push_str("cmp w9,w11\ncsel w9,w9,w11,lo\n");
+                }
+            }
+            if sign && bits <= 32 {
+                out.push_str("sxtw x9,w9\n");
+            }
+        }
+        (None, None) => return Err(format!("not a float cast: {from:?} to {to:?}")),
+    }
+    Ok(())
+}
