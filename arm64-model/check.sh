@@ -1,5 +1,12 @@
 #!/bin/sh
 set -eu
+if [ "$#" -gt 1 ]; then
+    echo "usage: sh $0 [ADD_ELF]" >&2
+    exit 2
+fi
+if [ "$#" -eq 1 ]; then
+    python3 -B "$(dirname "$0")/bind-add.py" "$1"
+fi
 cd "$(CDPATH='' cd "$(dirname "$0")" && pwd)/antt"
 cache=$(mktemp -d)
 trap 'rm -rf "$cache"' EXIT
