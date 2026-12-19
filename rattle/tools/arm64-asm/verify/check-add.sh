@@ -2,14 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 
-if [ "$#" -ne 1 ]; then
-    echo "usage: sh $0 ADD_ELF" >&2
+# The runtime programs' images are checked against their ELFs when those are given.
+if [ "$#" -ne 1 ] && [ "$#" -ne 3 ]; then
+    echo "usage: sh $0 ADD_ELF [HELLO_ELF ARITH_ELF]" >&2
     exit 2
 fi
 
 verify=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 python3 -B "$verify/bind-add.py" "$1"
 python3 -B "$verify/image-antt.py" "$1" --check "$verify/../proofs/src/AddImage.antt"
+if [ "$#" -eq 3 ]; then
+    python3 -B "$verify/image-antt.py" "$2" --check "$verify/../proofs/src/HelloImage.antt"
+    python3 -B "$verify/image-antt.py" "$3" --check "$verify/../proofs/src/ArithImage.antt"
+fi
 
 cache=$(mktemp -d)
 trap 'rm -rf "$cache"' EXIT
@@ -18,7 +23,8 @@ export ANTT_CACHE_DIR
 cd "$verify/../proofs"
 antt check -j 4 src
 antt-core --kernel both -j 4 --allow-native-ext nat \
-    --show AArch64.Proofs.Add.add_returns --show Arm64.AddProcess.add_process "$ANTT_CACHE_DIR"
+    --show AArch64.Proofs.Add.add_returns --show Arm64.AddProcess.add_process \
+    --show Arm64.RuntimeProcess.hello_process --show Arm64.RuntimeProcess.arith_process "$ANTT_CACHE_DIR"
 
 cd mir
 ANTT_CACHE_DIR="$cache/mir"

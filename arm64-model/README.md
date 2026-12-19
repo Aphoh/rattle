@@ -50,20 +50,36 @@ the PC: this is the single-threaded semantics, and the ARMv8 memory model is a s
 pages (`Abi.PageSize`):
 
 - `Abi`: the generic system-call numbers, errnos and auxv keys it uses.
-- `Process`: `Proc`, what Linux keeps beyond the CPU state, and `LinuxSvc`, the SVC relation:
-  `exit` and `exit_group` end the process with the low byte of x0, an anonymous read-write `mmap`
-  maps zeroed whole pages anywhere free below 2^48 or fails with ENOMEM, and `munmap` unmaps whole
-  pages or fails with EINVAL. Any other call has no answer, so no run passes it.
+- `Process`: `Proc`, what Linux keeps beyond the CPU state (page size, where the last mapping went,
+  each signal's handler and what the process has written), and `LinuxSvc`, the SVC relation for the
+  calls of the runtime's startup and of single-threaded code:
+  - `exit`, `exit_group`: end the process with the low byte of x0.
+  - `mmap` (anonymous, read-write), `munmap`, `mprotect`, `mremap` (MREMAP_MAYMOVE): whole pages,
+    placed anywhere free below 2^48, or ENOMEM and EINVAL.
+  - `write`: takes some of the bytes, at least one unless there are none, and records them; or
+    fails with an error from outside the process; to a closed pipe, SIGPIPE ends the process unless
+    its handler is SIG_IGN, and then the call gives EPIPE.
+  - `rt_sigaction(sig, act, NULL, 8)`: records `act`'s handler, or EINVAL and EFAULT.
+  - `prlimit64(0, resource, NULL, old)`: any limits with the soft one at most the hard one.
+  - `sysinfo`: any 112 bytes. `sched_yield`: 0.
+  - `futex`: with one thread a wake wakes no one, and a wait gives EAGAIN, ETIMEDOUT or EFAULT.
+
+  Any other call or case has no answer, so no run passes it: other numbers, `oldact` and new
+  limits, other processes, a wait that blocks forever, and running a handler.
 - `Load`: `start p img l`, the state `execve` gives a static `Image` (its PT_LOAD segments mapped by
   whole pages of size `p`, `.bss` zeroed) with the stack of `Launch` `l` (argc, argv, envp and an
   auxv with AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_ENTRY and AT_RANDOM), every register zero and
   pc at the entry; `launchOk` is what the launch and image must satisfy.
-- `Run`: `runLinux`, which answers `exit` and `exit_group` and stops at the calls whose answer
-  Linux chooses, and `runLinux_sound`.
+- `Run`: `runLinux`, which answers each of these calls with one choice that Linux may make (all of
+  a `write`, limits of 8 MiB and none, a machine with 4 GiB, a mapping just below the last one) and
+  stops at the rest, and `runLinux_sound`: every run is a `Steps` trace of `LinuxSvc`.
 
-Not modelled yet: signals and faults as signals, the vDSO, threads, files and the other calls, and
-the random placement of the stack within its mapping. `rattle/tools/arm64-asm/proofs` proves the
-whole linked wrapping-add fixture exits with 42 as such a process (`Arm64.AddProcess.add_process`).
+Not modelled yet: signal delivery and faults as signals, the vDSO, threads (`clone`), files and the
+other calls, and the random placement of the stack within its mapping. `rattle/tools/arm64-asm/proofs`
+proves that the whole linked wrapping-add fixture exits with 42 as such a process
+(`Arm64.AddProcess.add_process`), and that two programs with the runtime's own startup (`mmap`,
+`prlimit64`, `sysinfo`, `rt_sigaction`) run to the end: `hello` writes "Hello, world!\n" to
+descriptor 1 and exits with 0, and `arith` exits with 42 (`Arm64.RuntimeProcess`).
 
 ## Checking
 

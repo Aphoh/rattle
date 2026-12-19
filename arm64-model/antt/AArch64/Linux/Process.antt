@@ -1,22 +1,36 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What Linux does at an `svc #0` of a single-threaded process, as a relation, since Linux chooses
--- where `mmap` maps and may refuse it. A call that is not listed has no answer, so no run passes it.
+-- where `mmap` maps, what `sysinfo` reports and how much `write` takes, and may refuse them. These
+-- are the calls of the runtime's startup and of single-threaded code. A call, or a case of one,
+-- that is not listed has no answer, so no run passes it: other numbers, `oldact` and new limits,
+-- other processes, untimed waits that block, and handlers that Linux would run.
 use AArch64.Linux.Abi.{
-    EINVAL, ENOMEM, PageSize, map_private_anon, pageBytes, prot_rw, sys_exit, sys_exit_group, sys_mmap, sys_munmap
+    EAGAIN, EBADF, EDQUOT, EFAULT, EFBIG, EINTR, EINVAL, EIO, ENOMEM, ENOSPC, EPIPE, ETIMEDOUT, FUTEX_WAIT,
+    FUTEX_WAIT_PRIVATE, FUTEX_WAKE, FUTEX_WAKE_PRIVATE, MREMAP_MAYMOVE, PageSize, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL,
+    SIG_IGN, map_private_anon, pageBytes, prot_rw, rlimits, sigaction_size, sys_exit, sys_exit_group, sys_futex, sys_mmap,
+    sys_mprotect, sys_mremap, sys_munmap, sys_prlimit64, sys_rt_sigaction, sys_sched_yield, sys_sysinfo, sys_write,
+    sysinfo_size
 }
-use AArch64.Memory.{Mem, Mem-perm, Perm-rw}
-use AArch64.State.{CpuState, Exited, setMem, setStatus}
+use AArch64.Memory.{Mem, Mem-canRead, Mem-canWrite, Mem-read32, Mem-read64, Mem-read8, Mem-write8, Perm, Perm-ro, Perm-rw, Perm-rx, vmMetaUnit}
+use AArch64.State.{CpuState, Exited, Signaled, setMem, setStatus}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Init.{
-    Bool, Nat, addBits, addNat, divNat, eqBits, if◌then◌else◌, modNat, mulNat, none, some, subBits, subNat, ◌#◌, ◌%◌, ◌&&&◌,
-    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBits, false, if◌then◌else◌, modNat, mulNat, none, some, subBits,
+    subNat, suc, true, zero, !◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 }
-from native.Bool use leb, ltb
+use X86.Std.List
+from native.Bool use eqb, leb, ltb
 
 -- What Linux keeps of the process beyond the CPU state.
 pub record Proc : Type 0 where
   pub page : PageSize
+  -- Where the last mapping went. It doesn't bind Linux; it is where an answer looks first.
+  pub hint : Nat
+  -- Each signal's `sa_handler`.
+  pub handlers : Nat → Bits 64
+  -- What the process has written, in order: the descriptor and the bytes.
+  pub out : List (Bits 64 × List (Bits 8))
 
 abbrev pub LinuxState : Type 0
 LinuxState = CpuState Proc (Unit {0})
@@ -24,13 +38,31 @@ LinuxState = CpuState Proc (Unit {0})
 unfoldable pub x : LinuxState → Nat → Bits 64
 x s i = s.regs (i # 5)
 
+unfoldable pub setOs : LinuxState → Proc → LinuxState
+setOs s o = record s { os = o }
+
 -- `n` rounded up to whole pages.
 unfoldable pub pages : PageSize → Nat → Nat
 pages p n = (n + pageBytes p - 1) / pageBytes p * pageBytes p
 
+unfoldable pub aligned : LinuxState → Bits 64 → Bool
+aligned s a = eqb (Bits.toNat a % pageBytes s.os.page) 0
+
 -- Whether `b` is one of the `n` bytes from `a`.
 unfoldable pub inRange : Bits 64 → Nat → Bits 64 → Bool
 inRange a n b = leb (Bits.toNat a) (Bits.toNat b) && ltb (Bits.toNat b) (Bits.toNat a + n)
+
+unfoldable pub isFree : Mem (Unit {0}) → Bits 64 → Bool
+isFree m b = elim (m.cells b) [ none ↦ true | some c ↦ false ]
+
+-- Nothing maps the `n` bytes from `a`. PROT_NONE pages are mapped.
+unfoldable pub allFree : Mem (Unit {0}) → Bits 64 → Nat → Bool
+allFree m a zero = true
+allFree m a (suc n) = isFree m a && allFree m (a + 1 # 64) n
+
+unfoldable pub allMapped : Mem (Unit {0}) → Bits 64 → Nat → Bool
+allMapped m a zero = true
+allMapped m a (suc n) = ! isFree m a && allMapped m (a + 1 # 64) n
 
 -- `n` zero bytes at `a`, readable and writable.
 unfoldable pub mapAnon : Mem (Unit {0}) → Bits 64 → Nat → Mem (Unit {0})
@@ -38,6 +70,52 @@ mapAnon m a n = record { cells = λ b. if inRange a n b then some (some (Perm-rw
 
 unfoldable pub unmap : Mem (Unit {0}) → Bits 64 → Nat → Mem (Unit {0})
 unmap m a n = record { cells = λ b. if inRange a n b then none else m.cells b }
+
+unfoldable pub withMeta : Option Perm → Option (Perm × Unit {0})
+withMeta none = none
+withMeta (some q) = some (q, tt)
+
+unfoldable pub protect : Option Perm → Option (Option (Perm × Unit {0}) × Bits 8) → Option (Option (Perm × Unit {0}) × Bits 8)
+protect q none = none
+protect q (some c) = some (withMeta q, c.1)
+
+unfoldable pub reprotect : Mem (Unit {0}) → Bits 64 → Nat → Option Perm → Mem (Unit {0})
+reprotect m a n q = record { cells = λ b. if inRange a n b then protect q (m.cells b) else m.cells b }
+
+-- The protections that the model has: PROT_NONE, read, read-write (write implies read on
+-- AArch64) and read-execute. Write with execute has no `Perm`.
+unfoldable pub protOf : Bits 64 → Option (Option Perm)
+protOf v =
+    if v == 0 # 64 then some none
+    else if v == 1 # 64 then some (some Perm-ro)
+    else if v == 2 # 64 || v == 3 # 64 then some (some Perm-rw)
+    else if v == 5 # 64 then some (some Perm-rx)
+    else none
+
+-- `mremap` of `on` bytes at `a` to `nn` at `b`: the old bytes, then zeros, and nothing at `a`.
+unfoldable pub remap : Mem (Unit {0}) → Bits 64 → Nat → Bits 64 → Nat → Mem (Unit {0})
+remap m a on b nn =
+  record {
+    cells = λ c.
+      if inRange b nn c
+      then (if ltb (Bits.toNat c - Bits.toNat b) on then m.cells (a + (Bits.toNat c - Bits.toNat b) # 64)
+        else some (some (Perm-rw, tt), 0 # 8))
+      else if inRange a on c then none else m.cells c }
+
+unfoldable pub readBytes : Mem (Unit {0}) → Bits 64 → Nat → List (Bits 8)
+readBytes m a zero = []
+readBytes m a (suc n) = Mem-read8 m a ∷ readBytes m (a + 1 # 64) n
+
+unfoldable pub writeBytes : Mem (Unit {0}) → Bits 64 → List (Bits 8) → Mem (Unit {0})
+writeBytes m a [] = m
+writeBytes m a (v ∷ rest) = writeBytes (Mem-write8 m a v) (a + 1 # 64) rest
+
+unfoldable pub wordByte : Bits 64 → Nat → Bits 8
+wordByte w j = (Bits.toNat w / 2 ^ (8 * j) % 256) # 8
+
+-- A word's bytes, little-endian.
+unfoldable pub le64 : Bits 64 → List (Bits 8)
+le64 w = [ wordByte w 0, wordByte w 1, wordByte w 2, wordByte w 3, wordByte w 4, wordByte w 5, wordByte w 6, wordByte w 7 ]
 
 -- Back at the next instruction with `v` in x0.
 unfoldable pub ret : LinuxState → Bits 64 → LinuxState
@@ -52,15 +130,49 @@ AnonMap s =
     (x s 8 ≡ sys_mmap) × (x s 0 ≡ 0 # 64) × (x s 2 ≡ prot_rw) × (x s 3 ≡ map_private_anon)
     × (x s 4 ≡ 0xffffffffffffffff # 64) × (x s 5 ≡ 0 # 64)
 
--- `n` bytes from `a` are whole pages below 2^48 that nothing maps.
+-- `n` bytes from `a` of memory `m` are whole pages below 2^48 that nothing maps.
+abbrev pub FreeIn : LinuxState → Mem (Unit {0}) → Bits 64 → Nat → Type 0
+FreeIn s m a n = (aligned s a ≡ true) × (Bits.toNat a + n ≤ 2 ^ 48) × (allFree m a n ≡ true)
+
 abbrev pub Free : LinuxState → Bits 64 → Nat → Type 0
-Free s a n =
-    (Bits.toNat a % pageBytes s.os.page ≡ 0) × (Bits.toNat a + n ≤ 2 ^ 48)
-    × ((i : Nat) → i < n → Mem-perm s.mem (a + i # 64) ≡ none)
+Free s a n = FreeIn s s.mem a n
 
 -- The process ends with the low byte of x0.
 unfoldable pub exited : LinuxState → LinuxState
 exited s = setStatus s (Exited (x s 0 &&& 0xff # 64))
+
+-- The errors that `write` may give for a reason outside the process, or for a bad descriptor or
+-- buffer. EPIPE depends on SIGPIPE.
+unfoldable pub writeError : Nat → Bool
+writeError e =
+    eqb e EINTR || eqb e EIO || eqb e EBADF || eqb e EAGAIN || eqb e EFAULT || eqb e EFBIG || eqb e ENOSPC
+    || eqb e EDQUOT || eqb e EINVAL
+
+unfoldable pub written : LinuxState → Nat → LinuxState
+written s k =
+    ret (setOs s (record s.os { out = s.os.out ++ [ (x s 0, readBytes s.mem (x s 1) k) ] })) (k # 64)
+
+unfoldable pub isSignal : Nat → Bool
+isSignal g = leb 1 g && leb g 64
+
+-- SIGKILL's and SIGSTOP's actions are fixed.
+unfoldable pub canCatch : Nat → Bool
+canCatch g = isSignal g && ! eqb g SIGKILL && ! eqb g SIGSTOP
+
+unfoldable pub handled : LinuxState → LinuxState
+handled s =
+    ret (setOs s (record s.os {
+      handlers = λ g. if eqb g (Bits.toNat (x s 0)) then Mem-read64 s.mem (x s 1) else s.os.handlers g })) (0 # 64)
+
+unfoldable pub isWake : Bits 64 → Bool
+isWake op = op == FUTEX_WAKE || op == FUTEX_WAKE_PRIVATE
+
+unfoldable pub isWait : Bits 64 → Bool
+isWait op = op == FUTEX_WAIT || op == FUTEX_WAIT_PRIVATE
+
+-- Whether the futex word at x0 holds the low half of x2.
+unfoldable pub futexHolds : LinuxState → Bool
+futexHolds s = Mem-read32 s.mem (x s 0) == Bits.slice (x s 2) 0 32
 
 pub data LinuxSvc : LinuxState → LinuxState → Type 0 where
   -- One thread, so `exit` ends the process too. The parent sees the low byte.
@@ -69,11 +181,91 @@ pub data LinuxSvc : LinuxState → LinuxState → Type 0 where
   exit : {s : LinuxState} → x s 8 ≡ sys_exit → LinuxSvc s (exited s)
   mmap : {s : LinuxState} (a : Bits 64) → AnonMap s → 0 < Bits.toNat (x s 1)
       → Free s a (pages s.os.page (Bits.toNat (x s 1)))
-      → LinuxSvc s (ret (setMem s (mapAnon s.mem a (pages s.os.page (Bits.toNat (x s 1))))) a)
+      → LinuxSvc s
+          (ret (setOs (setMem s (mapAnon s.mem a (pages s.os.page (Bits.toNat (x s 1))))) (record s.os { hint = Bits.toNat a })) a)
   mmap_refused : {s : LinuxState} → AnonMap s → LinuxSvc s (ret s (neg ENOMEM))
-  munmap : {s : LinuxState} → x s 8 ≡ sys_munmap → Bits.toNat (x s 0) % pageBytes s.os.page ≡ 0
+  munmap : {s : LinuxState} → x s 8 ≡ sys_munmap → aligned s (x s 0) ≡ true
       → 0 < Bits.toNat (x s 1) → Bits.toNat (x s 0) + pages s.os.page (Bits.toNat (x s 1)) ≤ 2 ^ 64
       → LinuxSvc s (ret (setMem s (unmap s.mem (x s 0) (pages s.os.page (Bits.toNat (x s 1))))) (0 # 64))
   munmap_invalid : {s : LinuxState} → x s 8 ≡ sys_munmap
-      → (Bits.toNat (x s 0) % pageBytes s.os.page ≢ 0) ⊎ (Bits.toNat (x s 1) ≡ 0)
+      → (aligned s (x s 0) ≡ false) ⊎ (Bits.toNat (x s 1) ≡ 0)
       → LinuxSvc s (ret s (neg EINVAL))
+  -- `mprotect` changes whole pages, all of which must be mapped.
+  mprotect : {s : LinuxState} (q : Option Perm) → x s 8 ≡ sys_mprotect → aligned s (x s 0) ≡ true
+      → protOf (x s 2) ≡ some q → allMapped s.mem (x s 0) (pages s.os.page (Bits.toNat (x s 1))) ≡ true
+      → LinuxSvc s (ret (setMem s (reprotect s.mem (x s 0) (pages s.os.page (Bits.toNat (x s 1))) q)) (0 # 64))
+  mprotect_unmapped : {s : LinuxState} (q : Option Perm) → x s 8 ≡ sys_mprotect → aligned s (x s 0) ≡ true
+      → protOf (x s 2) ≡ some q → allMapped s.mem (x s 0) (pages s.os.page (Bits.toNat (x s 1))) ≡ false
+      → LinuxSvc s (ret s (neg ENOMEM))
+  mprotect_invalid : {s : LinuxState} → x s 8 ≡ sys_mprotect → aligned s (x s 0) ≡ false
+      → LinuxSvc s (ret s (neg EINVAL))
+  -- With MREMAP_MAYMOVE, to any place that is free once the old pages are gone, which may be
+  -- where they were.
+  mremap : {s : LinuxState} (b : Bits 64) → x s 8 ≡ sys_mremap → x s 3 ≡ MREMAP_MAYMOVE
+      → aligned s (x s 0) ≡ true → 0 < Bits.toNat (x s 2)
+      → allMapped s.mem (x s 0) (pages s.os.page (Bits.toNat (x s 1))) ≡ true
+      → FreeIn s (unmap s.mem (x s 0) (pages s.os.page (Bits.toNat (x s 1)))) b (pages s.os.page (Bits.toNat (x s 2)))
+      → LinuxSvc s
+          (ret (setMem s (remap s.mem (x s 0) (pages s.os.page (Bits.toNat (x s 1))) b (pages s.os.page (Bits.toNat (x s 2))))) b)
+  mremap_refused : {s : LinuxState} → x s 8 ≡ sys_mremap → x s 3 ≡ MREMAP_MAYMOVE
+      → LinuxSvc s (ret s (neg ENOMEM))
+  -- `write` takes some of the bytes, at least one unless there are none, or fails.
+  write : {s : LinuxState} (k : Nat) → x s 8 ≡ sys_write → k ≤ Bits.toNat (x s 2)
+      → (0 < k) ⊎ (Bits.toNat (x s 2) ≡ 0) → Mem-canRead s.mem (x s 1) k ≡ true
+      → LinuxSvc s (written s k)
+  write_failed : {s : LinuxState} (e : Nat) → x s 8 ≡ sys_write → writeError e ≡ true
+      → LinuxSvc s (ret s (neg e))
+  -- To a closed pipe: SIGPIPE ends the process, unless the process ignores it.
+  write_broken : {s : LinuxState} → x s 8 ≡ sys_write → s.os.handlers SIGPIPE ≡ SIG_IGN
+      → LinuxSvc s (ret s (neg EPIPE))
+  write_killed : {s : LinuxState} → x s 8 ≡ sys_write → s.os.handlers SIGPIPE ≡ SIG_DFL
+      → LinuxSvc s (setStatus s (Signaled (SIGPIPE # 7)))
+  -- `rt_sigaction(sig, act, NULL, 8)` records the new handler; with no `act` it changes nothing.
+  sigaction : {s : LinuxState} → x s 8 ≡ sys_rt_sigaction → x s 3 ≡ 8 # 64 → x s 2 ≡ 0 # 64
+      → canCatch (Bits.toNat (x s 0)) ≡ true → (x s 1 == 0 # 64) ≡ false → Mem-canRead s.mem (x s 1) sigaction_size ≡ true
+      → LinuxSvc s (handled s)
+  sigaction_query : {s : LinuxState} → x s 8 ≡ sys_rt_sigaction → x s 3 ≡ 8 # 64 → x s 2 ≡ 0 # 64
+      → isSignal (Bits.toNat (x s 0)) ≡ true → x s 1 ≡ 0 # 64
+      → LinuxSvc s (ret s (0 # 64))
+  sigaction_invalid : {s : LinuxState} → x s 8 ≡ sys_rt_sigaction
+      → ((x s 3 == 8 # 64) ≡ false) ⊎ (isSignal (Bits.toNat (x s 0)) ≡ false)
+        ⊎ (((x s 1 == 0 # 64) ≡ false) × (canCatch (Bits.toNat (x s 0)) ≡ false))
+      → LinuxSvc s (ret s (neg EINVAL))
+  sigaction_fault : {s : LinuxState} → x s 8 ≡ sys_rt_sigaction → x s 3 ≡ 8 # 64
+      → canCatch (Bits.toNat (x s 0)) ≡ true → (x s 1 == 0 # 64) ≡ false
+      → Mem-canRead s.mem (x s 1) sigaction_size ≡ false
+      → LinuxSvc s (ret s (neg EFAULT))
+  -- `prlimit64(0, resource, NULL, old)` gives any limits, the soft one at most the hard one.
+  prlimit : {s : LinuxState} (soft hard : Bits 64) → x s 8 ≡ sys_prlimit64 → x s 0 ≡ 0 # 64
+      → ltb (Bits.toNat (x s 1)) rlimits ≡ true → x s 2 ≡ 0 # 64 → (x s 3 == 0 # 64) ≡ false
+      → Bits.toNat soft ≤ Bits.toNat hard → Mem-canWrite s.mem (x s 3) 16 ≡ true
+      → LinuxSvc s (ret (setMem s (writeBytes s.mem (x s 3) (le64 soft ++ le64 hard))) (0 # 64))
+  prlimit_query : {s : LinuxState} → x s 8 ≡ sys_prlimit64 → x s 0 ≡ 0 # 64
+      → ltb (Bits.toNat (x s 1)) rlimits ≡ true → x s 2 ≡ 0 # 64 → x s 3 ≡ 0 # 64
+      → LinuxSvc s (ret s (0 # 64))
+  prlimit_invalid : {s : LinuxState} → x s 8 ≡ sys_prlimit64 → ltb (Bits.toNat (x s 1)) rlimits ≡ false
+      → LinuxSvc s (ret s (neg EINVAL))
+  prlimit_fault : {s : LinuxState} → x s 8 ≡ sys_prlimit64 → x s 0 ≡ 0 # 64
+      → ltb (Bits.toNat (x s 1)) rlimits ≡ true → x s 2 ≡ 0 # 64 → (x s 3 == 0 # 64) ≡ false
+      → Mem-canWrite s.mem (x s 3) 16 ≡ false
+      → LinuxSvc s (ret s (neg EFAULT))
+  -- `sysinfo` fills its structure as Linux likes.
+  sysinfo : {s : LinuxState} (info : List (Bits 8)) → x s 8 ≡ sys_sysinfo → List.length info ≡ sysinfo_size
+      → Mem-canWrite s.mem (x s 0) sysinfo_size ≡ true
+      → LinuxSvc s (ret (setMem s (writeBytes s.mem (x s 0) info)) (0 # 64))
+  sysinfo_fault : {s : LinuxState} → x s 8 ≡ sys_sysinfo → Mem-canWrite s.mem (x s 0) sysinfo_size ≡ false
+      → LinuxSvc s (ret s (neg EFAULT))
+  sched_yield : {s : LinuxState} → x s 8 ≡ sys_sched_yield → LinuxSvc s (ret s (0 # 64))
+  -- With one thread no one waits, so a wake wakes no one, and a wait whose word matches ends
+  -- only by its time limit.
+  futex_wake : {s : LinuxState} → x s 8 ≡ sys_futex → isWake (x s 1) ≡ true → LinuxSvc s (ret s (0 # 64))
+  futex_again : {s : LinuxState} → x s 8 ≡ sys_futex → isWait (x s 1) ≡ true
+      → Bits.toNat (x s 0) % 4 ≡ 0 → Mem-canRead s.mem (x s 0) 4 ≡ true → futexHolds s ≡ false
+      → LinuxSvc s (ret s (neg EAGAIN))
+  futex_timed_out : {s : LinuxState} → x s 8 ≡ sys_futex → isWait (x s 1) ≡ true
+      → Bits.toNat (x s 0) % 4 ≡ 0 → Mem-canRead s.mem (x s 0) 4 ≡ true → futexHolds s ≡ true
+      → (x s 3 == 0 # 64) ≡ false
+      → LinuxSvc s (ret s (neg ETIMEDOUT))
+  futex_fault : {s : LinuxState} → x s 8 ≡ sys_futex → isWait (x s 1) ≡ true
+      → Bits.toNat (x s 0) % 4 ≡ 0 → Mem-canRead s.mem (x s 0) 4 ≡ false
+      → LinuxSvc s (ret s (neg EFAULT))

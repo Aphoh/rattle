@@ -26,6 +26,14 @@ the check fails unless [AddImage.antt](../proofs/src/AddImage.antt) is the image
 of the given ELF. See [the theorem](../proofs/src/AddProcess.antt) and
 [the process model](../../../../arm64-model/antt/AArch64/Linux).
 
+`Arm64.RuntimeProcess` does the same for two programs that the backend builds
+with the runtime's own startup, which maps the main thread's block, reads
+`prlimit64` and `sysinfo` and ignores SIGPIPE: `hello`
+([hello.rt](../tests/hello.rt)) writes "Hello, world!\n" to descriptor 1 and
+exits with 0, and `arith` exits with 42. [HelloImage.antt](../proofs/src/HelloImage.antt)
+and [ArithImage.antt](../proofs/src/ArithImage.antt) are their images. On Modal
+arm64, 4 KiB pages, both ELFs give the same output and status.
+
 ## Reproduce
 
 From the `rattle/` directory containing `tools/`, run the following with the
@@ -37,6 +45,8 @@ artifacts built by [bodies.sh](../tests/bodies.sh).
 ```sh
 bash tools/arm64-asm/tests/add-fixture.sh build/arm64-test build/arm64-add
 sh tools/arm64-asm/verify/check-add.sh build/arm64-add/add.elf
+# With the runtime programs, built by the driver as tools/arm64-asm/README.md shows:
+sh tools/arm64-asm/verify/check-add.sh build/arm64-add/add.elf build/arm64-test/hello build/arm64-test/arith
 python3 -B tools/arm64-asm/verify/elf_test.py
 python3 -B tools/arm64-asm/verify/bind_add_test.py
 ```
