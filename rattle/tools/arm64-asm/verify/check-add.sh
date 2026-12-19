@@ -40,4 +40,4 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show Arm64Refinement.Tests.adds --show Arm64Refinement.Tests.steps \
     --show Arm64Refinement.AddFunction.add_implements --show Arm64Refinement.Atomic.steps \
     --show Arm64Refinement.Atomic.swaps --show Arm64Refinement.Atomic.needs_update \
-    --show Arm64Refinement.Atomic.needs_its_word "$ANTT_CACHE_DIR"
+    --show Arm64Refinement.Atomic.needs_its_word --show Arm64Refinement.AddExecutable.add_compiled "$ANTT_CACHE_DIR"
