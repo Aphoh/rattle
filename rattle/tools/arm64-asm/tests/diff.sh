@@ -61,4 +61,29 @@ done
 for name in branch counted late; do
     check "destructors_$name" "$repo/tests/programs/destructors/$name/src/main.rt"
 done
+
+# The interpreter has no stack limit, so the stack programs from tests/config
+# expect what the x86-64 backend gives under each `ulimit -s`.
+for program in in_main in_thread deeper; do
+    "$rattle" bodies "${args[@]}" --crate-name "$program" --output "$out/$program.rtb" \
+        "$repo/tests/config/$program.rt"
+    "$driver" --whole -o "$out/$program.bin" "$out/$program.rtb" "${bodies[@]}"
+done
+while read -r program case limit status; do
+    name=stack_${program}_$case
+    cp "$out/$program.bin" "$out/$name"
+    : > "$out/$name.expected"
+    echo "$limit" > "$out/$name.ulimit"
+    echo "$status" > "$out/$name.status"
+done <<'CASES'
+in_main overflows 512 overflow
+in_main has_no_room_to_start 64 overflow
+in_main finishes 8192 0
+in_main has_no_limit unlimited 0
+in_thread overflows 512 overflow
+in_thread finishes 8192 0
+in_thread fits_the_default unlimited 0
+deeper overflows 8192 overflow
+deeper finishes 131072 0
+CASES
 cp "$tests/run-diff.sh" "$out/"

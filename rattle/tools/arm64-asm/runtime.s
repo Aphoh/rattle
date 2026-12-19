@@ -21,6 +21,21 @@ __rt_tls:
     .zero 32
 .size __rt_tls,.-__rt_tls
 
+// Each thread's stack: the limit that functions check, and the limit and
+// top of the thread's own stack. A function whose frame would end below the
+// first stops the program with brk, as an overflow, before it writes the
+// frame. Code that C calls, or that a call to C returns to, may be on a stack
+// of C's own, where the first is zero, which never stops one. Threads that C
+// starts have only zeros.
+.section .tbss,"awT",%nobits
+.balign 8
+.globl __rt_stack
+.hidden __rt_stack
+.type __rt_stack,%tls_object
+__rt_stack:
+    .zero 24
+.size __rt_stack,.-__rt_stack
+
 .text
 .macro function name
     .balign 4
@@ -53,6 +68,7 @@ _start:
     add x12,x12,#8
     bl __rt_arguments
     bl __rt_main_tls
+    bl __rt_main_limit
     bl __rt_main
     and x0,x0,#255
     mov x8,#94
@@ -70,6 +86,7 @@ function main
     mov x11,x1
     mov x12,x2
     bl __rt_arguments
+    bl __rt_main_limit
     bl __rt_main
     and x0,x0,#255
     ldp x29,x30,[sp],#16
@@ -222,8 +239,76 @@ function __rt_main_tls
 1:  brk #0
 end __rt_main_tls
 
+// Gives in x10 RLIMIT_STACK, or 8 MiB if it is above 4 GiB or unknown.
+function __rt_stack_default
+    sub sp,sp,#16
+    .cfi_adjust_cfa_offset 16
+    mov x0,xzr
+    mov x1,#3
+    mov x2,xzr
+    mov x3,sp
+    mov x8,#261
+    svc #0
+    ldr x10,[sp]
+    add sp,sp,#16
+    .cfi_adjust_cfa_offset -16
+    cbnz x0,1f
+    mov x0,#0x100000000
+    cmp x10,x0
+    b.ls 2f
+1:  mov x10,#0x800000
+2:  ret
+end __rt_stack_default
+
+// Gives this thread a stack from limit x12 to top x13.
+function __rt_set_stack
+    mrs x11,tpidr_el0
+    add x11,x11,#:tprel_hi12:__rt_stack,lsl #12
+    add x11,x11,#:tprel_lo12_nc:__rt_stack
+    stp x12,x12,[x11]
+    str x13,[x11,#16]
+    ret
+end __rt_set_stack
+
+// Checks the limit if the caller is on its thread's own stack, and not
+// otherwise. Changes only x9 to x11.
+function __rt_stack_enter
+    mrs x9,tpidr_el0
+    add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
+    add x9,x9,#:tprel_lo12_nc:__rt_stack
+    ldp x10,x11,[x9,#8]
+    cmp sp,x10
+    b.lo 1f
+    cmp sp,x11
+    b.hi 1f
+    str x10,[x9]
+    ret
+1:  str xzr,[x9]
+    ret
+end __rt_stack_enter
+
+// The main thread's stack may grow to RLIMIT_STACK below where it started.
+// The last 64 KiB are left for the runtime and C.
+function __rt_main_limit
+    stp x29,x30,[sp,#-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset 29,-16
+    .cfi_offset 30,-8
+    mov x29,sp
+    bl __rt_stack_default
+    add x13,sp,#16
+    sub x12,x13,x10
+    add x12,x12,#0x10000
+    bl __rt_set_stack
+    ldp x29,x30,[sp],#16
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+end __rt_main_limit
+
 // Starts a thread that calls the function at x9 with the argument x10, on a
-// stack of x11 bytes, or 8 MiB for 0. Gives in x9 whether Linux started it.
+// stack of x11 bytes, or as many as __rt_stack_default gives for 0. Gives in x9 whether Linux started it.
 // The thread's region holds a guard, the stack and its thread locals. When
 // the function returns, the thread unmaps its region using only registers,
 // and exits.
@@ -233,13 +318,15 @@ function __rt_spawn
     .cfi_offset 29,-48
     .cfi_offset 30,-40
     mov x29,sp
+    stp x9,x10,[sp,#16]
     cbnz x11,1f
-    mov x11,#0x800000
+    bl __rt_stack_default
+    mov x11,x10
 1:  add x11,x11,#15
     and x11,x11,#-16
-    // A guard of 64 KiB is whole pages for any page size.
-    add x11,x11,#0x10000
-    stp x9,x10,[sp,#16]
+    // A guard of 64 KiB is whole pages for any page size. The stack's limit
+    // leaves as much again above it for the runtime and C.
+    add x11,x11,#0x20000
     str x11,[sp,#32]
     bl __rt_tls_size
     ldr x13,[sp,#32]
@@ -295,6 +382,9 @@ function __rt_spawn
     .cfi_def_cfa_offset 0
     ret
 .Lspawned:
+    add x12,x15,#0x20000
+    mrs x13,tpidr_el0
+    bl __rt_set_stack
     mov x29,xzr
     mov x30,xzr
     mov x19,x15

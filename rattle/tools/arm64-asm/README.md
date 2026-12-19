@@ -173,8 +173,8 @@ Copy `build/arm64-diff` to AArch64 Linux and run `./run-diff.sh`.
 * The runtime supplies argument and environment ranges, memory mapping,
   bulk memory helpers, futex operations, thread creation with per-thread
   local-exec TLS, and the system calls of at most three arguments listed
-  in `linux_call`. There is no stack overflow handling beyond a spawned
-  thread's guard. A spawned thread's block is laid out for Rattle's thread
+  in `linux_call`. Each function checks its frame against
+  the thread's stack limit, except on stacks of C's own. A spawned thread's block is laid out for Rattle's thread
   locals only, so C code that uses its own thread state should run on the
   main thread.
 * The whole-program ABI is internal. C calls in both directions follow
