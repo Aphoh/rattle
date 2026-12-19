@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! 128-bit integers, as pairs of words: the low word in x9 or x11 and the
+//! high word in x10 or x12. Their locals live in memory.
+
+use super::{Context, Frame, Slot};
+use crate::abi;
+use mir::{BinaryOp, Mode, Operand, Rvalue, Ty, UnaryOp};
+
+pub(crate) fn is_wide(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(t) if t.width() == 128)
+}
+
+/// Loads both words, extending a narrower integer by its sign.
+fn pair(out: &mut String, frame: &Frame, a: Operand, ty: Ty, low: u32, high: u32) -> Result<(), String> {
+    if is_wide(ty) {
+        frame.word(out, a, 0, low)?;
+        frame.word(out, a, 1, high)?;
+    } else {
+        frame.load(out, a, low)?;
+        if abi::signed(ty) {
+            out.push_str(&format!("asr x{high},x{low},#63\n"));
+        } else {
+            out.push_str(&format!("mov x{high},xzr\n"));
+        }
+    }
+    Ok(())
+}
+
+fn save(out: &mut String, dest: Slot) {
+    dest.save(out, 0, 9);
+    if dest.size > 8 {
+        dest.save(out, 1, 10);
+    }
+}
+
+impl<'a> Context<'a> {
+    /// Lowers an operation on 128-bit integers, if it is one.
+    pub(crate) fn wide(&mut self, frame: &Frame, dest: Slot, value: &Rvalue<'_>) -> Result<bool, String> {
+        let out = &mut self.code;
+        match *value {
+            Rvalue::Cast(from, to, a) | Rvalue::TruncatingCast(from, to, a)
+                if is_wide(from) || is_wide(to) =>
+            {
+                abi::int_width(from).or_else(|e| if is_wide(from) { Ok(128) } else { Err(e) })?;
+                abi::int_width(to).or_else(|e| if is_wide(to) { Ok(128) } else { Err(e) })?;
+                pair(out, frame, a, from, 9, 10)?;
+                save(out, dest);
+            }
+            Rvalue::Unary(op, ty, a) if is_wide(ty) => {
+                pair(out, frame, a, ty, 9, 10)?;
+                match op {
+                    UnaryOp::Not => out.push_str("mvn x9,x9\nmvn x10,x10\n"),
+                    UnaryOp::Neg => out.push_str("negs x9,x9\nngc x10,x10\n"),
+                    UnaryOp::LeadingZeros => out.push_str(
+                        "clz x13,x10\nclz x14,x9\nadd x14,x14,#64\ncmp x10,#0\ncsel x9,x14,x13,eq\nmov x10,xzr\n",
+                    ),
+                    UnaryOp::TrailingZeros => out.push_str(
+                        "rbit x13,x9\nclz x13,x13\nrbit x14,x10\nclz x14,x14\nadd x14,x14,#64\n\
+                         cmp x9,#0\ncsel x9,x14,x13,eq\nmov x10,xzr\n",
+                    ),
+                    UnaryOp::CountOnes => out.push_str(
+                        "fmov d16,x9\nmov v16.d[1],x10\ncnt v16.16b,v16.16b\naddv b16,v16.16b\nfmov w9,s16\nmov x10,xzr\n",
+                    ),
+                    _ => return Err(format!("unsupported unary op {op:?} on {ty:?}")),
+                }
+                save(out, dest);
+            }
+            Rvalue::Binary(op, ty, a, b) if is_wide(ty) => {
+                pair(out, frame, a, ty, 9, 10)?;
+                let shift = matches!(op, BinaryOp::Shl(_) | BinaryOp::Shr(_));
+                if shift {
+                    frame.load(out, b, 11)?;
+                } else {
+                    pair(out, frame, b, ty, 11, 12)?;
+                }
+                let sign = abi::signed(ty);
+                let compare = |out: &mut String, swap: bool, cond: &str| {
+                    let (l, r) = if swap { ((11, 12), (9, 10)) } else { ((9, 10), (11, 12)) };
+                    out.push_str(&format!(
+                        "cmp x{},x{}\nsbcs xzr,x{},x{}\ncset x9,{cond}\n",
+                        l.0, r.0, l.1, r.1
+                    ));
+                };
+                match op {
+                    BinaryOp::Add(Mode::Strict | Mode::Wrapping) => out.push_str("adds x9,x9,x11\nadc x10,x10,x12\n"),
+                    BinaryOp::Sub(Mode::Strict | Mode::Wrapping) => out.push_str("subs x9,x9,x11\nsbc x10,x10,x12\n"),
+                    BinaryOp::Mul(Mode::Strict | Mode::Wrapping) => out.push_str(
+                        "umulh x13,x9,x11\nmadd x13,x9,x12,x13\nmadd x13,x10,x11,x13\nmul x9,x9,x11\nmov x10,x13\n",
+                    ),
+                    BinaryOp::BitAnd => out.push_str("and x9,x9,x11\nand x10,x10,x12\n"),
+                    BinaryOp::BitOr => out.push_str("orr x9,x9,x11\norr x10,x10,x12\n"),
+                    BinaryOp::BitXor => out.push_str("eor x9,x9,x11\neor x10,x10,x12\n"),
+                    BinaryOp::Shl(Mode::Strict | Mode::Wrapping) => out.push_str(
+                        "and x11,x11,#127\nsubs x13,x11,#64\nb.lo 1f\nlsl x10,x9,x13\nmov x9,xzr\nb 2f\n\
+                         1:\ncbz x11,2f\nneg x14,x11\nlsr x14,x9,x14\nlsl x10,x10,x11\norr x10,x10,x14\nlsl x9,x9,x11\n2:\n",
+                    ),
+                    BinaryOp::Shr(Mode::Strict | Mode::Wrapping) => {
+                        let (shr, fill) = if sign { ("asr", "asr x10,x10,#63") } else { ("lsr", "mov x10,xzr") };
+                        out.push_str(&format!(
+                            "and x11,x11,#127\nsubs x13,x11,#64\nb.lo 1f\n{shr} x9,x10,x13\n{fill}\nb 2f\n\
+                             1:\ncbz x11,2f\nneg x14,x11\nlsl x14,x10,x14\nlsr x9,x9,x11\norr x9,x9,x14\n{shr} x10,x10,x11\n2:\n",
+                        ));
+                    }
+                    BinaryOp::Eq | BinaryOp::Ne => {
+                        let cond = if op == BinaryOp::Eq { "eq" } else { "ne" };
+                        out.push_str(&format!("cmp x9,x11\nccmp x10,x12,#0,eq\ncset x9,{cond}\n"));
+                    }
+                    BinaryOp::Lt => compare(out, false, if sign { "lt" } else { "lo" }),
+                    BinaryOp::Ge => compare(out, false, if sign { "ge" } else { "hs" }),
+                    BinaryOp::Gt => compare(out, true, if sign { "lt" } else { "lo" }),
+                    BinaryOp::Le => compare(out, true, if sign { "ge" } else { "hs" }),
+                    BinaryOp::Div(Mode::Strict | Mode::Wrapping) | BinaryOp::Rem(Mode::Strict | Mode::Wrapping) => {
+                        divide(out, sign, matches!(op, BinaryOp::Rem(_)))
+                    }
+                    _ => return Err(format!("unsupported binary op {op:?} on {ty:?}")),
+                }
+                save(out, dest);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+/// MIR has checked the divisor and the signed overflow. Signed operands
+/// divide as magnitudes: the quotient takes the sign of both, the remainder
+/// that of the dividend.
+fn divide(out: &mut String, sign: bool, remainder: bool) {
+    let negate = |out: &mut String, lo: u32, hi: u32, s: u32| {
+        out.push_str(&format!(
+            "eor x{lo},x{lo},x{s}\neor x{hi},x{hi},x{s}\nsubs x{lo},x{lo},x{s}\nsbc x{hi},x{hi},x{s}\n"
+        ));
+    };
+    if sign {
+        out.push_str("asr x15,x10,#63\nasr x16,x12,#63\neor x17,x15,x16\nfmov d17,x17\nfmov d18,x15\n");
+        negate(out, 9, 10, 15);
+        negate(out, 11, 12, 16);
+    }
+    // Shift the dividend into the remainder a bit at a time, unless both fit a word.
+    out.push_str(
+        "orr x15,x10,x12\ncbnz x15,1f\n\
+         udiv x13,x9,x11\nmsub x14,x13,x11,x9\nmov x9,x13\nmov x13,x14\nmov x10,xzr\nmov x14,xzr\nb 3f\n\
+         1:\nmov x13,xzr\nmov x14,xzr\nmov x15,#128\n\
+         2:\nextr x14,x14,x13,#63\nextr x13,x13,x10,#63\nextr x10,x10,x9,#63\nlsl x9,x9,#1\n\
+         subs x16,x13,x11\nsbcs x17,x14,x12\nb.lo 4f\nmov x13,x16\nmov x14,x17\norr x9,x9,#1\n\
+         4:\nsubs x15,x15,#1\nb.ne 2b\n3:\n",
+    );
+    if remainder {
+        out.push_str("mov x9,x13\nmov x10,x14\n");
+    }
+    if sign {
+        out.push_str(if remainder { "fmov x15,d18\n" } else { "fmov x15,d17\n" });
+        negate(out, 9, 10, 15);
+    }
+}
