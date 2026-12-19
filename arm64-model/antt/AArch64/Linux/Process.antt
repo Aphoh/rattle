@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What Linux does at an `svc #0` of a single-threaded process, as a relation, since Linux chooses
+-- where `mmap` maps and may refuse it. A call that is not listed has no answer, so no run passes it.
+use AArch64.Linux.Abi.{
+    EINVAL, ENOMEM, PageSize, map_private_anon, pageBytes, prot_rw, sys_exit, sys_exit_group, sys_mmap, sys_munmap
+}
+use AArch64.Memory.{Mem, Mem-perm, Perm-rw}
+use AArch64.State.{CpuState, Exited, setMem, setStatus}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, Nat, addBits, addNat, divNat, eqBits, if◌then◌else◌, modNat, mulNat, none, some, subBits, subNat, ◌#◌, ◌%◌, ◌&&&◌,
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+}
+from native.Bool use leb, ltb
+
+-- What Linux keeps of the process beyond the CPU state.
+pub record Proc : Type 0 where
+  pub page : PageSize
+
+abbrev pub LinuxState : Type 0
+LinuxState = CpuState Proc (Unit {0})
+
+unfoldable pub x : LinuxState → Nat → Bits 64
+x s i = s.regs (i # 5)
+
+-- `n` rounded up to whole pages.
+unfoldable pub pages : PageSize → Nat → Nat
+pages p n = (n + pageBytes p - 1) / pageBytes p * pageBytes p
+
+-- Whether `b` is one of the `n` bytes from `a`.
+unfoldable pub inRange : Bits 64 → Nat → Bits 64 → Bool
+inRange a n b = leb (Bits.toNat a) (Bits.toNat b) && ltb (Bits.toNat b) (Bits.toNat a + n)
+
+-- `n` zero bytes at `a`, readable and writable.
+unfoldable pub mapAnon : Mem (Unit {0}) → Bits 64 → Nat → Mem (Unit {0})
+mapAnon m a n = record { cells = λ b. if inRange a n b then some (some (Perm-rw, tt), 0 # 8) else m.cells b }
+
+unfoldable pub unmap : Mem (Unit {0}) → Bits 64 → Nat → Mem (Unit {0})
+unmap m a n = record { cells = λ b. if inRange a n b then none else m.cells b }
+
+-- Back at the next instruction with `v` in x0.
+unfoldable pub ret : LinuxState → Bits 64 → LinuxState
+ret s v = record s { regs = λ i. if i == 0x0 # 5 then v else s.regs i; pc = s.pc + 4 # 64 }
+
+unfoldable pub neg : Nat → Bits 64
+neg e = 0 # 64 - e # 64
+
+-- An anonymous private read-write `mmap` with no address hint.
+abbrev pub AnonMap : LinuxState → Type 0
+AnonMap s =
+    (x s 8 ≡ sys_mmap) × (x s 0 ≡ 0 # 64) × (x s 2 ≡ prot_rw) × (x s 3 ≡ map_private_anon)
+    × (x s 4 ≡ 0xffffffffffffffff # 64) × (x s 5 ≡ 0 # 64)
+
+-- `n` bytes from `a` are whole pages below 2^48 that nothing maps.
+abbrev pub Free : LinuxState → Bits 64 → Nat → Type 0
+Free s a n =
+    (Bits.toNat a % pageBytes s.os.page ≡ 0) × (Bits.toNat a + n ≤ 2 ^ 48)
+    × ((i : Nat) → i < n → Mem-perm s.mem (a + i # 64) ≡ none)
+
+-- The process ends with the low byte of x0.
+unfoldable pub exited : LinuxState → LinuxState
+exited s = setStatus s (Exited (x s 0 &&& 0xff # 64))
+
+pub data LinuxSvc : LinuxState → LinuxState → Type 0 where
+  -- One thread, so `exit` ends the process too. The parent sees the low byte.
+  exit_group : {s : LinuxState} → x s 8 ≡ sys_exit_group
+      → LinuxSvc s (exited s)
+  exit : {s : LinuxState} → x s 8 ≡ sys_exit → LinuxSvc s (exited s)
+  mmap : {s : LinuxState} (a : Bits 64) → AnonMap s → 0 < Bits.toNat (x s 1)
+      → Free s a (pages s.os.page (Bits.toNat (x s 1)))
+      → LinuxSvc s (ret (setMem s (mapAnon s.mem a (pages s.os.page (Bits.toNat (x s 1))))) a)
+  mmap_refused : {s : LinuxState} → AnonMap s → LinuxSvc s (ret s (neg ENOMEM))
+  munmap : {s : LinuxState} → x s 8 ≡ sys_munmap → Bits.toNat (x s 0) % pageBytes s.os.page ≡ 0
+      → 0 < Bits.toNat (x s 1) → Bits.toNat (x s 0) + pages s.os.page (Bits.toNat (x s 1)) ≤ 2 ^ 64
+      → LinuxSvc s (ret (setMem s (unmap s.mem (x s 0) (pages s.os.page (Bits.toNat (x s 1))))) (0 # 64))
+  munmap_invalid : {s : LinuxState} → x s 8 ≡ sys_munmap
+      → (Bits.toNat (x s 0) % pageBytes s.os.page ≢ 0) ⊎ (Bits.toNat (x s 1) ≡ 0)
+      → LinuxSvc s (ret s (neg EINVAL))

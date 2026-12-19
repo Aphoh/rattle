@@ -17,6 +17,15 @@ changed code, permissions and stacks.
 `binary_value (add wrapping)` on the input registers interpreted as unsigned
 64-bit values, for every state that `add_returns` covers. See [the operator theorem](../proofs/mir/src/Lib.antt).
 
+`Arm64.AddProcess.add_process` runs the whole linked fixture as a Linux process
+in the model: for 4 KiB and 64 KiB pages, `execve` of the ELF's image with
+argv `add` and its stack below 0xffffffff0000 runs 406 steps through `_start`,
+`__rt_main` and `rt_f1` to `exit_group(42)`, and the run is a `Steps` trace of
+the Linux SVC relation. [image-antt.py](image-antt.py) writes the image, and
+the check fails unless [AddImage.antt](../proofs/src/AddImage.antt) is the image
+of the given ELF. See [the theorem](../proofs/src/AddProcess.antt) and
+[the process model](../../../../arm64-model/antt/AArch64/Linux).
+
 ## Reproduce
 
 From the `rattle/` directory containing `tools/`, run the following with the
@@ -36,8 +45,10 @@ The check compares the 60 linked instruction bytes with the proof fixture,
 checks the direct caller branch, and checks both projects with both kernels in
 fresh caches. The machine proof enables the native natural-number extension.
 The Rattle operator proof also enables the native character and string
-extensions used by Rattle's language semantics. On Grace the fixture process
-should exit with status 42.
+extensions used by Rattle's language semantics. The fixture process exits with
+status 42; [modal-run.py](modal-run.py) runs ELF files on Modal arm64 with
+`modal run tools/arm64-asm/verify/modal-run.py --elf A.elf,B.elf` (Modal 1.7 or
+later).
 
 For incremental proof edits, stay in `tools/arm64-asm/proofs` and reuse a
 project cache. The checker runs directly on the AnTT modules without compiling

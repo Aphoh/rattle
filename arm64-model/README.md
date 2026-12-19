@@ -40,8 +40,30 @@ the PC: this is the single-threaded semantics, and the ARMv8 memory model is a s
   `rattle/tools/arm64-asm/verify/bind-add.py ADD_ELF` checks that `entry` and the words in
   `Add.antt` are what the linked ELF holds and that `main` calls `entry` with a BL. The regressions
   and the MIR operator theorem `Arm64Mir.add_agrees` are in `rattle/tools/arm64-asm/proofs`.
-- `Run`: `run n s`, an executable runner of at most `n` steps that stops at an SVC, and
-  `run_sound`, that each run is a `Steps` trace.
+- `Run`: `runWith h n s`, an executable runner of at most `n` steps whose SVCs `h` answers or
+  declines, and `runWith_sound`, that each run is a `Steps` trace of any SVC relation that holds
+  of `h`'s answers; `run` declines every SVC.
+
+## Linux
+
+`antt/AArch64/Linux` is a single-threaded process under Linux on AArch64, for 4 KiB and 64 KiB
+pages (`Abi.PageSize`):
+
+- `Abi`: the generic system-call numbers, errnos and auxv keys it uses.
+- `Process`: `Proc`, what Linux keeps beyond the CPU state, and `LinuxSvc`, the SVC relation:
+  `exit` and `exit_group` end the process with the low byte of x0, an anonymous read-write `mmap`
+  maps zeroed whole pages anywhere free below 2^48 or fails with ENOMEM, and `munmap` unmaps whole
+  pages or fails with EINVAL. Any other call has no answer, so no run passes it.
+- `Load`: `start p img l`, the state `execve` gives a static `Image` (its PT_LOAD segments mapped by
+  whole pages of size `p`, `.bss` zeroed) with the stack of `Launch` `l` (argc, argv, envp and an
+  auxv with AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_ENTRY and AT_RANDOM), every register zero and
+  pc at the entry; `launchOk` is what the launch and image must satisfy.
+- `Run`: `runLinux`, which answers `exit` and `exit_group` and stops at the calls whose answer
+  Linux chooses, and `runLinux_sound`.
+
+Not modelled yet: signals and faults as signals, the vDSO, threads, files and the other calls, and
+the random placement of the stack within its mapping. `rattle/tools/arm64-asm/proofs` proves the
+whole linked wrapping-add fixture exits with 42 as such a process (`Arm64.AddProcess.add_process`).
 
 ## Checking
 
