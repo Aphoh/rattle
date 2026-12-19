@@ -1,0 +1,160 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Every run of Linux from a state, as a tree. A node that goes on says, for each step Linux may
+-- take, the tree after it: a plain step goes one way, and a call goes as Linux answers. Each node
+-- says what MIR may show there, so a tree from the launch gives `RunsAs`.
+
+from AArch64.Linux.Abi use sys_write
+from AArch64.Linux.Ends use NoSvc, count, moving, plain_step, svc_not_plain, widen_plain
+from AArch64.Linux.Process use LinuxState, LinuxSvc, Proc, x
+from AArch64.Memory use vmMetaUnit
+from AArch64.Semantics use
+    Step, Steps, exec, exec_svc, fetchMem, halt_unmapped, isSvc0, stay, step, wrapSvcState
+from AArch64.State use ExecStatus, Running
+from AArch64.Syntax use system
+from Arm64Refinement.Linux use
+    IsFinal, RunsAs, calm, events_of, status_at, status_from, step_events, write_events
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use Allows, HangingCalls, Snapshot, Source, Status, running
+from RattleBehavior.Executable use MayShow
+from RattleDenotation.Platform use Event
+from X86.Init use eqBits, false, some, ◌#◌, ◌==◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub seen : Status → List Event → Snapshot
+seen status trace = record { status = status; trace = trace; ledger = calm }
+
+pub append_nil : (l : List Event) → l ++ [] ≡ l
+append_nil [] = refl
+append_nil (a ∷ l) = ap (λ rest. a ∷ rest) (append_nil l)
+
+pub append_assoc : (a b c : List Event) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_assoc [] b c = refl
+append_assoc (e ∷ a) b c = ap (λ rest. e ∷ rest) (append_assoc a b c)
+
+pub running_at : {s : LinuxState} → s.status ≡ Running → status_at s ≡ running
+running_at {s} r = ap (λ (st : ExecStatus). status_from st (fetchMem {OsExt = Proc} s.mem s.pc)) r
+
+-- `n` bounds how many steps a run takes.
+pub data Tree (source : Source) : LinuxState → List Event → ℕ → Type 0 where
+  stops : {s : LinuxState} {trace : List Event} {n : ℕ}
+      → IsFinal s
+      → MayShow source (seen (status_at s) trace)
+      → ((may_hang : HangingCalls) → Allows source may_hang (λ _. seen (status_at s) trace))
+      → Tree source s trace n
+  goes : {s : LinuxState} {trace : List Event} {n : ℕ}
+      → s.status ≡ Running
+      → MayShow source (seen running trace)
+      -- Linux may give no answer to a call.
+      → (IsFinal s → (may_hang : HangingCalls) → Allows source may_hang (λ _. seen running trace))
+      → ((b : LinuxState) (h : Step LinuxSvc s b) → Tree source b (trace ++ step_events h) n)
+      → Tree source s trace (suc n)
+
+mod _ {source : Source} where
+  shown : {status : Status} {one other : List Event} → one ≡ other
+      → MayShow source (seen status one) → MayShow source (seen status other)
+  shown {status} e m = subst (λ (trace : List Event). MayShow source (seen status trace)) e m
+
+  allowed_as : {status : Status} {one other : List Event} → one ≡ other → (may_hang : HangingCalls)
+      → Allows source may_hang (λ _. seen status one) → Allows source may_hang (λ _. seen status other)
+  allowed_as {status} e may_hang a =
+      subst (λ (trace : List Event). Allows source may_hang (λ _. seen status trace)) e a
+
+  pub explains : {s now : LinuxState} {trace : List Event} {n : ℕ} → Tree source s trace n
+      → (p : Steps LinuxSvc s now) → MayShow source (seen (status_at now) (trace ++ events_of p))
+  explains {trace = trace} (stops _ m _) (stay _) = shown (sym (append_nil trace)) m
+  explains (stops final _ _) (step h _) = absurd (final _ h)
+  explains {s = s} {trace = trace} (goes r m _ _) (stay _) =
+      subst⁻¹ (λ (status : Status). MayShow source (seen status (trace ++ []))) (running_at {s = s} r)
+        (shown (sym (append_nil trace)) m)
+  explains {trace = trace} (goes _ _ _ next) (step h p) =
+      shown (append_assoc trace (step_events h) (events_of p)) (explains (next _ h) p)
+
+  pub within : {s now : LinuxState} {trace : List Event} {n : ℕ} → Tree source s trace n
+      → (p : Steps LinuxSvc s now) → count p ≤ n
+  unfolding count
+  within (stops _ _ _) (stay _) = omega
+  within (stops final _ _) (step h _) = absurd (final _ h)
+  within (goes _ _ _ _) (stay _) = omega
+  within (goes _ _ _ next) (step h p) = let k = within (next _ h) p in omega
+
+  pub ends_well : {s now : LinuxState} {trace : List Event} {n : ℕ} → Tree source s trace n
+      → (p : Steps LinuxSvc s now) → IsFinal now → (may_hang : HangingCalls)
+      → Allows source may_hang (λ _. seen (status_at now) (trace ++ events_of p))
+  ends_well {trace = trace} (stops _ _ a) (stay _) _ may_hang =
+      allowed_as (sym (append_nil trace)) may_hang (a may_hang)
+  ends_well (stops final _ _) (step h _) _ _ = absurd (final _ h)
+  ends_well {s = s} {trace = trace} (goes r _ stuck _) (stay _) final may_hang =
+      subst⁻¹ (λ (status : Status). Allows source may_hang (λ _. seen status (trace ++ [])))
+        (running_at {s = s} r) (allowed_as (sym (append_nil trace)) may_hang (stuck final may_hang))
+  ends_well {trace = trace} (goes _ _ _ next) (step h p) final may_hang =
+      allowed_as (append_assoc trace (step_events h) (events_of p)) may_hang
+        (ends_well (next _ h) p final may_hang)
+
+  -- The theorem: a tree from the first state, with nothing shown yet.
+  pub runs_by : {first : LinuxState} {n : ℕ} → Tree source first [] n → RunsAs source first
+  runs_by {n = n} t = record {
+    is_explained = λ now p. explains t p;
+    ends = (n, λ now p. within t p);
+    is_allowed = λ now p final may_hang. ends_well t p final may_hang;
+  }
+
+  -- ## Building a tree
+
+  plain_silent : {s a b : LinuxState} → Step NoSvc s a → (h : Step LinuxSvc s b) → step_events h ≡ []
+  plain_silent _ (exec _ _ _) = refl
+  plain_silent _ (halt_unmapped _ _) = refl
+  plain_silent (exec _ f n) (exec_svc _ g _) =
+      absurd (svc_not_plain (subst (λ i. isSvc0 i ≡ false) (cc (sym f ∙ g)) n))
+  plain_silent (exec_svc _ _ e) (exec_svc _ _ _) = absurd e.1
+  plain_silent (halt_unmapped _ f) (exec_svc _ g _) = absurd (cc (sym f ∙ g))
+
+  -- One plain step.
+  pub plain : {s a : LinuxState} {trace : List Event} {n : ℕ} → Step NoSvc s a
+      → MayShow source (seen running trace) → Tree source a trace n → Tree source s trace (suc n)
+  plain {a = a} {trace = trace} {n = n} g m t =
+      goes (moving g) m (λ final _. absurd (final _ (widen_plain g))) λ b h.
+        subst⁻¹ (λ (z : LinuxState). Tree source z (trace ++ step_events h) n) (plain_step g h)
+          (subst⁻¹ (λ (shown : List Event). Tree source a shown n)
+            (ap (λ (rest : List Event). trace ++ rest) (plain_silent g h) ∙ append_nil trace) t)
+
+  -- A run of plain steps.
+  pub stretch : {s u : LinuxState} {trace : List Event} {n : ℕ} → (r : Steps NoSvc s u)
+      → MayShow source (seen running trace) → Tree source u trace n
+      → Tree source s trace (count r + n)
+  unfolding count
+  stretch {trace = trace} {n = n} (stay _) _ t =
+      let e : n ≡ zero + n = omega in subst (λ (k : ℕ). Tree source _ trace k) e t
+  stretch {s = s} {trace = trace} {n = n} (step g r) m t =
+      let e : suc (count r + n) ≡ suc (count r) + n = omega in
+      subst (λ (k : ℕ). Tree source s trace k) e (plain g m (stretch r m t))
+
+  pub weaken : {s : LinuxState} {trace : List Event} {n : ℕ} → Tree source s trace n
+      → (m : ℕ) → n ≤ m → Tree source s trace m
+  weaken (stops final m a) _ _ = stops final m a
+  weaken (goes _ _ _ _) zero le = let no : ⊥ = omega in absurd no
+  weaken (goes r m stuck next) (suc k) le = goes r m stuck λ b h. weaken (next b h) k omega
+
+  answer_of : {u b : LinuxState} {trace : List Event} {n : ℕ}
+      → fetchMem {OsExt = Proc} u.mem u.pc ≡ some (system false (0 # 16))
+      → ((raw : LinuxState) → LinuxSvc u raw
+          → Tree source (wrapSvcState u raw)
+              (trace ++ write_events (x u 8 == sys_write) u (wrapSvcState u raw)) n)
+      → (h : Step LinuxSvc u b) → Tree source b (trace ++ step_events h) n
+  answer_of k _ (exec _ f n) = absurd (svc_not_plain (subst (λ i. isSvc0 i ≡ false) (cc (sym f ∙ k)) n))
+  answer_of k _ (halt_unmapped _ f) = absurd (cc (sym f ∙ k))
+  answer_of {u = u} {trace = trace} {n = n} _ answers (exec_svc _ _ e) =
+      subst⁻¹ (λ (z : LinuxState). Tree source z (trace ++ write_events (x u 8 == sys_write) u z) n)
+        e.2 (answers e.0 e.1)
+
+  -- A call, with a tree for each answer Linux may give.
+  pub calls : {u : LinuxState} {trace : List Event} {n : ℕ}
+      → u.status ≡ Running
+      → fetchMem {OsExt = Proc} u.mem u.pc ≡ some (system false (0 # 16))
+      → MayShow source (seen running trace)
+      → (IsFinal u → (may_hang : HangingCalls) → Allows source may_hang (λ _. seen running trace))
+      → ((raw : LinuxState) → LinuxSvc u raw
+          → Tree source (wrapSvcState u raw)
+              (trace ++ write_events (x u 8 == sys_write) u (wrapSvcState u raw)) n)
+      → Tree source u trace (suc n)
+  calls r k m stuck answers = goes r m stuck λ b h. answer_of k answers h
