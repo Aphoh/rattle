@@ -28,16 +28,51 @@ __rt_bounds:
 
 // Linux supplies argc, argv, NULL, envp, NULL, then auxv. The Rattle
 // library expects six bounds, including the ends of both string ranges.
-function _start
+// A C program's own `_start` takes precedence, and calls `main`.
+    .balign 4
+    .weak _start
+    .hidden _start
+    .type _start,%function
+_start:
+    .cfi_startproc
     .cfi_undefined 30
     mov x29,xzr
     mov x30,xzr
-    adrp x9,__rt_bounds
-    add x9,x9,:lo12:__rt_bounds
     ldr x10,[sp]
     add x11,sp,#8
     add x12,x11,x10,lsl #3
     add x12,x12,#8
+    bl __rt_arguments
+    bl __rt_main
+    and x0,x0,#255
+    mov x8,#94
+    svc #0
+    brk #0
+end _start
+
+function main
+    stp x29,x30,[sp,#-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset 29,-16
+    .cfi_offset 30,-8
+    mov x29,sp
+    mov x10,x0
+    mov x11,x1
+    mov x12,x2
+    bl __rt_arguments
+    bl __rt_main
+    and x0,x0,#255
+    ldp x29,x30,[sp],#16
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+end main
+
+// Records argc in x10, argv in x11 and envp in x12.
+function __rt_arguments
+    adrp x9,__rt_bounds
+    add x9,x9,:lo12:__rt_bounds
     stp x11,x12,[x9,#24]
     cbnz x10,.Largs
     // On kernels that allow argc == 0, the empty argument string
@@ -70,12 +105,8 @@ function _start
     cbnz w15,.Llast_env
 .Lready:
     str x14,[x9,#16]
-    bl __rt_main
-    and x0,x0,#255
-    mov x8,#94
-    svc #0
-    brk #0
-end _start
+    ret
+end __rt_arguments
 
 // Rattle's mapping primitives return null on an error. Linux rounds
 // lengths to its own page size. No 4 KiB page arithmetic is needed.
