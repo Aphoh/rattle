@@ -9,12 +9,20 @@ echo "AArch64 Linux with $(getconf PAGESIZE)-byte pages"
 failed=0
 for expected in *.expected; do
     name=${expected%.expected}
-    if [[ -e $name.ulimit ]]; then
+    if [[ -e $name.gvisor && $(uname -r) == *gvisor* ]]; then
+        echo "$name: not run, since under gVisor $(cat "$name.gvisor")"
+        continue
+    fi
+    if [[ -e $name.scratch ]]; then
+        scratch=$(mktemp -d)
+        (cd "$scratch" && exec "$OLDPWD/$name" "$scratch") > "$name.actual" 2> /dev/null
+    elif [[ -e $name.ulimit ]]; then
         (ulimit -s "$(cat "$name.ulimit")" && exec "./$name") > "$name.actual" 2> /dev/null
     else
         "./$name" > "$name.actual" 2> /dev/null
     fi
     status=$?
+    [[ -e $name.scratch ]] && rm -rf "$scratch"
     want=$(cat "$name.status")
     # A panic is UDF, which raises SIGILL, and an overflow BRK, which raises
     # SIGTRAP on Linux. gVisor, which Modal uses, reports SIGILL for both.

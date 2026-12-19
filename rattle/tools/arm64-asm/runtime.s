@@ -69,6 +69,7 @@ _start:
     bl __rt_arguments
     bl __rt_main_tls
     bl __rt_main_limit
+    bl __rt_ignore_pipes
     bl __rt_main
     and x0,x0,#255
     mov x8,#94
@@ -87,6 +88,7 @@ function main
     mov x12,x2
     bl __rt_arguments
     bl __rt_main_limit
+    bl __rt_ignore_pipes
     bl __rt_main
     and x0,x0,#255
     ldp x29,x30,[sp],#16
@@ -259,6 +261,68 @@ function __rt_stack_default
 1:  mov x10,#0x800000
 2:  ret
 end __rt_stack_default
+
+// Rewrites the AArch64 `struct stat` at x9 as x86-64's, which the standard
+// library reads, in the 144 bytes there. Changes only x9 to x15.
+function __rt_stat_x86
+    ldp w10,w11,[x9,#16]
+    ldp w12,w13,[x9,#24]
+    ldr x14,[x9,#32]
+    ldrsw x15,[x9,#56]
+    str x11,[x9,#16]
+    stp w10,w12,[x9,#24]
+    stp w13,wzr,[x9,#32]
+    str x14,[x9,#40]
+    str x15,[x9,#56]
+    stp xzr,xzr,[x9,#120]
+    str xzr,[x9,#136]
+    ret
+end __rt_stat_x86
+
+// poll(x0 fds, x1 count, w2 milliseconds or negative for no limit), as ppoll.
+function __rt_poll
+    sub sp,sp,#16
+    .cfi_adjust_cfa_offset 16
+    sxtw x9,w2
+    mov x2,xzr
+    tbnz x9,#63,1f
+    mov x10,#1000
+    udiv x11,x9,x10
+    msub x12,x11,x10,x9
+    mov x13,#0x4240
+    movk x13,#0xf,lsl #16
+    mul x12,x12,x13
+    stp x11,x12,[sp]
+    mov x2,sp
+1:  mov x3,xzr
+    mov x4,xzr
+    mov x8,#73
+    svc #0
+    add sp,sp,#16
+    .cfi_adjust_cfa_offset -16
+    ret
+end __rt_poll
+
+// Writing to a closed pipe then gives an error, where it would have killed the
+// process, as on x86-64.
+function __rt_ignore_pipes
+    adrp x1,.Lignore_action
+    add x1,x1,:lo12:.Lignore_action
+    mov x0,#13
+    mov x2,xzr
+    mov x3,#8
+    mov x8,#134
+    svc #0
+    ret
+end __rt_ignore_pipes
+
+.pushsection .rodata
+.balign 8
+// A struct sigaction whose handler is SIG_IGN.
+.Lignore_action:
+    .quad 1
+    .zero 24
+.popsection
 
 // Gives this thread a stack from limit x12 to top x13.
 function __rt_set_stack
