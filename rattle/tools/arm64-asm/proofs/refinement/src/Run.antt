@@ -1,0 +1,205 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Running the model's own steps in the function-refinement framework. A model state `s` stands for a
+-- `Cpu` if lifting the `Cpu` gives `s`, whatever the schedule of store-exclusive failures. A step of the
+-- model from there that keeps the shape of memory, and changes no code and no byte that the rights
+-- don't let it write, is then the processor's only step, to the `Cpu` that stands for the next state.
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem, Mem-read8, Mem-write64, Mem-write8, Perm, cellOnWrite, vmMetaUnit}
+use AArch64.Proofs.Mem.{Outside, read8_write64_outside}
+use AArch64.Semantics.{fetchMem, isSvc0}
+use AArch64.State.{CpuState, Running}
+use AArch64.Syntax.{Instr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{Option, eqBits, none, ◌==◌}
+use X86.Proofs.Basics.{by_cases, eq_of_beq}
+from Arm64Refinement.Processor use
+    Abi, MayRun, Registers, Step, aarch64, byte, fetched, grants_write, is_code, is_plain, lift, lower,
+    perm
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleFunction.Simulation use Reaches, State, after_instruction, by_instruction, plain_rights
+from RattleFunction.Processor use Setting
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Model : Type 0
+Model = CpuState (Unit {0}) (Unit {0})
+
+abbrev pub Stands : Image → Rights → Cpu Registers → Model → Type 0
+Stands image rights cpu s = (fails : List Bool) → lift image rights cpu fails ≡ record s { exclFails = fails }
+
+-- Each cell is mapped as the rights say, with its byte.
+abbrev pub Shape : Image → Rights → Mem (Unit {0}) → Type 0
+Shape image rights m =
+    (a : Bits 64) → m.cells a ≡ some (perm image rights (Bits.toNat a), Mem-read8 m a)
+
+abbrev pub Fixed : Image → Rights → (address : ℕ) → Bool
+Fixed image rights address = is_code image address || not (grants_write rights address)
+
+-- From `before` to `after`, code and the bytes that may not be written stay.
+abbrev pub Moves : Image → Rights → (before after : Mem (Unit {0})) → Type 0
+Moves image rights before after =
+    (a : Bits 64) → Fixed image rights (Bits.toNat a) ≡ true → Mem-read8 after a ≡ Mem-read8 before a
+
+pub of_nat_8 : (b : Bits 8) → Bits.ofNat 8 (Bits.toNat b) ≡ b
+unfolding BitVec.toNat BitVec.ofNat
+of_nat_8 b = BitVec.ext _ _ (grind (BitVec.toNat_lt b))
+
+pub of_nat_64 : (a : Bits 64) → Bits.ofNat 64 (Bits.toNat a) ≡ a
+unfolding BitVec.toNat BitVec.ofNat
+of_nat_64 a = BitVec.ext _ _ (grind (BitVec.toNat_lt a))
+
+pub below : (a : Bits 64) → ltb (Bits.toNat a) (2 ^ 64) ≡ true
+below a = grind (BitVec.toNat_lt a)
+
+on_write : (cell : Option (Perm × Unit {0})) (b : Bits 8) → cellOnWrite (some (cell, b)) ≡ cell
+unfolding cellOnWrite vmMetaUnit
+on_write none b = refl
+on_write (some pv) b = refl
+
+cond_cond : (b : Bool) (x y w : ℕ) → cond b x (cond b y w) ≡ cond b x w
+cond_cond true x y w = refl
+cond_cond false x y w = refl
+
+-- Lowering twice keeps the first `Cpu`'s bytes only where the rights forbid writing.
+pub lower_lower : (rights : Rights) (cpu : Cpu Registers) (y z : Model)
+    → lower rights (lower rights cpu y) z ≡ lower rights cpu z
+unfolding lower
+lower_lower rights cpu y z = λ i. record {
+  registers = record {
+    regs = z.regs; vregs = z.vregs; sp = z.sp; pc = z.pc; pstate = z.pstate; tpidr = z.tpidrEl0;
+    fpsr = z.fpsr; dit = z.dit };
+  bytes = λ n.
+      cond_cond (grants_write rights n && ltb n (2 ^ 64))
+        (Bits.toNat (Mem-read8 z.mem (Bits.ofNat 64 n))) (Bits.toNat (Mem-read8 y.mem (Bits.ofNat 64 n)))
+        (cpu.bytes n) i;
+}
+
+mod _ {image : Image} {rights : Rights} where
+  pub shape_write8 : (m : Mem (Unit {0})) (a : Bits 64) (v : Bits 8)
+      → Shape image rights m → Shape image rights (Mem-write8 m a v)
+  unfolding Mem-write8 Mem-read8
+  shape_write8 m a v shape c =
+      by_cases (c == a)
+        (λ h. grind_qf (shape a, on_write (perm image rights (Bits.toNat a)) (Mem-read8 m a),
+            ap (λ z. perm image rights (Bits.toNat z)) (eq_of_beq c a h)))
+        (λ h. grind_qf (shape c))
+
+  pub shape_write64 : (m : Mem (Unit {0})) (a v : Bits 64)
+      → Shape image rights m → Shape image rights (Mem-write64 m a v)
+  unfolding Mem-write64
+  shape_write64 m a v shape =
+      shape_write8 _ _ _ (shape_write8 _ _ _ (shape_write8 _ _ _ (shape_write8 _ _ _
+        (shape_write8 _ _ _ (shape_write8 _ _ _ (shape_write8 _ _ _ (shape_write8 _ _ _ shape)))))))
+
+  pub moves_write64 : (m : Mem (Unit {0})) (a v : Bits 64)
+      → ((c : Bits 64) → Fixed image rights (Bits.toNat c) ≡ true → Outside a 8 c)
+      → Moves image rights m (Mem-write64 m a v)
+  moves_write64 m a v outside c h = read8_write64_outside m a c v (outside c h)
+
+  pub moves_then : {m0 m1 m2 : Mem (Unit {0})}
+      → Moves image rights m0 m1 → Moves image rights m1 m2 → Moves image rights m0 m2
+  moves_then {m0} {m1} {m2} first second c h = second c h ∙ first c h
+
+  pub moves_none : (m : Mem (Unit {0})) → Moves image rights m m
+  moves_none m c h = refl
+
+mod _ (image : Image) (rights : Rights) where
+  pub read_of : {cpu : Cpu Registers} {s : Model} → Stands image rights cpu s
+      → (a : Bits 64) → Mem-read8 s.mem a ≡ Bits.ofNat 8 (byte image cpu (Bits.toNat a))
+  unfolding Mem-read8 lift
+  read_of {cpu} {s} st a = sym (ap (λ z. Mem-read8 z.mem a) (st []))
+
+  pub shape_of : {cpu : Cpu Registers} {s : Model} → Stands image rights cpu s → Shape image rights s.mem
+  unfolding lift
+  shape_of {cpu} {s} st a =
+      sym (ap (λ (z : Model). z.mem.cells a) (st []))
+        ∙ ap (λ b. some (perm image rights (Bits.toNat a), b)) (sym (read_of {s = s} st a))
+
+  -- What the lowered `Cpu` gives for a byte is the model's.
+  same_byte : (cpu : Cpu Registers) (s : Model)
+      → ((a : Bits 64) → Fixed image rights (Bits.toNat a) ≡ true
+          → Mem-read8 s.mem a ≡ Bits.ofNat 8 (byte image cpu (Bits.toNat a)))
+      → (a : Bits 64) → Bits.ofNat 8 (byte image (lower rights cpu s) (Bits.toNat a)) ≡ Mem-read8 s.mem a
+  unfolding byte lower
+  same_byte cpu s kept a =
+      grind_qf (kept a, of_nat_8 (Mem-read8 s.mem a), of_nat_64 a, below a)
+
+  pub relift : (cpu : Cpu Registers) (s : Model)
+      → s.status ≡ Running
+      → Shape image rights s.mem
+      → ((a : Bits 64) → Fixed image rights (Bits.toNat a) ≡ true
+          → Mem-read8 s.mem a ≡ Bits.ofNat 8 (byte image cpu (Bits.toNat a)))
+      → Stands image rights (lower rights cpu s) s
+  unfolding lift lower
+  relift cpu s running shape kept fails = λ i. record {
+    regs = s.regs;
+    vregs = s.vregs;
+    sp = s.sp;
+    pc = s.pc;
+    pstate = s.pstate;
+    mem = record {
+      cells = λ a.
+          (ap (λ b. some (perm image rights (Bits.toNat a), b)) (same_byte cpu s kept a) ∙ sym (shape a)) i };
+    tpidrEl0 = s.tpidrEl0;
+    fpsr = s.fpsr;
+    dit = s.dit;
+    exclFails = fails;
+    status = sym running i;
+    os = tt;
+  }
+
+  -- One step of the model is the processor's step.
+  pub advance : (cpu : Cpu Registers) (s t : Model) (i : Instr)
+      → is_plain rights ≡ true
+      → Stands image rights cpu s
+      → fetchMem {OsExt = Unit {0}} s.mem s.pc ≡ some i
+      → isSvc0 i ≡ false
+      → ((fails : List Bool) → execInstPure i (record s { exclFails = fails }) ≡ record t { exclFails = fails })
+      → t.status ≡ Running
+      → Shape image rights t.mem
+      → Moves image rights s.mem t.mem
+      → MayRun image rights cpu
+        × ((next : Cpu Registers) → Step image rights cpu next
+            → (next ≡ lower rights cpu t) × Stands image rights next t)
+  unfolding fetched lift lower
+  advance cpu s t i plain st f svc e running shape moves =
+      let fetch_eq : fetched image rights cpu ≡ some i =
+          ap (λ (z : Model). fetchMem {OsExt = Unit {0}} z.mem z.pc) (st []) ∙ f in
+      let kept : (a : Bits 64) → Fixed image rights (Bits.toNat a) ≡ true
+          → Mem-read8 t.mem a ≡ Bits.ofNat 8 (byte image cpu (Bits.toNat a)) =
+          λ a h. moves a h ∙ read_of {s = s} st a in
+      let stands = relift cpu t running shape kept in
+      ((plain, i, fetch_eq, svc,
+          λ fails. ap (λ (z : Model). z.status) (ap (execInstPure i) (st fails) ∙ e fails) ∙ running),
+        λ next h.
+          let same : h.0 ≡ i = some-injective h.0 i (sym h.1 ∙ fetch_eq) in
+          let moved : next ≡ lower rights cpu t =
+              h.5 ∙ ap (λ j. lower rights cpu (execInstPure j (lift image rights cpu h.3))) same
+                ∙ ap (lower rights cpu) (ap (execInstPure i) (st h.3) ∙ e h.3) in
+          (moved, subst (λ c. Stands image rights c t) (sym moved) stands))
+
+mod _ (abi : Abi) (setting : Setting) where
+  -- The code takes the model's step from `s` to `t`.
+  pub by_model : {Goal : State (aarch64 abi) → Type 0} {now : State (aarch64 abi)} (s t : Model) (i : Instr)
+      → Stands setting.image (plain_rights (aarch64 abi) setting now) now.cpu s
+      → fetchMem {OsExt = Unit {0}} s.mem s.pc ≡ some i
+      → isSvc0 i ≡ false
+      → ((fails : List Bool) → execInstPure i (record s { exclFails = fails }) ≡ record t { exclFails = fails })
+      → t.status ≡ Running
+      → Shape setting.image (plain_rights (aarch64 abi) setting now) t.mem
+      → Moves setting.image (plain_rights (aarch64 abi) setting now) s.mem t.mem
+      → ((cpu : Cpu Registers)
+          → cpu ≡ lower (plain_rights (aarch64 abi) setting now) now.cpu t
+          → Stands setting.image (plain_rights (aarch64 abi) setting now) cpu t
+          → Reaches (aarch64 abi) setting Goal (after_instruction (aarch64 abi) setting now cpu))
+      → Reaches (aarch64 abi) setting Goal now
+  by_model {Goal} {now} s t i st f svc e running shape moves rest =
+      let go = advance setting.image (plain_rights (aarch64 abi) setting now) now.cpu s t i refl st f svc e running
+        shape moves in
+      by_instruction go.0 (λ cpu h. let o = go.1 cpu h in rest cpu o.0 o.1)
