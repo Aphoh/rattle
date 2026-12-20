@@ -123,8 +123,13 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   frame at the request. `zip-map-pointer-tail-check` checks the
   seven MIR statements that store both headers and form the payload
   pointer for a symbolic aligned base and live provenance, given the
-  preceding sizing locals. The paired launch proof uses the concrete
-  address above.
+  preceding sizing locals.
+- `zip-map-full-mir-check` executes the full successful MIR continuation
+  from the pending map reply to the allocator return at a symbolic
+  base. `zip-map-live-gate-check` derives the required occupied image
+  byte from the actual launch and pairs an admitted native mapping
+  with that source return. The source and the native vector agree on
+  the pointer and expose a live 512 KiB payload.
 - `zip-heap-map-frame-check` derives the saved frame and intact text
   at the first mapping request from the actual launch trace. Given
   the startup stack headroom and any admitted free mapping, its
@@ -133,6 +138,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   both the caller frame and executable bytes, and follows any modeled
   first reply through the caller's error, EOF, or used-length update
   branch. The input bytes from a successful reply survive those steps.
+  An immediate EOF reaches the linked decoder with a zero-length slice.
+  A first read of 1 through 262,144 bytes reaches a second blocking
+  read at the advanced buffer pointer and with the remaining capacity.
 - `zip-deterministic-prefix-check` follows the executable Linux runner
   from launch through the first allocator iteration with its fixed
   `sysinfo` bytes, an admitted first probe, and stack headroom. Its
@@ -152,8 +160,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   buffer is disjoint from the caller's writes.
   The EOF process theorem resumes the blocked read, checks the caller's
   descriptor through the continuation, constructs the input slice, and
-  follows the actual decoder call. The descriptor contents in the reply
-  state are explicit premises.
+  follows the actual decoder call. The caller-frame proof derives the
+  descriptor at that boundary from the original vector and the read
+  and reply write footprints.
   The loop-header proof checks the capacity guard and reaches the read
   when at least 256 KiB remain. The decoder entry proof checks the
   stack guard and the saved link and argument slots. It then matches

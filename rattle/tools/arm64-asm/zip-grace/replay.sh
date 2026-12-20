@@ -42,6 +42,9 @@ python3 -B "$bundle/decoder/fixture/quote-map.py" "$bundle/decoder/fixture/decom
 python3 -B "$bundle/decoder/fixture/quote-pointer-tail.py" \
     "$bundle/proofs/zip-map-mir-check/src/Capture.antt" |
     cmp - "$bundle/proofs/zip-map-pointer-tail-check/src/Quote.antt"
+python3 -B "$bundle/decoder/fixture/quote-map-success.py" \
+    "$bundle/proofs/zip-map-mir-check/src/Capture.antt" |
+    cmp - "$bundle/proofs/zip-map-full-mir-check/src/Quote.antt"
 bash rattle/bootstrap/mounts/generate.sh
 
 cache=$(mktemp -d)
@@ -51,8 +54,8 @@ export ANTT_CACHE_DIR
 for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
-    zip-null-keep-check zip-keep-bridge-check zip-map-success-bridge-check zip-map-pointer-tail-check \
-    zip-heap-map-frame-check zip-deterministic-prefix-check \
+    zip-null-keep-check zip-keep-bridge-check zip-map-success-bridge-check zip-map-full-mir-check \
+    zip-heap-map-frame-check zip-map-live-gate-check zip-deterministic-prefix-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
@@ -65,11 +68,10 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceKeepBridge.process_launch_paired_keep_return_or_traps \
     --show ZipGraceMapBridge.process_launch_paired_mmap_or_traps \
     --show ZipGraceMapSuccessBridge.process_launch_paired_mmap_return_or_traps \
-    --show ZipGraceMapPointerTail.Body.pointer_tail_denotes \
-    --show ZipGraceHeapMapAny.Success.process_builds_input_vector_at \
-    --show ZipGraceHeapMapFrame.ReadPath.launch_requests_read_at \
-    --show ZipGraceHeapMapFrame.ReadPath.resume_first_read \
-    --show ZipGraceHeapMapFrame.ReadPath.first_read_payload \
+    --show ZipGraceMapLiveGate.process_launch_pairs_input_allocation \
+    --show ZipGraceHeapMapFrame.ReadPath.launch_with_first_read_reply \
+    --show ZipGraceHeapMapFrame.ReadPath.launch_first_eof_enters_decoder \
+    --show ZipGraceHeapMapFrame.ReadPath.short_first_reply_requests_again \
     --show ZipGraceRunnerPrefix.launch_runner_first_iteration_without_retry \
     --show ZipGraceExit.exits_from_main \
     --show GraceZipWholeSvc.Single.single_from_launch \

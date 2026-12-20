@@ -84,6 +84,9 @@ byte-specific proofs and rerun the native tests on the new file.
    The native launch proof now derives the saved frame and intact text
    at that request from the actual startup path. From any admitted free
    mapping it reaches the blocking read into a writable 512 KiB buffer.
+   The paired proof derives occupancy of the linked allocator data page
+   and uses it to match every admitted mapping to the full successful
+   MIR return, with the same pointer and a live 512 KiB source payload.
    The executable runner theorem covers the first scan iteration.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
@@ -106,6 +109,10 @@ byte-specific proofs and rerun the native tests on the new file.
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.
+   It derives the descriptor for an immediate EOF and enters the
+   decoder with an empty slice. A first reply of 1 through 262,144
+   bytes preserves the descriptor and reaches a second blocking read
+   with the rebased pointer and remaining capacity.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated
@@ -165,8 +172,9 @@ byte-specific proofs and rerun the native tests on the new file.
    The preceding history guard pairs the native invalid-distance branch
    with the MIR error branch. The next 21 linked instructions compute
    the shift, remaining count, and table index from matching MIR
-   inputs. The projected MIR table load and its relation to the
-   native word remain open.
+   inputs. A shared proof resolves the projected MIR table load and
+   matches the decoded entry to the native word, given the enclosing
+   layouts and initialized table memory.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the
    first direct allocator call now has a native proof from an admitted
    first-growth launch, given stack-limit headroom. A checked MIR
@@ -183,9 +191,8 @@ byte-specific proofs and rerun the native tests on the new file.
    accesses and the unchanged slots at return. The first mapping
    request's success and ENOMEM steps are checked in the native and
    shared process relations under their page, availability, and host
-   premises. The successful return is paired through both header writes
-   at one placement. The remaining source sizing and control path needs
-   to be proved for arbitrary admitted placements.
+   premises. The symbolic source proof follows the successful sizing
+   and control path through both header writes and the allocator return.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -218,7 +225,7 @@ byte-specific proofs and rerun the native tests on the new file.
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
 | Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
-| Optimized decoder's near-match dispatch | Checked invalid-distance rejection, the exact native lookup, inline copies, and helper calls through the join. The shared table-load relation remains open. |
+| Optimized decoder's near-match dispatch | Checked invalid-distance rejection, the shared lookup and table load with layout and memory premises, inline copies, and helper calls through the join. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

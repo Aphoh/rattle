@@ -1,0 +1,195 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌, ◌<◌, ◌%◌
+from RattleDenotation.Operations use plain
+from RattleLanguage.Bytes use Range, end_of, overlap, overwrite, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, map_pages, store
+from RattleLanguage.Options use all
+from RattleLanguage.Target use address_space
+from RattleMachine.History use Access, History, collide, learn, record_access, sees_conflicts
+from RattleMachine.Proofs.History use sees_conflicts_iff
+from RattleMachine.World use World, perform, plain_access, refusals
+from RattleMemory.Memory use Block, Memory, access, allocate, is_clear_of, perform_memory, pointer_into
+from RattleMemory.Result use Result, done, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, length-append
+from std.Bool use false, true, ◌&&◌, cond
+from std.List use [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceAllocatorMir.State use target
+from ZipGraceMapFullMir.Sizing use Address
+from ZipGraceMapMir.Machine use filled_base, heaps_base, loaded_memory
+from ZipGraceMapMir.Prefix use checks_requested_size, expected_bytes, first_map_request, no_memory_writes
+from ZipGraceMapReturnMir.Memory use final_block, ptr_bytes
+from ZipGraceMapReturnMir.Reply use at, mapped_memory, pages_block
+
+pub record Placement (base : ℕ) : Type 0 where
+    pub address : Address base
+    pub disjoint : (base + expected_bytes ≤ heaps_base) ⊎ (filled_base + 8 ≤ base)
+
+clear_if_apart : (fresh : Range) → (old : Block) →
+    (end_of old.addresses ≤ fresh.start ⊎ end_of fresh ≤ old.addresses.start) →
+    is_clear_of fresh old ≡ true
+clear_if_apart fresh old separation =
+    let disjoint : overlap old.addresses fresh ≡ false =
+        elim separation [ inl past ↦ grind past | inr before ↦ grind before ] in
+    let no_overlap : old.live && overlap old.addresses fresh ≡ false = grind disjoint in
+    rw no_overlap refl
+
+accepted_block : (new : Block) (memory : Memory) →
+    (ltb 0 new.addresses.start && eqb (new.addresses.start % target.page_size) 0) ≡ true →
+    ltb (end_of new.addresses) (address_space target) ≡ true →
+    all (is_clear_of new.addresses) memory ≡ true →
+    allocate target new target.page_size memory ≡
+        done (pointer_into (length memory) new.addresses.start, memory ++ [ new ])
+accepted_block new memory aligned inside fresh = rw (aligned, inside, fresh) refl
+
+pub fresh_map_memory : (base : ℕ) → Placement base →
+    perform_memory target (map_pages expected_bytes) (some base) loaded_memory
+        ≡ done (some (at base), mapped_memory base)
+fresh_map_memory base p =
+    let fresh = pages_block base in
+    let valid = p.address in
+    let aligned : (ltb 0 base && eqb (base % 65536) 0) ≡ true = grind (valid.positive, valid.aligned) in
+    let inside : ltb (end_of fresh.addresses) (address_space target) ≡ true = grind valid.fits in
+    let ledger : Block = elim (get_elem? loaded_memory 0) [ some old ↦ old | none ↦ fresh ] in
+    let filled : Block = elim (get_elem? loaded_memory 1) [ some old ↦ old | none ↦ fresh ] in
+    let c₁ = clear_if_apart fresh.addresses ledger
+        (elim p.disjoint [ inl lo ↦ inr lo | inr hi ↦ inl (omega hi) ]) in
+    let c₂ = clear_if_apart fresh.addresses filled
+        (elim p.disjoint [ inl lo ↦ inr (omega lo) | inr hi ↦ inl hi ]) in
+    let clear : all (is_clear_of fresh.addresses) loaded_memory ≡ true =
+        λ i. c₁ i && (c₂ i && true) in
+    ap (λ alloc. alloc >>= λ got. done (some got.0, got.1))
+        (accepted_block fresh loaded_memory aligned inside clear)
+
+abbrev pub SeenAll : History → Type 0
+SeenAll h = (i : ℕ) → i < length h.accesses → h.views 0 i ≡ true
+
+pub initial_thread_sees_all : SeenAll first_map_request.world.history
+unfolding first_map_request checks_requested_size
+initial_thread_sees_all i present =
+    let first : i ≡ 0 = omega present in
+    rw first refl
+
+abbrev pub grown : History → Access → History
+grown h new =
+    learn 0 (eqb (length h.accesses)) (record h {
+        accesses = h.accesses ++ [ new ];
+        messages = λ other. cond (new.writes && collide other new.location) [] (h.messages other);
+    })
+
+pub seen_access_permitted : (h : History) → (new : Access) → SeenAll h →
+    record_access 0 new h ≡ done (grown h new)
+seen_access_permitted h new all_seen =
+    let lt_found : (i : ℕ) → (a : Access) → get_elem? h.accesses i ≡ some a → i < length h.accesses =
+        λ i a found. RattleMachineTests.Run.by_cases (ltb i (length h.accesses))
+            (λ yes. grind (yes tt))
+            (λ no. absurd (std.Option.none-ne-some a
+                (sym (native.List.get_elem?-eq-none h.accesses (grind (no tt))) ∙ found))) in
+    let allowed : sees_conflicts (h.views 0) new 0 h.accesses ≡ true =
+        (sees_conflicts_iff (h.views 0) new 0 h.accesses).1
+            λ i old got _. let shifted : 0 + i ≡ i = omega in
+              ap (h.views 0) shifted ∙ all_seen i (lt_found i old got) in
+    rw allowed refl
+
+pub sees_new_access : (h : History) → (new : Access) → SeenAll h → SeenAll (grown h new)
+sees_new_access h new all_seen i present =
+    let bound : i < length h.accesses + 1 = rw (← length-append h.accesses [ new ]) present in
+    RattleMachineTests.Run.by_cases (ltb i (length h.accesses))
+        (λ small. grind (all_seen i (grind (small tt))))
+        (λ large. grind (bound, large tt))
+
+abbrev pub after_access : World → Access → Memory → World
+after_access w a mem = record w { memory = mem; history = grown w.history a }
+
+pub checked_access : (o : MemoryOp) → (choice : RattleMemory.Memory.MemoryChoice o) → (w : World) →
+    (answer : MemoryAnswer o) → (mem : Memory) → (access : Access) →
+    perform_memory target o choice w.memory ≡ done (answer, mem) →
+    plain_access o answer ≡ some access → refusals o answer w.trace ≡ w.trace → SeenAll w.history →
+    perform target 0 (plain o) choice w ≡ done (answer, after_access w access mem)
+checked_access o choice w answer mem access effect observes trace all_seen =
+    let finish = λ (got : MemoryAnswer o × Memory).
+        (elim (plain_access o got.0) as (λ _. Result History) [
+          some changed ↦ record_access 0 changed w.history
+        | none ↦ done w.history
+        ]) >>= λ h. done (got.0, record w { memory = got.1; history = h; trace = refusals o got.0 w.trace }) in
+    ap (λ r. r >>= finish) effect
+    ∙ ap (λ a. (elim a as (λ _. Result History) [
+          some changed ↦ record_access 0 changed w.history
+        | none ↦ done w.history
+        ]) >>= λ h. done (answer, record w { memory = mem; history = h; trace = refusals o answer w.trace }))
+        observes
+    ∙ ap (λ checked. checked >>= λ h.
+        done (answer, record w { memory = mem; history = h; trace = refusals o answer w.trace }))
+        (seen_access_permitted w.history access all_seen)
+    ∙ ap (λ t. done (answer, record (after_access w access mem) { trace = t })) trace
+
+
+abbrev pub page_access : ℕ → Access
+page_access b = record { location = record { block = 2; addresses = range b expected_bytes };
+    writes = true; is_atomic = false; }
+
+abbrev pub header_access : ℕ → Access
+header_access address = record { location = record { block = 2; addresses = range address 8 };
+    writes = true; is_atomic = false; }
+
+abbrev pub first_header_block : ℕ → Block
+first_header_block b = record (pages_block b) {
+    contents = overwrite (range (b + 48) 8) (ptr_bytes b) (pages_block b).contents;
+}
+
+abbrev pub mapped : ℕ → World
+mapped b = after_access first_map_request.world (page_access b) (mapped_memory b)
+
+abbrev pub header_start : ℕ → World
+header_start b = after_access (mapped b) (header_access (b + 48)) (loaded_memory ++ [ first_header_block b ])
+
+abbrev pub header_end : ℕ → World
+header_end b = after_access (header_start b) (header_access (b + 56)) (loaded_memory ++ [ final_block b ])
+
+pub maps_symbolically : (b : ℕ) → Placement b →
+    perform target 0 (plain (map_pages expected_bytes)) (some b) first_map_request.world
+      ≡ done (some (at b), mapped b)
+maps_symbolically b p =
+    let req = map_pages expected_bytes in
+    let good = ap (perform_memory target req (some b)) no_memory_writes ∙ fresh_map_memory b p in
+    checked_access req (some b) first_map_request.world (some (at b)) (mapped_memory b)
+        (page_access b) good refl refl initial_thread_sees_all
+
+pub stores_start_at : (b : ℕ) → Address b →
+    perform target 0 (plain (store (at (b + 48)) 8 8 (ptr_bytes b))) tt (mapped b)
+      ≡ done (tt, header_start b)
+stores_start_at b p =
+    let req = store (at (b + 48)) 8 8 (ptr_bytes b) in
+    let align : eqb ((b + 48) % 8) 0 ≡ true = grind (p.aligned) in
+    let lo : leb b (b + 48) ≡ true = grind in
+    let hi : leb (b + 48 + 8) (b + expected_bytes) ≡ true = grind in
+    let memory_ok : perform_memory target req tt (mapped b).memory
+            ≡ done (tt, loaded_memory ++ [ first_header_block b ]) = rw (align, lo, hi) refl in
+    checked_access req tt (mapped b) tt (loaded_memory ++ [ first_header_block b ])
+        (header_access (b + 48)) memory_ok refl refl
+        (sees_new_access first_map_request.world.history (page_access b) initial_thread_sees_all)
+
+pub stores_end_at : (b : ℕ) → Address b →
+    perform target 0 (plain (store (at (b + 56)) 8 8 (ptr_bytes (b + expected_bytes)))) tt (header_start b)
+      ≡ done (tt, header_end b)
+stores_end_at b p =
+    let req = store (at (b + 56)) 8 8 (ptr_bytes (b + expected_bytes)) in
+    let align : eqb ((b + 56) % 8) 0 ≡ true = grind (p.aligned) in
+    let lo : leb b (b + 56) ≡ true = grind in
+    let hi : leb (b + 56 + 8) (b + expected_bytes) ≡ true = grind in
+    let memory_ok : perform_memory target req tt (header_start b).memory
+            ≡ done (tt, loaded_memory ++ [ final_block b ]) = rw (align, lo, hi) refl in
+    let previous = sees_new_access first_map_request.world.history (page_access b) initial_thread_sees_all in
+    checked_access req tt (header_start b) tt (loaded_memory ++ [ final_block b ])
+        (header_access (b + 56)) memory_ok refl refl
+        (sees_new_access (mapped b).history (header_access (b + 48)) previous)
+
+pub owns_symbolic_payload : (b : ℕ) →
+    access (header_end b).memory (at (b + 64)) 524288 ≡ done (2, final_block b)
+owns_symbolic_payload b =
+    let lo : leb b (b + 64) ≡ true = grind in
+    let hi : leb (b + 64 + 524288) (b + expected_bytes) ≡ true = grind in
+    rw (lo, hi) refl

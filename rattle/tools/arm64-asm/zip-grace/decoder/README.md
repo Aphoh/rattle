@@ -65,5 +65,8 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
 - [Table lookup](projects/lookup/src/Lib.antt) supplies the guard's
   valid native continuation by checking the intervening 21 instructions.
   It pairs the shift, remaining count, and table index with the
-  captured MIR. The projected MIR load and its relationship to the
-  native table word remain open.
+  captured MIR. The [shared table load](projects/table/src/Lib.antt)
+  resolves the field projection and dynamic index, relates the
+  decoded entry to the native word, and resumes the MIR dispatch.
+  It assumes the enclosing declaration layouts and a live initialized
+  table whose bytes agree with the native mapping.

@@ -11,9 +11,9 @@ from GraceZipElf.Fresh use image
 from GraceZipReturnSlotSyscalls.Memory use free_avoids_mapped
 from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
 from X86.Base.Bits use Bits, toNat
-from X86.Init use addBits, addNat, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from X86.Init use addBits, addNat, eqBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
 use X86.Std.BitVec
-from X86.Proofs.Basics use by_cases
+from X86.Proofs.Basics use by_cases, eq_of_beq
 from native.Bool use leb, ltb
 from native.List use length
 from std.Bool use false, true
@@ -28,9 +28,14 @@ from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap, process_l
 from ZipGraceImage use executable_cells
 from ZipGraceLaunchMain use LaunchMainReady
 from ZipGraceProcessStartup use launch_mask
+from ZipGraceReadArgs use selected_buffer
 from ZipGraceReadArgs.InputStart use InitialVector, vector_requests_first_read
+from ZipGraceReadArgs.Decode use DecoderEntry
+from ZipGraceReadArgs.Loop use can_read
 from ZipGraceReadArgs.Process use Returned, consumed_payload_survives, reading
-from ZipGraceReadArgs.ReadReply use CallerSnapshot, ReadBufferApart, process_resumes_input
+from ZipGraceReadArgs.ReadReply use CallerSnapshot, ReadBufferApart, ReadDescriptor, process_eof_from_snapshot,
+    next_read_uses_vector, process_resumes_input, resume_read_with_vector
+from ZipGraceReadArgs.Success use next_used, success_pc
 from ZipGraceReadCall use ReadTrap, read_reply_state
 
 buffer_avoids_used : (s : LinuxState) → (a b : Bits 64) → Free s a request_bytes → isFree s.mem b ≡ false →
@@ -50,6 +55,7 @@ pub record WaitingInput (l : Launch) (trap : LinuxState) (base : Bits 64) : Type
     pub caller : CallerSnapshot l call (0 # 64)
     pub separate : ReadBufferApart call base (524288 # 64)
     pub writable : (i : ℕ) → i < 524288 → Mem-perm trap.mem (base + i # 64) ≡ some Perm-rw
+    pub descriptor : ReadDescriptor call base (524288 # 64) (524288 # 64)
 
 pub mapped_vector_requests_read :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) →
@@ -91,7 +97,8 @@ mapped_vector_requests_read l ok mask s a r free =
     } in
     (read.1, _, procSteps_trans v.2 read.3,
         record { call = call; read = read.4; caller = read.6 room; separate = separate;
-          writable = λ i small. read.7 (b + i # 64) ∙ v.3.payload_permissions i small })
+          writable = λ i small. read.7 (b + i # 64) ∙ v.3.payload_permissions i small;
+          descriptor = read.8 })
 
 pub launch_requests_read_at :
     (l : Launch) → launchOk k64 image l ≡ true → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
@@ -160,3 +167,119 @@ first_read_payload l trap reply out base waiting answer returned =
         let fit : i < 524288 = rw waiting.read.length at small in
         rw waiting.read.buffer (apart 96 i omega fit, apart 1400 i omega fit, apart 1464 i omega fit)) in
     rw waiting.read.buffer at exact
+
+pub record ReceivedInput (trap reply out : LinuxState) (base : Bits 64) : Type 0 where
+    pub returned : Returned trap reply out (0 # 64)
+    pub payload :
+        ((bytes : List (Bits 8)) × (x reply 0 ≡ length bytes # 64) × (readBytes out.mem base (length bytes) ≡ bytes))
+        ⊎ ((error : ℕ) × (0 < error) × (error < 4096) × (x reply 0 ≡ neg error))
+
+pub launch_with_first_read_reply :
+    (l : Launch) → launchOk k64 image l ≡ true → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → (a : Bits 64) × Free s a request_bytes) →
+    ((trap : LinuxState) → (base : Bits 64) → WaitingInput l trap base →
+        (reply : LinuxState) × evalSvcRel LinuxSvc trap reply) →
+    (out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+        (((trap reply : LinuxState) × (base : Bits 64) × ReceivedInput trap reply out base) ⊎ StartupTrap out)
+launch_with_first_read_reply l ok bytes count headroom place reply =
+    let first = launch_requests_read_at l ok bytes count headroom place in
+    let mask = launch_mask l in
+    elim first.3 [
+      inl waiting ↦
+        let trap = waiting.0 in
+        let base = waiting.1 + 64 # 64 in
+        let pending = waiting.3 in
+        let received = reply trap base pending in
+        let returned = resume_first_read l ok mask trap received.0 base pending received.1 in
+        let prefix = subst (ProcSteps (startProcess k64 image l) first.1) waiting.2 first.2 in
+        let payload = first_read_payload l trap received.0 returned.0 base pending received.1 returned.3 in
+        (returned.0, _, procSteps_trans prefix returned.2,
+            inl (trap, received.0, base, record { returned = returned.3; payload = payload }))
+    | inr trapped ↦
+        (trapped.0, first.1, subst (ProcSteps (startProcess k64 image l) first.1) trapped.1 first.2, inr trapped.2)
+    ]
+
+pub first_eof_calls_decoder :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (trap reply : LinuxState) → (base : Bits 64) → WaitingInput l trap base →
+    evalSvcRel LinuxSvc trap reply → x reply 0 ≡ 0 # 64 →
+    (entry out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (reading mask trap) events (singleProcWith mask out) × DecoderEntry entry out base (0 # 64)
+unfolding BitVec.toNat BitVec.ofNat
+first_eof_calls_decoder l ok mask trap reply base waiting answer eof =
+    process_eof_from_snapshot mask l ok waiting.call trap reply base (524288 # 64) base (524288 # 64)
+        (524288 # 64) (0 # 64) waiting.caller waiting.descriptor omega waiting.separate waiting.read answer eof
+
+pub launch_first_eof_enters_decoder :
+    (l : Launch) → launchOk k64 image l ≡ true → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → (a : Bits 64) × Free s a request_bytes) →
+    ((trap : LinuxState) → (base : Bits 64) → WaitingInput l trap base →
+        (reply : LinuxState) × evalSvcRel LinuxSvc trap reply × (x reply 0 ≡ 0 # 64)) →
+    (out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+        (((entry : LinuxState) × (base : Bits 64) × DecoderEntry entry out base (0 # 64)) ⊎ StartupTrap out)
+launch_first_eof_enters_decoder l ok bytes count headroom place reply =
+    let first = launch_requests_read_at l ok bytes count headroom place in
+    let mask = launch_mask l in
+    elim first.3 [
+      inl waiting ↦
+        let trap = waiting.0 in
+        let base = waiting.1 + 64 # 64 in
+        let pending = waiting.3 in
+        let response = reply trap base pending in
+        let path = first_eof_calls_decoder l ok mask trap response.0 base pending response.1 response.2 in
+        let prefix = subst (ProcSteps (startProcess k64 image l) first.1) waiting.2 first.2 in
+        (path.1, _, procSteps_trans prefix path.3, inl (path.0, base, path.4))
+    | inr trapped ↦
+        (trapped.0, first.1, subst (ProcSteps (startProcess k64 image l) first.1) trapped.1 first.2, inr trapped.2)
+    ]
+
+pub short_first_reply_requests_again :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (trap reply : LinuxState) → (base : Bits 64) → WaitingInput l trap base →
+    evalSvcRel LinuxSvc trap reply → (n : ℕ) → 0 < n → n ≤ 262144 → x reply 0 ≡ n # 64 →
+    (call again : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (reading mask trap) events (reading mask again) ×
+        ReadTrap call again (base + n # 64) ((524288 - n) # 64) × CallerSnapshot l call (n # 64) ×
+        ReadDescriptor call base (524288 # 64) (524288 # 64)
+unfolding BitVec.toNat BitVec.ofNat BitVec.sub neg selected_buffer success_pc
+short_first_reply_requests_again l ok mask trap reply base waiting answer n nonempty bounded count =
+    let cap = 524288 # 64 in
+    let received = n # 64 in
+    let r = resume_read_with_vector mask l ok waiting.call trap reply base cap base cap cap (0 # 64)
+        waiting.caller waiting.descriptor waiting.separate waiting.read answer in
+    elim r.4 [
+      inl success ↦
+        let len = length success.0 # 64 in
+        let same = sym success.1 ∙ count in
+        let not_eof : (received == 0 # 64) ≡ false =
+            by_cases (received == 0 # 64)
+                (λ yes. absurd (grind (nonempty, bounded, ap toNat (eq_of_beq received (0 # 64) yes))))
+                (λ no. no) in
+        let is_data = ap (λ v. v == 0 # 64) same ∙ not_eof in
+        let used : next_used (len == 0 # 64) (0 # 64) len ≡ received =
+            let zero : 0 # 64 + len ≡ len =
+                BitVec.ext _ _ (grind (toNat_add (0 # 64) len, BitVec.toNat_lt len)) in
+            rw is_data (zero ∙ same) in
+        let state = subst (ZipGraceReadArgs.ReadReply.ReadLoopFrame l r.0 base cap cap) used success.5 in
+        let pc : r.0.pc ≡ 0x410fe8 # 64 = success.3 ∙ ap success_pc is_data in
+        let remaining = 524288 - n in
+        let count_exact : BitVec.sub cap received ≡ remaining # 64 = BitVec.ext _ _ (grind bounded) in
+        let enough : can_read (BitVec.sub cap received) ≡ true =
+            ap can_read count_exact ∙ grind bounded in
+        let path = next_read_uses_vector mask l ok r.0 pc r.3.running base cap cap received state enough in
+        let dest : selected_buffer (BitVec.sub cap received == 0 # 64) base received ≡ base + received =
+            let nonzero : (remaining # 64 == 0 # 64) ≡ false =
+                by_cases (remaining # 64 == 0 # 64)
+                    (λ yes. absurd (grind (bounded, ap toNat (eq_of_beq (remaining # 64) (0 # 64) yes))))
+                    (λ no. no) in
+            ap (λ c. selected_buffer (c == 0 # 64) base received) count_exact
+                ∙ ap (λ z. selected_buffer z base received) nonzero in
+        let trap = subst (ReadTrap path.0 path.1 (base + received)) count_exact
+            (subst (λ b. ReadTrap path.0 path.1 b (BitVec.sub cap received)) dest path.4) in
+        (path.0, path.1, _, procSteps_trans r.2 path.3, trap, path.5, path.6)
+    | inr failed ↦ absurd (grind (failed.1, failed.2, ap toNat (sym failed.3 ∙ count), bounded))
+    ]

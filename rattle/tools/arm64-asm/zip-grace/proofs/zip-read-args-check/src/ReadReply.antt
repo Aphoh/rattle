@@ -2,25 +2,32 @@
 from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Abi use k64
 from AArch64.Linux.Load use Launch, launchOk
-from AArch64.Linux.Process use LinuxState, LinuxSvc
+from AArch64.Linux.Process use LinuxState, LinuxSvc, neg, readBytes, x
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, singleProcWith
 from AArch64.Memory use Mem-perm, Mem-read64, Mem-readSized, Perm-rw, vmMetaUnit
 from AArch64.Ops use X64
 from AArch64.Proofs.Mem use Outside, add_add, add_zero, toNat_add
 from AArch64.Semantics use evalSvcRel
+from AArch64.State use Running
 from GraceZipElf.Fresh use image
 from GraceZipReturnSlotSyscalls.Memory use OutsideWrites
 from Prim.Native.Nat use ℕ, ◌-◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
 from X86.Base.Bits use Bits, toNat
-from X86.Init use addBits, addNat, modNat, ◌#◌, ◌+◌
+from X86.Init use addBits, addNat, eqBits, modNat, ◌#◌, ◌+◌, ◌==◌
 use X86.Std.BitVec
+use X86.Std.List as List
 from std.Bool use false, true
 from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
 from std.Path use ap, sym, subst, ◌≡◌, ◌∙◌
 from ZipGraceMainEntry use TextIntact
-from ZipGraceReadArgs use ReadPreparation, VectorFrame
-from ZipGraceReadArgs.Process use LoopFrame, Returned, process_consumes_read_reply, reading
+from ZipGraceReadArgs use ReadPreparation, VectorFrame, count_of, selected_buffer
+from ZipGraceReadArgs.Decode use DecoderEntry
+from ZipGraceReadArgs.Loop use can_read
+from ZipGraceReadArgs.Process use EofReply, LoopFrame, Returned, process_consumes_read_reply,
+    process_eof_calls_decoder, process_loop_requests_read, reading
+from ZipGraceReadArgs.Success use next_used, success_pc
 from ZipGraceReadCall use ReadReturnFrame, ReadTrap, read_reply_memory, read_reply_state
 
 pub record CallerSnapshot (l : Launch) (s : LinuxState) (used : Bits 64) : Type 0 where
@@ -37,36 +44,71 @@ pub record ReadBufferApart (s : LinuxState) (base count : Bits 64) : Type 0 wher
     pub text : (a : Bits 64) → 0x410000 ≤ toNat a → toNat a < 0x4383f0 → Outside base (toNat count) a
     pub stack : (i : ℕ) → i < 1832 → Outside base (toNat count) (s.sp + 0xfffffffffffffff0 # 64 + i # 64)
 
+pub read_setup_keeps_word : (l : Launch) → (s call : LinuxState) → ReadPreparation l s call →
+    toNat s.sp + 1816 < 2 ^ 64 → (off : ℕ) → off + 8 ≤ 1816 → (off + 8 ≤ 1376) ⊎ (1400 ≤ off) →
+    Mem-read64 call.mem (call.sp + off # 64) ≡ Mem-read64 s.mem (s.sp + off # 64)
+unfolding BitVec.toNat BitVec.ofNat
+read_setup_keeps_word l s call prep roof off fit separate =
+    let slot = s.sp + off # 64 in
+    let kept = read64_agree call.mem s.mem slot (λ j small.
+        let a = slot + j # 64 in
+        let at = toNat_add slot (j # 64) in
+        let offset = toNat_add s.sp (off # 64) in
+        let away : (k : ℕ) → 1376 ≤ k → k + 8 ≤ 1400 → Outside (s.sp + k # 64) 8 a =
+            λ k low high. elim separate [
+                inl before ↦ grind (roof, before, small, at, offset, low, high, toNat_add s.sp (k # 64))
+              | inr after ↦ grind (roof, after, fit, small, at, offset, low, high, toNat_add s.sp (k # 64))
+            ] in
+        prep.outside a (away 1376 omega omega) (away 1384 omega omega) (away 1392 omega omega)) in
+    ap (λ sp. Mem-read64 call.mem (sp + off # 64)) prep.sp ∙ kept
+
+pub record ReadDescriptor (call : LinuxState) (base reserved capacity : Bits 64) : Type 0 where
+    pub descriptor : call.regs (19 # 5) ≡ call.sp + 1792 # 64
+    pub base_slot : Mem-read64 call.mem (call.sp + 1792 # 64) ≡ base
+    pub reserved_slot : Mem-read64 call.mem (call.sp + 1800 # 64) ≡ reserved
+    pub capacity_slot : Mem-read64 call.mem (call.sp + 1808 # 64) ≡ capacity
+
+pub descriptor_survives_read_setup : (l : Launch) → (s call : LinuxState) → (base reserved capacity used : Bits 64) →
+    VectorFrame s base capacity used → Mem-read64 s.mem (s.sp + 1800 # 64) ≡ reserved →
+    ReadPreparation l s call → ReadDescriptor call base reserved capacity
+unfolding Mem-readSized
+descriptor_survives_read_setup l s call base reserved capacity used frame space prep =
+    let word = read_setup_keeps_word l s call prep frame.roof in
+    record {
+        descriptor = prep.descriptor ∙ frame.descriptor ∙ ap (λ sp. sp + 1792 # 64) (sym prep.sp);
+        base_slot = word 1792 omega (inr omega) ∙ frame.pointer;
+        reserved_slot = word 1800 omega (inr omega) ∙ space;
+        capacity_slot = word 1808 omega (inr omega) ∙ frame.capacity_word;
+    }
+
 pub caller_after_read_setup : (l : Launch) → (s call : LinuxState) → (base capacity used : Bits 64) →
     VectorFrame s base capacity used → 0x438400 ≤ toNat s.sp →
     ((i : ℕ) → i < 16 → Mem-perm s.mem (s.sp + 0xfffffffffffffff0 # 64 + i # 64) ≡ some Perm-rw) →
     ReadPreparation l s call → CallerSnapshot l call used
 unfolding Mem-readSized BitVec.toNat BitVec.ofNat
 caller_after_read_setup l s call base capacity used frame high below prep =
-    let used_slot = s.sp + 96 # 64 in
-    let kept = read64_agree call.mem s.mem used_slot (λ j small.
-        let a = used_slot + j # 64 in
-        let at = toNat_add used_slot (j # 64) in
-        let offset = toNat_add s.sp (96 # 64) in
-        prep.outside a
-            (grind (frame.roof, offset, small, at, toNat_add s.sp (1376 # 64)))
-            (grind (frame.roof, offset, small, at, toNat_add s.sp (1384 # 64)))
-            (grind (frame.roof, offset, small, at, toNat_add s.sp (1392 # 64)))) in
     record {
         text = prep.text; aligned = ap (λ sp. toNat sp % 16) prep.sp ∙ frame.aligned;
         high = rw prep.sp high; roof = rw prep.sp frame.roof;
         stack = λ i small. prep.perms (call.sp + i # 64) ∙ rw prep.sp (frame.stack i small);
         below = λ i small. prep.perms (call.sp + 0xfffffffffffffff0 # 64 + i # 64)
             ∙ rw prep.sp (below i small);
-        used_slot = ap (λ sp. Mem-read64 call.mem (sp + 96 # 64)) prep.sp ∙ kept ∙ frame.used;
+        used_slot = read_setup_keeps_word l s call prep frame.roof 96 omega (inl omega) ∙ frame.used;
     }
+
+pub record ReplyKeepsFrame (call reply : LinuxState) : Type 0 where
+    pub sp : reply.sp + 16 # 64 ≡ call.sp
+    pub descriptor : reply.regs (19 # 5) ≡ call.regs (19 # 5)
+    pub perms : (a : Bits 64) → Mem-perm reply.mem a ≡ Mem-perm call.mem a
+    pub word : (off : ℕ) → off + 8 ≤ 1816 →
+        Mem-read64 reply.mem (reply.sp + 16 # 64 + off # 64) ≡ Mem-read64 call.mem (call.sp + off # 64)
 
 pub reply_preserves_caller :
     (l : Launch) → (call trap reply : LinuxState) →
     (base count used : Bits 64) → CallerSnapshot l call used → ReadBufferApart call base count →
     ReadTrap call trap base count → evalSvcRel LinuxSvc trap reply →
     OutsideWrites base (toNat count) trap.sp × OutsideWrites base (toNat count) (trap.sp + 8 # 64) ×
-    TextIntact l reply × ReadReturnFrame reply × LoopFrame reply used
+    TextIntact l reply × ReadReturnFrame reply × LoopFrame reply used × ReplyKeepsFrame call reply
 unfolding Mem-readSized BitVec.toNat BitVec.ofNat
 reply_preserves_caller l call trap reply base count used prior placed ready event =
     let address = read_reply_state call trap reply base count ready event in
@@ -86,17 +128,20 @@ reply_preserves_caller l call trap reply base count used prior placed ready even
     let area = λ (i : ℕ) (small : i < 1816). perms (call.sp + i # 64) ∙ prior.stack i small in
     let away : (i : ℕ) → i < 1832 → Outside base (toNat count) (trap.sp + i # 64) =
         λ i small. rw ready.sp (placed.stack i small) in
-    let used_slot = call.sp + 96 # 64 in
-    let used_nat = toNat_add call.sp (96 # 64) in
-    let word = read64_agree reply.mem call.mem used_slot (λ i small.
-        let a = used_slot + i # 64 in
-        let at = toNat_add used_slot (i # 64) in
-        keep_read a (grind (trap_bound, prior.roof, small, used_nat, at))
-            (grind (trap_bound, prior.roof, small, used_nat, at, link))
-            (let pos = ap (λ sp. sp + (112 + i) # 64) ready.sp ∙ add_add call.sp 0xfffffffffffffff0 (112 + i)
-                 ∙ ap (λ w. call.sp + w) (BitVec.ext _ _ (grind small)) in
-             let addr = pos ∙ sym (add_add call.sp 96 i) in
-             subst (Outside base (toNat count)) addr (away (112 + i) (omega small)))) ∙ prior.used_slot in
+    let word = λ (off : ℕ) (within : off + 8 ≤ 1816).
+        let slot = call.sp + off # 64 in
+        let offset = toNat_add call.sp (off # 64) in
+        ap (λ sp. Mem-read64 reply.mem (sp + off # 64)) restored ∙
+        read64_agree reply.mem call.mem slot (λ i small.
+            let a = slot + i # 64 in
+            let at = toNat_add slot (i # 64) in
+            keep_read a (grind (trap_bound, prior.roof, small, within, offset, at))
+                (grind (trap_bound, prior.roof, small, within, offset, at, link))
+                (let pos = ap (λ sp. sp + (16 + off + i) # 64) ready.sp ∙
+                     add_add call.sp 0xfffffffffffffff0 (16 + off + i)
+                     ∙ ap (λ w. call.sp + w) (BitVec.ext _ _ (grind (small, within))) in
+                 let addr = pos ∙ sym (add_add call.sp off i) in
+                 subst (Outside base (toNat count)) addr (away (16 + off + i) (omega (small, within))))) in
     ((λ i small. away i (omega small)),
      (λ i small. subst (Outside base (toNat count)) (sym (add_add trap.sp 8 i)) (away (8 + i) (omega small))),
      (λ a lo hi. keep_read a (grind (hi, trap_bound, prior.high))
@@ -116,8 +161,9 @@ reply_preserves_caller l call trap reply base count used prior placed ready even
          roof = omega (caller_sp, prior.roof);
          stack = λ i small. subst (λ sp. Mem-perm reply.mem (sp + i # 64) ≡ some Perm-rw)
             (sym restored) (area i (omega small));
-         used_slot = ap (λ sp. Mem-read64 reply.mem (sp + 96 # 64)) restored ∙ word;
-     })
+         used_slot = word 96 omega ∙ prior.used_slot;
+     },
+     record { sp = restored; descriptor = address.descriptor ∙ ready.descriptor; perms = perms; word = word })
 
 pub process_resumes_input :
     (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → (call trap reply : LinuxState) →
@@ -128,3 +174,123 @@ pub process_resumes_input :
 process_resumes_input mask l ok call trap reply base count used caller separate ready answer =
     let r = reply_preserves_caller l call trap reply base count used caller separate ready answer in
     process_consumes_read_reply mask l ok call trap reply base count ready answer r.0 r.1 r.2 r.3 used r.4
+
+pub process_eof_from_snapshot :
+    (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → (call trap reply : LinuxState) →
+    (dest count base reserved capacity used : Bits 64) →
+    CallerSnapshot l call used → ReadDescriptor call base reserved capacity → toNat used ≤ toNat capacity →
+    ReadBufferApart call dest count → ReadTrap call trap dest count → evalSvcRel LinuxSvc trap reply →
+    x reply 0 ≡ 0 # 64 →
+    (entry out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (reading mask trap) events (singleProcWith mask out) × DecoderEntry entry out base used
+unfolding Mem-readSized
+process_eof_from_snapshot mask l ok call trap reply dest count base reserved capacity used caller descriptor fits separate ready answer eof =
+    let r = reply_preserves_caller l call trap reply dest count used caller separate ready answer in
+    let f : EofReply reply base reserved capacity used = record {
+        aligned = r.4.aligned; high = r.4.high; roof = rw r.5.sp caller.roof;
+        stack = λ i small. r.5.perms (reply.sp + 16 # 64 + i # 64) ∙ rw r.5.sp (caller.stack i small);
+        descriptor = r.5.descriptor ∙ descriptor.descriptor ∙ ap (λ sp. sp + 1792 # 64) (sym r.5.sp);
+        used_slot = r.4.used_slot; base_slot = r.5.word 1792 omega ∙ descriptor.base_slot;
+        reserved_slot = r.5.word 1800 omega ∙ descriptor.reserved_slot;
+        capacity_slot = r.5.word 1808 omega ∙ descriptor.capacity_slot; fits = fits;
+    } in
+    process_eof_calls_decoder mask l ok call trap reply dest count ready answer eof r.0 r.1 r.2 r.3
+        base reserved capacity used f
+
+pub record ReadLoopFrame (l : Launch) (s : LinuxState) (base reserved capacity used : Bits 64) : Type 0 where
+    pub text : TextIntact l s
+    pub high : 0x438400 ≤ toNat s.sp
+    pub vector : VectorFrame s base capacity used
+    pub reserved_slot : Mem-read64 s.mem (s.sp + 1800 # 64) ≡ reserved
+    pub below : (i : ℕ) → i < 16 → Mem-perm s.mem (BitVec.sub s.sp (16 # 64) + i # 64) ≡ some Perm-rw
+
+pub keeps_vector_after_reply :
+    (l : Launch) → (call trap reply out : LinuxState) → (dest count base reserved capacity used next : Bits 64) →
+    CallerSnapshot l call used → ReadDescriptor call base reserved capacity →
+    ReadBufferApart call dest count → ReadTrap call trap dest count → evalSvcRel LinuxSvc trap reply →
+    Returned trap reply out used → Mem-readSized out.mem X64 false (out.sp + 96 # 64) ≡ next →
+    ReadLoopFrame l out base reserved capacity next
+unfolding Mem-readSized BitVec.toNat BitVec.ofNat BitVec.sub
+keeps_vector_after_reply l call trap reply out dest count base reserved capacity used next caller descriptor separate ready answer result next_slot =
+    let at = reply_preserves_caller l call trap reply dest count used caller separate ready answer in
+    let sp = result.sp ∙ at.5.sp in
+    let roof : toNat (reply.sp + 16 # 64) + 1816 < 2 ^ 64 = rw at.5.sp caller.roof in
+    let high : 0x438400 ≤ toNat (reply.sp + 16 # 64) = rw at.5.sp caller.high in
+    let text : TextIntact l out = λ a lo hi.
+        let away : (w : ℕ) → w + 8 ≤ 1816 → Outside (reply.sp + 16 # 64 + w # 64) 8 a =
+            λ w small. grind (hi, lo, high, roof, small, toNat_add (reply.sp + 16 # 64) (w # 64)) in
+        result.outside a (away 96 omega) (away 1400 omega) (away 1464 omega) ∙ at.2 a lo hi in
+    let perms = λ (a : Bits 64). result.perms a ∙ at.5.perms a in
+    let word = λ (k : ℕ) (lo : 1792 ≤ k) (hi : k + 8 ≤ 1816).
+        let p = reply.sp + 16 # 64 in
+        let offset = p + k # 64 in
+        ap (λ b. Mem-read64 out.mem (b + k # 64)) result.sp ∙
+        read64_agree out.mem reply.mem offset (λ i small.
+            let a = offset + i # 64 in
+            let v = toNat_add offset (i # 64) in
+            let pos = toNat_add p (k # 64) in
+            let away : (w : ℕ) → w + 8 ≤ 1472 → Outside (p + w # 64) 8 a =
+                λ w before. grind (roof, lo, hi, small, v, pos, before, toNat_add p (w # 64)) in
+            result.outside a (away 96 omega) (away 1400 omega) (away 1464 omega))
+        ∙ at.5.word k hi in
+    let room : 0x438400 ≤ toNat out.sp = rw sp caller.high in
+    let lower : BitVec.sub out.sp (16 # 64) ≡ call.sp + 0xfffffffffffffff0 # 64 =
+        BitVec.ext _ _ (grind (ap toNat sp, BitVec.toNat_lt call.sp,
+            toNat_add call.sp (0xfffffffffffffff0 # 64))) in
+    record {
+        text = text; high = room; reserved_slot = word 1800 omega omega ∙ descriptor.reserved_slot;
+        below = λ i small. perms (BitVec.sub out.sp (16 # 64) + i # 64)
+            ∙ ap (λ b. Mem-perm call.mem (b + i # 64)) lower ∙ caller.below i small;
+        vector = record {
+            aligned = ap (λ p. toNat p % 16) sp ∙ caller.aligned;
+            high = omega room; roof = rw sp caller.roof;
+            stack = λ i small. perms (out.sp + i # 64) ∙ rw sp (caller.stack i small);
+            descriptor = result.descriptor ∙ at.5.descriptor ∙ descriptor.descriptor ∙ ap (λ p. p + 1792 # 64) (sym sp);
+            pointer = word 1792 omega omega ∙ descriptor.base_slot;
+            capacity_word = word 1808 omega omega ∙ descriptor.capacity_slot;
+            used = next_slot;
+        };
+    }
+
+pub resume_read_with_vector :
+    (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → (call trap reply : LinuxState) →
+    (dest count base reserved capacity used : Bits 64) →
+    CallerSnapshot l call used → ReadDescriptor call base reserved capacity →
+    ReadBufferApart call dest count → ReadTrap call trap dest count → evalSvcRel LinuxSvc trap reply →
+    (out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (reading mask trap) events (singleProcWith mask out) × Returned trap reply out used ×
+        (((bytes : List (Bits 8)) × (x reply 0 ≡ List.length bytes # 64) × (List.length bytes ≤ toNat (x trap 2))
+            × (out.pc ≡ success_pc ((List.length bytes # 64) == 0 # 64))
+            × (readBytes reply.mem (x trap 1) (List.length bytes) ≡ bytes)
+            × ReadLoopFrame l out base reserved capacity (next_used ((List.length bytes # 64) == 0 # 64) used (List.length bytes # 64)))
+        ⊎ ((error : ℕ) × (0 < error) × (error < 4096) × (x reply 0 ≡ neg error) × (out.pc ≡ 0x41285c # 64)))
+resume_read_with_vector mask l ok call trap reply dest count base reserved capacity used caller descriptor separate ready answer =
+    let out = process_resumes_input mask l ok call trap reply dest count used caller separate ready answer in
+    let result = out.3 in
+    (out.0, out.1, out.2, result, elim result.branch [
+      inl good ↦
+        let len = List.length good.0 # 64 in
+        let v = keeps_vector_after_reply l call trap reply out.0 dest count base reserved capacity used
+            (next_used (len == 0 # 64) used len) caller descriptor separate ready answer result good.4 in
+        inl (good.0, good.1, good.2, good.3, good.5, v)
+    | inr bad ↦ inr bad
+    ])
+
+pub next_read_uses_vector :
+    (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    s.pc ≡ 0x410fe8 # 64 → s.status ≡ Running → (base reserved capacity used : Bits 64) →
+    ReadLoopFrame l s base reserved capacity used → can_read (count_of capacity used) ≡ true →
+    let count = count_of capacity used in
+    (call trap : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (reading mask trap) ×
+        ReadTrap call trap (selected_buffer (count == 0 # 64) base used) count ×
+        CallerSnapshot l call used × ReadDescriptor call base reserved capacity × ReadPreparation l s call
+unfolding BitVec.toNat BitVec.ofNat BitVec.sub
+next_read_uses_vector mask l ok s pc running base reserved capacity used frame enough =
+    let path = process_loop_requests_read mask l ok s frame.text pc running base capacity used frame.vector enough frame.below in
+    let below : s.sp + 0xfffffffffffffff0 # 64 ≡ BitVec.sub s.sp (16 # 64) =
+        BitVec.ext _ _ (grind (BitVec.toNat_lt s.sp, toNat_add s.sp (0xfffffffffffffff0 # 64))) in
+    let caller = caller_after_read_setup l s path.0 base capacity used frame.vector frame.high
+        (λ i small. ap (λ a. Mem-perm s.mem (a + i # 64)) below ∙ frame.below i small) path.5 in
+    let descriptor = descriptor_survives_read_setup l s path.0 base reserved capacity used frame.vector frame.reserved_slot path.5 in
+    (path.0, path.1, path.2, path.3, path.4, caller, descriptor, path.5)
