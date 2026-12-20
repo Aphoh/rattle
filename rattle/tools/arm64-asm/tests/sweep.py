@@ -6,7 +6,8 @@ qemu-aarch64-static and check its status and output as Bazel would.
 usage: sweep.py [LABEL_SUBSTRING...]
 
 ARM64_LIBRARY is the library artifact directory (default build/arm64-test),
-SWEEP_OUT the work directory, whose LABEL.json results are reused if present.
+SWEEP_OUT the work directory, whose LABEL.json results are reused if present,
+SWEEP_BUILD_TIMEOUT the seconds each build step may take (default 900).
 Programs with C or Rust dependencies are in ffi.sh, and processor-specific ones
 can't run here."""
 import os, sys, json, glob, subprocess, collections, concurrent.futures as cf, shutil
@@ -14,6 +15,7 @@ R = os.path.realpath(os.path.join(os.path.dirname(__file__), "../../.."))
 T = R + "/tools/arm64-asm/tests"
 LIB = os.environ.get("ARM64_LIBRARY", R + "/build/arm64-test")
 OUT = os.environ.get("SWEEP_OUT", R + "/build/arm64-sweep")
+BUILD_TIMEOUT = int(os.environ.get("SWEEP_BUILD_TIMEOUT", 900))
 os.makedirs(OUT, exist_ok=True)
 LIBCRATES = ["core", "os", "access", "global", "alloc", "heap", "std"]
 targets = {}  # label -> dict(kind, pkg, kw)
@@ -88,11 +90,11 @@ def one_(lab):
         for k, v in ck.get("crate_env", {}).items(): opts += ["--env", f"{n}/{k}={v}"]
         for step in ["interface", "codegen-interface", "bodies"]:
             p = run([T + "/rattle-aarch64", step, "--library-crates", ",".join(libs),
-                     "--crate-name", n, "--output", f"{w}/{n}.{step}"] + opts + [root(targets[l])], env=os.environ | {"RATTLE": R + "/build/rattle"}, timeout=900)
+                     "--crate-name", n, "--output", f"{w}/{n}.{step}"] + opts + [root(targets[l])], env=os.environ | {"RATTLE": R + "/build/rattle"}, timeout=BUILD_TIMEOUT)
             if p.returncode: return dict(lab=lab, phase=f"front:{step}", err=(p.stderr or p.stdout)[-1500:])
         if "cc_deps" in ck or "rust_deps" in ck:
             p = run([T + "/rattle-aarch64", "shims", "--library-crates", ",".join(libs), "--crate-name", n,
-                     "--output", f"{w}/{n}.shims.rs"] + opts + [root(targets[l])], env=os.environ | {"RATTLE": R + "/build/rattle"}, timeout=900)
+                     "--output", f"{w}/{n}.shims.rs"] + opts + [root(targets[l])], env=os.environ | {"RATTLE": R + "/build/rattle"}, timeout=BUILD_TIMEOUT)
             if p.returncode: return dict(lab=lab, phase="front:shims", err=(p.stderr or p.stdout)[-1500:])
             p = run(["rustc", "--edition", "2024", "--crate-type", "rlib", "--crate-name", f"{n}_shims", "--target", "aarch64-unknown-linux-gnu",
                      "-O", "-o", f"{w}/lib{n}_shims.rlib", f"{w}/{n}.shims.rs"])
@@ -124,7 +126,7 @@ def one_(lab):
     main = local.pop()
     ss = ["--stack-size", str(kw["stack_size"])] if kw.get("stack_size") else []
     ss += ["--foreign-stack", str(kw["foreign_stack"])] if kw.get("foreign_stack") else []
-    p = run([R + "/tools/arm64-asm/arm64", "--whole"] + ss + ["-o", w + "/prog", main] + local[::-1] + [f"{LIB}/{c}.rtb" for c in LIBCRATES] + cobjs, timeout=900)
+    p = run([R + "/tools/arm64-asm/arm64", "--whole"] + ss + ["-o", w + "/prog", main] + local[::-1] + [f"{LIB}/{c}.rtb" for c in LIBCRATES] + cobjs, timeout=BUILD_TIMEOUT)
     if p.returncode: return dict(lab=lab, phase="codegen", err=(p.stderr or p.stdout)[-1500:])
     lim = "".join(f"ulimit {x} || exit 99\n" for x in kw.get("ulimits", ["-s 8192"]))
     var = " ".join(f"{k}='{v}'" for k, v in kw.get("variables", {}).items())
