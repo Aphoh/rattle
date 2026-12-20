@@ -1,0 +1,1250 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Concrete SC replay theorem (`sc_replay`) for AArch64:
+-- Given a finite program execution `X` (whose steps come from `AArch64.Eval.execInstPure` over the
+-- backend-emitted instruction subset: plain `ldr`/`str` widths 1/2/4/8, `ldar`/`stlr`, `casal`,
+-- `swpal`, `ldaxr`/`stlxr`, `dmb ish`) and an SC timestamp `ts : E → Nat` (`IsScExecution X ts`),
+-- sorting the steps by `stepKey ts` and executing them step-by-step constructs a concrete
+-- `AArch64.Linux.Threads.ProcSteps p0 evs q` whose final memory, thread states, and trace match `X`.
+use AArch64.Eval.{execInstPure}
+use AArch64.Linux.Process.{Proc}
+use AArch64.Linux.Threads.{
+    KernelEvent, ProcStep, ProcSteps, ProcessState, ThreadState, Ready, applyCpu,
+    ev_none, fromCpu, nthThread, p_exec, p_stay, p_step, setThread, threadAt, threadCpu
+}
+use AArch64.Memory.{
+    Mem, Mem-allPerm, Mem-perm, Mem-read16, Mem-read32, Mem-read64, Mem-read8, Mem-readSized,
+    Mem-write16, Mem-write32, Mem-write64, Mem-writeSized, Option-x, Perm, VmMeta,
+    vmMetaUnit
+}
+use AArch64.MemoryModel.DrfSc.{IsInit, WellFormed}
+use AArch64.MemoryModel.IsaEvents.{instrEvents, noEvents, oneEvent, rmwEvent}
+use AArch64.MemoryModel.Model.{Execution, IsRead, IsWrite, sameLoc}
+use AArch64.MemoryModel.ScToArmv8.{IsScExecution}
+use AArch64.MemoryModel.TopoSort.{Mem as ListMem, NoDup, nd_cons, nd_nil}
+use AArch64.Ops.{B8, H16, M32, MemWidth, MemWidth-bytes, RegWidth, SWP, X64}
+use AArch64.Proofs.Mem.{
+    Apart, Outside, add_beq, add_zero, ne_of_outside, outside_shift, pack64, perm_write8,
+    read8_write64_outside, read8_write8
+}
+use AArch64.Semantics.{fetchMem, isSvc0}
+use AArch64.State.{Running}
+use AArch64.Syntax.{AddrMode, Instr, Reg, atomicRmw, barrier, cas, ldarStlr, ldr, ldxr, str, stxr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, List, Nat, Option, [], addBits, eqBits, false, if◌then◌else◌, none, refl, some, suc,
+    true, zero, ◌#◌, ◌*◌, ◌+◌, ◌+++◌, ◌<◌, ◌==◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+}
+use X86.Std.BitVec
+use X86.Std.Nat.{addNat, mulNat}
+use std.Logic.{inl, inr}
+use std.Path.{ap, subst, sym, ◌∙◌}
+from native.Bool use eqb, leb
+
+-- ---------------------------------------------------------------------------
+-- Part 1: Backend-emitted instruction subset (`IsEmittedInstr`)
+-- ---------------------------------------------------------------------------
+
+-- Memory + barrier instructions emitted by the ARM64 backend:
+-- plain `ldr`/`str` (widths 1/2/4/8 via `MemWidth`), `ldar`/`stlr`, `casal`, `swpal`,
+-- `ldaxr`/`stlxr`, and `dmb ish` (`CRm = 0b1011 = 11`, `op2 = 5`).
+pub data IsEmittedInstr : Instr → Type 0 where
+  em_ldr    : (w : RegWidth) (sz : MemWidth) (signExt : Bool) (rt : Reg) (am : AddrMode)
+              → IsEmittedInstr (ldr w sz signExt rt am)
+  em_str    : (sz : MemWidth) (rt : Reg) (am : AddrMode)
+              → IsEmittedInstr (str sz rt am)
+  em_ldar   : (sz : MemWidth) (rn rt : Reg) → IsEmittedInstr (ldarStlr sz true rn rt)
+  em_stlr   : (sz : MemWidth) (rn rt : Reg) → IsEmittedInstr (ldarStlr sz false rn rt)
+  em_casal  : (sz : MemWidth) (rs rn rt : Reg) → IsEmittedInstr (cas sz true true rs rn rt)
+  em_swpal  : (sz : MemWidth) (rs rn rt : Reg) → IsEmittedInstr (atomicRmw SWP sz true true rs rn rt)
+  em_ldaxr  : (sz : MemWidth) (rn rt : Reg) → IsEmittedInstr (ldxr sz true rn rt)
+  em_stlxr  : (sz : MemWidth) (rs rn rt : Reg) → IsEmittedInstr (stxr sz true rs rn rt)
+  em_dmbIsh : IsEmittedInstr (barrier (11 # 4) (5 # 3))
+
+pub emitted_not_svc0 : {inst : Instr} → IsEmittedInstr inst → isSvc0 inst ≡ false
+unfolding isSvc0
+emitted_not_svc0 (em_ldr _ _ _ _ _) = refl
+emitted_not_svc0 (em_str _ _ _)     = refl
+emitted_not_svc0 (em_ldar _ _ _)    = refl
+emitted_not_svc0 (em_stlr _ _ _)    = refl
+emitted_not_svc0 (em_casal _ _ _ _) = refl
+emitted_not_svc0 (em_swpal _ _ _ _) = refl
+emitted_not_svc0 (em_ldaxr _ _ _)   = refl
+emitted_not_svc0 (em_stlxr _ _ _ _) = refl
+emitted_not_svc0 em_dmbIsh          = refl
+
+-- ---------------------------------------------------------------------------
+-- Part 2: 4-width memory laws (`B8`, `H16`, `M32`, `X64`)
+-- ---------------------------------------------------------------------------
+
+abbrev pub maskWidth : MemWidth → Bits 64 → Bits 64
+maskWidth B8  v = Bits.zext 64 (Bits.zext 8 v)
+maskWidth H16 v = Bits.zext 64 (Bits.zext 16 v)
+maskWidth M32 v = Bits.zext 64 (Bits.zext 32 v)
+maskWidth X64 v = v
+
+pack16 : (v : Bits 16) → Bits.slice v 8 8 +++ Bits.slice v 0 8 ≡ v
+unfolding Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.append BitVec.toNat BitVec.ofNat
+pack16 v = BitVec.ext _ _ (omega (BitVec.toNat_lt v))
+
+pack32 : (v : Bits 32)
+    → Bits.slice v 24 8 +++ Bits.slice v 16 8 +++ Bits.slice v 8 8 +++ Bits.slice v 0 8 ≡ v
+unfolding Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.append BitVec.toNat BitVec.ofNat
+pack32 v = BitVec.ext _ _ (omega (BitVec.toNat_lt v))
+
+module _ {V : Type 0} ⦃vm : VmMeta V⦄ where
+  pub perm_writeSized : (m : Mem V) (sz : MemWidth) (a v b : Bits 64)
+      → Mem-perm (Mem-writeSized m sz a v) b ≡ Mem-perm m b
+  unfolding Mem-writeSized Mem-write16 Mem-write32 Mem-write64
+  perm_writeSized m B8  a v b = perm_write8 m a b (Bits.zext 8 v)
+  perm_writeSized m H16 a v b = simp (perm_write8) refl
+  perm_writeSized m M32 a v b = simp (perm_write8) refl
+  perm_writeSized m X64 a v b = simp (perm_write8) refl
+
+  pub allPerm_writeSized : (m : Mem V) (sz : MemWidth) (a v : Bits 64)
+      → (p : Option Perm → Bool) (b : Bits 64) (n : Nat)
+      → Mem-allPerm (Mem-writeSized m sz a v) p b n ≡ Mem-allPerm m p b n
+  unfolding Mem-allPerm
+  allPerm_writeSized m sz a v p b zero    = refl
+  allPerm_writeSized m sz a v p b (suc n) =
+    rw (perm_writeSized m sz a v b, allPerm_writeSized m sz a v p (b + 1 # 64) n) refl
+
+  pub read8_writeSized_outside : (m : Mem V) (sz : MemWidth) (a b v : Bits 64)
+      → Outside a (MemWidth-bytes sz) b
+      → Mem-read8 (Mem-writeSized m sz a v) b ≡ Mem-read8 m b
+  unfolding Mem-writeSized Mem-write16 Mem-write32 MemWidth-bytes
+  read8_writeSized_outside m B8 a b v h =
+    let ne0 : (b == a) ≡ false =
+      let h0 = ne_of_outside a b 1 0 h omega in
+      subst (λ x. (b == x) ≡ false) (add_zero a) h0 in
+    simp (read8_write8, ne0) refl
+  read8_writeSized_outside m H16 a b v h =
+    simp (read8_write8, ne_of_outside a b 2 0 h omega, ne_of_outside a b 2 1 h omega) refl
+  read8_writeSized_outside m M32 a b v h =
+    simp (read8_write8, ne_of_outside a b 4 0 h omega, ne_of_outside a b 4 1 h omega,
+      ne_of_outside a b 4 2 h omega, ne_of_outside a b 4 3 h omega) refl
+  read8_writeSized_outside m X64 a b v h = read8_write64_outside m a b v h
+
+  pub readSized_writeSized_same : (m : Mem V) (sz : MemWidth) (a v : Bits 64)
+      → Mem-readSized (Mem-writeSized m sz a v) sz false a ≡ maskWidth sz v
+  unfolding Mem-readSized Mem-writeSized Mem-read16 Mem-write16 Mem-read32 Mem-write32 Mem-read64 Mem-write64
+  readSized_writeSized_same m B8 a v =
+    let e0 : (a == a) ≡ true = grind (BitVec.toNat_lt a) in
+    ap (Bits.zext 64) (read8_write8 m a a (Bits.zext 8 v) ∙ ap (λ c. if c then Bits.zext 8 v else Mem-read8 m a) e0)
+  readSized_writeSized_same m H16 a v =
+    ap (Bits.zext 64) (simp (read8_write8, add_beq a) (pack16 (Bits.zext 16 v)))
+  readSized_writeSized_same m M32 a v =
+    ap (Bits.zext 64) (simp (read8_write8, add_beq a) (pack32 (Bits.zext 32 v)))
+  readSized_writeSized_same m X64 a v = simp (read8_write8, add_beq a) (pack64 v)
+
+  pub readSized_writeSized_apart : (m : Mem V) (sz1 sz2 : MemWidth) (a b v : Bits 64)
+      → Apart a (MemWidth-bytes sz1) b (MemWidth-bytes sz2)
+      → Mem-readSized (Mem-writeSized m sz1 a v) sz2 false b ≡ Mem-readSized m sz2 false b
+  unfolding Mem-readSized Mem-read16 Mem-read32 Mem-read64 MemWidth-bytes
+  readSized_writeSized_apart m sz1 B8 a b v h =
+    ap (Bits.zext 64) (read8_writeSized_outside m sz1 a b v h.0)
+  readSized_writeSized_apart m sz1 H16 a b v h =
+    ap (Bits.zext 64) (rw (
+      read8_writeSized_outside m sz1 a (b + 0 # 64) v (outside_shift a b (MemWidth-bytes sz1) 2 0 h omega),
+      read8_writeSized_outside m sz1 a (b + 1 # 64) v (outside_shift a b (MemWidth-bytes sz1) 2 1 h omega)) refl)
+  readSized_writeSized_apart m sz1 M32 a b v h =
+    ap (Bits.zext 64) (rw (
+      read8_writeSized_outside m sz1 a (b + 0 # 64) v (outside_shift a b (MemWidth-bytes sz1) 4 0 h omega),
+      read8_writeSized_outside m sz1 a (b + 1 # 64) v (outside_shift a b (MemWidth-bytes sz1) 4 1 h omega),
+      read8_writeSized_outside m sz1 a (b + 2 # 64) v (outside_shift a b (MemWidth-bytes sz1) 4 2 h omega),
+      read8_writeSized_outside m sz1 a (b + 3 # 64) v (outside_shift a b (MemWidth-bytes sz1) 4 3 h omega)) refl)
+  readSized_writeSized_apart m sz1 X64 a b v h =
+    rw (
+      read8_writeSized_outside m sz1 a (b + 0 # 64) v (outside_shift a b (MemWidth-bytes sz1) 8 0 h omega),
+      read8_writeSized_outside m sz1 a (b + 1 # 64) v (outside_shift a b (MemWidth-bytes sz1) 8 1 h omega),
+      read8_writeSized_outside m sz1 a (b + 2 # 64) v (outside_shift a b (MemWidth-bytes sz1) 8 2 h omega),
+      read8_writeSized_outside m sz1 a (b + 3 # 64) v (outside_shift a b (MemWidth-bytes sz1) 8 3 h omega),
+      read8_writeSized_outside m sz1 a (b + 4 # 64) v (outside_shift a b (MemWidth-bytes sz1) 8 4 h omega),
+      read8_writeSized_outside m sz1 a (b + 5 # 64) v (outside_shift a b (MemWidth-bytes sz1) 8 5 h omega),
+      read8_writeSized_outside m sz1 a (b + 6 # 64) v (outside_shift a b (MemWidth-bytes sz1) 8 6 h omega),
+      read8_writeSized_outside m sz1 a (b + 7 # 64) v (outside_shift a b (MemWidth-bytes sz1) 8 7 h omega)) refl
+
+  read32_writeSized_apart : (m : Mem V) (sz : MemWidth) (a b v : Bits 64)
+      → Apart a (MemWidth-bytes sz) b 4
+      → Mem-read32 (Mem-writeSized m sz a v) b ≡ Mem-read32 m b
+  unfolding Mem-read32
+  read32_writeSized_apart m sz a b v h =
+    rw (
+      read8_writeSized_outside m sz a (b + 0 # 64) v (outside_shift a b (MemWidth-bytes sz) 4 0 h omega),
+      read8_writeSized_outside m sz a (b + 1 # 64) v (outside_shift a b (MemWidth-bytes sz) 4 1 h omega),
+      read8_writeSized_outside m sz a (b + 2 # 64) v (outside_shift a b (MemWidth-bytes sz) 4 2 h omega),
+      read8_writeSized_outside m sz a (b + 3 # 64) v (outside_shift a b (MemWidth-bytes sz) 4 3 h omega)) refl
+
+  pub fetch_writeSized : {OsExt : Type 0} (m : Mem V) (sz : MemWidth) (a v pc : Bits 64)
+      → Apart a (MemWidth-bytes sz) pc 4
+      → fetchMem {OsExt = OsExt} (Mem-writeSized m sz a v) pc ≡ fetchMem {OsExt = OsExt} m pc
+  unfolding fetchMem AArch64.Memory.Mem-canExec
+  fetch_writeSized {OsExt} m sz a v pc h =
+    rw (allPerm_writeSized m sz a v Option-x pc 4, read32_writeSized_apart m sz a pc v h) refl
+
+-- ---------------------------------------------------------------------------
+-- Part 3: Constructive insertion sort (`sortBy`) and order preservation
+-- ---------------------------------------------------------------------------
+
+abbrev pub Before : {A : Type 0} → A → A → List A → Type 0
+Before _ _ []       = ⊥
+Before x y (z ∷ zs) = ((x ≡ z) × ListMem y zs) ⊎ Before x y zs
+
+pub data Sorted {A : Type 0} (key : A → Nat) : List A → Type 0 where
+  s_nil  : Sorted key []
+  s_cons : {x : A} {xs : List A}
+      → ((y : A) → ListMem y xs → key x ≤ key y)
+      → Sorted key xs
+      → Sorted key (x ∷ xs)
+
+abbrev pub insertBy : {A : Type 0} → (A → Nat) → A → List A → List A
+insertBy _   x []       = [ x ]
+insertBy key x (y ∷ ys) = if leb (key x) (key y) then x ∷ y ∷ ys else y ∷ insertBy key x ys
+
+abbrev pub sortBy : {A : Type 0} → (A → Nat) → List A → List A
+sortBy _   []       = []
+sortBy key (x ∷ xs) = insertBy key x (sortBy key xs)
+
+leb_true_le : (a b : Nat) → leb a b ≡ true → a ≤ b
+leb_true_le a b h = grind h
+
+leb_false_le : (a b : Nat) → leb a b ≡ false → b ≤ a
+leb_false_le a b h = grind h
+
+insertBy_mem_self : {A : Type 0} (key : A → Nat) (x : A) (ys : List A) → ListMem x (insertBy key x ys)
+insertBy_mem_self _   _ []       = inl refl
+insertBy_mem_self key x (y ∷ ys) = go (leb (key x) (key y)) refl (insertBy_mem_self key x ys)
+  where
+    go : (b : Bool) → leb (key x) (key y) ≡ b → ListMem x (insertBy key x ys)
+        → ListMem x (if leb (key x) (key y) then x ∷ y ∷ ys else y ∷ insertBy key x ys)
+    go true  hb _  = subst (λ c. ListMem x (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) (sym hb) (inl refl)
+    go false hb ih = subst (λ c. ListMem x (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) (sym hb) (inr ih)
+
+insertBy_mem_old : {A : Type 0} (key : A → Nat) (x z : A) (ys : List A)
+    → ListMem z ys → ListMem z (insertBy key x ys)
+insertBy_mem_old _   _ _ []       h = absurd h
+insertBy_mem_old key x z (y ∷ ys) h =
+  let ih : ListMem z ys → ListMem z (insertBy key x ys) = insertBy_mem_old key x z ys in
+  go (leb (key x) (key y)) refl ih
+  where
+    go : (b : Bool) → leb (key x) (key y) ≡ b → (ListMem z ys → ListMem z (insertBy key x ys))
+        → ListMem z (if leb (key x) (key y) then x ∷ y ∷ ys else y ∷ insertBy key x ys)
+    go true  hb _   = subst (λ c. ListMem z (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) (sym hb) (inr h)
+    go false hb ih' = subst (λ c. ListMem z (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) (sym hb)
+                        (elim h [ inl eq ↦ inl eq | inr t ↦ inr (ih' t) ])
+
+insertBy_mem_inv : {A : Type 0} (key : A → Nat) (x z : A) (ys : List A)
+    → ListMem z (insertBy key x ys) → (z ≡ x) ⊎ ListMem z ys
+insertBy_mem_inv _   _ _ []       (inl eq) = inl eq
+insertBy_mem_inv _   _ _ []       (inr h)  = absurd h
+insertBy_mem_inv key x z (y ∷ ys) h =
+  let ih : ListMem z (insertBy key x ys) → (z ≡ x) ⊎ ListMem z ys = insertBy_mem_inv key x z ys in
+  go (leb (key x) (key y)) refl h ih
+  where
+    go : (b : Bool) → leb (key x) (key y) ≡ b
+        → ListMem z (if leb (key x) (key y) then x ∷ y ∷ ys else y ∷ insertBy key x ys)
+        → (ListMem z (insertBy key x ys) → (z ≡ x) ⊎ ListMem z ys)
+        → (z ≡ x) ⊎ ListMem z (y ∷ ys)
+    go true  hb hz _   =
+      subst (λ c. ListMem z (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) hb hz
+    go false hb hz ih' =
+      let hz' : ListMem z (y ∷ insertBy key x ys) =
+        subst (λ c. ListMem z (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) hb hz in
+      elim hz' [
+        | inl eq ↦ inr (inl eq)
+        | inr t  ↦ elim (ih' t) [ inl eq ↦ inl eq | inr m ↦ inr (inr m) ]
+      ]
+
+pub sortBy_mem_fwd : {A : Type 0} (key : A → Nat) (x : A) (xs : List A)
+    → ListMem x xs → ListMem x (sortBy key xs)
+sortBy_mem_fwd _   _ []       h        = absurd h
+sortBy_mem_fwd key x (y ∷ xs) (inl eq) =
+  subst (λ u. ListMem u (insertBy key y (sortBy key xs))) (sym eq) (insertBy_mem_self key y (sortBy key xs))
+sortBy_mem_fwd key x (y ∷ xs) (inr h)  =
+  insertBy_mem_old key y x (sortBy key xs) (sortBy_mem_fwd key x xs h)
+
+pub sortBy_mem_bwd : {A : Type 0} (key : A → Nat) (x : A) (xs : List A)
+    → ListMem x (sortBy key xs) → ListMem x xs
+sortBy_mem_bwd _   _ []       h = absurd h
+sortBy_mem_bwd key x (y ∷ xs) h =
+  elim (insertBy_mem_inv key y x (sortBy key xs) h) [
+    | inl eq ↦ inl eq
+    | inr m  ↦ inr (sortBy_mem_bwd key x xs m)
+  ]
+
+insertBy_sorted : {A : Type 0} (key : A → Nat) (x : A) (ys : List A)
+    → Sorted key ys → Sorted key (insertBy key x ys)
+insertBy_sorted _   _ []       _               = s_cons (λ _ h. absurd h) s_nil
+insertBy_sorted {A = A} key x (y ∷ ys) (s_cons hy hys) =
+  go (leb (key x) (key y)) refl (insertBy_sorted key x ys hys)
+  where
+    go : (b : Bool) → leb (key x) (key y) ≡ b → Sorted key (insertBy key x ys)
+        → Sorted key (if leb (key x) (key y) then x ∷ y ∷ ys else y ∷ insertBy key x ys)
+    go true  hb _  =
+      let hxy : key x ≤ key y = leb_true_le (key x) (key y) hb in
+      let all_le : (z : A) → ListMem z (y ∷ ys) → key x ≤ key z = λ z hz.
+        elim hz [
+          | inl eq ↦ subst (λ u. key x ≤ key u) (sym eq) hxy
+          | inr t  ↦ omega (hxy, hy z t)
+        ] in
+      subst (λ c. Sorted key (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) (sym hb)
+        (s_cons all_le (s_cons hy hys))
+    go false hb ih =
+      let hyx : key y ≤ key x = leb_false_le (key x) (key y) hb in
+      let all_le : (z : A) → ListMem z (insertBy key x ys) → key y ≤ key z = λ z hz.
+        elim (insertBy_mem_inv key x z ys hz) [
+          | inl eq ↦ subst (λ u. key y ≤ key u) (sym eq) hyx
+          | inr m  ↦ hy z m
+        ] in
+      subst (λ c. Sorted key (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) (sym hb)
+        (s_cons all_le ih)
+
+pub sortBy_sorted : {A : Type 0} (key : A → Nat) (xs : List A) → Sorted key (sortBy key xs)
+sortBy_sorted _   []       = s_nil
+sortBy_sorted key (x ∷ xs) = insertBy_sorted key x (sortBy key xs) (sortBy_sorted key xs)
+
+insertBy_nodup : {A : Type 0} (key : A → Nat) (x : A) (ys : List A)
+    → (ListMem x ys → ⊥) → NoDup ys → NoDup (insertBy key x ys)
+insertBy_nodup _   _ []       _   _                 = nd_cons (λ h. absurd h) nd_nil
+insertBy_nodup key x (y ∷ ys) hnx (nd_cons hny hnd) =
+  go (leb (key x) (key y)) refl (insertBy_nodup key x ys (λ m. hnx (inr m)) hnd)
+  where
+    go : (b : Bool) → leb (key x) (key y) ≡ b → NoDup (insertBy key x ys)
+        → NoDup (if leb (key x) (key y) then x ∷ y ∷ ys else y ∷ insertBy key x ys)
+    go true  hb _  =
+      subst (λ c. NoDup (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) (sym hb)
+        (nd_cons hnx (nd_cons hny hnd))
+    go false hb ih =
+      let hny' : ListMem y (insertBy key x ys) → ⊥ = λ hm.
+        elim (insertBy_mem_inv key x y ys hm) [
+          | inl eq ↦ hnx (inl (sym eq))
+          | inr m  ↦ hny m
+        ] in
+      subst (λ c. NoDup (if c then x ∷ y ∷ ys else y ∷ insertBy key x ys)) (sym hb)
+        (nd_cons hny' ih)
+
+pub sortBy_nodup : {A : Type 0} (key : A → Nat) (xs : List A) → NoDup xs → NoDup (sortBy key xs)
+sortBy_nodup _   []       _                 = nd_nil
+sortBy_nodup key (x ∷ xs) (nd_cons hnx hnd) =
+  insertBy_nodup key x (sortBy key xs) (λ m. hnx (sortBy_mem_bwd key x xs m)) (sortBy_nodup key xs hnd)
+
+pub before_le_of_sorted : {A : Type 0} {key : A → Nat} {x y : A} {xs : List A}
+    → Sorted key xs → Before x y xs → key x ≤ key y
+before_le_of_sorted s_nil            hb               = absurd hb
+before_le_of_sorted {key = key} (s_cons hle _) (inl (eq, hy)) = subst (λ u. key u ≤ key _) (sym eq) (hle _ hy)
+before_le_of_sorted (s_cons _ hrest) (inr hb)         = before_le_of_sorted hrest hb
+
+mem_order_or_eq : {A : Type 0} {x y : A} {xs : List A}
+    → ListMem x xs → ListMem y xs → (x ≡ y) ⊎ Before x y xs ⊎ Before y x xs
+mem_order_or_eq {xs = []}     hx       _        = absurd hx
+mem_order_or_eq {xs = _ ∷ _} (inl ex) (inl ey)  = inl (ex ∙ sym ey)
+mem_order_or_eq {xs = _ ∷ _} (inl ex) (inr hy)  = inr (inl (inl (ex, hy)))
+mem_order_or_eq {xs = _ ∷ _} (inr hx) (inl ey)  = inr (inr (inl (ey, hx)))
+mem_order_or_eq {xs = _ ∷ xs} (inr hx) (inr hy)  =
+  elim (mem_order_or_eq {xs = xs} hx hy) [
+    | inl eq        ↦ inl eq
+    | inr (inl bxy) ↦ inr (inl (inr bxy))
+    | inr (inr byx) ↦ inr (inr (inr byx))
+  ]
+
+pub before_of_lt : {A : Type 0} {key : A → Nat} {x y : A} {xs : List A}
+    → Sorted key xs → ListMem x xs → ListMem y xs → key x < key y → Before x y xs
+before_of_lt {key = key} hsort hx hy hlt =
+  elim (mem_order_or_eq hx hy) [
+    | inl eq        ↦ absurd (omega (ap key eq, hlt))
+    | inr (inl bxy) ↦ bxy
+    | inr (inr byx) ↦ absurd (omega (before_le_of_sorted hsort byx, hlt))
+  ]
+
+before_mem_l : {A : Type 0} {u v : A} {zs : List A} → Before u v zs → ListMem u zs
+before_mem_l {zs = []}     hb              = absurd hb
+before_mem_l {zs = _ ∷ _} (inl (eq, _))    = inl eq
+before_mem_l {zs = _ ∷ zs} (inr b)         = inr (before_mem_l {zs = zs} b)
+
+before_mem_r : {A : Type 0} {u v : A} {zs : List A} → Before u v zs → ListMem v zs
+before_mem_r {zs = []}     hb              = absurd hb
+before_mem_r {zs = _ ∷ _} (inl (_, m))     = inr m
+before_mem_r {zs = _ ∷ zs} (inr b)         = inr (before_mem_r {zs = zs} b)
+
+pub mem_app_l : {A : Type 0} {u : A} {ls : List A} (rs : List A) → ListMem u ls → ListMem u (ls ++ rs)
+mem_app_l {ls = []}     _  h        = absurd h
+mem_app_l {ls = _ ∷ _}  _  (inl eq) = inl eq
+mem_app_l {ls = _ ∷ ls} rs (inr h)  = inr (mem_app_l {ls = ls} rs h)
+
+pub mem_app_r : {A : Type 0} {u : A} (ls : List A) {rs : List A} → ListMem u rs → ListMem u (ls ++ rs)
+mem_app_r []       h = h
+mem_app_r (_ ∷ ls) h = inr (mem_app_r ls h)
+
+pub before_app_left : {A : Type 0} {x s : A} (done todo : List A)
+    → NoDup (done ++ s ∷ todo) → Before x s (done ++ s ∷ todo) → ListMem x done
+before_app_left []       _    (nd_cons hns _) (inl (_, hs)) = absurd (hns hs)
+before_app_left []       _    (nd_cons hns _) (inr hb)      = absurd (hns (before_mem_r hb))
+before_app_left (_ ∷ _)  _    _               (inl (eq, _)) = inl eq
+before_app_left (_ ∷ ds) todo (nd_cons _ hnd) (inr hb)      = inr (before_app_left ds todo hnd hb)
+
+pub before_app_right : {A : Type 0} {s y : A} (done todo : List A)
+    → NoDup (done ++ s ∷ todo) → Before s y (done ++ s ∷ todo) → ListMem y todo
+before_app_right []       _    _               (inl (_, hy)) = hy
+before_app_right []       _    (nd_cons hns _) (inr hb)      = absurd (hns (before_mem_l hb))
+before_app_right (_ ∷ ds) todo (nd_cons hnd0 _) (inl (eq, _)) =
+  absurd (hnd0 (subst (λ u. ListMem u (ds ++ _ ∷ todo)) eq (mem_app_r ds (inl refl))))
+before_app_right (_ ∷ ds) todo (nd_cons _ hnd) (inr hb)      = before_app_right ds todo hnd hb
+
+pub mem_not_in_left_of_right : {A : Type 0} {x : A} (ls rs : List A)
+    → NoDup (ls ++ rs) → ListMem x ls → ListMem x rs → ⊥
+mem_not_in_left_of_right []       _  _               hl       _  = absurd hl
+mem_not_in_left_of_right (_ ∷ ls) rs (nd_cons hnx _) (inl eq) hr =
+  hnx (subst (λ u. ListMem u (ls ++ rs)) eq (mem_app_r ls hr))
+mem_not_in_left_of_right (_ ∷ ls) rs (nd_cons _ hnd) (inr h)  hr = mem_not_in_left_of_right ls rs hnd h hr
+
+-- Helper: `Before x y (done ++ [s])` when `x ∈ done` and `y = s`.
+before_snoc_r : {A : Type 0} {x s : A} (done : List A) → ListMem x done → Before x s (done ++ [ s ])
+before_snoc_r []       h        = absurd h
+before_snoc_r (_ ∷ ds) (inl eq) = inl (eq, mem_app_r ds (inl refl))
+before_snoc_r (_ ∷ ds) (inr h)  = inr (before_snoc_r ds h)
+
+before_snoc_l : {A : Type 0} {x y s : A} (done : List A) → Before x y done → Before x y (done ++ [ s ])
+before_snoc_l []               h               = absurd h
+before_snoc_l {s = s} (_ ∷ _)  (inl (eq, hy))  = inl (eq, mem_app_l [ s ] hy)
+before_snoc_l {s = s} (_ ∷ ds) (inr h)         = inr (before_snoc_l {s = s} ds h)
+
+mem_snoc_inv : {A : Type 0} {x s : A} (done : List A) → ListMem x (done ++ [ s ]) → ListMem x done ⊎ (x ≡ s)
+mem_snoc_inv []       (inl eq) = inr eq
+mem_snoc_inv []       (inr h)  = absurd h
+mem_snoc_inv (_ ∷ _)  (inl eq) = inl (inl eq)
+mem_snoc_inv (_ ∷ ds) (inr h)  =
+  elim (mem_snoc_inv ds h) [
+    | inl m  ↦ inl (inr m)
+    | inr eq ↦ inr eq
+  ]
+
+before_app_preserve : {A : Type 0} {x y : A} (ls rs : List A) → Before x y ls → Before x y (ls ++ rs)
+before_app_preserve []       _  h              = absurd h
+before_app_preserve (_ ∷ _)  rs (inl (eq, hy)) = inl (eq, mem_app_l rs hy)
+before_app_preserve (_ ∷ ls) rs (inr h)        = inr (before_app_preserve ls rs h)
+
+-- ---------------------------------------------------------------------------
+-- Part 4: Thread-table helpers (`nthThread` / `setThread`)
+-- ---------------------------------------------------------------------------
+
+setThread_nth_same : (ts : List ThreadState) (i : Nat) (t t' : ThreadState)
+    → nthThread ts i ≡ some t → nthThread (setThread ts i t') i ≡ some t'
+unfolding nthThread setThread
+setThread_nth_same []       _       _ _  h =
+  absurd (subst (λ o. elim o [ none ↦ Unit {0} | some _ ↦ ⊥ ]) h tt)
+setThread_nth_same (_ ∷ _)  zero    _ _  _ = refl
+setThread_nth_same (_ ∷ ts) (suc i) t t' h = setThread_nth_same ts i t t' h
+
+setThread_nth_other : (ts : List ThreadState) (i j : Nat) (t' : ThreadState)
+    → (j ≡ i → ⊥) → nthThread (setThread ts i t') j ≡ nthThread ts j
+unfolding nthThread setThread
+setThread_nth_other []       _       _       _  _   = refl
+setThread_nth_other (_ ∷ _)  zero    zero    _  hne = absurd (hne refl)
+setThread_nth_other (_ ∷ _)  zero    (suc _) _  _   = refl
+setThread_nth_other (_ ∷ _)  (suc _) zero    _  _   = refl
+setThread_nth_other (_ ∷ ts) (suc i) (suc j) t' hne =
+  setThread_nth_other ts i j t' (λ eq. hne (ap suc eq))
+
+-- ---------------------------------------------------------------------------
+-- Part 5: `StepEffect`, `ProgStep`, `ProgramExecution`, `ReplayMatch`, `sc_replay`
+-- ---------------------------------------------------------------------------
+
+pub data StepEffect : Type 0 where
+  eff_none  : StepEffect
+  eff_read  : (addr : Bits 64) (sz : MemWidth) (rval : Bits 64) → StepEffect
+  eff_write : (addr : Bits 64) (sz : MemWidth) (wval : Bits 64) → StepEffect
+  eff_rmw   : (addr : Bits 64) (sz : MemWidth) (rval wval : Bits 64) → StepEffect
+
+abbrev pub isWriteEff : StepEffect → Bool
+isWriteEff eff_none          = false
+isWriteEff (eff_read _ _ _)  = false
+isWriteEff (eff_write _ _ _) = true
+isWriteEff (eff_rmw _ _ _ _) = true
+
+abbrev pub applyEffect : StepEffect → Mem (Unit {0}) → Mem (Unit {0})
+applyEffect eff_none            m = m
+applyEffect (eff_read _ _ _)    m = m
+applyEffect (eff_write a sz v)  m = Mem-writeSized m sz a v
+applyEffect (eff_rmw a sz _ v)  m = Mem-writeSized m sz a v
+
+abbrev pub StepReads : StepEffect → Bits 64 → MemWidth → Bits 64 → Type 0
+StepReads eff_none            _ _  _  = ⊥
+StepReads (eff_read a sz r)   b s  v  = (a ≡ b) × (sz ≡ s) × (r ≡ v)
+StepReads (eff_write _ _ _)   _ _  _  = ⊥
+StepReads (eff_rmw a sz r _)  b s  v  = (a ≡ b) × (sz ≡ s) × (r ≡ v)
+
+abbrev pub StepWrites : StepEffect → Bits 64 → MemWidth → Bits 64 → Type 0
+StepWrites eff_none            _ _  _  = ⊥
+StepWrites (eff_read _ _ _)    _ _  _  = ⊥
+StepWrites (eff_write a sz w)  b s  v  = (a ≡ b) × (sz ≡ s) × (w ≡ v)
+StepWrites (eff_rmw a sz _ w)  b s  v  = (a ≡ b) × (sz ≡ s) × (w ≡ v)
+
+abbrev pub StepReadHolds : StepEffect → Mem (Unit {0}) → Type 0
+StepReadHolds eff_none            _ = Unit {0}
+StepReadHolds (eff_read a sz r)   m = Mem-readSized m sz false a ≡ r
+StepReadHolds (eff_write _ _ _)   _ = Unit {0}
+StepReadHolds (eff_rmw a sz r _)  m = Mem-readSized m sz false a ≡ r
+
+-- One concrete instruction step in a finite AArch64 program execution.
+pub record ProgStep {E : Type 0} (X : Execution E) : Type 0 where
+  pub tidx  : Nat
+  pub inst  : Instr
+  pub emit  : IsEmittedInstr inst
+  pub tPre  : ThreadState
+  pub tPost : ThreadState
+  pub tPre_ready : tPre.wait ≡ Ready
+  pub eff   : StepEffect
+  pub repEv : E
+  pub wrEv  : Option E
+  -- Concrete ISA soundness of this instruction step against `AArch64.Eval.execInstPure`.
+  -- Tie the step's event(s) in `X` directly to `IsaEvents.instrEvents`:
+  pub isa_ev : elim eff [
+      | eff_none         ↦ (instrEvents tidx 0 0 0 false inst ≡ oneEvent (X.ev repEv))
+                           ⊎ (instrEvents tidx 0 0 0 false inst ≡ noEvents)
+      | eff_read a _ r   ↦ instrEvents tidx (Bits.toNat a) (Bits.toNat r) 0 false inst ≡ oneEvent (X.ev repEv)
+      | eff_write a _ wv ↦ instrEvents tidx (Bits.toNat a) 0 (Bits.toNat wv) true inst ≡ oneEvent (X.ev repEv)
+      | eff_rmw a _ r wv ↦ (w : E) × (wrEv ≡ some w) × X.rmw repEv w
+                           × (instrEvents tidx (Bits.toNat a) (Bits.toNat r) (Bits.toNat wv) true inst
+                               ≡ rmwEvent (X.ev repEv) (X.ev w))
+    ]
+  pub step_ok : (p : ProcessState)
+      → p.status ≡ Running
+      → fetchMem {OsExt = Proc} p.mem tPre.pc ≡ some inst
+      → StepReadHolds eff p.mem
+      → let s' = execInstPure inst (threadCpu p tPre) in
+        (fromCpu tPre s' ≡ tPost)
+        × (s'.status ≡ Running)
+        × (s'.os ≡ p.os)
+        × (s'.mem ≡ applyEffect eff p.mem)
+
+abbrev pub stepKey : {E : Type 0} {X : Execution E} → (E → Nat) → ProgStep X → Nat
+stepKey ts s = 2 * ts s.repEv + (if isWriteEff s.eff then 1 else 0)
+
+-- Predicate asserting that a finite candidate execution `X` comes from a concrete AArch64
+-- program starting at `p0` (over `IsEmittedInstr` instructions, non-overlapping same-size
+-- data locations disjoint from code, with `po`/`rf`/`co` matching `IsaEvents` and `p0.mem`).
+pub record ProgramExecution {E : Type 0} (p0 : ProcessState) (X : Execution E) : Type 0 where
+  pub p0_running  : p0.status ≡ Running
+  pub steps       : List (ProgStep X)
+  pub steps_nodup : NoDup steps
+  pub p0_fetch    : (s : ProgStep X) → ListMem s steps
+                    → fetchMem {OsExt = Proc} p0.mem s.tPre.pc ≡ some s.inst
+  -- Per-thread program order:
+  --   * distinct steps of the same thread are strictly `X.po`-ordered;
+  --   * if `s` has no `X.po`-earlier step on its thread, `p0.threads[s.tidx] ≡ some s.tPre`;
+  --   * if `s1` is the immediate `X.po`-predecessor of `s` on `s.tidx`, then `s1.tPost ≡ s.tPre`.
+  pub same_thr_po : (s1 s2 : ProgStep X) → ListMem s1 steps → ListMem s2 steps
+                    → s1.tidx ≡ s2.tidx → (s1 ≡ s2 → ⊥)
+                    → X.po s1.repEv s2.repEv ⊎ X.po s2.repEv s1.repEv
+  pub thr_first   : (s : ProgStep X) → ListMem s steps
+                    → ((s1 : ProgStep X) → ListMem s1 steps → s1.tidx ≡ s.tidx → X.po s1.repEv s.repEv → ⊥)
+                    → nthThread p0.threads s.tidx ≡ some s.tPre
+  pub thr_chain   : (s1 s2 : ProgStep X) → ListMem s1 steps → ListMem s2 steps
+                    → s1.tidx ≡ s2.tidx → X.po s1.repEv s2.repEv
+                    → ((sm : ProgStep X) → ListMem sm steps → sm.tidx ≡ s1.tidx
+                        → X.po s1.repEv sm.repEv → X.po sm.repEv s2.repEv → ⊥)
+                    → s1.tPost ≡ s2.tPre
+  -- Write / RMW event correspondence:
+  pub wr_has_ev   : (sw : ProgStep X) (a : Bits 64) (sz : MemWidth) (v : Bits 64)
+                    → ListMem sw steps → StepWrites sw.eff a sz v
+                    → (w : E) × (sw.wrEv ≡ some w) × IsWrite (X.ev w)
+                      × (IsInit (X.ev w) → ⊥)
+                      × ((X.ev w).loc ≡ some (Bits.toNat a))
+                      × (elim sw.eff [
+                           | eff_none          ↦ ⊥
+                           | eff_read _ _ _    ↦ ⊥
+                           | eff_write _ _ _   ↦ sw.repEv ≡ w
+                           | eff_rmw _ _ _ _   ↦ X.rmw sw.repEv w
+                         ])
+  pub wr_ev_inj   : (sw1 sw2 : ProgStep X) (w : E)
+                    → ListMem sw1 steps → ListMem sw2 steps
+                    → sw1.wrEv ≡ some w → sw2.wrEv ≡ some w → sw1 ≡ sw2
+  -- Read event & `rf` correspondence (every read reads either `p0.mem` via an init write, or
+  -- a write step `sw ∈ steps` at the same `(a, sz)` with matching `maskWidth sz wval ≡ rval`):
+  pub rd_rf       : (s : ProgStep X) (a : Bits 64) (sz : MemWidth) (r : Bits 64)
+                    → ListMem s steps → StepReads s.eff a sz r
+                    → (w : E) × X.rf w s.repEv × IsRead (X.ev s.repEv)
+                      × ((X.ev s.repEv).loc ≡ some (Bits.toNat a))
+                      × ((IsInit (X.ev w) × (Mem-readSized p0.mem sz false a ≡ r))
+                         ⊎ ((sw : ProgStep X) × (v : Bits 64) × ListMem sw steps
+                             × (sw.wrEv ≡ some w) × StepWrites sw.eff a sz v × (maskWidth sz v ≡ r)))
+  -- Disjointness: writes to distinct addresses are `Apart`, and all writes are `Apart` from code.
+  pub loc_apart   : (sw : ProgStep X) (a1 : Bits 64) (sz1 : MemWidth) (v1 : Bits 64)
+                    → ListMem sw steps → StepWrites sw.eff a1 sz1 v1
+                    → (a2 : Bits 64) (sz2 : MemWidth) → (Bits.toNat a1 ≡ Bits.toNat a2 → ⊥)
+                    → Apart a1 (MemWidth-bytes sz1) a2 (MemWidth-bytes sz2)
+  pub code_apart  : (sw : ProgStep X) (a : Bits 64) (sz : MemWidth) (v : Bits 64)
+                    → ListMem sw steps → StepWrites sw.eff a sz v
+                    → (s : ProgStep X) → ListMem s steps
+                    → Apart a (MemWidth-bytes sz) s.tPre.pc 4
+
+-- Witness that a replayed `ProcSteps p0 evs q` matches `X`'s final memory, thread states, and trace.
+pub record ReplayMatch {E : Type 0} (p0 : ProcessState) (X : Execution E)
+    (prog : ProgramExecution p0 X) (q : ProcessState) (evs : List KernelEvent) : Type 0 where
+  pub final_running  : q.status ≡ Running
+  -- Every `co`-maximal write step's value is present in `q.mem`.
+  pub final_mem_wr   : (sw : ProgStep X) (a : Bits 64) (sz : MemWidth) (v : Bits 64) (w : E)
+                       → ListMem sw prog.steps → StepWrites sw.eff a sz v → sw.wrEv ≡ some w
+                       → ((sw' : ProgStep X) (w' : E) → ListMem sw' prog.steps → sw'.wrEv ≡ some w'
+                           → X.co w w' → ⊥)
+                       → Mem-readSized q.mem sz false a ≡ maskWidth sz v
+  -- Every location never written by `X` (and `Apart` from all writes) retains its initial `p0.mem` value.
+  pub final_mem_init : (a : Bits 64) (sz : MemWidth)
+                       → ((sw : ProgStep X) (a' : Bits 64) (sz' : MemWidth) (v' : Bits 64)
+                           → ListMem sw prog.steps → StepWrites sw.eff a' sz' v'
+                           → Apart a' (MemWidth-bytes sz') a (MemWidth-bytes sz))
+                       → Mem-readSized q.mem sz false a ≡ Mem-readSized p0.mem sz false a
+  -- Every thread's `po`-last step determines its final `ThreadState` in `q.threads`.
+  pub final_thr_last : (s : ProgStep X) → ListMem s prog.steps
+                       → ((s2 : ProgStep X) → ListMem s2 prog.steps → s2.tidx ≡ s.tidx
+                           → X.po s.repEv s2.repEv → ⊥)
+                       → nthThread q.threads s.tidx ≡ some s.tPost
+  -- Any thread that took no steps retains its initial `ThreadState`.
+  pub final_thr_init : (i : Nat) → ((s : ProgStep X) → ListMem s prog.steps → s.tidx ≡ i → ⊥)
+                       → nthThread q.threads i ≡ nthThread p0.threads i
+  -- All kernel events in `evs` are `ev_none` (pure user-instruction execution).
+  pub evs_all_none   : (ke : KernelEvent) → ListMem ke evs → ke ≡ ev_none
+
+-- Helper: `List.app` associativity and `ev_none` list membership.
+app_assoc_l : {A : Type 0} (xs ys zs : List A) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+app_assoc_l []       _  _  = refl
+app_assoc_l (x ∷ xs) ys zs = ap (λ ws. x ∷ ws) (app_assoc_l xs ys zs)
+
+app_nil_r_l : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+app_nil_r_l []       = refl
+app_nil_r_l (x ∷ xs) = ap (λ ws. x ∷ ws) (app_nil_r_l xs)
+
+some_ev_inj : {E : Type 0} {a b : E} → some a ≡ some b → a ≡ b
+some_ev_inj {a = a} e = subst (λ o. elim o [ none ↦ ⊥ | some x ↦ a ≡ x ]) e refl
+
+-- Core SC replay proof module.
+module _ {E : Type 0} {X : Execution E} {ts : E → Nat} {p0 : ProcessState}
+    (wf : WellFormed E X) (prog : ProgramExecution p0 X) (sc : IsScExecution X ts) where
+
+  abbrev key : ProgStep X → Nat
+  key = stepKey ts
+
+  abbrev sched : List (ProgStep X)
+  sched = sortBy key prog.steps
+
+  sched_sorted : Sorted key sched
+  sched_sorted = sortBy_sorted key prog.steps
+
+  sched_nodup : NoDup sched
+  sched_nodup = sortBy_nodup key prog.steps prog.steps_nodup
+
+  sched_mem : {s : ProgStep X} → ListMem s prog.steps → ListMem s sched
+  sched_mem h = sortBy_mem_fwd key _ prog.steps h
+
+  prog_mem : {s : ProgStep X} → ListMem s sched → ListMem s prog.steps
+  prog_mem h = sortBy_mem_bwd key _ prog.steps h
+
+  -- Key-ordering lemma 1 (`po`): `X.po s1.repEv s2.repEv` implies `key s1 < key s2`.
+  po_key_lt : (s1 s2 : ProgStep X) → X.po s1.repEv s2.repEv → key s1 < key s2
+  po_key_lt s1 s2 hpo =
+    let hlt : ts s1.repEv < ts s2.repEv = sc.po_lt hpo in
+    elim (isWriteEff s1.eff) as (λ b1. 2 * ts s1.repEv + (if b1 then 1 else 0) < key s2) [
+      | false ↦ elim (isWriteEff s2.eff) as (λ b2. 2 * ts s1.repEv + 0 < 2 * ts s2.repEv + (if b2 then 1 else 0)) [
+          | false ↦ omega hlt
+          | true  ↦ omega hlt
+        ]
+      | true  ↦ elim (isWriteEff s2.eff) as (λ b2. 2 * ts s1.repEv + 1 < 2 * ts s2.repEv + (if b2 then 1 else 0)) [
+          | false ↦ omega hlt
+          | true  ↦ omega hlt
+        ]
+    ]
+
+  -- Helper: for any write step `sw` with write event `w`, `ts sw.repEv ≤ ts w`.
+  wr_rep_le : (sw : ProgStep X) (a : Bits 64) (sz : MemWidth) (v : Bits 64) (w : E)
+      → ListMem sw prog.steps → StepWrites sw.eff a sz v → sw.wrEv ≡ some w
+      → ts sw.repEv ≤ ts w
+  wr_rep_le sw a sz v w hmem hwr hwev =
+    let (w0, hw0, _, _, _, hcase) = prog.wr_has_ev sw a sz v hmem hwr in
+    let eqw : w0 ≡ w = some_ev_inj (sym hw0 ∙ hwev) in
+    elim sw.eff as (λ e. elim e [
+        | eff_none        ↦ ⊥
+        | eff_read _ _ _  ↦ ⊥
+        | eff_write _ _ _ ↦ sw.repEv ≡ w0
+        | eff_rmw _ _ _ _ ↦ X.rmw sw.repEv w0
+      ] → ts sw.repEv ≤ ts w) [
+      | eff_none        ↦ λ h. absurd h
+      | eff_read _ _ _  ↦ λ h. absurd h
+      | eff_write _ _ _ ↦ λ eqr. omega (ap ts (eqr ∙ eqw))
+      | eff_rmw _ _ _ _ ↦ λ hrmw. omega (sc.rmw_adj hrmw, ap ts eqw)
+    ] hcase
+
+  -- Key-ordering lemma 2 (`rf`): if `sw` writes `w` and `s` reads `s.repEv` with `X.rf w s.repEv`,
+  -- then `key sw < key s`.
+  rf_key_lt : (sw s : ProgStep X) (a : Bits 64) (sz : MemWidth) (v : Bits 64) (w : E)
+      → ListMem sw prog.steps → StepWrites sw.eff a sz v → sw.wrEv ≡ some w
+      → X.rf w s.repEv → key sw < key s
+  rf_key_lt sw s a sz v w hmem hwr hwev hrf =
+    let h1 : ts sw.repEv ≤ ts w = wr_rep_le sw a sz v w hmem hwr hwev in
+    let h2 : ts w < ts s.repEv = sc.rf_lt hrf in
+    elim (isWriteEff sw.eff) as (λ b1. 2 * ts sw.repEv + (if b1 then 1 else 0) < key s) [
+      | false ↦ elim (isWriteEff s.eff) as (λ b2. 2 * ts sw.repEv + 0 < 2 * ts s.repEv + (if b2 then 1 else 0)) [
+          | false ↦ omega (h1, h2)
+          | true  ↦ omega (h1, h2)
+        ]
+      | true  ↦ elim (isWriteEff s.eff) as (λ b2. 2 * ts sw.repEv + 1 < 2 * ts s.repEv + (if b2 then 1 else 0)) [
+          | false ↦ omega (h1, h2)
+          | true  ↦ omega (h1, h2)
+        ]
+    ]
+
+  -- Helper: if `sw` is an RMW step `(sw.repEv, w)` and `X.co w' w`, then `ts w' < ts sw.repEv`.
+  rmw_co_pred_lt : (sw : ProgStep X) (a : Bits 64) (sz : MemWidth) (r v : Bits 64) (w w' : E)
+      → ListMem sw prog.steps → sw.eff ≡ eff_rmw a sz r v → sw.wrEv ≡ some w
+      → X.rmw sw.repEv w → X.co w' w → ts w' < ts sw.repEv
+  rmw_co_pred_lt sw a sz r v w w' hmem heff _ hrmw hco =
+    let hreads : StepReads sw.eff a sz r =
+      subst (λ e. StepReads e a sz r) (sym heff) (refl, refl, refl) in
+    let (w0, hrf0, _, _, _) = prog.rd_rf sw a sz r hmem hreads in
+    let htw0 : ts w0 < ts sw.repEv = sc.rf_lt hrf0 in
+    let (hw'_w, _, (l1, hl1_w', hl1_w)) = wf.co_types hco in
+    let (hw0_w, _, (l0, hl0_w0, hl0_r)) = wf.rf_types hrf0 in
+    let (_, _, (lr, hlr_r, hlr_w), _) = wf.rmw_types hrmw in
+    let hsame_w'0 : sameLoc X w' w0 = (l0, hl1_w' ∙ sym hl1_w ∙ hlr_w ∙ sym hlr_r ∙ hl0_r, hl0_w0) in
+    elim (wf.eq_dec w' w0) [
+      | inl eq  ↦ subst (λ u. ts u < ts sw.repEv) (sym eq) htw0
+      | inr hne ↦ elim (wf.co_total hw'_w hw0_w hsame_w'0 hne) [
+          | inl hco' ↦ omega (sc.co_lt hco', htw0)
+          | inr hco' ↦ absurd (omega (sc.fr_lt hrf0 hco', sc.co_lt hco, sc.rmw_adj hrmw))
+        ]
+    ]
+
+  -- Key-ordering lemma 3 (`co`): if `sw'` writes `w'` and `sw` writes `w` with `X.co w' w`,
+  -- then `key sw' < key sw`.
+  co_key_lt : (sw' sw : ProgStep X) (a' a : Bits 64) (sz' sz : MemWidth) (v' v : Bits 64) (w' w : E)
+      → ListMem sw' prog.steps → ListMem sw prog.steps
+      → StepWrites sw'.eff a' sz' v' → StepWrites sw.eff a sz v
+      → sw'.wrEv ≡ some w' → sw.wrEv ≡ some w → X.co w' w → key sw' < key sw
+  co_key_lt sw' sw a' a sz' sz v' v w' w hm' hm hwr' hwr hw' hw hco =
+    let h1 : ts sw'.repEv ≤ ts w' = wr_rep_le sw' a' sz' v' w' hm' hwr' hw' in
+    let (w0, hw0, _, _, _, hcase) = prog.wr_has_ev sw a sz v hm hwr in
+    let eqw : w0 ≡ w = some_ev_inj (sym hw0 ∙ hw) in
+    let hts : ts sw'.repEv < ts sw.repEv =
+      elim sw.eff as (λ e. elim e [
+          | eff_none        ↦ ⊥
+          | eff_read _ _ _  ↦ ⊥
+          | eff_write _ _ _ ↦ sw.repEv ≡ w0
+          | eff_rmw _ _ _ _ ↦ X.rmw sw.repEv w0
+        ] → sw.eff ≡ e → ts sw'.repEv < ts sw.repEv) [
+        | eff_none             ↦ λ h _. absurd h
+        | eff_read _ _ _       ↦ λ h _. absurd h
+        | eff_write _ _ _      ↦ λ eqr _. omega (h1, sc.co_lt hco, ap ts (eqr ∙ eqw))
+        | eff_rmw ra rsz rr rv ↦ λ hrmw heq.
+          let hrmw' : X.rmw sw.repEv w = subst (λ u. X.rmw sw.repEv u) eqw hrmw in
+          let hlt : ts w' < ts sw.repEv = rmw_co_pred_lt sw ra rsz rr rv w w' hm heq hw hrmw' hco in
+          omega (h1, hlt)
+      ] hcase refl in
+    elim (isWriteEff sw'.eff) as (λ b1. 2 * ts sw'.repEv + (if b1 then 1 else 0) < key sw) [
+      | false ↦ elim (isWriteEff sw.eff) as (λ b2. 2 * ts sw'.repEv + 0 < 2 * ts sw.repEv + (if b2 then 1 else 0)) [
+          | false ↦ omega hts
+          | true  ↦ omega hts
+        ]
+      | true  ↦ elim (isWriteEff sw.eff) as (λ b2. 2 * ts sw'.repEv + 1 < 2 * ts sw.repEv + (if b2 then 1 else 0)) [
+          | false ↦ omega hts
+          | true  ↦ omega hts
+        ]
+    ]
+
+  -- Key-ordering lemma 4 (`fr`): if `s` reads `(a, sz, r)` from `w`, `sw'` writes `(a', sz', v')`
+  -- with write event `w'`, `X.co w w'`, and `s ≠ sw'`, then `key s < key sw'`.
+  fr_key_lt : (s sw' : ProgStep X) (a a' : Bits 64) (sz sz' : MemWidth) (r v' : Bits 64) (w w' : E)
+      → ListMem s prog.steps → ListMem sw' prog.steps
+      → StepReads s.eff a sz r → StepWrites sw'.eff a' sz' v' → sw'.wrEv ≡ some w'
+      → X.rf w s.repEv → X.co w w' → (s ≡ sw' → ⊥) → key s < key sw'
+  fr_key_lt s sw' a a' sz sz' r v' w w' hms hm' hrd hwr' hw' hrf hco hne =
+    let hfr : ts s.repEv < ts w' = sc.fr_lt hrf hco in
+    let (w0', hw0', hw0'_w, _, _, hcase') = prog.wr_has_ev sw' a' sz' v' hm' hwr' in
+    let eqw' : w0' ≡ w' = some_ev_inj (sym hw0' ∙ hw') in
+    let hw'_w : IsWrite (X.ev w') = subst (λ u. IsWrite (X.ev u)) eqw' hw0'_w in
+    let is_wr' : isWriteEff sw'.eff ≡ true =
+      elim sw'.eff as (λ e. StepWrites e a' sz' v' → isWriteEff e ≡ true) [
+        | eff_none        ↦ λ h. absurd h
+        | eff_read _ _ _  ↦ λ h. absurd h
+        | eff_write _ _ _ ↦ λ _. refl
+        | eff_rmw _ _ _ _ ↦ λ _. refl
+      ] hwr' in
+    let k_sw' : key sw' ≡ 2 * ts sw'.repEv + 1 =
+      ap (λ b. 2 * ts sw'.repEv + (if b then 1 else 0)) is_wr' in
+    elim sw'.eff as (λ e'. elim e' [
+        | eff_none        ↦ ⊥
+        | eff_read _ _ _  ↦ ⊥
+        | eff_write _ _ _ ↦ sw'.repEv ≡ w0'
+        | eff_rmw _ _ _ _ ↦ X.rmw sw'.repEv w0'
+      ] → key s < key sw') [
+      | eff_none        ↦ λ h. absurd h
+      | eff_read _ _ _  ↦ λ h. absurd h
+      | eff_write _ _ _ ↦ λ eqr'.
+        let hlt : ts s.repEv < ts sw'.repEv = omega (hfr, ap ts (eqr' ∙ eqw')) in
+        elim (isWriteEff s.eff) as (λ b1. 2 * ts s.repEv + (if b1 then 1 else 0) < key sw') [
+          | false ↦ omega (hlt, k_sw')
+          | true  ↦ omega (hlt, k_sw')
+        ]
+      | eff_rmw _ _ _ _ ↦ λ hrmw'.
+        let hle : ts s.repEv ≤ ts sw'.repEv = omega (hfr, sc.rmw_adj hrmw', ap ts eqw') in
+        elim s.eff as (λ e. StepReads e a sz r → s.eff ≡ e → key s < key sw') [
+          | eff_none        ↦ λ h _. absurd h
+          | eff_read _ _ _  ↦ λ _ heq.
+            let ks : key s ≡ 2 * ts s.repEv + 0 = ap (λ e. 2 * ts s.repEv + (if isWriteEff e then 1 else 0)) heq in
+            omega (hle, ks, k_sw')
+          | eff_write _ _ _ ↦ λ h _. absurd h
+          | eff_rmw sa ssz sr sv ↦ λ _ heq.
+            let hsw_s : StepWrites s.eff sa ssz sv = subst (λ e. StepWrites e sa ssz sv) (sym heq) (refl, refl, refl) in
+            let (ws, hws, hws_w, _, _, hcases) = prog.wr_has_ev s sa ssz sv hms hsw_s in
+            let hrmw_s : X.rmw s.repEv ws =
+              subst (λ e. elim e [ eff_none ↦ ⊥ | eff_read _ _ _ ↦ ⊥ | eff_write _ _ _ ↦ s.repEv ≡ ws | eff_rmw _ _ _ _ ↦ X.rmw s.repEv ws ])
+                heq hcases in
+            let hne_w : ws ≡ w' → ⊥ = λ eqww.
+              hne (prog.wr_ev_inj s sw' w' hms hm' (hws ∙ ap some eqww) hw') in
+            let (_, _, (lrf, hlrf_w, hlrf_s)) = wf.rf_types hrf in
+            let (_, _, (lco, hlco_w, hlco_w')) = wf.co_types hco in
+            let (_, _, (lrmw, hlrmw_s, hlrmw_ws), _) = wf.rmw_types hrmw_s in
+            let hsame_ws_w' : sameLoc X ws w' = (lco, hlrmw_ws ∙ sym hlrmw_s ∙ hlrf_s ∙ sym hlrf_w ∙ hlco_w, hlco_w') in
+            let hlt : ts s.repEv < ts sw'.repEv =
+              elim (wf.co_total hws_w hw'_w hsame_ws_w' hne_w) [
+                | inl hco2 ↦ omega (sc.co_lt hco2, sc.rmw_adj hrmw_s, sc.rmw_adj hrmw', ap ts eqw')
+                | inr hco2 ↦ absurd (omega (hfr, sc.co_lt hco2, sc.rmw_adj hrmw_s))
+              ] in
+            let ks : key s ≡ 2 * ts s.repEv + 1 = ap (λ e. 2 * ts s.repEv + (if isWriteEff e then 1 else 0)) heq in
+            omega (hlt, ks, k_sw')
+        ] hrd refl
+    ] hcase'
+
+  -- Prefix invariant maintained while replaying `done ++ todo ≡ sched`.
+  record ReplayInv (done : List (ProgStep X)) (curP : ProcessState) : Type 0 where
+    inv_running  : curP.status ≡ Running
+    inv_fetch    : (s : ProgStep X) → ListMem s prog.steps
+                   → fetchMem {OsExt = Proc} curP.mem s.tPre.pc ≡ some s.inst
+    inv_thr_none : (i : Nat) → ((s : ProgStep X) → ListMem s done → s.tidx ≡ i → ⊥)
+                   → nthThread curP.threads i ≡ nthThread p0.threads i
+    inv_thr_last : (s1 : ProgStep X) → ListMem s1 done
+                   → ((s2 : ProgStep X) → ListMem s2 done → s2.tidx ≡ s1.tidx → Before s1 s2 done → ⊥)
+                   → nthThread curP.threads s1.tidx ≡ some s1.tPost
+    inv_mem_none : (a : Bits 64) (sz : MemWidth)
+                   → ((sw : ProgStep X) (a' : Bits 64) (sz' : MemWidth) (v' : Bits 64)
+                       → ListMem sw done → StepWrites sw.eff a' sz' v'
+                       → Apart a' (MemWidth-bytes sz') a (MemWidth-bytes sz))
+                   → Mem-readSized curP.mem sz false a ≡ Mem-readSized p0.mem sz false a
+    inv_mem_last : (sw : ProgStep X) (a : Bits 64) (sz : MemWidth) (v : Bits 64)
+                   → ListMem sw done → StepWrites sw.eff a sz v
+                   → ((sw' : ProgStep X) (a' : Bits 64) (sz' : MemWidth) (v' : Bits 64)
+                       → ListMem sw' done → Before sw sw' done → StepWrites sw'.eff a' sz' v'
+                       → Apart a' (MemWidth-bytes sz') a (MemWidth-bytes sz))
+                   → Mem-readSized curP.mem sz false a ≡ maskWidth sz v
+
+  inv_init : ReplayInv [] p0
+  inv_init = record {
+    inv_running  = prog.p0_running;
+    inv_fetch    = prog.p0_fetch;
+    inv_thr_none = λ _ _. refl;
+    inv_thr_last = λ _ h _. absurd h;
+    inv_mem_none = λ _ _ _. refl;
+    inv_mem_last = λ _ _ _ _ h _ _. absurd h;
+  }
+
+  -- Helper: find the latest step of thread `i` in a `NoDup` prefix `done`, or prove none exists.
+  find_last_thr : (done : List (ProgStep X)) → NoDup done → (i : Nat)
+      → ((s : ProgStep X) → ListMem s done → s.tidx ≡ i → ⊥)
+        ⊎ ((s1 : ProgStep X) × ListMem s1 done × (s1.tidx ≡ i)
+            × ((s2 : ProgStep X) → ListMem s2 done → s2.tidx ≡ i → Before s1 s2 done → ⊥))
+  find_last_thr []       _                 _ = inl (λ _ h _. absurd h)
+  find_last_thr (d ∷ ds) (nd_cons hnd0 hnd) i =
+    elim (find_last_thr ds hnd i) [
+      | inr (s1, hm1, hi1, hlast1) ↦
+        inr (s1, inr hm1, hi1, λ s2 _ hi2 hb.
+          elim hb [
+            | inl (eqs1d, _) ↦ hnd0 (subst (λ u. ListMem u ds) eqs1d hm1)
+            | inr hb'        ↦ hlast1 s2 (before_mem_r hb') hi2 hb'
+          ])
+      | inl hnone ↦ go (eqb d.tidx i) refl hnone
+    ]
+    where
+      go : (b : Bool) → eqb d.tidx i ≡ b
+          → ((s : ProgStep X) → ListMem s ds → s.tidx ≡ i → ⊥)
+          → ((s : ProgStep X) → ListMem s (d ∷ ds) → s.tidx ≡ i → ⊥)
+            ⊎ ((s1 : ProgStep X) × ListMem s1 (d ∷ ds) × (s1.tidx ≡ i)
+                × ((s2 : ProgStep X) → ListMem s2 (d ∷ ds) → s2.tidx ≡ i → Before s1 s2 (d ∷ ds) → ⊥))
+      go true  hb hnone =
+        let heq : d.tidx ≡ i = grind hb in
+        inr (d, inl refl, heq, λ s2 _ hi2 hb2.
+          elim hb2 [
+            | inl (_, m2) ↦ hnone s2 m2 hi2
+            | inr hb2'    ↦ hnone s2 (before_mem_r hb2') hi2
+          ])
+      go false hb hnone =
+        let hne : d.tidx ≡ i → ⊥ = λ eq. grind (hb, eq) in
+        inl (λ s hm hi.
+          elim hm [
+            | inl eq ↦ hne (ap (λ u. u.tidx) (sym eq) ∙ hi)
+            | inr m  ↦ hnone s m hi
+          ])
+
+  nodup_app_l : {A : Type 0} (ls rs : List A) → NoDup (ls ++ rs) → NoDup ls
+  nodup_app_l []       _  _                 = nd_nil
+  nodup_app_l (_ ∷ ls) rs (nd_cons hnx hnd) =
+    nd_cons (λ m. hnx (mem_app_l rs m)) (nodup_app_l ls rs hnd)
+
+  -- At step `s` with `done ++ s ∷ todo ≡ sched`, `curP.threads[s.tidx] ≡ some s.tPre`.
+  step_ready_thr : (done todo : List (ProgStep X)) (s : ProgStep X) (curP : ProcessState)
+      → done ++ s ∷ todo ≡ sched
+      → ReplayInv done curP
+      → nthThread curP.threads s.tidx ≡ some s.tPre
+  step_ready_thr done todo s curP heq inv =
+    let hnd_all : NoDup (done ++ s ∷ todo) = subst NoDup (sym heq) sched_nodup in
+    let hnd_done : NoDup done = nodup_app_l done (s ∷ todo) hnd_all in
+    let hms_sched : ListMem s sched = subst (ListMem s) heq (mem_app_r done (inl refl)) in
+    let hms : ListMem s prog.steps = prog_mem hms_sched in
+    elim (find_last_thr done hnd_done s.tidx) [
+      | inl hnone ↦
+        let hfirst : nthThread p0.threads s.tidx ≡ some s.tPre =
+          prog.thr_first s hms (λ s1 hm1 hi1 hpo.
+            let hb : Before s1 s sched = before_of_lt sched_sorted (sched_mem hm1) hms_sched (po_key_lt s1 s hpo) in
+            let hb' : Before s1 s (done ++ s ∷ todo) = subst (Before s1 s) (sym heq) hb in
+            hnone s1 (before_app_left done todo hnd_all hb') hi1) in
+        inv.inv_thr_none s.tidx hnone ∙ hfirst
+      | inr (s1, hm1_done, hi1, hlast1) ↦
+        let hm1_sched : ListMem s1 sched = subst (ListMem s1) heq (mem_app_l (s ∷ todo) hm1_done) in
+        let hm1 : ListMem s1 prog.steps = prog_mem hm1_sched in
+        let hne1s : s1 ≡ s → ⊥ = λ eq1s.
+          mem_not_in_left_of_right done (s ∷ todo) hnd_all hm1_done (inl eq1s) in
+        let hpo1s : X.po s1.repEv s.repEv =
+          elim (prog.same_thr_po s1 s hm1 hms hi1 hne1s) [
+            | inl p ↦ p
+            | inr p ↦
+              let hb : Before s s1 sched = before_of_lt sched_sorted hms_sched hm1_sched (po_key_lt s s1 p) in
+              let hb' : Before s s1 (done ++ s ∷ todo) = subst (Before s s1) (sym heq) hb in
+              absurd (mem_not_in_left_of_right done (s ∷ todo) hnd_all hm1_done (inr (before_app_right done todo hnd_all hb')))
+          ] in
+        let hchain : s1.tPost ≡ s.tPre =
+          prog.thr_chain s1 s hm1 hms hi1 hpo1s (λ sm hmm him hpo1m hpoms.
+            let hb_ms : Before sm s sched = before_of_lt sched_sorted (sched_mem hmm) hms_sched (po_key_lt sm s hpoms) in
+            let hm_done : ListMem sm done = before_app_left done todo hnd_all (subst (Before sm s) (sym heq) hb_ms) in
+            let hb_1m : Before s1 sm sched = before_of_lt sched_sorted hm1_sched (sched_mem hmm) (po_key_lt s1 sm hpo1m) in
+            let hb_1m_done : Before s1 sm done = before_prefix done (s ∷ todo) hnd_all hm_done (subst (Before s1 sm) (sym heq) hb_1m) in
+            hlast1 sm hm_done (him ∙ hi1) hb_1m_done) in
+        subst (λ i. nthThread curP.threads i ≡ some s1.tPost) hi1
+          (inv.inv_thr_last s1 hm1_done (λ s2 hm2 hi2 hb. hlast1 s2 hm2 (hi2 ∙ hi1) hb))
+        ∙ ap some hchain
+    ]
+    where
+      before_prefix : {A : Type 0} {x y : A} (ls rs : List A) → NoDup (ls ++ rs)
+          → ListMem y ls → Before x y (ls ++ rs) → Before x y ls
+      before_prefix []       _  _                 hy       _               = absurd hy
+      before_prefix (_ ∷ ls) rs (nd_cons hnz _)   (inl eq) (inl (_, hyrs)) =
+        absurd (hnz (subst (λ u. ListMem u (ls ++ rs)) eq hyrs))
+      before_prefix (_ ∷ ls) rs (nd_cons hnz _)   (inl eq) (inr hb)        =
+        absurd (hnz (subst (λ u. ListMem u (ls ++ rs)) eq (before_mem_r hb)))
+      before_prefix (_ ∷ _)  _  _                 (inr hy) (inl (eqx, _))  = inl (eqx, hy)
+      before_prefix (_ ∷ ls) rs (nd_cons _ hnd)   (inr hy) (inr hb)        =
+        inr (before_prefix ls rs hnd hy hb)
+
+  not_before_self : {A : Type 0} {x : A} {xs : List A} → NoDup xs → Before x x xs → ⊥
+  not_before_self nd_nil          hb               = absurd hb
+  not_before_self (nd_cons hnx _) (inl (eq, hmem)) = hnx (subst (λ u. ListMem u _) eq hmem)
+  not_before_self (nd_cons _ hnd) (inr hb)         = not_before_self hnd hb
+
+  -- At step `s` with `done ++ s ∷ todo ≡ sched`, if `s` reads `(a, sz, r)` then `curP.mem` holds `r`.
+  step_ready_read : (done todo : List (ProgStep X)) (s : ProgStep X) (curP : ProcessState)
+      → done ++ s ∷ todo ≡ sched
+      → ReplayInv done curP
+      → StepReadHolds s.eff curP.mem
+  step_ready_read done todo s curP heq inv =
+    let hnd_all : NoDup (done ++ s ∷ todo) = subst NoDup (sym heq) sched_nodup in
+    let hms_sched : ListMem s sched = subst (ListMem s) heq (mem_app_r done (inl refl)) in
+    let hms : ListMem s prog.steps = prog_mem hms_sched in
+    elim s.eff as (λ e. s.eff ≡ e → StepReadHolds e curP.mem) [
+      | eff_none        ↦ λ _. tt
+      | eff_write _ _ _ ↦ λ _. tt
+      | eff_read a sz r ↦ λ heff.
+        let hrd : StepReads s.eff a sz r = subst (λ e. StepReads e a sz r) (sym heff) (refl, refl, refl) in
+        check_read a sz r hrd
+      | eff_rmw a sz r _ ↦ λ heff.
+        let hrd : StepReads s.eff a sz r = subst (λ e. StepReads e a sz r) (sym heff) (refl, refl, refl) in
+        check_read a sz r hrd
+    ] refl
+    where
+      check_read : (a : Bits 64) (sz : MemWidth) (r : Bits 64)
+          → StepReads s.eff a sz r → Mem-readSized curP.mem sz false a ≡ r
+      check_read a sz r hrd =
+        let hnd_all : NoDup (done ++ s ∷ todo) = subst NoDup (sym heq) sched_nodup in
+        let hms_sched : ListMem s sched = subst (ListMem s) heq (mem_app_r done (inl refl)) in
+        let hms : ListMem s prog.steps = prog_mem hms_sched in
+        let (w, hrf, _, hloc_s, hsrc) = prog.rd_rf s a sz r hms hrd in
+        let (hw_w, _, (lrf, hlrf_w, hlrf_s)) = wf.rf_types hrf in
+        elim hsrc [
+          | inl (hinit, hinit_val) ↦
+            inv.inv_mem_none a sz (λ sw' a' sz' v' hm'_done hwr' .
+              let hm'_sched : ListMem sw' sched = subst (ListMem sw') heq (mem_app_l (s ∷ todo) hm'_done) in
+              let hm' : ListMem sw' prog.steps = prog_mem hm'_sched in
+              prog.loc_apart sw' a' sz' v' hm' hwr' a sz (λ eqa.
+                let (w', hw', hw'_w, hnotinit', hloc', _) = prog.wr_has_ev sw' a' sz' v' hm' hwr' in
+                let hsame_ww' : sameLoc X w w' =
+                  (Bits.toNat a', hlrf_w ∙ sym hlrf_s ∙ hloc_s ∙ ap some (sym eqa), hloc') in
+                let hne_ww' : w ≡ w' → ⊥ = λ eqww.
+                  hnotinit' (subst (λ u. IsInit (X.ev u)) eqww hinit) in
+                let hco_ww' : X.co w w' =
+                  elim (wf.co_total hw_w hw'_w hsame_ww' hne_ww') [
+                    | inl c ↦ c
+                    | inr c ↦ absurd (wf.init_co_min hinit c)
+                  ] in
+                let hne_ssw' : s ≡ sw' → ⊥ = λ eqs.
+                  mem_not_in_left_of_right done (s ∷ todo) hnd_all hm'_done (inl (sym eqs)) in
+                let hb : Before s sw' sched =
+                  before_of_lt sched_sorted hms_sched hm'_sched
+                    (fr_key_lt s sw' a a' sz sz' r v' w w' hms hm' hrd hwr' hw' hrf hco_ww' hne_ssw') in
+                let hm'_todo : ListMem sw' todo = before_app_right done todo hnd_all (subst (Before s sw') (sym heq) hb) in
+                mem_not_in_left_of_right done (s ∷ todo) hnd_all hm'_done (inr hm'_todo)))
+            ∙ hinit_val
+          | inr (sw, v, hmsw, hsw_ev, hsw_wr, hv_eq) ↦
+            let hmsw_sched : ListMem sw sched = sched_mem hmsw in
+            let hb_sw_s : Before sw s sched =
+              before_of_lt sched_sorted hmsw_sched hms_sched (rf_key_lt sw s a sz v w hmsw hsw_wr hsw_ev hrf) in
+            let hmsw_done : ListMem sw done =
+              before_app_left done todo hnd_all (subst (Before sw s) (sym heq) hb_sw_s) in
+            inv.inv_mem_last sw a sz v hmsw_done hsw_wr (λ sw' a' sz' v' hm'_done hb_sw_sw' hwr'.
+              let hm'_sched : ListMem sw' sched = subst (ListMem sw') heq (mem_app_l (s ∷ todo) hm'_done) in
+              let hm' : ListMem sw' prog.steps = prog_mem hm'_sched in
+              prog.loc_apart sw' a' sz' v' hm' hwr' a sz (λ eqa.
+                let (w', hw', hw'_w, _, hloc', _) = prog.wr_has_ev sw' a' sz' v' hm' hwr' in
+                let hsame_ww' : sameLoc X w w' =
+                  (Bits.toNat a', hlrf_w ∙ sym hlrf_s ∙ hloc_s ∙ ap some (sym eqa), hloc') in
+                let hne_ww' : w ≡ w' → ⊥ = λ eqww.
+                  let eqsw : sw ≡ sw' = prog.wr_ev_inj sw sw' w' hmsw hm' (hsw_ev ∙ ap some eqww) hw' in
+                  let hb_self : Before sw sw done = subst (λ u. Before sw u done) (sym eqsw) hb_sw_sw' in
+                  not_before_self (nodup_app_l done (s ∷ todo) hnd_all) hb_self in
+                elim (wf.co_total hw_w hw'_w hsame_ww' hne_ww') [
+                  | inl hco_ww' ↦
+                    let hne_ssw' : s ≡ sw' → ⊥ = λ eqs.
+                      mem_not_in_left_of_right done (s ∷ todo) hnd_all hm'_done (inl (sym eqs)) in
+                    let hb : Before s sw' sched =
+                      before_of_lt sched_sorted hms_sched hm'_sched
+                        (fr_key_lt s sw' a a' sz sz' r v' w w' hms hm' hrd hwr' hw' hrf hco_ww' hne_ssw') in
+                    let hm'_todo : ListMem sw' todo = before_app_right done todo hnd_all (subst (Before s sw') (sym heq) hb) in
+                    mem_not_in_left_of_right done (s ∷ todo) hnd_all hm'_done (inr hm'_todo)
+                  | inr hco_w'w ↦
+                    let hlt : key sw' < key sw =
+                      co_key_lt sw' sw a' a sz' sz v' v w' w hm' hmsw hwr' hsw_wr hw' hsw_ev hco_w'w in
+                    let hb_sched : Before sw sw' sched =
+                      subst (Before sw sw') heq (before_app_preserve done (s ∷ todo) hb_sw_sw') in
+                    omega (hlt, before_le_of_sorted sched_sorted hb_sched)
+                ]))
+            ∙ hv_eq
+        ]
+
+  -- Stepping `ReplayInv done curP` across `s` to `ReplayInv (done ++ [s]) nextP`.
+  inv_step : (done todo : List (ProgStep X)) (s : ProgStep X) (curP : ProcessState)
+      → done ++ s ∷ todo ≡ sched
+      → ReplayInv done curP
+      → (nextP : ProcessState)
+        × ProcStep curP ev_none nextP
+        × ReplayInv (done ++ [ s ]) nextP
+  unfolding threadAt applyCpu
+  inv_step done todo s curP heq inv =
+    let hms_sched : ListMem s sched = subst (ListMem s) heq (mem_app_r done (inl refl)) in
+    let hms : ListMem s prog.steps = prog_mem hms_sched in
+    let hthr : nthThread curP.threads s.tidx ≡ some s.tPre = step_ready_thr done todo s curP heq inv in
+    let hfetch : fetchMem {OsExt = Proc} curP.mem s.tPre.pc ≡ some s.inst = inv.inv_fetch s hms in
+    let hread : StepReadHolds s.eff curP.mem = step_ready_read done todo s curP heq inv in
+    let hstep : ProcStep curP ev_none (applyCpu curP s.tidx s.tPre (execInstPure s.inst (threadCpu curP s.tPre))) =
+      p_exec s.tidx inv.inv_running hthr s.tPre_ready hfetch (emitted_not_svc0 s.emit) in
+    let s' = execInstPure s.inst (threadCpu curP s.tPre) in
+    let (hpost, hrun', _, hmem') = s.step_ok curP inv.inv_running hfetch hread in
+    let nextP = applyCpu curP s.tidx s.tPre s' in
+    let nextP_mem : nextP.mem ≡ applyEffect s.eff curP.mem = hmem' in
+    let nextP_thrs : nextP.threads ≡ setThread curP.threads s.tidx s.tPost =
+      ap (setThread curP.threads s.tidx) hpost in
+    let next_fetch : (s0 : ProgStep X) → ListMem s0 prog.steps
+        → fetchMem {OsExt = Proc} nextP.mem s0.tPre.pc ≡ some s0.inst = λ s0 hm0.
+      ap (λ m. fetchMem {OsExt = Proc} m s0.tPre.pc) nextP_mem
+      ∙ (elim s.eff as (λ e. s.eff ≡ e → fetchMem {OsExt = Proc} (applyEffect e curP.mem) s0.tPre.pc ≡ some s0.inst) [
+          | eff_none        ↦ λ _. inv.inv_fetch s0 hm0
+          | eff_read _ _ _  ↦ λ _. inv.inv_fetch s0 hm0
+          | eff_write a sz v ↦ λ heff.
+            let hwr : StepWrites s.eff a sz v = subst (λ e. StepWrites e a sz v) (sym heff) (refl, refl, refl) in
+            fetch_writeSized {OsExt = Proc} curP.mem sz a v s0.tPre.pc (prog.code_apart s a sz v hms hwr s0 hm0)
+            ∙ inv.inv_fetch s0 hm0
+          | eff_rmw a sz _ v ↦ λ heff.
+            let hwr : StepWrites s.eff a sz v = subst (λ e. StepWrites e a sz v) (sym heff) (refl, refl, refl) in
+            fetch_writeSized {OsExt = Proc} curP.mem sz a v s0.tPre.pc (prog.code_apart s a sz v hms hwr s0 hm0)
+            ∙ inv.inv_fetch s0 hm0
+        ] refl) in
+    let next_thr_none : (i : Nat) → ((s0 : ProgStep X) → ListMem s0 (done ++ [ s ]) → s0.tidx ≡ i → ⊥)
+        → nthThread nextP.threads i ≡ nthThread p0.threads i = λ i hnone.
+      let hne : i ≡ s.tidx → ⊥ = λ eqi. hnone s (mem_app_r done (inl refl)) (sym eqi) in
+      ap (λ ts0. nthThread ts0 i) nextP_thrs
+      ∙ setThread_nth_other curP.threads s.tidx i s.tPost hne
+      ∙ inv.inv_thr_none i (λ s0 hm0 hi0. hnone s0 (mem_app_l [ s ] hm0) hi0) in
+    let next_thr_last : (s1 : ProgStep X) → ListMem s1 (done ++ [ s ])
+        → ((s2 : ProgStep X) → ListMem s2 (done ++ [ s ]) → s2.tidx ≡ s1.tidx → Before s1 s2 (done ++ [ s ]) → ⊥)
+        → nthThread nextP.threads s1.tidx ≡ some s1.tPost = λ s1 hm1 hlast1.
+      elim (mem_snoc_inv done hm1) [
+        | inr eqs1 ↦
+          subst (λ u. nthThread nextP.threads u.tidx ≡ some u.tPost) (sym eqs1)
+            (ap (λ ts0. nthThread ts0 s.tidx) nextP_thrs
+             ∙ setThread_nth_same curP.threads s.tidx s.tPre s.tPost hthr)
+        | inl hm1_done ↦
+          let hne : s1.tidx ≡ s.tidx → ⊥ = λ eqi.
+            hlast1 s (mem_app_r done (inl refl)) (sym eqi) (before_snoc_r done hm1_done) in
+          ap (λ ts0. nthThread ts0 s1.tidx) nextP_thrs
+          ∙ setThread_nth_other curP.threads s.tidx s1.tidx s.tPost hne
+          ∙ inv.inv_thr_last s1 hm1_done (λ s2 hm2 hi2 hb.
+              hlast1 s2 (mem_app_l [ s ] hm2) hi2 (before_snoc_l done hb))
+      ] in
+    let next_mem_none : (a : Bits 64) (sz : MemWidth)
+        → ((sw : ProgStep X) (a' : Bits 64) (sz' : MemWidth) (v' : Bits 64)
+            → ListMem sw (done ++ [ s ]) → StepWrites sw.eff a' sz' v'
+            → Apart a' (MemWidth-bytes sz') a (MemWidth-bytes sz))
+        → Mem-readSized nextP.mem sz false a ≡ Mem-readSized p0.mem sz false a = λ a sz hall.
+      ap (λ m. Mem-readSized m sz false a) nextP_mem
+      ∙ (elim s.eff as (λ e. s.eff ≡ e → Mem-readSized (applyEffect e curP.mem) sz false a ≡ Mem-readSized p0.mem sz false a) [
+          | eff_none        ↦ λ _. inv.inv_mem_none a sz (λ sw a' sz' v' hm hwr. hall sw a' sz' v' (mem_app_l [ s ] hm) hwr)
+          | eff_read _ _ _  ↦ λ _. inv.inv_mem_none a sz (λ sw a' sz' v' hm hwr. hall sw a' sz' v' (mem_app_l [ s ] hm) hwr)
+          | eff_write a' sz' v' ↦ λ heff.
+            let hwr : StepWrites s.eff a' sz' v' = subst (λ e. StepWrites e a' sz' v') (sym heff) (refl, refl, refl) in
+            readSized_writeSized_apart curP.mem sz' sz a' a v' (hall s a' sz' v' (mem_app_r done (inl refl)) hwr)
+            ∙ inv.inv_mem_none a sz (λ sw a0 sz0 v0 hm hwr0. hall sw a0 sz0 v0 (mem_app_l [ s ] hm) hwr0)
+          | eff_rmw a' sz' _ v' ↦ λ heff.
+            let hwr : StepWrites s.eff a' sz' v' = subst (λ e. StepWrites e a' sz' v') (sym heff) (refl, refl, refl) in
+            readSized_writeSized_apart curP.mem sz' sz a' a v' (hall s a' sz' v' (mem_app_r done (inl refl)) hwr)
+            ∙ inv.inv_mem_none a sz (λ sw a0 sz0 v0 hm hwr0. hall sw a0 sz0 v0 (mem_app_l [ s ] hm) hwr0)
+        ] refl) in
+    let next_mem_last : (sw : ProgStep X) (a : Bits 64) (sz : MemWidth) (v : Bits 64)
+        → ListMem sw (done ++ [ s ]) → StepWrites sw.eff a sz v
+        → ((sw' : ProgStep X) (a' : Bits 64) (sz' : MemWidth) (v' : Bits 64)
+            → ListMem sw' (done ++ [ s ]) → Before sw sw' (done ++ [ s ]) → StepWrites sw'.eff a' sz' v'
+            → Apart a' (MemWidth-bytes sz') a (MemWidth-bytes sz))
+        → Mem-readSized nextP.mem sz false a ≡ maskWidth sz v = λ sw a sz v hmsw hwrsw hafter.
+      ap (λ m. Mem-readSized m sz false a) nextP_mem
+      ∙ elim (mem_snoc_inv done hmsw) [
+          | inr eqsw ↦
+            let hwr_s : StepWrites s.eff a sz v = subst (λ u. StepWrites u.eff a sz v) eqsw hwrsw in
+            elim s.eff as (λ e. StepWrites e a sz v → Mem-readSized (applyEffect e curP.mem) sz false a ≡ maskWidth sz v) [
+              | eff_none          ↦ λ h. absurd h
+              | eff_read _ _ _    ↦ λ h. absurd h
+              | eff_write a' sz' v' ↦ λ (ea, esz, ev).
+                subst (λ x. Mem-readSized (Mem-writeSized curP.mem sz' a' v') x false a ≡ maskWidth x v) esz
+                  (subst (λ y. Mem-readSized (Mem-writeSized curP.mem sz' a' v') sz' false y ≡ maskWidth sz' v) ea
+                    (subst (λ z. Mem-readSized (Mem-writeSized curP.mem sz' a' v') sz' false a' ≡ maskWidth sz' z) ev
+                      (readSized_writeSized_same curP.mem sz' a' v')))
+              | eff_rmw a' sz' _ v' ↦ λ (ea, esz, ev).
+                subst (λ x. Mem-readSized (Mem-writeSized curP.mem sz' a' v') x false a ≡ maskWidth x v) esz
+                  (subst (λ y. Mem-readSized (Mem-writeSized curP.mem sz' a' v') sz' false y ≡ maskWidth sz' v) ea
+                    (subst (λ z. Mem-readSized (Mem-writeSized curP.mem sz' a' v') sz' false a' ≡ maskWidth sz' z) ev
+                      (readSized_writeSized_same curP.mem sz' a' v')))
+            ] hwr_s
+          | inl hmsw_done ↦
+            let ih_mem : Mem-readSized curP.mem sz false a ≡ maskWidth sz v =
+              inv.inv_mem_last sw a sz v hmsw_done hwrsw (λ sw' a' sz' v' hm' hb' hwr'.
+                hafter sw' a' sz' v' (mem_app_l [ s ] hm') (before_snoc_l done hb') hwr') in
+            elim s.eff as (λ e. s.eff ≡ e → Mem-readSized (applyEffect e curP.mem) sz false a ≡ maskWidth sz v) [
+              | eff_none        ↦ λ _. ih_mem
+              | eff_read _ _ _  ↦ λ _. ih_mem
+              | eff_write a' sz' v' ↦ λ heff.
+                let hwr_s : StepWrites s.eff a' sz' v' = subst (λ e. StepWrites e a' sz' v') (sym heff) (refl, refl, refl) in
+                readSized_writeSized_apart curP.mem sz' sz a' a v'
+                  (hafter s a' sz' v' (mem_app_r done (inl refl)) (before_snoc_r done hmsw_done) hwr_s)
+                ∙ ih_mem
+              | eff_rmw a' sz' _ v' ↦ λ heff.
+                let hwr_s : StepWrites s.eff a' sz' v' = subst (λ e. StepWrites e a' sz' v') (sym heff) (refl, refl, refl) in
+                readSized_writeSized_apart curP.mem sz' sz a' a v'
+                  (hafter s a' sz' v' (mem_app_r done (inl refl)) (before_snoc_r done hmsw_done) hwr_s)
+                ∙ ih_mem
+            ] refl
+        ] in
+    (nextP, hstep, record {
+      inv_running  = hrun';
+      inv_fetch    = next_fetch;
+      inv_thr_none = next_thr_none;
+      inv_thr_last = next_thr_last;
+      inv_mem_none = next_mem_none;
+      inv_mem_last = next_mem_last;
+    })
+
+  -- Replay loop over the remaining suffix `todo`.
+  replay_loop : (todo done : List (ProgStep X)) (curP : ProcessState)
+      → done ++ todo ≡ sched
+      → ReplayInv done curP
+      → (q : ProcessState)
+        × (evs : List KernelEvent)
+        × ProcSteps curP evs q
+        × ReplayInv sched q
+        × ((ke : KernelEvent) → ListMem ke evs → ke ≡ ev_none)
+  replay_loop [] done curP heq inv =
+    let heq_done : done ≡ sched = sym (app_nil_r_l done) ∙ heq in
+    (curP, [], p_stay curP, subst (λ d. ReplayInv d curP) heq_done inv, λ _ h. absurd h)
+  replay_loop (s ∷ rest) done curP heq inv =
+    let (nextP, hstep, inv') = inv_step done rest s curP heq inv in
+    let heq' : (done ++ [ s ]) ++ rest ≡ sched = app_assoc_l done [ s ] rest ∙ heq in
+    let (q, evs, hsteps, inv_q, hnone) = replay_loop rest (done ++ [ s ]) nextP heq' inv' in
+    (q, ev_none ∷ evs, p_step hstep hsteps, inv_q, λ ke hke.
+      elim hke [ inl eq ↦ eq | inr m ↦ hnone ke m ])
+
+  -- Main SC replay theorem for this `(wf, prog, sc)`.
+  sc_replay_aux : (q : ProcessState) × (evs : List KernelEvent) × ProcSteps p0 evs q × ReplayMatch p0 X prog q evs
+  sc_replay_aux =
+    let (q, evs, hsteps, inv_q, hnone) = replay_loop sched [] p0 refl inv_init in
+    let hfinal_wr : (sw : ProgStep X) (a : Bits 64) (sz : MemWidth) (v : Bits 64) (w : E)
+        → ListMem sw prog.steps → StepWrites sw.eff a sz v → sw.wrEv ≡ some w
+        → ((sw' : ProgStep X) (w' : E) → ListMem sw' prog.steps → sw'.wrEv ≡ some w' → X.co w w' → ⊥)
+        → Mem-readSized q.mem sz false a ≡ maskWidth sz v = λ sw a sz v w hmsw hwr hwev hmax.
+      let (w0, hw0, hw0_w, _, hloc0, _) = prog.wr_has_ev sw a sz v hmsw hwr in
+      let eqw : w0 ≡ w = some_ev_inj (sym hw0 ∙ hwev) in
+      let hw_w : IsWrite (X.ev w) = subst (λ u. IsWrite (X.ev u)) eqw hw0_w in
+      let hloc_w : (X.ev w).loc ≡ some (Bits.toNat a) = subst (λ u. (X.ev u).loc ≡ some (Bits.toNat a)) eqw hloc0 in
+      inv_q.inv_mem_last sw a sz v (sched_mem hmsw) hwr (λ sw' a' sz' v' hm'_sched hb hwr'.
+        let hm' : ListMem sw' prog.steps = prog_mem hm'_sched in
+        prog.loc_apart sw' a' sz' v' hm' hwr' a sz (λ eqa.
+          let (w', hw', hw'_w, _, hloc', _) = prog.wr_has_ev sw' a' sz' v' hm' hwr' in
+          let hsame : sameLoc X w w' = (Bits.toNat a', hloc_w ∙ ap some (sym eqa), hloc') in
+          let hne : w ≡ w' → ⊥ = λ eqww.
+            let eqsw : sw ≡ sw' = prog.wr_ev_inj sw sw' w' hmsw hm' (hwev ∙ ap some eqww) hw' in
+            not_before_self sched_nodup (subst (λ u. Before sw u sched) (sym eqsw) hb) in
+          elim (wf.co_total hw_w hw'_w hsame hne) [
+            | inl hco_ww' ↦ hmax sw' w' hm' hw' hco_ww'
+            | inr hco_w'w ↦
+              let hlt : key sw' < key sw = co_key_lt sw' sw a' a sz' sz v' v w' w hm' hmsw hwr' hwr hw' hwev hco_w'w in
+              omega (hlt, before_le_of_sorted sched_sorted hb)
+          ])) in
+    let hfinal_init : (a : Bits 64) (sz : MemWidth)
+        → ((sw : ProgStep X) (a' : Bits 64) (sz' : MemWidth) (v' : Bits 64)
+            → ListMem sw prog.steps → StepWrites sw.eff a' sz' v'
+            → Apart a' (MemWidth-bytes sz') a (MemWidth-bytes sz))
+        → Mem-readSized q.mem sz false a ≡ Mem-readSized p0.mem sz false a = λ a sz hall.
+      inv_q.inv_mem_none a sz (λ sw a' sz' v' hm_s hwr. hall sw a' sz' v' (prog_mem hm_s) hwr) in
+    let hfinal_thr_last : (s : ProgStep X) → ListMem s prog.steps
+        → ((s2 : ProgStep X) → ListMem s2 prog.steps → s2.tidx ≡ s.tidx → X.po s.repEv s2.repEv → ⊥)
+        → nthThread q.threads s.tidx ≡ some s.tPost = λ s hms hlast.
+      inv_q.inv_thr_last s (sched_mem hms) (λ s2 hm2_s hi2 hb.
+        let hm2 : ListMem s2 prog.steps = prog_mem hm2_s in
+        let hne : s ≡ s2 → ⊥ = λ eqs. not_before_self sched_nodup (subst (λ u. Before s u sched) (sym eqs) hb) in
+        elim (prog.same_thr_po s s2 hms hm2 (sym hi2) hne) [
+          | inl hpo ↦ hlast s2 hm2 hi2 hpo
+          | inr hpo ↦ omega (po_key_lt s2 s hpo, before_le_of_sorted sched_sorted hb)
+        ]) in
+    let hfinal_thr_init : (i : Nat) → ((s : ProgStep X) → ListMem s prog.steps → s.tidx ≡ i → ⊥)
+        → nthThread q.threads i ≡ nthThread p0.threads i = λ i hno.
+      inv_q.inv_thr_none i (λ s hm_s hi. hno s (prog_mem hm_s) hi) in
+    (q, evs, hsteps, record {
+      final_running  = inv_q.inv_running;
+      final_mem_wr   = hfinal_wr;
+      final_mem_init = hfinal_init;
+      final_thr_last = hfinal_thr_last;
+      final_thr_init = hfinal_thr_init;
+      evs_all_none   = hnone;
+    })
+
+-- **Main Concrete SC Replay Theorem (`sc_replay`)**:
+-- Given a well-formed, finite AArch64 program execution `prog : ProgramExecution p0 X`
+-- (over `IsEmittedInstr` instructions) and an SC timestamp `ts : E → Nat` (`IsScExecution X ts`),
+-- sorting the steps by `stepKey ts` yields a concrete `ProcSteps p0 evs q` whose final memory,
+-- thread states, and kernel-event trace match `X`.
+pub sc_replay : {E : Type 0} {X : Execution E} {ts : E → Nat} {p0 : ProcessState}
+    → WellFormed E X
+    → (prog : ProgramExecution p0 X)
+    → IsScExecution X ts
+    → (q : ProcessState) × (evs : List KernelEvent) × ProcSteps p0 evs q × ReplayMatch p0 X prog q evs
+sc_replay wf prog sc = sc_replay_aux wf prog sc
+
