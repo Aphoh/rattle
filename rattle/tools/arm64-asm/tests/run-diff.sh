@@ -9,11 +9,28 @@ echo "AArch64 Linux with $(getconf PAGESIZE)-byte pages"
 failed=0
 for expected in *.expected; do
     name=${expected%.expected}
-    "./$name" > "$name.actual" 2> /dev/null
+    if [[ -e $name.gvisor && $(uname -r) == *gvisor* ]]; then
+        echo "$name: not run, since under gVisor $(cat "$name.gvisor")"
+        continue
+    fi
+    variables=()
+    [[ -e $name.variables ]] && read -ra variables < "$name.variables"
+    if [[ -e $name.scratch ]]; then
+        scratch=$(mktemp -d)
+        (cd "$scratch" && exec env "${variables[@]}" "$OLDPWD/$name" "$scratch") > "$name.actual" 2> /dev/null
+    elif [[ -e $name.ulimit ]]; then
+        (ulimit -s "$(cat "$name.ulimit")" && exec env "${variables[@]}" "./$name") > "$name.actual" 2> /dev/null
+    else
+        env "${variables[@]}" "./$name" > "$name.actual" 2> /dev/null
+    fi
     status=$?
+    [[ -e $name.scratch ]] && rm -rf "$scratch"
     want=$(cat "$name.status")
-    # BRK raises SIGTRAP on Linux. gVisor, which Modal uses, reports SIGILL.
+    # A panic is UDF, which raises SIGILL, and an overflow BRK, which raises
+    # SIGTRAP on Linux. gVisor, which Modal uses, reports SIGILL for both.
     if [[ $want == trap ]] && ((status == 128 + 5 || status == 128 + 4)); then
+        want=$status
+    elif [[ $want == overflow ]] && ((status == 128 + 5 || status == 128 + 4)); then
         want=$status
     fi
     if [[ $status != "$want" ]]; then

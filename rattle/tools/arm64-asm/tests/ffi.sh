@@ -22,7 +22,7 @@ upstream=$tests/../../../tests/ffi
 
 mkdir -p "$out"
 args=(--library-crates core,os,access,heap,global,alloc,std)
-for dep in core std; do
+for dep in core access std; do
     args+=(--interface "$library/$dep.interface" --codegen-interface "$library/$dep.codegen-interface")
 done
 bodies=()
@@ -48,9 +48,28 @@ for source in "$tests"/ffi/*.rt; do
     cp "${source%.rt}.expected" "$out/$name.expected"
     echo 0 > "$out/$name.status"
 done
-for name in called transparent two_words values wide_results; do
+for name in called callbacks transparent two_words values wide_results; do
     build "$name" "$upstream/$name/src/main.rt" "$upstream/$name"/*.c
     : > "$out/$name.expected"
     echo 0 > "$out/$name.status"
 done
+build libc "$upstream/libc/src/main.rt"
+: > "$out/libc.expected"
+echo 0 > "$out/libc.status"
+# Each has C change the environment before `main`, which counts its arguments.
+for name in cleared replaced; do
+    build "$name" "$upstream/environment/src/main.rt" "$upstream/environment/$name.c"
+    : > "$out/$name.expected"
+    echo 0 > "$out/$name.status"
+    echo REMOVED=1 > "$out/$name.variables"
+    : > "$out/$name.scratch"
+done
+# It copies values of 2.2 GB on the stack, so it needs 16 GiB or so.
+if [[ ${LARGE_VALUES-} == 1 ]]; then
+    build large_values "$upstream/large_values/src/main.rt" "$upstream/large_values/values.c"
+    : > "$out/large_values.expected"
+    echo 42 > "$out/large_values.status"
+    echo unlimited > "$out/large_values.ulimit"
+    echo "its main stack can't grow past 128 MiB" > "$out/large_values.gvisor"
+fi
 cp "$tests/run-diff.sh" "$out/"

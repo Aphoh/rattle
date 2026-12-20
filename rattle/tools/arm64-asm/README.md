@@ -158,7 +158,7 @@ reaches undefined behavior in the interpreter fails the build.
 ```sh
 # Run after build.sh and tests/bodies.sh. diff.sh needs each library's MIR.
 source bootstrap/steps.sh
-for crate in $(crates library/std); do source_step rattle build/arm64-test "$crate" mir; done
+for crate in $(crates library/std); do source_step tools/arm64-asm/tests/rattle-aarch64 build/arm64-test "$crate" mir; done
 tools/arm64-asm/tests/diff.sh build/arm64-test build/arm64-diff
 ```
 
@@ -166,20 +166,25 @@ Copy `build/arm64-diff` to AArch64 Linux and run `./run-diff.sh`.
 
 ## Current limits
 
-* The front end and library still assume x86-64 Linux. For example,
-  `std::env::consts::ARCH` still reports x86-64. Avoid target-specific
-  source and layout assumptions. The example's AMD64 assembly codec is
+* The front end still assumes x86-64 Linux: `cfg(target_arch)` means
+  x86-64. A `std` built through `tests/rattle-aarch64` reports `aarch64`
+  as `std::env::consts::ARCH`. Avoid target-specific source and layout
+  assumptions. The example's AMD64 assembly codec is
   outside the scope of this tool.
-* Whole programs have a single thread. The runtime supplies argument and
-  environment ranges, memory mapping, bulk memory helpers, futex operations,
-  basic input and output, and process exit. Thread-local storage uses a
-  single static instance. There is no thread creation, general TLS teardown,
-  stack overflow handling, or full standard library syscall support.
-* The whole-program ABI is internal. It has no C or Rust FFI, dynamic
-  trait dispatch, or general coroutine support. Floating point, 128-bit
-  arithmetic, SIMD and intrinsics have partial coverage. The backend
-  rejects unsupported MIR forms. Passing the tests covers the programs
-  and inputs exercised, without establishing AMD64 parity.
+* The runtime supplies argument and environment ranges, memory mapping,
+  bulk memory helpers, futex operations, thread creation with per-thread
+  local-exec TLS, and the system calls that the x86-64 runtime allows
+  and AArch64 Linux has, or does as other calls (`open` as `openat`).
+  `epoll`, `select` and the old time calls are refused. Each function checks its frame against
+  the thread's stack limit. A call that C makes on a stack of its own
+  borrows a stack for its duration. With C, threads start through
+  `pthread_create`, and a thread that C started drops its Rattle thread
+  locals as it ends.
+* The whole-program ABI is internal. C calls in both directions follow
+  AAPCS64; Rust FFI is unsupported. Floating point, 128-bit arithmetic,
+  SIMD and intrinsics have partial coverage. The backend rejects
+  unsupported MIR forms. Passing the tests covers the programs and inputs
+  exercised, without establishing AMD64 parity.
 
 The MIR reader and some fixtures build on
 [wcygan's arm64-asm experiment](https://github.com/wcygan/rattle/tree/87db766366990ce8b995706337026b2a4839e549/rattle/tools/arm64-asm).

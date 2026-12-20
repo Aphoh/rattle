@@ -1,0 +1,149 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Litmus tests of atomic orderings between threads, and a wakeup stress
+//! test. Each prints only whether a forbidden outcome was seen, so the
+//! output doesn't depend on the number of rounds, which is the first
+//! argument (a few hundred by default, for the interpreter).
+#![dialect(Rust)]
+
+use std::hint::spin_loop;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, fence};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+
+fn rounds() -> u32 {
+    std::env::args().nth(1).and_then(|arg| arg.parse().ok()).unwrap_or(200)
+}
+
+/// Waits until `count` threads have arrived, so that they overlap.
+fn meet(arrived: &AtomicU32, count: u32) {
+    arrived.fetch_add(1, SeqCst);
+    while arrived.load(SeqCst) < count {
+        spin_loop();
+    }
+}
+
+/// Message passing: a reader that sees round `r`'s flag sees its data.
+fn message_passing(n: u32, fenced: bool) -> u32 {
+    let (data, flag, arrived) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            meet(&arrived, 2);
+            for r in 1..=n {
+                data.store(r, Relaxed);
+                if fenced {
+                    fence(Release);
+                    flag.store(r, Relaxed);
+                } else {
+                    flag.store(r, Release);
+                }
+            }
+        });
+        let reader = scope.spawn(|| {
+            meet(&arrived, 2);
+            let mut stale = 0;
+            loop {
+                let seen = if fenced {
+                    let seen = flag.load(Relaxed);
+                    fence(Acquire);
+                    seen
+                } else {
+                    flag.load(Acquire)
+                };
+                if data.load(Relaxed) < seen {
+                    stale += 1;
+                }
+                if seen == n {
+                    return stale;
+                }
+            }
+        });
+        reader.join().unwrap()
+    })
+}
+
+/// Store buffering: in each round, at least one thread sees the other's store.
+fn store_buffering(n: u32, fenced: bool) -> u32 {
+    let (x, y, arrived) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0));
+    let side = |mine: &AtomicU32, theirs: &AtomicU32| {
+        meet(&arrived, 2);
+        let mut seen = Vec::new();
+        for r in 1..=n {
+            if fenced {
+                mine.store(r, Relaxed);
+                fence(SeqCst);
+                seen.push(theirs.load(Relaxed));
+            } else {
+                mine.store(r, SeqCst);
+                seen.push(theirs.load(SeqCst));
+            }
+        }
+        seen
+    };
+    let (a, b) = thread::scope(|scope| {
+        let a = scope.spawn(|| side(&x, &y));
+        let b = scope.spawn(|| side(&y, &x));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let mut both_missed = 0;
+    for r in 0..n as usize {
+        if a[r] <= r as u32 && b[r] <= r as u32 {
+            both_missed += 1;
+        }
+    }
+    both_missed
+}
+
+/// Four threads add with compare-exchange loops; no addition is lost.
+fn counter(n: u32) -> bool {
+    let total = AtomicU64::new(0);
+    let arrived = AtomicU32::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                meet(&arrived, 4);
+                for _ in 0..n {
+                    let mut old = total.load(Relaxed);
+                    while let Err(now) = total.compare_exchange_weak(old, old + 1, AcqRel, Relaxed) {
+                        old = now;
+                    }
+                }
+            });
+        }
+    });
+    total.into_inner() == 4 * n as u64
+}
+
+/// Two threads take turns through a mutex and condition variable, so each
+/// turn needs a wakeup.
+fn ping_pong(n: u32) -> bool {
+    let turn = Mutex::new(0u32);
+    let changed = Condvar::new();
+    let player = |parity: u32| {
+        for _ in 0..n {
+            let mut now = turn.lock().unwrap();
+            while *now % 2 != parity {
+                now = changed.wait(now).unwrap();
+            }
+            *now += 1;
+            changed.notify_all();
+        }
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| player(0));
+        scope.spawn(|| player(1));
+    });
+    turn.into_inner().unwrap() == 2 * n
+}
+
+fn main() {
+    let n = rounds();
+    println!("message passing, release/acquire: {} stale", message_passing(n, false));
+    println!("message passing, fences: {} stale", message_passing(n, true));
+    println!("store buffering, seq-cst: {} both missed", store_buffering(n, false));
+    println!("store buffering, seq-cst fences: {} both missed", store_buffering(n, true));
+    println!("compare-exchange counter: {}", counter(n));
+    println!("ping-pong wakeups: {}", ping_pong(n.min(20000)));
+}

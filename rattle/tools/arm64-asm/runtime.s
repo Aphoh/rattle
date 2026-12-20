@@ -12,6 +12,37 @@ __rt_bounds:
     .zero 48
 .size __rt_bounds,.-__rt_bounds
 
+// The PT_TLS segment: its image, the image's size, the segment's size and
+// its alignment. Thread locals start at tpidr_el0 plus 16, rounded up to
+// that alignment, as AArch64's local-exec model has it.
+.balign 8
+.type __rt_tls,%object
+__rt_tls:
+    .zero 32
+.size __rt_tls,.-__rt_tls
+
+// Each thread's stack: the limit that functions check, and the limit and
+// top of the thread's own stack. A function whose frame would end below the
+// first stops the program with brk, as an overflow, before it writes the
+// frame. Code that C calls, or that a call to C returns to, may be on a stack
+// of C's own, where the first is zero, which never stops one. Threads that C
+// starts have only zeros.
+.section .tbss,"awT",%nobits
+.balign 8
+.globl __rt_stack
+.hidden __rt_stack
+.type __rt_stack,%tls_object
+__rt_stack:
+    .zero 48
+.size __rt_stack,.-__rt_stack
+
+// One more than the pthread key whose destructor ends threads that foreign
+// code started, or 0 without C.
+.bss
+.balign 8
+__rt_key:
+    .zero 8
+
 .text
 .macro function name
     .balign 4
@@ -43,6 +74,9 @@ _start:
     add x12,x11,x10,lsl #3
     add x12,x12,#8
     bl __rt_arguments
+    bl __rt_main_tls
+    bl __rt_main_limit
+    bl __rt_ignore_pipes
     bl __rt_main
     and x0,x0,#255
     mov x8,#94
@@ -51,23 +85,118 @@ _start:
 end _start
 
 function main
-    stp x29,x30,[sp,#-16]!
-    .cfi_def_cfa_offset 16
-    .cfi_offset 29,-16
-    .cfi_offset 30,-8
+    stp x29,x30,[sp,#-32]!
+    .cfi_def_cfa_offset 32
+    .cfi_offset 29,-32
+    .cfi_offset 30,-24
     mov x29,sp
+    stp x0,x1,[sp,#16]
     mov x10,x0
     mov x11,x1
     mov x12,x2
+    bl __rt_copy_inputs
     bl __rt_arguments
+    // The auxiliary vector follows the variables that Linux gave, after the
+    // arguments' list, which libc leaves.
+    ldp x10,x12,[sp,#16]
+    add x12,x12,x10,lsl #3
+    add x12,x12,#8
+1:  ldr x15,[x12],#8
+    cbnz x15,1b
+    bl __rt_find_tls
+    // Rattle's locals in threads that C started are dropped as they end.
+    adrp x0,__rt_key
+    add x0,x0,:lo12:__rt_key
+    adrp x1,__rt_end_thread
+    add x1,x1,:lo12:__rt_end_thread
+    bl pthread_key_create
+    adrp x9,__rt_key
+    add x9,x9,:lo12:__rt_key
+    ldr w10,[x9]
+    add x10,x10,#1
+    cmp w0,#0
+    csel x10,x10,xzr,eq
+    str x10,[x9]
+    bl __rt_main_limit
+    bl __rt_ignore_pipes
     bl __rt_main
     and x0,x0,#255
-    ldp x29,x30,[sp],#16
+    ldp x29,x30,[sp],#32
     .cfi_restore 29
     .cfi_restore 30
     .cfi_def_cfa_offset 0
     ret
 end main
+
+// Copies the x10 arguments at x11 and the variables at x12, which may be
+// null, into a new mapping, laid out as Linux does with an empty auxiliary
+// vector, and leaves the copies' lists in x11 and x12. That is since libc may
+// have replaced or removed some variables, and C may write to them.
+function __rt_copy_inputs
+    stp x29,x30,[sp,#-48]!
+    .cfi_def_cfa_offset 48
+    .cfi_offset 29,-48
+    .cfi_offset 30,-40
+    mov x29,sp
+    cbnz x12,1f
+    // The null that ends the arguments serves as an empty list.
+    add x12,x11,x10,lsl #3
+1:  stp x11,x12,[sp,#16]
+    str x10,[sp,#40]
+    mov x13,xzr
+    // Two nulls, and the auxiliary vector's end.
+    mov x17,#32
+    mov x14,x11
+    bl __rt_list_size
+    ldr x14,[sp,#24]
+    bl __rt_list_size
+    str x17,[sp,#32]
+    add x9,x13,x17
+    bl __rt_map
+    cbnz x9,2f
+    brk #0
+2:  ldr x13,[sp,#32]
+    add x13,x9,x13
+    mov x11,x9
+    ldr x14,[sp,#16]
+    bl __rt_list_copy
+    mov x12,x9
+    ldr x14,[sp,#24]
+    bl __rt_list_copy
+    ldr x10,[sp,#40]
+    ldp x29,x30,[sp],#48
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+end __rt_copy_inputs
+
+// Adds to x13 the size of the strings of the list at x14, and to x17 that
+// of its entries. Changes x14 to x16.
+function __rt_list_size
+1:  ldr x15,[x14],#8
+    cbz x15,3f
+    add x17,x17,#8
+2:  ldrb w16,[x15],#1
+    add x13,x13,#1
+    cbnz w16,2b
+    b 1b
+3:  ret
+end __rt_list_size
+
+// Copies the list at x14 to x9 and its strings to x13, and leaves x9 past
+// the copy's null. Changes x14 to x16.
+function __rt_list_copy
+1:  ldr x15,[x14],#8
+    cbz x15,3f
+    str x13,[x9],#8
+2:  ldrb w16,[x15],#1
+    strb w16,[x13],#1
+    cbnz w16,2b
+    b 1b
+3:  add x9,x9,#8
+    ret
+end __rt_list_copy
 
 // Records argc in x10, argv in x11 and envp in x12.
 function __rt_arguments
@@ -105,8 +234,627 @@ function __rt_arguments
     cbnz w15,.Llast_env
 .Lready:
     str x14,[x9,#16]
-    ret
+    b __rt_find_tls
 end __rt_arguments
+
+// Records PT_TLS in __rt_tls, from the auxiliary vector at x12.
+function __rt_find_tls
+    mov x13,xzr
+    mov x14,xzr
+1:  ldp x15,x11,[x12],#16
+    cbz x15,2f
+    cmp x15,#3
+    csel x13,x11,x13,eq
+    cmp x15,#5
+    csel x14,x11,x14,eq
+    b 1b
+    // A static PIE is loaded at a bias, which PT_PHDR gives.
+2:  adrp x9,__rt_tls
+    add x9,x9,:lo12:__rt_tls
+    mov x10,xzr
+    mov x15,x13
+    mov x11,x14
+3:  cbz x11,4f
+    ldr w12,[x15]
+    cmp w12,#6
+    b.ne 5f
+    ldr x10,[x15,#16]
+    sub x10,x13,x10
+5:  add x15,x15,#56
+    sub x11,x11,#1
+    b 3b
+4:  mov x15,x13
+    mov x11,x14
+6:  cbz x11,7f
+    ldr w12,[x15]
+    cmp w12,#7
+    b.ne 8f
+    ldr x12,[x15,#16]
+    add x12,x12,x10
+    str x12,[x9]
+    ldr x12,[x15,#32]
+    str x12,[x9,#8]
+    ldr x12,[x15,#40]
+    str x12,[x9,#16]
+    ldr x12,[x15,#48]
+    str x12,[x9,#24]
+    ret
+8:  add x15,x15,#56
+    sub x11,x11,#1
+    b 6b
+7:  ret
+end __rt_find_tls
+
+// Gives in x10 the bytes of a thread's block from its thread pointer, in
+// x11 the block's alignment, at least 16, and in x12 the thread locals'
+// offset from the thread pointer.
+function __rt_tls_size
+    adrp x13,__rt_tls
+    add x13,x13,:lo12:__rt_tls
+    ldr x11,[x13,#24]
+    mov x12,#16
+    cmp x11,x12
+    csel x11,x11,x12,hi
+    sub x14,x11,#1
+    add x12,x12,x14
+    bic x12,x12,x14
+    ldr x10,[x13,#16]
+    add x10,x10,x12
+    ret
+end __rt_tls_size
+
+// Copies the image to the thread locals of zeroed block x9, at offset x12.
+function __rt_tls_fill
+    adrp x13,__rt_tls
+    add x13,x13,:lo12:__rt_tls
+    ldp x13,x14,[x13]
+    add x12,x9,x12
+    cbz x14,2f
+1:  ldrb w16,[x13],#1
+    strb w16,[x12],#1
+    subs x14,x14,#1
+    b.ne 1b
+2:  ret
+end __rt_tls_fill
+
+// Without C's startup, the main thread's block is mapped here.
+function __rt_main_tls
+    stp x29,x30,[sp,#-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset 29,-16
+    .cfi_offset 30,-8
+    mov x29,sp
+    bl __rt_tls_size
+    add x9,x10,x11
+    bl __rt_map
+    cbz x9,1f
+    sub x13,x11,#1
+    add x9,x9,x13
+    bic x9,x9,x13
+    bl __rt_tls_fill
+    msr tpidr_el0,x9
+    ldp x29,x30,[sp],#16
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+1:  brk #0
+end __rt_main_tls
+
+// Gives in x10 RLIMIT_STACK, or 8 MiB if it is above 4 GiB or unknown.
+function __rt_stack_default
+    sub sp,sp,#16
+    .cfi_adjust_cfa_offset 16
+    mov x0,xzr
+    mov x1,#3
+    mov x2,xzr
+    mov x3,sp
+    mov x8,#261
+    svc #0
+    ldr x10,[sp]
+    add sp,sp,#16
+    .cfi_adjust_cfa_offset -16
+    cbnz x0,1f
+    mov x0,#0x100000000
+    cmp x10,x0
+    b.ls 2f
+1:  mov x10,#0x800000
+2:  ret
+end __rt_stack_default
+
+// Rewrites the AArch64 `struct stat` at x9 as x86-64's, which the standard
+// library reads, in the 144 bytes there. Changes only x9 to x15.
+function __rt_stat_x86
+    ldp w10,w11,[x9,#16]
+    ldp w12,w13,[x9,#24]
+    ldr x14,[x9,#32]
+    ldrsw x15,[x9,#56]
+    str x11,[x9,#16]
+    stp w10,w12,[x9,#24]
+    stp w13,wzr,[x9,#32]
+    str x14,[x9,#40]
+    str x15,[x9,#56]
+    stp xzr,xzr,[x9,#120]
+    str xzr,[x9,#136]
+    ret
+end __rt_stat_x86
+
+// poll(x0 fds, x1 count, w2 milliseconds or negative for no limit), as ppoll.
+function __rt_poll
+    sub sp,sp,#16
+    .cfi_adjust_cfa_offset 16
+    sxtw x9,w2
+    mov x2,xzr
+    tbnz x9,#63,1f
+    mov x10,#1000
+    udiv x11,x9,x10
+    msub x12,x11,x10,x9
+    mov x13,#0x4240
+    movk x13,#0xf,lsl #16
+    mul x12,x12,x13
+    stp x11,x12,[sp]
+    mov x2,sp
+1:  mov x3,xzr
+    mov x4,xzr
+    mov x8,#73
+    svc #0
+    add sp,sp,#16
+    .cfi_adjust_cfa_offset -16
+    ret
+end __rt_poll
+
+// Writing to a closed pipe then gives an error, where it would have killed the
+// process, as on x86-64.
+function __rt_ignore_pipes
+    adrp x1,.Lignore_action
+    add x1,x1,:lo12:.Lignore_action
+    mov x0,#13
+    mov x2,xzr
+    mov x3,#8
+    mov x8,#134
+    svc #0
+    ret
+end __rt_ignore_pipes
+
+.pushsection .rodata
+.balign 8
+// A struct sigaction whose handler is SIG_IGN.
+.Lignore_action:
+    .quad 1
+    .zero 24
+.popsection
+
+// Gives this thread a stack from limit x12 to top x13.
+function __rt_set_stack
+    mrs x11,tpidr_el0
+    add x11,x11,#:tprel_hi12:__rt_stack,lsl #12
+    add x11,x11,#:tprel_lo12_nc:__rt_stack
+    stp x12,x13,[x11,#32]
+    stp x12,x12,[x11]
+    mov x12,#1
+    stp x13,x12,[x11,#16]
+    ret
+end __rt_set_stack
+
+// Checks the limit if the caller is on its thread's own stack, and not
+// otherwise. Changes only x9 to x11.
+function __rt_stack_enter
+    mrs x9,tpidr_el0
+    add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
+    add x9,x9,#:tprel_lo12_nc:__rt_stack
+    ldp x10,x11,[x9,#8]
+    cmp sp,x10
+    b.lo 1f
+    cmp sp,x11
+    b.hi 1f
+    str x10,[x9]
+    ret
+1:  str xzr,[x9]
+    ret
+end __rt_stack_enter
+
+// The main thread's stack may grow to RLIMIT_STACK below where it started,
+// but no further than the machine's memory and swap, as on x86-64. The last
+// 64 KiB are left for the runtime and C.
+function __rt_main_limit
+    stp x29,x30,[sp,#-128]!
+    .cfi_def_cfa_offset 128
+    .cfi_offset 29,-128
+    .cfi_offset 30,-120
+    mov x29,sp
+    mov x0,xzr
+    mov x1,#3
+    mov x2,xzr
+    add x3,sp,#16
+    mov x8,#261
+    svc #0
+    ldr x10,[sp,#16]
+    mov x12,#0x800000
+    cmp x0,#0
+    csel x10,x10,x12,eq
+    // sysinfo counts in bytes on 64-bit Linux.
+    add x0,sp,#16
+    mov x8,#179
+    svc #0
+    ldp x11,x13,[sp,#48]
+    ldr x14,[sp,#80]
+    add x11,x11,x14
+    cmp x0,#0
+    csel x11,x11,x12,eq
+    cmp x11,x12
+    csel x11,x11,x12,hs
+    // The most room that Linux is sure to leave, as on x86-64.
+    ldr x13,=0x1551154542aa
+    cmp x11,x13
+    csel x11,x11,x13,ls
+    cmp x10,x11
+    csel x10,x10,x11,ls
+    add x13,sp,#128
+    sub x12,x13,x10
+    add x12,x12,#0x10000
+    bl __rt_set_stack
+    ldp x29,x30,[sp],#128
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+    .ltorg
+end __rt_main_limit
+
+// Starts a thread that calls the function at x9 with the argument x10, on a
+// stack of x11 bytes, or as many as __rt_stack_default gives for 0. Gives in x9 whether Linux started it.
+// The thread's region holds a guard, the stack and its thread locals. When
+// the function returns, the thread unmaps its region using only registers,
+// and exits.
+function __rt_spawn
+    stp x29,x30,[sp,#-48]!
+    .cfi_def_cfa_offset 48
+    .cfi_offset 29,-48
+    .cfi_offset 30,-40
+    mov x29,sp
+    stp x9,x10,[sp,#16]
+    cbnz x11,1f
+    bl __rt_stack_default
+    mov x11,x10
+1:  add x11,x11,#15
+    and x11,x11,#-16
+    // With C, libc has to know the thread, as its malloc keeps state there.
+    ldr x12,=pthread_create
+    cbnz x12,.Lspawn_c
+    // A guard of 64 KiB is whole pages for any page size. The stack's limit
+    // leaves as much again above it for the runtime and C.
+    add x11,x11,#0x20000
+    str x11,[sp,#32]
+    bl __rt_tls_size
+    ldr x13,[sp,#32]
+    add x14,x13,x11
+    add x14,x14,x10
+    str x14,[sp,#40]
+    mov x9,x14
+    bl __rt_map
+    cbz x9,.Lspawn_failed
+    mov x15,x9
+    mov x0,x15
+    mov x1,#0x10000
+    mov x2,xzr
+    mov x8,#226
+    svc #0
+    ldr x13,[sp,#32]
+    add x9,x15,x13
+    sub x13,x11,#1
+    add x9,x9,x13
+    bic x9,x9,x13
+    bl __rt_tls_fill
+    ldp x16,x17,[sp,#16]
+    ldr x14,[sp,#40]
+    // CLONE_VM, FS, FILES, SIGHAND, THREAD, SYSVSEM and SETTLS.
+    mov x0,#0x0f00
+    movk x0,#0xd,lsl #16
+    mov x1,x9
+    mov x2,xzr
+    mov x3,x9
+    mov x4,xzr
+    mov x8,#220
+    svc #0
+    cbz x0,.Lspawned
+    tbnz x0,#63,.Lclone_failed
+    mov x9,#1
+    ldp x29,x30,[sp],#48
+    .cfi_remember_state
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+    .cfi_restore_state
+.Lclone_failed:
+    mov x0,x15
+    mov x1,x14
+    mov x8,#215
+    svc #0
+.Lspawn_failed:
+    mov x9,xzr
+    ldp x29,x30,[sp],#48
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+.Lspawn_c:
+    str x11,[sp,#32]
+    mov x0,#24
+    bl malloc
+    cbz x0,.Lspawn_failed
+    ldp x16,x17,[sp,#16]
+    ldr x11,[sp,#32]
+    stp x16,x17,[x0]
+    str x11,[x0,#16]
+    str x0,[sp,#40]
+    // A pthread_attr_t, then a pthread_t and the result.
+    sub sp,sp,#80
+    .cfi_adjust_cfa_offset 80
+    mov x0,sp
+    bl pthread_attr_init
+    mov x0,sp
+    mov x1,#1
+    bl pthread_attr_setdetachstate
+    mov x0,sp
+    mov x1,#0x10000
+    bl pthread_attr_setguardsize
+    // libc keeps the thread's locals at the top of its stack. The stack's
+    // limit leaves 128 KiB less those above it for the runtime and C.
+    bl __rt_tls_size
+    ldr x1,[x29,#32]
+    add x1,x1,x10
+    // 192 KiB more, rounded up to 64 KiB.
+    mov x2,#0x3ffff
+    add x1,x1,x2
+    and x1,x1,#-0x10000
+    mov x0,sp
+    bl pthread_attr_setstacksize
+    add x0,sp,#64
+    mov x1,sp
+    adrp x2,__rt_pthread_entry
+    add x2,x2,:lo12:__rt_pthread_entry
+    ldr x3,[x29,#40]
+    bl pthread_create
+    str x0,[sp,#72]
+    mov x0,sp
+    bl pthread_attr_destroy
+    ldr x9,[sp,#72]
+    add sp,sp,#80
+    .cfi_adjust_cfa_offset -80
+    cbnz x9,1f
+    mov x9,#1
+    ldp x29,x30,[sp],#48
+    .cfi_remember_state
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+    .cfi_restore_state
+1:  ldr x0,[sp,#40]
+    bl free
+    b .Lspawn_failed
+.Lspawned:
+    add x12,x15,#0x20000
+    mrs x13,tpidr_el0
+    bl __rt_set_stack
+    mov x29,xzr
+    mov x30,xzr
+    mov x19,x15
+    mov x20,x14
+    mov x0,x17
+    blr x16
+    mov x0,x19
+    mov x1,x20
+    mov x8,#215
+    svc #0
+    mov x0,xzr
+    mov x8,#93
+    svc #0
+    brk #0
+    .ltorg
+end __rt_spawn
+
+    .weak pthread_create
+    .weak pthread_key_create
+    .weak pthread_setspecific
+    .weak __rt_destroy_locals
+
+// C calls Rattle's function x16 here, with x17 bytes of arguments on its
+// stack. The call stays on the stack that it came on if the thread's record
+// names that stack. Its reserve and guard count as part of it, so that
+// endless recursion overflows instead of borrowing stack after stack.
+// Otherwise nothing says where C's stack ends, so the call borrows a region
+// of the default stack's size, which it unmaps as it returns. The record then
+// names the thread's own stack again: if C switches between coroutines, calls
+// may return in any order.
+function __rt_from_c
+    mrs x9,tpidr_el0
+    add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
+    add x9,x9,#:tprel_lo12_nc:__rt_stack
+    ldp x10,x11,[x9,#8]
+    sub x10,x10,#0x20000
+    cmp sp,x10
+    b.lo 1f
+    cmp sp,x11
+    b.hi 1f
+    br x16
+1:  stp x29,x30,[sp,#-192]!
+    .cfi_def_cfa_offset 192
+    .cfi_offset 29,-192
+    .cfi_offset 30,-184
+    mov x29,sp
+    .cfi_def_cfa 29,192
+    stp x0,x1,[sp,#16]
+    stp x2,x3,[sp,#32]
+    stp x4,x5,[sp,#48]
+    stp x6,x7,[sp,#64]
+    stp x8,x16,[sp,#80]
+    str x17,[sp,#96]
+    stp d0,d1,[sp,#112]
+    stp d2,d3,[sp,#128]
+    stp d4,d5,[sp,#144]
+    stp d6,d7,[sp,#160]
+    str x19,[sp,#176]
+    .cfi_offset 19,-16
+    ldr x10,[x9,#24]
+    cbnz x10,2f
+    bl __rt_adopt
+2:  bl __rt_stack_default
+    // A guard of 64 KiB, and as much again below the limit.
+    add x9,x10,#0x20000
+    str x9,[x29,#104]
+    bl __rt_map
+    cbnz x9,3f
+    brk #0
+3:  str x9,[x29,#184]
+    mov x0,x9
+    mov x1,#0x10000
+    mov x2,xzr
+    mov x8,#226
+    svc #0
+    ldr x9,[x29,#184]
+    ldr x10,[x29,#104]
+    add x13,x9,x10
+    add x12,x9,#0x20000
+    mrs x14,tpidr_el0
+    add x14,x14,#:tprel_hi12:__rt_stack,lsl #12
+    add x14,x14,#:tprel_lo12_nc:__rt_stack
+    stp x12,x12,[x14]
+    str x13,[x14,#16]
+    // C's stack arguments go to the top of the borrowed region.
+    ldr x17,[x29,#96]
+    add x17,x17,#15
+    and x17,x17,#-16
+    sub x15,x13,x17
+    add x12,x29,#192
+    mov x11,xzr
+4:  cmp x11,x17
+    b.hs 5f
+    ldr x10,[x12,x11]
+    str x10,[x15,x11]
+    add x11,x11,#8
+    b 4b
+5:  ldp x0,x1,[x29,#16]
+    ldp x2,x3,[x29,#32]
+    ldp x4,x5,[x29,#48]
+    ldp x6,x7,[x29,#64]
+    ldp x8,x16,[x29,#80]
+    ldp d0,d1,[x29,#112]
+    ldp d2,d3,[x29,#128]
+    ldp d4,d5,[x29,#144]
+    ldp d6,d7,[x29,#160]
+    mov x19,x29
+    mov sp,x15
+    blr x16
+    mov sp,x19
+    mov x29,x19
+    stp x0,x1,[x29,#16]
+    stp d0,d1,[x29,#112]
+    stp d2,d3,[x29,#128]
+    mrs x9,tpidr_el0
+    add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
+    add x9,x9,#:tprel_lo12_nc:__rt_stack
+    ldp x10,x11,[x9,#32]
+    stp x10,x10,[x9]
+    str x11,[x9,#16]
+    ldr x0,[x29,#184]
+    ldr x1,[x29,#104]
+    mov x8,#215
+    svc #0
+    ldp x0,x1,[x29,#16]
+    ldp d0,d1,[x29,#112]
+    ldp d2,d3,[x29,#128]
+    ldr x19,[x29,#176]
+    ldp x29,x30,[sp],#192
+    .cfi_def_cfa 31,0
+    .cfi_restore 19
+    .cfi_restore 29
+    .cfi_restore 30
+    ret
+end __rt_from_c
+
+// Marks the thread of the record at x9 as one that foreign code started,
+// whose locals are dropped as it ends.
+function __rt_adopt
+    mov x10,#1
+    str x10,[x9,#24]
+    adrp x10,__rt_key
+    ldr x0,[x10,:lo12:__rt_key]
+    cbz x0,1f
+    sub x0,x0,#1
+    mov x1,#1
+    b pthread_setspecific
+1:  ret
+end __rt_adopt
+
+// libc calls this as a thread that foreign code started ends. A later call,
+// as from one of C's destructors, gets new thread locals and marks the thread
+// again, so libc calls this again.
+function __rt_end_thread
+    stp x29,x30,[sp,#-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset 29,-16
+    .cfi_offset 30,-8
+    mov x29,sp
+    ldr x16,=__rt_destroy_locals
+    cbz x16,1f
+    blr x16
+1:  mrs x9,tpidr_el0
+    add x10,x9,#:tprel_hi12:__rt_locals_start,lsl #12
+    add x10,x10,#:tprel_lo12_nc:__rt_locals_start
+    add x11,x9,#:tprel_hi12:__rt_locals_end,lsl #12
+    add x11,x11,#:tprel_lo12_nc:__rt_locals_end
+2:  cmp x10,x11
+    b.hs 3f
+    strb wzr,[x10],#1
+    b 2b
+3:
+    add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
+    add x9,x9,#:tprel_lo12_nc:__rt_stack
+    str xzr,[x9,#24]
+    ldp x29,x30,[sp],#16
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+    .ltorg
+end __rt_end_thread
+
+    .weak pthread_attr_init
+    .weak pthread_attr_setdetachstate
+    .weak pthread_attr_setguardsize
+    .weak pthread_attr_setstacksize
+    .weak pthread_attr_destroy
+    .weak malloc
+    .weak free
+
+// Where a thread that libc started for __rt_spawn begins, with the entry,
+// argument and stack size at x0, which it frees.
+function __rt_pthread_entry
+    stp x29,x30,[sp,#-48]!
+    .cfi_def_cfa_offset 48
+    .cfi_offset 29,-48
+    .cfi_offset 30,-40
+    mov x29,sp
+    ldp x16,x17,[x0]
+    ldr x12,[x0,#16]
+    stp x16,x17,[sp,#16]
+    str x12,[sp,#32]
+    bl free
+    add x13,sp,#48
+    ldr x12,[sp,#32]
+    sub x12,x13,x12
+    bl __rt_set_stack
+    ldp x16,x0,[sp,#16]
+    blr x16
+    mov x0,xzr
+    ldp x29,x30,[sp],#48
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+end __rt_pthread_entry
 
 // Rattle's mapping primitives return null on an error. Linux rounds
 // lengths to its own page size. No 4 KiB page arithmetic is needed.
