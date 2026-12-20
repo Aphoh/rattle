@@ -397,47 +397,36 @@ function __rt_tls_fill
 2:  ret
 end __rt_tls_fill
 
-// Without C's startup, the main thread's block is mapped here. The
-// runtime's words take the 64 bytes below the thread pointer, so the
-// thread locals start at the first address aligned for them, and at least
-// a page, that leaves room for those words and the thread pointer's 16.
-// Alignment above a page needs the mapping to be that much longer.
+// Without C's startup, the main thread's block is __rt_main_block, which
+// large.ld reserves in .bss for the PT_TLS segment, so the start code maps
+// nothing, and the block is zero as a new mapping would be. The thread
+// locals start at P, the highest address aligned for them, and at least a
+// page, that leaves their pages below the block's end. The thread pointer
+// is their offset below P, and the runtime's words take the 64 bytes below
+// it, in the block's pages below P.
 function __rt_main_tls
-    stp x29,x30,[sp,#-32]!
-    .cfi_def_cfa_offset 32
-    .cfi_offset 29,-32
-    .cfi_offset 30,-24
-    mov x29,sp
+    mov x7,x30
     bl __rt_tls_size
-    mov x13,#4096
-    cmp x11,x13
-    csel x13,x11,x13,hi
-    stp x12,x13,[sp,#16]
-    sub x16,x13,#1
-    add x14,x12,#0x40
-    add x14,x14,x16
-    bic x14,x14,x16
     sub x9,x10,x12
     add x9,x9,#0xfff
     and x9,x9,#-4096
-    add x9,x9,x14
-    add x9,x9,x13
-    sub x9,x9,#4096
-    bl __rt_map
-    cbz x9,1f
-    ldp x12,x13,[sp,#16]
-    sub x16,x13,#1
-    add x9,x9,x12
-    add x9,x9,#0x40
-    add x9,x9,x16
-    bic x9,x9,x16
-    sub x9,x9,x12
+    adrp x13,__rt_main_block_end
+    add x13,x13,:lo12:__rt_main_block_end
+    sub x13,x13,x9
+    mov x14,#4096
+    cmp x11,x14
+    csel x14,x11,x14,hi
+    sub x16,x14,#1
+    bic x13,x13,x16
+    sub x9,x13,x12
+    sub x16,x9,#0x40
+    adrp x17,__rt_main_block
+    add x17,x17,:lo12:__rt_main_block
+    cmp x16,x17
+    b.lo 1f
     bl __rt_tls_fill
     msr tpidr_el0,x9
-    ldp x29,x30,[sp],#32
-    .cfi_restore 29
-    .cfi_restore 30
-    .cfi_def_cfa_offset 0
+    mov x30,x7
     ret
 1:  brk #0
 end __rt_main_tls
@@ -595,7 +584,8 @@ end __rt_stack_enter
 
 // The main thread's stack may grow to RLIMIT_STACK below where it started,
 // but no further than the machine's memory and swap, as on x86-64. The last
-// __rt_reserve_bytes are left for the runtime and C.
+// __rt_reserve_bytes and a 64 KiB guard are left for the runtime and C, as
+// in a thread's region.
 function __rt_main_limit
     stp x29,x30,[sp,#-128]!
     .cfi_def_cfa_offset 128
@@ -643,6 +633,7 @@ function __rt_main_limit
     add x15,x14,#4096
     ldr x12,=__rt_reserve_bytes
     add x12,x15,x12
+    add x12,x12,#0x10000
     add x16,x12,#16
     mov x17,sp
     cmp x16,x17
@@ -894,7 +885,7 @@ function __rt_from_c
     adrp x10,__rt_stack_top
     ldr x10,[x10,:lo12:__rt_stack_top]
     cbnz x10,6f
-    udf #0
+    udf #1
 6:  ldr x10,[x9,#24]
     cbnz x10,2f
     bl __rt_adopt
