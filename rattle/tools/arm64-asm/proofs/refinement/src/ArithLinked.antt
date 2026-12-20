@@ -49,6 +49,7 @@ from RattleInstances.Behavior use MayReach
 from RattleInstances.Declaring use plain_source
 from RattleInstances.Program use no_instances
 from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use is_some
 from RattleLanguage.Value use Value
 from RattleLinux.SystemCalls use linux_calls
 from RattleThreads.Build use Build, IsRegion, Region, setting_of, source_in
@@ -58,7 +59,7 @@ from RattleThreads.Start use Layouts, no_pages, with_pages
 from RattleThreads.Stubs use HasImage
 from RattleThreads.Theorem use IsLinked
 from native.Bits use bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero
-from native.Bool use eqb
+from native.Bool use eqb, leb
 from native.List use length
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -480,19 +481,33 @@ mod _ (config : RuntimeConfig) (default stack_limit : ℕ) (init_stack pages : R
       (rw (d_eq, a_eq, z_eq) (rsz_arith default default_pos (omega (default_le, stack_small))),
         rw d_eq (grind (default_pos, default_le, stack_small)))
 
-  -- Concrete `IsLinked` for `arith`!
-  -- Remaining hypotheses:
-  -- 1. `stack_apart`: every allocated thread region is disjoint from `[0x400000, 0x440490)`
-  --    (needed only for `stubs`; `implements` discharges `StackApart` from `IsWellFormed.image_is_apart`);
-  -- 2. `only_write`: `arith` makes no system call other than `"write"`.
-  pub arith_is_linked :
-      ((region : Region) → IsRegion build region
-          → (end_of region.stack ≤ 0x400000) ⊎ (0x440490 ≤ region.stack.start))
-      → ((name : String) → (name ≡ "write")
+  -- Derive `(end_of region.stack ≤ 0x400000) ⊎ (0x440488 ≤ region.stack.start)` directly from
+  -- `IsRegion` + `image_apart` (provided by `Stubs.do_routines`).
+  arith_stack_apart_of_image : (region : Region) → IsRegion build region
+      → ((a : ℕ) → in_range region.stack a ≡ true → is_some (build.host.image.bytes a) ≡ false)
+      → (end_of region.stack ≤ 0x400000) ⊎ (0x440488 ≤ region.stack.start)
+  arith_stack_apart_of_image region is_reg image_apart =
+      let sz : 0x30000 ≤ region.stack.size = omega is_reg.has_room in
+      let not_in : (a : ℕ) → is_some (build.host.image.bytes a) ≡ true → in_range region.stack a ≡ false =
+          λ a hit. by_test (in_range region.stack a)
+            (λ ins. absurd (grind_qf only (image_apart a ins, hit)))
+            (λ no. no) in
+      let o0 : in_range region.stack 0x400000 ≡ false = not_in 0x400000 refl in
+      let o1 : in_range region.stack 0x410000 ≡ false = not_in 0x410000 refl in
+      let o2 : in_range region.stack 0x420000 ≡ false = not_in 0x420000 refl in
+      let o3 : in_range region.stack 0x440468 ≡ false = not_in 0x440468 refl in
+      let o4 : in_range region.stack 0x440487 ≡ false = not_in 0x440487 refl in
+      by_test (leb (end_of region.stack) 0x400000)
+        (λ y. inl (grind_qf only y))
+        (λ n. inr (grind_qf only (n, o0, o1, o2, o3, o4, sz)))
+
+  -- Concrete `IsLinked` for `arith` with no region premise (`only_write` only).
+  pub arith_is_linked_closed :
+      ((name : String) → (name ≡ "write")
           ⊎ ((operands : List Value) → MayReach (source_in build) (Builtin.system_call name operands) → ⊥))
       → IsLinked build
   unfolding mapWords unmapWords remapWords wakeWords waitWords sysWords
-  arith_is_linked stack_apart only_write = record {
+  arith_is_linked_closed only_write = record {
     implements = λ region _ f site start is_f entry.
         elim (eqb f main) as (λ b. eqb f main ≡ b → Simulation (arm64 arith_room) (setting_of build region) start (IsExit (arm64 arith_room) (setting_of build region) site start)) [
           | true ↦ λ is_m.
@@ -512,11 +527,14 @@ mod _ (config : RuntimeConfig) (default stack_limit : ℕ) (init_stack pages : R
         ] refl;
     stubs = stubs {room = arith_room} build
         (λ _. refl) (λ _ _ _ h. h) refl refl
-        (λ region is_reg a ha. elim (stack_apart region is_reg) [
+        (λ region is_reg image_apart a ha. elim (arith_stack_apart_of_image region is_reg image_apart) [
           | inl lo ↦ grind_qf only (ha, lo)
           | inr hi ↦ grind_qf only (ha, hi)
         ])
-        stack_apart
+        (λ region is_reg image_apart. elim (arith_stack_apart_of_image region is_reg image_apart) [
+          | inl lo ↦ inl lo
+          | inr hi ↦ inr (hi, omega hi)
+        ])
         (λ a ha. subst (λ x. has_code (arith_image_at default) x [ 0x00, 0x00, 0x20, 0xd4 ] ≡ true)
             (some-injective _ _ ha) (overflow_brk_ok default))
         (λ a ha. subst (λ x. eqb (x % 4) 0 ≡ true) (some-injective _ _ ha) refl)
@@ -556,6 +574,15 @@ mod _ (config : RuntimeConfig) (default stack_limit : ℕ) (init_stack pages : R
     ignores_refusals = λ name row trace it found.
         a64_ignores_refusals name row trace (calls_in trace) it found;
   }
+
+  -- Backwards-compatible wrapper (keeps existing callers compiling untouched).
+  pub arith_is_linked :
+      ((region : Region) → IsRegion build region
+          → (end_of region.stack ≤ 0x400000) ⊎ (0x440490 ≤ region.stack.start))
+      → ((name : String) → (name ≡ "write")
+          ⊎ ((operands : List Value) → MayReach (source_in build) (Builtin.system_call name operands) → ⊥))
+      → IsLinked build
+  arith_is_linked _ only_write = arith_is_linked_closed only_write
 
 -- Concrete `Layouts` for `arith` (with `HasSameCode` trivial since the code image is unchanged).
 abbrev pub arith_layouts : (config : RuntimeConfig) (default stack_limit : ℕ) (init_stack stack_room pages : Range)
