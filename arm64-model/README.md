@@ -59,7 +59,7 @@ pages (`Abi.PageSize`):
   calls of the runtime's startup and of single-threaded code:
   - `exit`, `exit_group`: end the process with the low byte of x0.
   - `mmap` (anonymous, read-write), `munmap`, `mprotect`, `mremap` (MREMAP_MAYMOVE): whole pages,
-    placed anywhere free below 2^48, or ENOMEM and EINVAL.
+    placed anywhere free from `lowest` (`mmap_min_addr`) up and below 2^48, or ENOMEM and EINVAL.
   - `write`: takes some of the bytes, at least one unless there are none, and records them; or
     fails with an error from outside the process; to a closed pipe, SIGPIPE ends the process unless
     its handler is SIG_IGN, and then the call gives EPIPE.
