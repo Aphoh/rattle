@@ -133,8 +133,13 @@ function main
     stp x0,x1,[sp,#16]
     mov x10,x0
     mov x11,x1
-    mov x12,x2
+    // The top is found from the variables that Linux gave, which follow the
+    // arguments' list. C's constructors may have cleared `environ`, so main's
+    // third argument may be null.
+    add x12,x11,x10,lsl #3
+    add x12,x12,#8
     bl __rt_find_top
+    mov x12,x2
     bl __rt_copy_inputs
     bl __rt_arguments
     bl __rt_stack_default
