@@ -26,7 +26,7 @@ byte-specific proofs and rerun the native tests on the new file.
    boundary inputs on Grace. This step is complete for the hash above.
 2. **Prove the loader.** Connect the ELF parser to the exact loaded text.
    Check TLS, zero-filled memory, and the entry point. Include 64 KiB launch
-   conditions. The local proof covers these checks in the model.
+   conditions. The replay bundle covers these checks in the model.
 3. **Prove runtime startup at 64 KiB.** Adapt the existing `hello` proof.
    Use the actual stack bounds, TLS, and input pointers for this executable.
    From each launch accepted by the 64 KiB model, both kernels checked a
@@ -34,10 +34,12 @@ byte-specific proofs and rerun the native tests on the new file.
    `_start`. The same path now covers the argument and environment walk
    and records the relocated stack-top store. It then enters
    `__rt_arguments` and writes the original `argv` and `envp` pointers
-   to the linked slots. An exact launch has a matching initial
+   to the linked slots. Both argument-count paths reach the common
+   environment-loop entry at `0x410228`. An exact launch has a matching initial
    shared-machine state, including its memory rights. The page-aware
-   `mmap` success and refusal simulations are checked against the same
-   model as stdin. The remaining startup and per-step ownership proofs
+   `mmap`, `munmap`, and `mremap` simulations are checked against the same
+   model as stdin, given the host classification and ownership premises.
+   The remaining startup and per-step ownership proofs
    are open.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
@@ -54,6 +56,8 @@ byte-specific proofs and rerun the native tests on the new file.
    `__rt_copy`, and `__rt_repeat` helpers have memory-effect proofs. The
    three call sites in `rt_f26` are checked from the call instructions
    through the helper returns, given the required arguments and memory.
+   The near copy branch has a machine-checked result for distances 2–31
+   and every legal run length, with the caller's window and stack conditions.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -102,11 +106,10 @@ vector in both cases.
 
 ## Proof artifacts
 
-The work directory is `rattle/build/zip-proof/` from the repo root.
-It contains the fixture, the ELF proof, the lowering proofs, and the
-runtime checks. Git ignores the build directory, so the active proof
-overlays and replay logs live in the working copy until they are ready
-to land on the proof branch.
+The [replay bundle](zip-grace/) contains the ELF packer, loader and startup
+proofs, the combined stdin and mapping patch, and native test scripts.
+Additional proof work and full replay logs live in the ignored local
+work directory `rattle/build/zip-proof/`.
 
 See [the backend status issue](https://github.com/Aphoh/rattle/issues/91)
 for the merge order of the upstream work on the fork.

@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "Usage: sh $0 PR30_SOURCE_DIRECTORY DECOMPRESS_ELF" >&2
+    exit 2
+fi
+
+bundle=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+source=$(CDPATH='' cd "$1" && pwd)
+elf=$(realpath "$2")
+expected=3fd7c2daf0bfa247db0a6507f3d36dc71f3064c8dc75b565eb44dedf96d2a866
+printf '%s  %s\n' "$expected" "$elf" | sha256sum --check --status
+
+cd "$source"
+if [ -e elf-raw ] || [ -e rattle/tools/arm64-asm/proofs/zip-argjoin-check ]; then
+    echo 'Use a fresh copy of the pinned PR 30 source for every replay.' >&2
+    exit 1
+fi
+patch --batch --forward --fuzz=0 -p1 < "$bundle/stdin-and-page64-map-transitions.patch"
+cp -R "$bundle/elf-raw" elf-raw
+cp -R "$bundle/proofs/." rattle/tools/arm64-asm/proofs/
+python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
+bash rattle/bootstrap/mounts/generate.sh
+
+cache=$(mktemp -d)
+trap 'rm -rf "$cache"' EXIT
+ANTT_CACHE_DIR="$cache"
+export ANTT_CACHE_DIR
+for project in refinement zip-argjoin-check zip-argv-memory-check; do
+    (
+        cd "rattle/tools/arm64-asm/proofs/$project"
+        antt check -j 4 src
+    )
+done
+antt-core --kernel both -j 4 --allow-native-ext nat,char,string "$ANTT_CACHE_DIR"

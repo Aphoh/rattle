@@ -1,0 +1,156 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Image, Launch, Segment, cell, launchOk, segCell, segmentsOk, start
+from AArch64.Memory use Perm-ro, Perm-rw, Perm-rx
+from GraceZipElf.Raw use file, packed_at, raw_byte
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from X86.Init use ◌#◌
+from X86.Std.List use all, filter, map
+use X86User.Abi.Elf
+from X86User.Abi.Elf use Elf, ProgramHeader, exec
+from X86User.Abi.ElfNumbers use EM_AARCH64
+from native.Bool use eqb
+from native.List use replicate
+from std.Bool use Bool, false, true, cond, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Same record projections as MultiLinux.segment_of/image_of. The smaller
+-- project avoids importing the entire compiler-refinement dependency set.
+unfoldable pub segment_of : Elf.Segment → Segment
+segment_of s = record {
+  offset = s.offset; vaddr = s.addr; filesz = s.fileSize; memsz = s.memSize;
+  perm = cond s.writable Perm-rw (cond s.executable Perm-rx Perm-ro);
+}
+
+unfoldable pub image_of : Elf → Image
+image_of elf = record {
+  entry = elf.entry # 64; phdr = elf.phdr; phnum = elf.phnum;
+  segments = map segment_of elf.segments; file = Elf.File-get file;
+}
+
+allowed_header : ProgramHeader → Bool
+allowed_header h = eqb h.type 1 || eqb h.type 7 || eqb h.type 0x6474e551 || eqb h.type 0x6474e552
+
+pub allowed_headers : Option (List ProgramHeader) → Bool
+allowed_headers none = false
+allowed_headers (some hs) = all hs allowed_header
+
+pub header_types : allowed_headers (Elf.programHeaders file) ≡ true
+unfolding X86User.Proofs.Unfold.all allowed_headers allowed_header file raw_byte packed_at
+header_types = refl
+
+unfoldable pub parsed : Elf
+parsed = record {
+  kind = exec; entry = 0x410000; phdr = 0x400040; phnum = 7;
+  segments = [
+    record { addr = 0x400000; offset = 0; fileSize = 0x1c8; memSize = 0x1c8;
+             readable = true; writable = false; executable = false },
+    record { addr = 0x410000; offset = 0x10000; fileSize = 0x283f0; memSize = 0x283f0;
+             readable = true; writable = false; executable = true },
+    record { addr = 0x440000; offset = 0x40000; fileSize = 0x1d84; memSize = 0x1d84;
+             readable = true; writable = false; executable = false },
+    record { addr = 0x45ffe8; offset = 0x4ffe8; fileSize = 0x50; memSize = 0x20028;
+             readable = true; writable = true; executable = false }
+  ];
+  emptySegments = []; alignments = [ 65536, 65536, 65536, 65536 ];
+  executableStack = false; interpreter = none;
+}
+
+pub parses : Elf.parseFor EM_AARCH64 file ≡ some parsed
+unfolding X86User.Proofs.Unfold.all parsed file raw_byte packed_at
+parses = refl
+
+pub raw_loads : Option (List ProgramHeader) → Option (List Elf.Segment)
+raw_loads none = none
+raw_loads (some hs) = some (map (λ h. h.segment) (filter Elf.ProgramHeader-isLoad hs))
+
+-- The x86 parser's 4 KiB mapping normalization leaves this file's original
+-- PT_LOAD entries unchanged. The 64 KiB loader uses those same entries.
+pub no_mapping_rewrite : raw_loads (Elf.programHeaders file) ≡ some parsed.segments
+unfolding X86User.Proofs.Unfold.all raw_loads parsed file raw_byte packed_at
+no_mapping_rewrite = refl
+
+-- PT_TLS describes a zero-filled 64-byte block with 8-byte alignment.
+-- It is not a PT_LOAD, but its bytes remain visible through AT_PHDR.
+pub tls_header : Elf.ProgramHeader-parse file 0x120 ≡
+    record { type = 7; alignment = 8;
+      segment = record { addr = 0x45ffe8; offset = 0x4ffe8; fileSize = 0; memSize = 0x40;
+        readable = true; writable = false; executable = false } }
+unfolding X86User.Proofs.Unfold.all file raw_byte packed_at
+tls_header = refl
+
+unfoldable pub image : Image
+image = image_of parsed
+
+pub mappings_are_disjoint : segmentsOk k64 0 image.segments 0x490000 ≡ true
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all image image_of segment_of parsed
+    segmentsOk AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+mappings_are_disjoint = refl
+
+pub stack_above_image : (l : Launch) → launchOk k64 image l ≡ true → 0x490000 ≤ l.top - l.size
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all image image_of segment_of parsed launchOk
+    segmentsOk AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+stack_above_image l ok = grind
+
+-- All linked .text bytes are executable and backed by the exact file, for
+-- every admissible 64 KiB launch. The stack cannot mask any of these cells.
+pub text_byte : (l : Launch) (address : ℕ) → launchOk k64 image l ≡ true
+    → 0x410000 ≤ address → address < 0x4383f0
+    → cell k64 image l address ≡ some (some (Perm-rx, tt), Elf.File-get file (address - 0x400000))
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all image image_of segment_of parsed
+    cell segCell AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+text_byte l address ok first last = grind_qf (stack_above_image l ok, first, last)
+
+pub parsed_text_byte : (elf : Elf) → Elf.parseFor EM_AARCH64 file ≡ some elf
+    → (l : Launch) (address : ℕ) → launchOk k64 (image_of elf) l ≡ true
+    → 0x410000 ≤ address → address < 0x4383f0
+    → cell k64 (image_of elf) l address ≡ some (some (Perm-rx, tt), Elf.File-get file (address - 0x400000))
+unfolding image
+parsed_text_byte elf result =
+  subst
+    (λ e. (l : Launch) (address : ℕ) → launchOk k64 (image_of e) l ≡ true
+      → 0x410000 ≤ address → address < 0x4383f0
+      → cell k64 (image_of e) l address ≡ some (some (Perm-rx, tt), Elf.File-get file (address - 0x400000)))
+    (some-injective parsed elf (sym parses ∙ result))
+    text_byte
+
+pub entry_byte : segCell k64 image.file image.segments 0x410000
+    ≡ some (some (Perm-rx, tt), 0xfd # 8)
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all image image_of segment_of parsed file raw_byte packed_at
+    segCell AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+entry_byte = refl
+
+-- This address is backed by a nonzero on-disk byte in the writable segment's
+-- final file page. The model must zero it because it lies in the BSS tail.
+pub bss_tail : (Elf.File-get file 0x50054 ≡ 3 # 8)
+    × (segCell k64 image.file image.segments 0x460054 ≡ some (some (Perm-rw, tt), 0 # 8))
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all image image_of segment_of parsed file raw_byte packed_at
+    segCell AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+bss_tail = (refl, refl)
+
+unfoldable pub launch : Launch
+launch = record {
+  top = 0xffffffff0000; size = 0x30000;
+  args = [ [ 0x64 # 8, 0x65 # 8, 0x63 # 8, 0x6f # 8, 0x6d # 8,
+             0x70 # 8, 0x72 # 8, 0x65 # 8, 0x73 # 8, 0x73 # 8 ] ];
+  env = [];
+  random = replicate 16 (0 # 8); aux = []; lowest = 0x10000;
+  stackSoft = 0x800000 # 64; stackHard = 0x800000 # 64; blocked = 0 # 64; ignored = 0 # 64;
+}
+
+pub launch_ok : launchOk k64 image launch ≡ true
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all image image_of segment_of parsed launch launchOk replicate
+    segmentsOk AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+    AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt AArch64.Linux.Load.cStrings
+    AArch64.Linux.Load.vector AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers
+    AArch64.Linux.Load.auxOk AArch64.Linux.Load.stackGap AArch64.Linux.Load.stackRandom
+    AArch64.Linux.Load.argsFit AArch64.Linux.Load.argRoom AArch64.Linux.Load.auxWords
+    AArch64.Linux.Load.argLimit AArch64.Linux.Load.secure AArch64.Linux.Load.stkLim AArch64.Linux.Load.argMax
+launch_ok = refl
+
+pub starts_at_entry : (start k64 image launch).pc ≡ 0x410000 # 64
+unfolding start image image_of parsed
+starts_at_entry = refl
