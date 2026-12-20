@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- A thread that `__rt_spawn`'s clone starts meets the shared `Begins`: it sets tpidr_el0 from x3
+-- and x28 from its region, calls its function with the argument in x0, and when that returns it
+-- unmaps its region and exits.
+
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{Bool, false, true, List, [], ◌∷◌, some, addNat, subNat, addBits, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌, inl, inr, ◌||◌, ◌&&◌}
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌
+from native.Bool use leb, ltb
+from native.List use get_or
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use is_some
+from RattleLanguage.Bytes use end_of, in_range
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Pointer, ptr, to_function
+from RattleDenotation.Operations use call
+from RattleFunction.Processor use Cpu, Rights, Routine, function, plain
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Stubs use Begins, IsPublicIn, Knowledge, has_run, stack_below
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_of_represents
+from Arm64Refinement.Processor use Registers, is_code, lift
+from Arm64Refinement.Convention use aarch64_linux, arm64, reserved_stack, x, sp_of
+from Arm64Refinement.A64Kernel use Forks, Resumes, service_at, has_code
+from Arm64Refinement.A64Remap use fb_pos
+from Arm64Refinement.A64Spawn use unmaps_own
+from Arm64Refinement.A64SpawnChild use cbz_runs, msr_runs, call_runs
+use AArch64.Proofs.Sym.{AllCode}
+from Arm64.RtSpawn use spawnWords
+from Arm64.RtSpawnEnd use endWords
+from Arm64Refinement.Convention use HasArgument, arguments_end, first_word, is_paired, paired_of, words_of
+from Rattle.x64_refinement.specs.Convention use Passing, in_word, passing_by_size, type_of, type_size
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use scalar_layout
+from RattleLanguage.Target use x86_64
+from RattleFunction.Agreement use is_private
+from RattleThreads.Stubs use encoding_in
+from std.Option use Option, none
+from std.Path use subst⁻¹
+
+after_one : (p : Passing) (q : Bool) → p ≡ in_word → q ≡ false → first_word p q 0 + words_of p ≡ 1
+after_one p q ep eq = rw (ep, eq) refl
+
+mod _ {room : Routine → ℕ} (build : Build (arm64 room))
+    (is_arm : build.source.program.declarations.target ≡ aarch64_linux)
+    (asks : (registers : Registers)
+        → build.host.kernel.service_at registers ≡ service_at build.host.image registers)
+    (end_code : (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+        → AllCode (lift build.host.image rights cpu fails).mem (0x410818 # 64) endWords)
+    (spawn_code : (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+        → AllCode (lift build.host.image rights cpu fails).mem (0x4102fc # 64) spawnWords)
+    (unmap_code : has_code build.host.image 0x410824 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+    (exit_code : has_code build.host.image 0x410830 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+    (resumes : (before : Registers) (result : ℤ) (after : Registers)
+        → build.host.kernel.Resumes before result after → Resumes before result after)
+    (literal : (i : ℕ) → i < 8 → is_some (build.host.image.bytes (0x410840 + i)) ≡ true)
+    (no_code : (n : ℕ) → 0x440490 ≤ n → is_code build.host.image n ≡ false) where
+
+  layout_ptr : layout_of build.source.program.declarations (scalar Ty.raw_pointer)
+      ≡ scalar_layout x86_64 Ty.raw_pointer
+  layout_ptr = ap (λ target. scalar_layout target Ty.raw_pointer) is_arm
+
+  ptr_passing : (a : Pointer)
+      → passing_by_size (type_size build.source.program.declarations (type_of (ptr a))) ≡ in_word
+  ptr_passing a =
+      ap (λ (found : Option Layout). passing_by_size (elim found [ | some layout ↦ layout.size | none ↦ 0 ]))
+        layout_ptr
+
+  ptr_unpaired : (a : Pointer) → is_paired build.source.program.declarations (ptr a) ≡ false
+  ptr_unpaired a = ap paired_of layout_ptr
+
+  -- `parent` is the state at the clone `svc`; x3 is the thread pointer, x1 = x3 - 64 the child's
+  -- stack, x15/x14 the region, x16/x17 the function and its argument.
+  pub child_begins : (n : ℕ) (region : Region) (known : Knowledge build)
+      (callee : Callee) (origin : ℕ) (argument : Pointer) (parent : Registers) (first : Cpu Registers)
+      → IsPublicIn build known (to_function origin callee)
+      → IsPublicIn build known argument.provenance
+      → Forks parent first.registers
+      → parent.pc ≡ 0x4106f8 # 64
+      → Bits.toNat (parent.regs (3 # 5)) ≡ (setting_of build region).thread_pointer % 2 ^ 64
+      → Bits.toNat (parent.regs (1 # 5)) + 64 ≡ Bits.toNat (parent.regs (3 # 5))
+      → Bits.toNat (parent.regs (3 # 5)) % 16 ≡ 0
+      → 0x440490 + 64 ≤ Bits.toNat (parent.regs (3 # 5))
+      → Bits.toNat (parent.regs (3 # 5)) ≤ end_of region.stack
+      → region.stack.start + reserved_stack + room (function callee (scalar Ty.unit) 0) + 64
+          ≤ Bits.toNat (parent.regs (3 # 5))
+      → Bits.toNat (parent.regs (15 # 5)) ≡ region.stack.start
+      → Bits.toNat (parent.regs (14 # 5)) ≡ region.stack.size + build.locals_size
+      → Bits.toNat (parent.regs (16 # 5)) ≡ origin
+      → Bits.toNat (parent.regs (17 # 5)) ≡ argument.address
+      → region.stack.start % 4096 ≡ 0
+      → ltb 0 (region.stack.size + build.locals_size) ≡ true
+      → Begins build (suc n) region known (call callee [ ptr argument ] (scalar Ty.unit)) first
+  unfolding BitVec.toNat BitVec.ofNat BitVec.add
+  child_begins n region known callee origin argument parent first fn_pub arg_pub fk pc_p tp_eq sp_eq
+        tp_al tp_low tp_in tp_room r15 r14 r16 r17 st_al size_pos =
+      λ _ _ readable writable to_write to_read.
+      let tp = Bits.toNat (parent.regs (3 # 5)) in
+      let pc0 : first.registers.pc ≡ 0x4106fc # 64 =
+          BitVec.ext _ _ (fk.is_next ∙ ap (λ p. Bits.toNat p + 4) pc_p) in
+      let sp0 : first.registers.sp ≡ parent.regs (1 # 5) = fk.keeps_sp in
+      let w0 : Bits.toNat (first.registers.regs (0 # 5)) ≡ 0 =
+          (fb_pos _ 0 (BitVec.toNat_lt (first.registers.regs (Bits.ofNat 5 0))) fk.has_result).0 in
+      let x0z : first.registers.regs (0 # 5) ≡ 0 # 64 = BitVec.ext _ _ w0 in
+      let al0 : Bits.toNat first.registers.sp % 16 ≡ 0 = grind (ap Bits.toNat sp0, sp_eq, tp_al) in
+      cbz_runs {room = room} build spawn_code readable writable first pc0 al0 x0z λ c1 pc1 r1 sp1 b1.
+      msr_runs {room = room} build spawn_code readable writable c1 pc1 (grind (ap Bits.toNat sp1, al0))
+        λ c2 pc2 r2 sp2 tp2 b2.
+      let reg1 : (i : ℕ) → i < 31
+          → c1.registers.regs (Bits.ofNat 5 (i + 1)) ≡ parent.regs (Bits.ofNat 5 (i + 1)) =
+          λ i lt. ap (λ (f : Bits 5 → Bits 64). f (Bits.ofNat 5 (i + 1))) r1 ∙ fk.keeps_others i lt in
+      let reg : (i : ℕ) → i < 31
+          → c2.registers.regs (Bits.ofNat 5 (i + 1)) ≡ parent.regs (Bits.ofNat 5 (i + 1)) =
+          λ i lt. ap (λ (f : Bits 5 → Bits 64). f (Bits.ofNat 5 (i + 1))) r2 ∙ reg1 i lt in
+      let tp2n : Bits.toNat c2.registers.tpidr ≡ tp = ap Bits.toNat (tp2 ∙ reg1 2 (omega)) in
+      let sp2n : Bits.toNat c2.registers.sp ≡ Bits.toNat (parent.regs (1 # 5)) =
+          ap Bits.toNat (sp2 ∙ sp1 ∙ sp0) in
+      let pc2e : c2.registers.pc ≡ 0x4107ec # 64 = pc2 ∙ ap (λ p. p + 4 # 64) pc1 ∙ BitVec.ext _ _ refl in
+      let in_stack : (m : ℕ) → tp - 64 ≤ m → m < tp
+          → stack_below build region (end_of region.stack) m ≡ true =
+          λ m lo hi. grind (lo, hi, tp_room, tp_in) in
+      call_runs {room = room} build spawn_code readable writable c2 pc2e
+        (grind (sp2n, sp_eq, tp_al))
+        (grind (tp2n, tp_low))
+        (grind (sp2n, tp2n, sp_eq))
+        (λ m lo hi.
+          (no_code m (grind (lo, tp2n, tp_low)),
+            to_write m (in_stack m (grind (lo, tp2n)) (grind (hi, tp2n)))))
+        (λ i lt. to_read (0x410840 + i) (grind (literal i lt)))
+        λ last pcL x30 x28 x0 x19 x20 spL tpL kept u3.
+      let spn : sp_of last ≡ Bits.toNat (parent.regs (1 # 5)) = ap Bits.toNat spL ∙ sp2n in
+      let x28n : x last 28 ≡ region.stack.start + reserved_stack =
+          grind (ap Bits.toNat x28, ap Bits.toNat (reg 14 (omega)), r15, tp_room,
+            BitVec.toNat_lt (parent.regs (3 # 5))) in
+      let Desc = ((arm64 room).cache build.source.program build.host.image).Describes known.tables in
+      let decls = build.source.program.declarations in
+      let setting = setting_of build region in
+      let E = encoding_in build known in
+      let priv = is_private setting known.memory in
+      let args = [ ptr argument ] in
+      let unit_ty = scalar Ty.unit in
+      let P = passing_by_size (type_size decls (type_of (ptr argument))) in
+      let held = holds_of_represents decls is_arm Desc known.memory (x last 0) (ptr argument)
+          (BitVec.toNat_lt (last.registers.regs (Bits.ofNat 5 0)), ap Bits.toNat (x0 ∙ reg 16 (omega)) ∙ r17, arg_pub) in
+      let arg1 : HasArgument setting args unit_ty last E priv P (ptr argument)
+            (first_word P (is_paired decls (ptr argument)) 0) =
+          subst⁻¹ (λ q. HasArgument setting args unit_ty last E priv P (ptr argument) (first_word P q 0))
+            (ptr_unpaired argument)
+            (subst⁻¹ (λ r. HasArgument setting args unit_ty last E priv r (ptr argument) (first_word r false 0))
+              (ptr_passing argument) held) in
+      let top_eq : arguments_end setting args unit_ty last ≡ sp_of last =
+          ap (λ k. sp_of last + 8 * (k - 8))
+            (after_one P (is_paired decls (ptr argument)) (ptr_passing argument) (ptr_unpaired argument))
+          ∙ grind (BitVec.toNat_lt last.registers.sp) in
+      has_run (
+        λ a nb. kept a (grind (nb, tp2n, tp_room, tp_in)) ∙ b2 a ∙ b1 a,
+        (0,
+          ((fn_pub (scalar Ty.unit) ∙ ap some (sym (ap Bits.toNat (pcL ∙ reg 15 (omega)) ∙ r16)),
+            record {
+              has_arguments = (arg1, tt);
+              has_result_place = record {
+                is_above = (grind (top_eq), grind (top_eq, spn, sp_eq, tp_in));
+                each = λ _ never. absurd (grind never);
+              };
+              can_return = grind (ap Bits.toNat x30);
+              is_aligned = grind (spn, sp_eq, tp_al);
+              has_room = grind (spn, sp_eq, tp_room);
+              is_on_stack = grind (top_eq, spn, sp_eq, tp_in);
+              has_tpidr = ap Bits.toNat tpL ∙ tp2n ∙ tp_eq;
+              has_limit = x28n;
+              is_above_limit = grind (x28n, spn, sp_eq, tp_room);
+            }),
+          λ later result final returned.
+            inl (unmaps_own {room = room} build asks end_code unmap_code exit_code resumes region final
+              (BitVec.ext _ _ (returned.is_back.0 ∙ ap Bits.toNat x30))
+              (grind (returned.is_back.1, spn, sp_eq, tp_al))
+              (ap (λ l. get_or l 0 0) returned.keeps_registers ∙ ap Bits.toNat (x19 ∙ reg 14 (omega)) ∙ r15)
+              (ap (λ l. get_or l 1 0) returned.keeps_registers ∙ ap Bits.toNat (x20 ∙ reg 13 (omega)) ∙ r14)
+              st_al size_pos))))
