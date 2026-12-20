@@ -1,0 +1,478 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Running `AArch64.Proofs.Sym` plans inside `RattleFunction.Simulation.Reaches`.
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem, Mem-read8, Mem-write16, Mem-write32, Mem-write8, Mem-writeSized, vmMetaUnit}
+use AArch64.Ops.{B8, H16, M32, MemWidth, MemWidth-bytes, RegWidth-toMemWidth, W64, X64}
+use AArch64.Proofs.Mem.{Outside, ne_of_outside, read8_write64_outside, read8_write8}
+use AArch64.Proofs.Sym.{
+    AllKnown, Fits, Plan, Sym, Val, Wr, and_true, applyW, bind_some, exec_ok, extF, ext_ok, fetchV,
+    fetch_ok, flagsOf, gam, inj, permV, symExec, symStep, symTo, val
+}
+use AArch64.Semantics.{isSvc0}
+use AArch64.Syntax.{AddSubOp, Instr, Reg, UXTX, addSubExt, xzr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, List, Option, [], eqBits, eqBool, false, if◌then◌else◌, none, some, true, ◌#◌, ◌&&◌,
+    ◌!=◌, ◌==◌, ◌∷◌
+}
+use X86.Proofs.Basics.{by_cases}
+from Arm64Refinement.Processor use Abi, Registers, aarch64
+from Arm64Refinement.Run use
+    Fixed, Model, Moves, Shape, Stands, by_model, moves_none, moves_then, shape_write8
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleFunction.Processor use Cpu, Image, Rights, Setting
+from RattleFunction.Simulation use Reaches, State, after_instruction, plain_rights
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- `Mem-writeSized` preserves `Shape` and leaves bytes outside the written range unchanged.
+mod _ {image : Image} {rights : Rights} where
+  pub shape_write16 : (m : Mem (Unit {0})) (a : Bits 64) (v : Bits 16)
+      → Shape image rights m → Shape image rights (Mem-write16 m a v)
+  unfolding Mem-write16
+  shape_write16 m a v shape = shape_write8 _ _ _ (shape_write8 _ _ _ shape)
+
+  pub shape_write32 : (m : Mem (Unit {0})) (a : Bits 64) (v : Bits 32)
+      → Shape image rights m → Shape image rights (Mem-write32 m a v)
+  unfolding Mem-write32
+  shape_write32 m a v shape =
+      shape_write8 _ _ _ (shape_write8 _ _ _ (shape_write8 _ _ _ (shape_write8 _ _ _ shape)))
+
+  pub shape_writeSized : (m : Mem (Unit {0})) (w : MemWidth) (a v : Bits 64)
+      → Shape image rights m → Shape image rights (Mem-writeSized m w a v)
+  unfolding Mem-writeSized
+  shape_writeSized m B8 a v shape = shape_write8 _ _ _ shape
+  shape_writeSized m H16 a v shape = shape_write16 _ _ _ shape
+  shape_writeSized m M32 a v shape = shape_write32 _ _ _ shape
+  shape_writeSized m X64 a v shape = Arm64Refinement.Run.shape_write64 _ _ _ shape
+
+  pub applyW_shape : (b : Model) (ws : List Wr)
+      → Shape image rights b.mem → Shape image rights (applyW b ws)
+  unfolding applyW
+  applyW_shape b [] shape = shape
+  applyW_shape b (w ∷ ws) shape = shape_writeSized _ w.w _ _ (applyW_shape b ws shape)
+
+  read8_write8_outside : (m : Mem (Unit {0})) (a c : Bits 64) (v : Bits 8)
+      → Outside a 1 c → Mem-read8 (Mem-write8 m a v) c ≡ Mem-read8 m c
+  read8_write8_outside m a c v h =
+      let ne : (c == a) ≡ false =
+          rw (AArch64.Proofs.Mem.add_zero a) at (ne_of_outside a c 1 0 h omega) in
+      simp (read8_write8, ne) refl
+
+  read8_write16_outside : (m : Mem (Unit {0})) (a c : Bits 64) (v : Bits 16)
+      → Outside a 2 c → Mem-read8 (Mem-write16 m a v) c ≡ Mem-read8 m c
+  unfolding Mem-write16
+  read8_write16_outside m a c v h =
+      simp (read8_write8, ne_of_outside a c 2 0 h omega, ne_of_outside a c 2 1 h omega) refl
+
+  read8_write32_outside : (m : Mem (Unit {0})) (a c : Bits 64) (v : Bits 32)
+      → Outside a 4 c → Mem-read8 (Mem-write32 m a v) c ≡ Mem-read8 m c
+  unfolding Mem-write32
+  read8_write32_outside m a c v h =
+      simp (read8_write8, ne_of_outside a c 4 0 h omega, ne_of_outside a c 4 1 h omega,
+        ne_of_outside a c 4 2 h omega, ne_of_outside a c 4 3 h omega) refl
+
+  pub read8_writeSized_outside : (m : Mem (Unit {0})) (w : MemWidth) (a c v : Bits 64)
+      → Outside a (MemWidth-bytes w) c → Mem-read8 (Mem-writeSized m w a v) c ≡ Mem-read8 m c
+  unfolding Mem-writeSized MemWidth-bytes
+  read8_writeSized_outside m B8 a c v h = read8_write8_outside m a c _ h
+  read8_writeSized_outside m H16 a c v h = read8_write16_outside m a c _ h
+  read8_writeSized_outside m M32 a c v h = read8_write32_outside m a c _ h
+  read8_writeSized_outside m X64 a c v h = read8_write64_outside m a c v h
+
+  pub moves_writeSized : (m : Mem (Unit {0})) (w : MemWidth) (a v : Bits 64)
+      → ((c : Bits 64) → Fixed image rights (Bits.toNat c) ≡ true → Outside a (MemWidth-bytes w) c)
+      → Moves image rights m (Mem-writeSized m w a v)
+  moves_writeSized m w a v out c h = read8_writeSized_outside m w a c v (out c h)
+
+-- Every write permitted by `P` lies outside all `Fixed` bytes.
+abbrev pub SafePlan : Plan → Model → Image → Rights → Type 0
+SafePlan P b image rights =
+    (a : Val) (n : ℕ) → permV P a n ≡ true
+    → (c : Bits 64) → Fixed image rights (Bits.toNat c) ≡ true
+    → Outside (val b a) n c
+
+-- `Fits` and `gam` do not depend on `exclFails`.
+pub fits_fails : (P : Plan) (b : Model) (fails : List Bool)
+    → Fits P b → Fits P (record b { exclFails = fails })
+unfolding AllKnown val
+fits_fails P b fails f = record {
+  aligned = f.aligned; room = f.room; roof = f.roof; frame = f.frame;
+  code = f.code; rws = f.rws; ros = f.ros; known = f.known;
+  tls_roof = f.tls_roof; tls_rw = f.tls_rw; tls_low = f.tls_low;
+  tls_frame = f.tls_frame; tls_out = f.tls_out;
+}
+
+pub gam_fails : (b : Model) (σ : Sym) (fails : List Bool)
+    → record (gam b σ) { exclFails = fails } ≡ gam (record b { exclFails = fails }) σ
+unfolding gam val applyW flagsOf
+gam_fails b σ fails = refl
+
+-- A single `symExec` step only writes to addresses where `permV P` holds.
+mod _ {P : Plan} {b : Model} {image : Image} {rights : Rights} (safe : SafePlan P b image rights) where
+  moves_str : (σ σ' : Sym) (sz : MemWidth) (rt : Reg) (am : AArch64.Syntax.AddrMode)
+      → AArch64.Proofs.Sym.strV P σ sz rt am ≡ some σ'
+      → Moves image rights (applyW b σ.ws) (applyW b σ'.ws)
+  unfolding AArch64.Proofs.Sym.strV AArch64.Proofs.Sym.store AArch64.Proofs.Sym.adv
+      AArch64.Proofs.Sym.wbV AArch64.Proofs.Sym.wrv applyW
+  moves_str σ σ' sz rt am e =
+      by_cases (AArch64.Proofs.Sym.spOkV σ (AArch64.Eval.AddrMode-baseReg am))
+        (λ h1.
+          let q = bind_some _ _ σ' (rw h1 at e) in
+          by_cases (permV P q.0.0 (MemWidth-bytes sz))
+            (λ h2.
+              let eq : σ'.ws ≡ record { w = sz; a = q.0.0; v = AArch64.Proofs.Sym.rdv σ rt } ∷ σ.ws =
+                  ap (λ (z : Sym). z.ws) (sym (inj (rw h2 at q.2))) ∙ wb_ws _ q.0.1 in
+              subst⁻¹ (λ ws. Moves image rights (applyW b σ.ws) (applyW b ws)) eq
+                (moves_writeSized {image = image} {rights = rights} (applyW b σ.ws) sz (val b q.0.0) _ (safe q.0.0 (MemWidth-bytes sz) h2)))
+            (λ h2. let u = rw h2 at q.2 in absurd cc))
+        (λ h1. let u = rw h1 at e in absurd cc)
+    where
+      wb_ws : (τ : Sym) (o : Option (Reg × Val)) → (AArch64.Proofs.Sym.wbV τ o).ws ≡ τ.ws
+      wb_ws τ none = refl
+      wb_ws τ (some (AArch64.Syntax.gpr i, v)) =
+          by_cases (i == 31 # 5) (λ h. rw h refl) (λ h. rw h refl)
+      wb_ws τ (some (AArch64.Syntax.sp, v)) = refl
+      wb_ws τ (some (AArch64.Syntax.xzr, v)) = refl
+
+  moves_stp : (σ σ' : Sym) (w : AArch64.Ops.RegWidth) (rt1 rt2 : Reg) (am : AArch64.Syntax.AddrMode)
+      → AArch64.Proofs.Sym.stpV P σ w rt1 rt2 am ≡ some σ'
+      → Moves image rights (applyW b σ.ws) (applyW b σ'.ws)
+  unfolding AArch64.Proofs.Sym.stpV AArch64.Proofs.Sym.store AArch64.Proofs.Sym.adv
+      AArch64.Proofs.Sym.wbV AArch64.Proofs.Sym.wrv applyW
+  moves_stp σ σ' w rt1 rt2 am e =
+      let sz = RegWidth-toMemWidth w in
+      by_cases (AArch64.Proofs.Sym.spOkV σ (AArch64.Eval.AddrMode-baseReg am))
+        (λ h1.
+          let q1 = bind_some _ _ σ' (rw h1 at e) in
+          let q2 = bind_some _ _ σ' q1.2 in
+          by_cases (permV P q1.0.0 (MemWidth-bytes sz) && permV P q2.0 (MemWidth-bytes sz))
+            (λ h2.
+              let p = and_true _ _ h2 in
+              let w1 : Wr = record { w = sz; a = q1.0.0; v = AArch64.Proofs.Sym.rdv σ rt1 } in
+              let w2 : Wr = record { w = sz; a = q2.0; v = AArch64.Proofs.Sym.rdv σ rt2 } in
+              let eq : σ'.ws ≡ w2 ∷ w1 ∷ σ.ws =
+                  ap (λ (z : Sym). z.ws) (sym (inj (rw h2 at q2.2))) ∙ wb_ws _ q1.0.1 in
+              subst⁻¹ (λ ws. Moves image rights (applyW b σ.ws) (applyW b ws)) eq
+                (moves_then {image = image} {rights = rights}
+                  (moves_writeSized {image = image} {rights = rights} (applyW b σ.ws) sz (val b q1.0.0) _ (safe q1.0.0 (MemWidth-bytes sz) p.0))
+                  (moves_writeSized {image = image} {rights = rights} _ sz (val b q2.0) _ (safe q2.0 (MemWidth-bytes sz) p.1))))
+            (λ h2. let u = rw h2 at q2.2 in absurd cc))
+        (λ h1. let u = rw h1 at e in absurd cc)
+    where
+      wb_ws : (τ : Sym) (o : Option (Reg × Val)) → (AArch64.Proofs.Sym.wbV τ o).ws ≡ τ.ws
+      wb_ws τ none = refl
+      wb_ws τ (some (AArch64.Syntax.gpr i, v)) =
+          by_cases (i == 31 # 5) (λ h. rw h refl) (λ h. rw h refl)
+      wb_ws τ (some (AArch64.Syntax.sp, v)) = refl
+      wb_ws τ (some (AArch64.Syntax.xzr, v)) = refl
+
+  wrv_ws : (s : Sym) (rg : Reg) (u : Val) → (AArch64.Proofs.Sym.wrv s rg u).ws ≡ s.ws
+  unfolding AArch64.Proofs.Sym.wrv
+  wrv_ws s (AArch64.Syntax.gpr i) u = by_cases (i == 31 # 5) (λ h. rw h refl) (λ h. rw h refl)
+  wrv_ws s AArch64.Syntax.sp u = refl
+  wrv_ws s AArch64.Syntax.xzr u = refl
+
+  wrW_ws : (τ τ' : Sym) (w : AArch64.Ops.RegWidth) (r : Reg) (v : Val)
+      → AArch64.Proofs.Sym.wrW τ w r v ≡ some τ' → τ'.ws ≡ τ.ws
+  unfolding AArch64.Proofs.Sym.wrW
+  wrW_ws τ τ' w r v e =
+      let q = bind_some _ _ τ' e in
+      ap (λ (z : Sym). z.ws) (sym (inj q.2)) ∙ wrv_ws τ r q.0
+
+  setFl_ws : (τ : Sym) (o : Option AArch64.Ops.PState) → (AArch64.Proofs.Sym.setFl τ o).ws ≡ τ.ws
+  unfolding AArch64.Proofs.Sym.setFl
+  setFl_ws τ none = refl
+  setFl_ws τ (some p) = refl
+
+  finV_ws : (τ τ' : Sym) (w : AArch64.Ops.RegWidth) (r : Reg) (p : Val × Option AArch64.Ops.PState)
+      → AArch64.Proofs.Sym.finV τ w r p ≡ some τ' → τ'.ws ≡ τ.ws
+  unfolding AArch64.Proofs.Sym.finV AArch64.Proofs.Sym.adv
+  finV_ws τ τ' w r p e =
+      let q = bind_some _ _ τ' e in
+      ap (λ (z : Sym). z.ws) (sym (inj q.2)) ∙ setFl_ws q.0 p.1 ∙ wrW_ws τ q.0 w r p.0 q.1
+
+  wbV_ws : (τ : Sym) (o : Option (Reg × Val)) → (AArch64.Proofs.Sym.wbV τ o).ws ≡ τ.ws
+  unfolding AArch64.Proofs.Sym.wbV AArch64.Proofs.Sym.wrv
+  wbV_ws τ none = refl
+  wbV_ws τ (some (AArch64.Syntax.gpr i, v)) = by_cases (i == 31 # 5) (λ h. rw h refl) (λ h. rw h refl)
+  wbV_ws τ (some (AArch64.Syntax.sp, v)) = refl
+  wbV_ws τ (some (AArch64.Syntax.xzr, v)) = refl
+
+  same_ws_moves : {ws ws' : List Wr} → ws' ≡ ws → Moves image rights (applyW b ws) (applyW b ws')
+  same_ws_moves {ws} {ws'} e =
+      subst⁻¹ (λ z. Moves image rights (applyW b ws) (applyW b z)) e (moves_none {image = image} {rights = rights} _)
+
+  pub moves_exec : (i : Instr) (σ σ' : Sym) → symExec P i σ ≡ some σ'
+      → Moves image rights (applyW b σ.ws) (applyW b σ'.ws)
+  unfolding symExec AArch64.Proofs.Sym.adv AArch64.Proofs.Sym.jump AArch64.Proofs.Sym.wrv
+      AArch64.Proofs.Sym.ldrV AArch64.Proofs.Sym.ldrLitV AArch64.Proofs.Sym.ldpV AArch64.Proofs.Sym.selV
+      AArch64.Proofs.Sym.ldarV AArch64.Proofs.Sym.casV AArch64.Proofs.Sym.rmwV
+      AArch64.Proofs.Sym.store AArch64.Proofs.Sym.addI applyW
+  moves_exec (AArch64.Syntax.addSubImm w op rd rn imm sh) σ σ' e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      same_ws_moves (finV_ws σ σ' w rd q2.0 q2.2)
+  moves_exec (AArch64.Syntax.addSubShift w op rd rn rm sht amt) σ σ' e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      let q3 = bind_some _ _ σ' q2.2 in
+      let q4 = bind_some _ _ σ' q3.2 in
+      same_ws_moves (finV_ws σ σ' w rd q4.0 q4.2)
+  moves_exec (AArch64.Syntax.logicalShift w op rd rn rm sht amt) σ σ' e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      let q3 = bind_some _ _ σ' q2.2 in
+      let q4 = bind_some _ _ σ' q3.2 in
+      same_ws_moves (finV_ws σ σ' w rd _ q4.2)
+  moves_exec (AArch64.Syntax.logicalImm w op rd rn mask) σ σ' e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      same_ws_moves (finV_ws σ σ' w rd _ q2.2)
+  moves_exec (AArch64.Syntax.moveWide w op rd imm hw) σ σ' e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q2.2)) ∙ wrW_ws σ q2.0 w rd q1.0 q2.1)
+  moves_exec (AArch64.Syntax.bitfield w op rd rn immr imms) σ σ' e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      let q3 = bind_some _ _ σ' q2.2 in
+      let q4 = bind_some _ _ σ' q3.2 in
+      let q5 = bind_some _ _ σ' q4.2 in
+      same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q5.2)) ∙ wrW_ws σ q5.0 w rd _ q5.1)
+  moves_exec (AArch64.Syntax.adr page rd off) σ σ' e =
+      same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj e)) ∙ wrv_ws σ rd _)
+  moves_exec (AArch64.Syntax.b off) σ σ' e = same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj e)))
+  moves_exec (AArch64.Syntax.bl off) σ σ' e =
+      same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj e)) ∙ wrv_ws σ AArch64.Syntax.Reg-lr _)
+  moves_exec (AArch64.Syntax.bCond cond off) σ σ' e =
+      let q = bind_some _ _ σ' e in
+      same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q.2))
+        ∙ by_cases (AArch64.Ops.ConditionHolds cond q.0) (λ h. rw h refl) (λ h. rw h refl))
+  moves_exec (AArch64.Syntax.ret rn) σ σ' e =
+      let q = bind_some _ _ σ' e in
+      same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q.2)))
+  moves_exec (AArch64.Syntax.cbz w nz rt off) σ σ' e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q2.2))
+        ∙ by_cases (if nz then (q2.0 == 0 # 64) != true else q2.0 == 0 # 64) (λ h. rw h refl) (λ h. rw h refl))
+  moves_exec (AArch64.Syntax.ldr w sz false rt am) σ σ' e =
+      by_cases (AArch64.Proofs.Sym.spOkV σ (AArch64.Eval.AddrMode-baseReg am))
+        (λ h1.
+          let q1 = bind_some _ _ σ' (rw h1 at e) in
+          by_cases (AArch64.Proofs.Sym.rdV P q1.0.0 (MemWidth-bytes sz))
+            (λ h2.
+              let q2 = bind_some _ _ σ' (rw h2 at q1.2) in
+              let q3 = bind_some _ _ σ' q2.2 in
+              same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q3.2)) ∙ wrW_ws _ q3.0 w rt q2.0 q3.1 ∙ wbV_ws σ q1.0.1))
+            (λ h2. let u = rw h2 at q1.2 in absurd cc))
+        (λ h1. let u = rw h1 at e in absurd cc)
+  moves_exec (AArch64.Syntax.ldrLit w false rt off) σ σ' e =
+      by_cases (AArch64.Proofs.Sym.rdV P (AArch64.Proofs.Sym.lit (X86.Std.BitVec.add σ.pc off)) (MemWidth-bytes (RegWidth-toMemWidth w)))
+        (λ h.
+          let q1 = bind_some _ _ σ' (rw h at e) in
+          let q2 = bind_some _ _ σ' q1.2 in
+          same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q2.2)) ∙ wrW_ws σ q2.0 w rt q1.0 q2.1))
+        (λ h. let u = rw h at e in absurd cc)
+  moves_exec (AArch64.Syntax.str sz rt am) σ σ' e = moves_str σ σ' sz rt am e
+  moves_exec (AArch64.Syntax.ldp w false rt1 rt2 am) σ σ' e =
+      by_cases (AArch64.Proofs.Sym.spOkV σ (AArch64.Eval.AddrMode-baseReg am))
+        (λ h1.
+          let q1 = bind_some _ _ σ' (rw h1 at e) in
+          let q2 = bind_some _ _ σ' q1.2 in
+          by_cases (AArch64.Proofs.Sym.rdV P q1.0.0 (MemWidth-bytes (RegWidth-toMemWidth w))
+              && AArch64.Proofs.Sym.rdV P q2.0 (MemWidth-bytes (RegWidth-toMemWidth w)))
+            (λ h2.
+              let q3 = bind_some _ _ σ' (rw h2 at q2.2) in
+              let q4 = bind_some _ _ σ' q3.2 in
+              let q5 = bind_some _ _ σ' q4.2 in
+              let q6 = bind_some _ _ σ' q5.2 in
+              same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q6.2))
+                ∙ wrW_ws _ q6.0 w rt2 q4.0 q6.1
+                ∙ wrW_ws _ q5.0 w rt1 q3.0 q5.1
+                ∙ wbV_ws σ q1.0.1))
+            (λ h2. let u = rw h2 at q2.2 in absurd cc))
+        (λ h1. let u = rw h1 at e in absurd cc)
+  moves_exec (AArch64.Syntax.stp w rt1 rt2 am) σ σ' e = moves_stp σ σ' w rt1 rt2 am e
+  moves_exec (AArch64.Syntax.ldarStlr sz true rn rt) σ σ' e =
+      by_cases (AArch64.Proofs.Sym.spOkV σ rn && AArch64.Proofs.Sym.alV sz (AArch64.Proofs.Sym.rdv σ rn)
+          && permV P (AArch64.Proofs.Sym.rdv σ rn) (MemWidth-bytes sz))
+        (λ h.
+          let q1 = bind_some _ _ σ' (rw h at e) in
+          let q2 = bind_some _ _ σ' q1.2 in
+          same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q2.2)) ∙ wrW_ws σ q2.0 _ rt q1.0 q2.1))
+        (λ h. let u = rw h at e in absurd cc)
+  moves_exec (AArch64.Syntax.ldarStlr sz false rn rt) σ σ' e =
+      by_cases (AArch64.Proofs.Sym.spOkV σ rn && AArch64.Proofs.Sym.alV sz (AArch64.Proofs.Sym.rdv σ rn)
+          && permV P (AArch64.Proofs.Sym.rdv σ rn) (MemWidth-bytes sz))
+        (λ h.
+          let p = and_true _ _ h in
+          let eq : σ'.ws ≡ record { w = sz; a = AArch64.Proofs.Sym.rdv σ rn; v = AArch64.Proofs.Sym.rdv σ rt } ∷ σ.ws =
+              ap (λ (z : Sym). z.ws) (sym (inj (rw h at e))) in
+          subst⁻¹ (λ ws. Moves image rights (applyW b σ.ws) (applyW b ws)) eq
+            (moves_writeSized {image = image} {rights = rights} (applyW b σ.ws) sz (val b (AArch64.Proofs.Sym.rdv σ rn)) _
+              (safe (AArch64.Proofs.Sym.rdv σ rn) (MemWidth-bytes sz) p.1)))
+        (λ h. let u = rw h at e in absurd cc)
+  moves_exec (AArch64.Syntax.condSelect W64 AArch64.Syntax.CSEL rd rn rm cond) σ σ' e =
+      let q = bind_some _ _ σ' e in
+      same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q.2)) ∙ wrv_ws σ rd _)
+  moves_exec (AArch64.Syntax.condSelect W64 AArch64.Syntax.CSINC rd rn rm cond) σ σ' e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q2.2)) ∙ wrv_ws σ rd _)
+  moves_exec (AArch64.Syntax.cas sz aq rl rs rn rt) σ σ' e =
+      by_cases (AArch64.Proofs.Sym.spOkV σ rn && AArch64.Proofs.Sym.alV sz (AArch64.Proofs.Sym.rdv σ rn)
+          && permV P (AArch64.Proofs.Sym.rdv σ rn) (MemWidth-bytes sz))
+        (λ h.
+          let p = and_true _ _ h in
+          let q1 = bind_some _ _ σ' (rw h at e) in
+          let q2 = bind_some _ _ σ' q1.2 in
+          let q3 = bind_some _ _ σ' q2.2 in
+          let q4 = bind_some _ _ σ' q3.2 in
+          by_cases (q2.0 == AArch64.Eval.casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} sz q3.0)
+            (λ heq.
+              let eq : σ'.ws ≡ record { w = sz; a = AArch64.Proofs.Sym.rdv σ rn; v = AArch64.Proofs.Sym.rdv σ rt } ∷ σ.ws =
+                  ap (λ (z : Sym). z.ws) (sym (inj q4.2)) ∙ wrW_ws _ q4.0 _ rs _ (rw heq at q4.1) in
+              subst⁻¹ (λ ws. Moves image rights (applyW b σ.ws) (applyW b ws)) eq
+                (moves_writeSized {image = image} {rights = rights} (applyW b σ.ws) sz (val b (AArch64.Proofs.Sym.rdv σ rn)) _
+                  (safe (AArch64.Proofs.Sym.rdv σ rn) (MemWidth-bytes sz) p.1)))
+            (λ heq.
+              same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj q4.2)) ∙ wrW_ws σ q4.0 _ rs _ (rw heq at q4.1))))
+        (λ h. let u = rw h at e in absurd cc)
+  moves_exec (AArch64.Syntax.atomicRmw op sz aq rl rs rn rt) σ σ' e =
+      by_cases (AArch64.Proofs.Sym.spOkV σ rn && AArch64.Proofs.Sym.alV sz (AArch64.Proofs.Sym.rdv σ rn)
+          && permV P (AArch64.Proofs.Sym.rdv σ rn) (MemWidth-bytes sz))
+        (λ h.
+          let p = and_true _ _ h in
+          let q1 = bind_some _ _ σ' (rw h at e) in
+          let q2 = bind_some _ _ σ' q1.2 in
+          let q3 = bind_some _ _ σ' q2.2 in
+          let q4 = bind_some _ _ σ' q3.2 in
+          let eq : σ'.ws ≡ record { w = sz; a = AArch64.Proofs.Sym.rdv σ rn; v = AArch64.Proofs.Sym.lit (AArch64.Ops.evalAtomicOp op sz q2.0 q3.0) } ∷ σ.ws =
+              ap (λ (z : Sym). z.ws) (sym (inj q4.2)) ∙ wrW_ws _ q4.0 _ rt _ q4.1 in
+          subst⁻¹ (λ ws. Moves image rights (applyW b σ.ws) (applyW b ws)) eq
+            (moves_writeSized {image = image} {rights = rights} (applyW b σ.ws) sz (val b (AArch64.Proofs.Sym.rdv σ rn)) _
+              (safe (AArch64.Proofs.Sym.rdv σ rn) (MemWidth-bytes sz) p.1)))
+        (λ h. let u = rw h at e in absurd cc)
+  moves_exec (AArch64.Syntax.sysReg isRead sysreg rt) σ σ' e =
+      by_cases (isRead && sysreg == 0x5e82 # 15)
+        (λ h. same_ws_moves (ap (λ (z : Sym). z.ws) (sym (inj (rw h at e))) ∙ wrv_ws σ rt _))
+        (λ h. let u = rw h at e in absurd cc)
+  moves_exec _ _ _ e = absurd cc
+
+-- Running `symStep`, `extF`, and `symTo` directly inside `RattleFunction.Simulation.Reaches`.
+mod _ (abi : Abi) (setting : Setting) {P : Plan} {b : Model}
+    (f : Fits P b) where
+
+  mod _ {Goal : State (aarch64 abi) → Type 0} where
+    -- One symbolic step.
+    pub by_sym_step : {now : State (aarch64 abi)} (σ σ' : Sym)
+        → Shape setting.image (plain_rights (aarch64 abi) setting now) b.mem
+        → SafePlan P b setting.image (plain_rights (aarch64 abi) setting now)
+        → Stands setting.image (plain_rights (aarch64 abi) setting now) now.cpu (gam b σ)
+        → symStep P σ ≡ some σ'
+        → ((cpu : Cpu Registers)
+            → Stands setting.image (plain_rights (aarch64 abi) setting now) cpu (gam b σ')
+            → Reaches (aarch64 abi) setting Goal (after_instruction (aarch64 abi) setting now cpu))
+        → Reaches (aarch64 abi) setting Goal now
+    unfolding symStep gam
+    by_sym_step {now} σ σ' bshape safe st e rest =
+        let q = bind_some _ _ σ' e in
+        by_cases (isSvc0 q.0)
+          (λ h. let u = rw h at q.2 in absurd cc)
+          (λ h.
+            let ex = rw h at q.2 in
+            by_model abi setting (gam b σ) (gam b σ') q.0 st
+              (fetch_ok f σ.ws σ.pc q.0 q.1) h
+              (λ fails.
+                ap (execInstPure q.0) (gam_fails b σ fails)
+                ∙ exec_ok (fits_fails P b fails f) q.0 σ σ' ex
+                ∙ sym (gam_fails b σ' fails))
+              refl
+              (applyW_shape b σ'.ws bshape)
+              (moves_exec {image = setting.image} {rights = plain_rights (aarch64 abi) setting now} safe q.0 σ σ' ex)
+              (λ cpu _ st'. rest cpu st'))
+
+    extF_fails : (σ : Sym) (op : AddSubOp) (rn rm : Reg) (fails : List Bool)
+        → extF (record b { exclFails = fails }) σ op rn rm ≡ extF b σ op rn rm
+    unfolding extF val
+    extF_fails σ op rn rm fails = refl
+
+    extF_ws : (σ : Sym) (op : AddSubOp) (rn rm : Reg) → (extF b σ op rn rm).ws ≡ σ.ws
+    unfolding extF AArch64.Proofs.Sym.adv AArch64.Proofs.Sym.setFl
+    extF_ws σ op rn rm = setFl_ws σ _
+      where
+        setFl_ws : (τ : Sym) (o : Option AArch64.Ops.PState) → (AArch64.Proofs.Sym.setFl τ o).ws ≡ τ.ws
+        setFl_ws τ none = refl
+        setFl_ws τ (some p) = refl
+
+    -- One `cmp rn, rm` (`addSubExt W64 op xzr rn rm UXTX 0`) step.
+    pub by_sym_ext : {now : State (aarch64 abi)} (σ : Sym) (op : AddSubOp) (rn rm : Reg)
+        → Shape setting.image (plain_rights (aarch64 abi) setting now) b.mem
+        → Stands setting.image (plain_rights (aarch64 abi) setting now) now.cpu (gam b σ)
+        → fetchV P σ.ws σ.pc ≡ some (addSubExt W64 op xzr rn rm UXTX 0)
+        → ((cpu : Cpu Registers)
+            → Stands setting.image (plain_rights (aarch64 abi) setting now) cpu (gam b (extF b σ op rn rm))
+            → Reaches (aarch64 abi) setting Goal (after_instruction (aarch64 abi) setting now cpu))
+        → Reaches (aarch64 abi) setting Goal now
+    unfolding gam isSvc0
+    by_sym_ext {now} σ op rn rm bshape st fv rest =
+        let ws_eq = extF_ws σ op rn rm in
+        by_model abi setting (gam b σ) (gam b (extF b σ op rn rm))
+          (addSubExt W64 op xzr rn rm UXTX 0) st
+          (fetch_ok f σ.ws σ.pc _ fv) refl
+          (λ fails.
+            ap (execInstPure (addSubExt W64 op xzr rn rm UXTX 0)) (gam_fails b σ fails)
+            ∙ ext_ok (record b { exclFails = fails }) σ op rn rm
+            ∙ ap (gam (record b { exclFails = fails })) (extF_fails σ op rn rm fails)
+            ∙ sym (gam_fails b (extF b σ op rn rm) fails))
+          refl
+          (subst⁻¹ (λ ws. Shape setting.image (plain_rights (aarch64 abi) setting now) (applyW b ws)) ws_eq
+            (applyW_shape b σ.ws bshape))
+          (subst⁻¹ (λ ws. Moves setting.image (plain_rights (aarch64 abi) setting now) (applyW b σ.ws) (applyW b ws)) ws_eq
+            (moves_none {image = setting.image} {rights = plain_rights (aarch64 abi) setting now} _))
+          (λ cpu _ st'. rest cpu st')
+
+    -- A multi-step `symTo` run. `plain_rights` depends only on `memory`, `touched`, `tables`,
+    -- which `after_instruction` preserves.
+    pub by_sym : (n : ℕ) (target : Bits 64) {now : State (aarch64 abi)} (σ τ : Sym)
+        → Shape setting.image (plain_rights (aarch64 abi) setting now) b.mem
+        → SafePlan P b setting.image (plain_rights (aarch64 abi) setting now)
+        → Stands setting.image (plain_rights (aarch64 abi) setting now) now.cpu (gam b σ)
+        → symTo P n target σ ≡ some τ
+        → ((cpu : Cpu Registers) (k : ℕ)
+            → Stands setting.image (plain_rights (aarch64 abi) setting now) cpu (gam b τ)
+            → ((σ.pc == target) ≡ false → 0 < k)
+            → Reaches (aarch64 abi) setting Goal
+                (record now { cpu = cpu; instructions = now.instructions + k }))
+        → Reaches (aarch64 abi) setting Goal now
+    unfolding symTo
+    by_sym zero target {now} σ τ bshape safe st e rest =
+        by_cases (σ.pc == target)
+          (λ h.
+            let eq : σ ≡ τ = inj (rw h at e) in
+            let p : now.instructions + 0 ≡ now.instructions = omega in
+            subst (λ z. Reaches (aarch64 abi) setting Goal z)
+              (ap (λ m. record now { instructions = m }) p)
+              (rest now.cpu 0 (subst (λ z. Stands setting.image (plain_rights (aarch64 abi) setting now) now.cpu (gam b z)) eq st)
+                (λ no. let u = rw h at no in absurd cc)))
+          (λ h. let u = rw h at e in absurd cc)
+    by_sym (suc n) target {now} σ τ bshape safe st e rest =
+        by_cases (σ.pc == target)
+          (λ h.
+            let eq : σ ≡ τ = inj (rw h at e) in
+            let p : now.instructions + 0 ≡ now.instructions = omega in
+            subst (λ z. Reaches (aarch64 abi) setting Goal z)
+              (ap (λ m. record now { instructions = m }) p)
+              (rest now.cpu 0 (subst (λ z. Stands setting.image (plain_rights (aarch64 abi) setting now) now.cpu (gam b z)) eq st)
+                (λ no. let u = rw h at no in absurd cc)))
+          (λ h.
+            let q = bind_some _ _ τ (rw h at e) in
+            by_sym_step σ q.0 bshape safe st q.1 λ cpu1 st1.
+              by_sym n target {now = after_instruction (aarch64 abi) setting now cpu1}
+                q.0 τ bshape safe st1 q.2 λ cpu2 k st2 _.
+                  let p : suc now.instructions + k ≡ now.instructions + suc k = omega in
+                  subst⁻¹ (λ m. Reaches (aarch64 abi) setting Goal (record now { cpu = cpu2; instructions = m }))
+                    p
+                    (rest cpu2 (suc k) st2 (λ _. omega)))
