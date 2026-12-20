@@ -12,13 +12,13 @@ from AArch64.Linux.Threads use
     ev_spawn_refused, ev_write, p_clone, p_clone_invalid, p_clone_refused, p_exec, p_exit_group,
     p_exit_thread, p_futex_again, p_futex_eintr, p_futex_fault, p_futex_invalid, p_futex_timeout,
     p_futex_wait, p_futex_wake, p_halt_unmapped, p_sigprocmask, p_signal_fatal, p_signal_ignore,
-    p_signal_kill, p_svc_plain, startProcess
+    p_signal_kill, p_svc_plain, startProcess, threadAt, WaitState, Ready, FutexWait, Dead
 from AArch64.Memory use vmMetaUnit
 from AArch64.Semantics use fetchMem
-from AArch64.State use Exception, Exited, Halted, Running, udfFault
+from AArch64.State use ExecStatus, Exception, Exited, Halted, Running, udfFault
 from AArch64.Syntax use Instr, system
 from Arm64Refinement.Convention use aarch64_linux
-from Prim.Native.Nat use suc, ℕ
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌≤◌
 from RattleBehavior.Behavior use
     Allows, HangingCalls, IsSafe, Ledger, Snapshot, Source, Status, crashed, exited, overflowed,
     panicked, running
@@ -32,9 +32,10 @@ from RattleLinux.SystemCalls use linux_calls
 from X86.Base.Bits use Bits, toNat
 from X86.Init use eqBits, ◌#◌, ◌==◌
 from native.List use length
-from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
-from std.Option use Option, some
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
 from std.Path use sym, ◌∙◌, ◌≡◌
 
 abbrev pub is_brk0 : Option Instr → Bool
@@ -67,8 +68,8 @@ abbrev pub event_of_kernel : KernelEvent → List Event
 event_of_kernel (ev_write tid fd bytes result) =
     let req = write_request fd bytes in
     [
-      requested tid req,
-      replied tid (record { request = req; received = []; result = from_bits i64 (toNat result) }),
+      requested (tid - 1) req,
+      replied (tid - 1) (record { request = req; received = []; result = from_bits i64 (toNat result) }),
     ]
 event_of_kernel _ = []
 
@@ -102,7 +103,7 @@ was_killed_by_signal (_ ∷ rest) = was_killed_by_signal rest
 
 abbrev pub multi_snapshot : ProcessState → List KernelEvent → Snapshot
 multi_snapshot now evs = record {
-  status = status_at_proc now;
+  status = cond (was_killed_by_signal evs) running (status_at_proc now);
   trace = events_of_kernel evs;
   ledger = ledger_of_kernel evs;
 }
@@ -132,14 +133,76 @@ exited_is_final d _ _ (p_signal_kill r) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_signal_ignore _ r _ _) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_signal_fatal _ r _ _ _ _) = absurd (cc (sym d ∙ r))
 
+-- ## Fair runs
+
+-- `P` holds again and again.
+abbrev pub Often : (P : ℕ → Type 0) → Type 0
+Often P = (t : ℕ) → (u : ℕ) × (t ≤ u) × P u
+
+-- The thread that takes a step, if any.
+abbrev pub actor : {p q : ProcessState} {ev : KernelEvent} → ProcStep p ev q → Option ℕ
+actor (p_exec i _ _ _ _ _) = some i
+actor (p_halt_unmapped i _ _ _ _) = some i
+actor (p_svc_plain i _ _ _ _ _ _) = some i
+actor (p_exit_group i _ _ _ _ _) = some i
+actor (p_exit_thread i _ _ _ _ _) = some i
+actor (p_clone i _ _ _ _ _ _) = some i
+actor (p_clone_refused i _ _ _ _ _ _ _ _) = some i
+actor (p_clone_invalid i _ _ _ _ _ _) = some i
+actor (p_futex_wait i _ _ _ _ _ _ _ _ _ _) = some i
+actor (p_futex_again i _ _ _ _ _ _ _ _ _) = some i
+actor (p_futex_fault i _ _ _ _ _ _ _ _) = some i
+actor (p_futex_invalid i _ _ _ _ _ _ _) = some i
+actor (p_futex_wake i _ _ _ _ _ _ _ _ _) = some i
+actor (p_futex_timeout i _ _ _) = some i
+actor (p_futex_eintr i _ _ _) = some i
+actor (p_sigprocmask i _ _ _ _ _ _ _ _ _) = some i
+actor (p_signal_kill _) = none
+actor (p_signal_ignore _ _ _ _) = none
+actor (p_signal_fatal _ _ _ _ _ _) = none
+
+-- One step of a run, or none: any state may stutter, so every path goes on.
+pub data RunStep : ProcessState → List KernelEvent → Option ℕ → ProcessState → Type 0 where
+  stays : (p : ProcessState) → RunStep p [] none p
+  moves : {p q : ProcessState} {ev : KernelEvent} (h : ProcStep p ev q)
+      → RunStep p [ ev ] (actor h) q
+
+abbrev pub is_running : ExecStatus → Bool
+is_running Running = true
+is_running _ = false
+
+-- A thread can step unless it is dead or waits with no timeout.
+abbrev pub may_step : WaitState → Bool
+may_step Ready = true
+may_step (FutexWait _ timed) = timed
+may_step Dead = false
+
+abbrev pub is_runnable : ProcessState → ℕ → Bool
+is_runnable p i =
+    is_running p.status && elim (threadAt p i) [ none ↦ false | some t ↦ may_step t.wait ]
+
+-- An infinite run from `first`, in which each thread that can step does, again and again.
+pub record MultiRun (first : ProcessState) : Type 0 where
+  pub state : ℕ → ProcessState
+  pub events : ℕ → List KernelEvent
+  pub label : ℕ → Option ℕ
+  pub starts : state 0 ≡ first
+  pub steps : (time : ℕ) → RunStep (state time) (events time) (label time) (state (suc time))
+  pub is_fair : (i : ℕ) → Often λ u. (label u ≡ some i) ⊎ (is_runnable (state u) i ≡ false)
+
+-- The events up to `time`.
+abbrev pub history : (events : ℕ → List KernelEvent) → ℕ → List KernelEvent
+history _ zero = []
+history events (suc time) = history events time ++ events time
+
 pub record MultiRunsAs (source : Source) (first : ProcessState) : Type 0 where
-  -- Each finite interleaved run so far looks like a run of MIR at some time.
+  -- On any run, even one that is killed.
   pub is_explained : (now : ProcessState) (evs : List KernelEvent)
       → ProcSteps first evs now → MayShow source (multi_snapshot now evs)
-  -- Every final state that was not killed by an external fatal signal is allowed by MIR.
-  pub is_allowed : (now : ProcessState) (evs : List KernelEvent)
-      → ProcSteps first evs now → IsMultiFinal now → was_killed_by_signal evs ≡ false
-      → (may_hang : HangingCalls) → Allows source may_hang (λ _. multi_snapshot now evs)
+  -- Every fair run that no signal kills looks like a fair run of MIR.
+  pub is_allowed : (may_hang : HangingCalls) (run : MultiRun first)
+      → ((time : ℕ) → was_killed_by_signal (history run.events time) ≡ false)
+      → Allows source may_hang (λ time. multi_snapshot (run.state time) (history run.events time))
 
 pub record IsMultiExecutableOf (source : Source) (image : Image) : Type 0 where
   pub runs : (page : PageSize) (launch : Launch) → launchOk page image launch ≡ true
