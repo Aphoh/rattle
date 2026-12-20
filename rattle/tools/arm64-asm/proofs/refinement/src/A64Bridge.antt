@@ -34,7 +34,8 @@ from RattleLinux.Proofs use call_of
 from Arm64Refinement.A64SysWrite use write_finds, write_row, write_transfer
 from Rattle.linux.specs.Lemmas.Operands use find_transfer, itself
 from RattleLanguage.Value use fits
-from RattleThreads.Machine use skips_sleep, stops_sleeping
+from RattleThreads.Machine use settles, skips_sleep, sleeps, stops_sleeping
+from AArch64.Linux.Process use futexHolds
 from RattleThreads.Kernel use waits
 from RattleThreads.Machine use word_at
 from Arm64Refinement.AtomicRmw use read32_bytes
@@ -735,3 +736,46 @@ word_read ram mem a same hi =
 pub slice_low : (b : Bits 64) → toNat (Bits.slice b 0 32) ≡ toNat b % 2 ^ 32
 unfolding X86.Std.BitVec.toNat Bits.slice Bits.zext X86.Init.◌>>>◌ X86.Std.BitVec.setWidth X86.Std.BitVec.ofNat
 slice_low b = grind
+
+-- Linux's futex check, as numbers.
+pub futex_word : (p : ProcessState) (t : ThreadState)
+    → futexHolds (threadCpu p t) ≡ true
+    → toNat (Mem-read32 p.mem (tx t 0)) ≡ toNat (Bits.slice (tx t 2) 0 32)
+unfolding futexHolds threadCpu x tx
+futex_word p t h = grind (h)
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- A futex wait whose word holds what the thread expects is the shared machine putting the
+  -- thread to sleep on that word.
+  pub sleep_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {timeout : Option Range} (i : ℕ) (w : Bool)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → futexHolds (threadCpu p t) ≡ true
+      → toNat (tx t 0) + 4 ≤ 2 ^ 64
+      → host.kernel.service_at (regs_of t)
+          ≡ some (waits (toNat (tx t 0)) (reg (regs_of t) 2 % 2 ^ 32) timeout)
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step ] last
+        × Matches host (updateThread p i (record t { wait = FutexWait (tx t 0) w })) last
+  unfolding tx
+  sleep_sim {p} {m} {t} {timeout} i w mt st found wait holds hi svc =
+      let r = regs_of t in
+      let service = waits (toNat (tx t 0)) (reg r 2 % 2 ^ 32) timeout in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ v. TaskIs host v r (m.tasks i)) wait (mt.tasks i t found) in
+      let word : word_at m.memory.ram (toNat (tx t 0)) ≡ reg r 2 % 2 ^ 32 =
+          sym (word_read m.memory.ram p.mem (tx t 0) mt.ram hi) ∙ futex_word p t holds ∙ slice_low (tx t 2) in
+      let m1 = with_task m i (in_kernel r service entered) in
+      let m2 = with_task m1 i (in_kernel r service (asleep true)) in
+      let s1 = by_user at (enters svc) in
+      let s2 = by_kernel (assigned_own m.tasks i _) (sleeps (mt.drained i) word) in
+      let s3 = by_kernel (assigned_own m1.tasks i _) settles in
+      (with_task m2 i (in_kernel r service (asleep false)),
+        then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3 stays)),
+        thread_put host i mt st found refl (service, svc, refl) (record {
+          tasks = λ j. grind_qf;
+          memory = refl;
+          ends_as = refl;
+          counts = refl;
+        }))
