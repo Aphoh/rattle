@@ -240,4 +240,9 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.TrailerSetup.connects_packed_adler_to_comparison \
     --show ZipGraceChecksumBlock.TrailerWords.four_bytes_equal_word \
     --show ZipGraceChecksumBlock.TrailerComplete.validates_output_checksum \
+    --show ZipGraceChecksumBlock.DecoderDecisionDispatch.dispatches_decoder_result \
+    --show ZipGraceChecksumBlock.DecoderResultVector.assembles_successful_vector \
+    --show ZipGraceChecksumBlock.DecoderResultStore.stores_caller_vector \
+    --show ZipGraceChecksumBlock.DecoderReturn.returns_from_decoder \
+    --show ZipGraceChecksumBlock.DecoderSuccessReturn.returns_success_vector \
     "$ANTT_CACHE_DIR"
