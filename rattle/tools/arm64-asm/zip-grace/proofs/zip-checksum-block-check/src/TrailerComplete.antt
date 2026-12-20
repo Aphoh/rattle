@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- End-to-end execution of the linked checksum and trailer-validation path.
+from AArch64.Eval use dataProc1Result
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, Proc
+from AArch64.Memory use Mem-allPerm, Mem-perm, Mem-read32, Mem-read64, Option-r, Perm-rw, vmMetaUnit
+from AArch64.Ops use W32
+from AArch64.Proofs.Mem use Outside, add_add
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from AArch64.Syntax use REV
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.format.specs.Adler32 use adler32
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Init use addBits, addNat, eqBits, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.AdlerLoop use Slice
+from ZipGraceChecksumBlock.AdlerTrailerEntry use TrailerStack, prepares_adler_trailer
+from ZipGraceChecksumBlock.EnterBlock use block_base
+from ZipGraceChecksumBlock.TrailerScratchWord use read_low_word
+from ZipGraceChecksumBlock.TrailerSetup use SetupFrame, connects_packed_adler_to_comparison, read32_agree
+from ZipGraceChecksumBlock.TrailerValidate use ValidateFrame, accepts, validates_prepared_trailer
+from ZipGraceChecksumBlock.TrailerWords use four_bytes_equal_word
+from ZipGraceDecoderStoredSetup use frame_bytes
+from ZipGraceMainEntry use TextIntact
+
+abbrev pub trailer_address : LinuxState → Bits 64 → Bits 64
+trailer_address s consumed = s.regs (19 # 5) + consumed + 2 # 64
+
+abbrev pub trailer_length : LinuxState → Bits 64 → Bits 64
+trailer_length s consumed = s.regs (22 # 5) - consumed
+
+abbrev pub expected_word : List ℕ → Bits 32
+expected_word bytes = zext 32 (dataProc1Result {OsExt = Proc} {VmExt = Unit {0}} W32 REV (adler32 bytes # 64))
+
+abbrev pub accepts_output : LinuxState → Bits 64 → List ℕ → Bool
+accepts_output s consumed decoded =
+    cond (trailer_length s consumed == 4 # 64)
+        (Mem-read32 s.mem (trailer_address s consumed) == expected_word decoded) false
+
+pub record TrailerAccess (s : LinuxState) (consumed : Bits 64) : Type 0 where
+    pub roof : toNat s.sp + 3860 < 2 ^ 64
+    pub writable : (i : ℕ) → i < 3860 → Mem-perm s.mem (s.sp + i # 64) ≡ some Perm-rw
+    pub readable : (trailer_length s consumed == 4 # 64) ≡ true → (i : ℕ) → i < 4 →
+        Mem-allPerm s.mem Option-r (trailer_address s consumed + i # 64) 1 ≡ true
+    pub separate : (trailer_length s consumed == 4 # 64) ≡ true → (i : ℕ) → i < 4 →
+        Outside (block_base s) (128 + 3860) (trailer_address s consumed + i # 64)
+
+pub record Validated (s q : LinuxState) (consumed produced : Bits 64) (bytes : List ℕ) : Type 0 where
+    pub pc : q.pc ≡ 0x41c050 # 64
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub limit : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub tag : Mem-read64 q.mem (q.sp + 104 # 64) ≡ cond (accepts_output s consumed bytes) (0 # 64) (1 # 64)
+    pub success_length : accepts_output s consumed bytes ≡ true → Mem-read64 q.mem (q.sp + 2904 # 64) ≡ produced
+    pub error_value : accepts_output s consumed bytes ≡ false → Mem-read64 q.mem (q.sp + 112 # 64) ≡ 0 # 64
+    pub permissions : (address : Bits 64) → Mem-perm q.mem address ≡ Mem-perm s.mem address
+    pub cells : (address : Bits 64) → Outside (block_base s) (128 + 3860) address → q.mem.cells address ≡ s.mem.cells address
+
+pub validates_output_checksum :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running → (consumed produced output : Bits 64) → (bytes : List ℕ) →
+    Mem-read64 s.mem (s.sp + 2536 # 64) ≡ 0 # 64 →
+    Mem-read64 s.mem (s.sp + 2544 # 64) ≡ consumed →
+    Mem-read64 s.mem (s.sp + 2552 # 64) ≡ produced →
+    Mem-read64 s.mem (s.sp + 72 # 64) ≡ output →
+    TrailerStack s → TrailerAccess s consumed → Slice s output bytes → toNat produced ≡ length bytes →
+    (q : LinuxState) × Steps svc s q × Validated s q consumed produced bytes
+unfolding BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub Option-r Perm-rw
+validates_output_checksum {svc} l ok s text pc running consumed produced output bytes
+    reservoir cursor count pointer stack access slice span =
+    let (t, prepare, checksum) = prepares_adler_trailer {svc = svc} l ok s text pc running
+        consumed produced output bytes reservoir cursor count pointer stack slice span in
+    let packed = expected_word bytes in
+    let trailer = trailer_address s consumed in
+    let count_left = trailer_length s consumed in
+    let text_t : TextIntact l t = λ address low high.
+        checksum.cells address (grind only (high, stack.room, stack.roof, BitVec.toNat_lt address, BitVec.toNat_lt s.sp))
+            ∙ text address low high in
+    let setup : SetupFrame t packed = record {
+        aligned = rw checksum.sp stack.aligned; room = rw checksum.sp (omega stack.room); roof = rw checksum.sp access.roof;
+        writable = λ i small. checksum.permissions (t.sp + i # 64) ∙ (rw checksum.sp (access.writable i small));
+        packed_word = sym (read_low_word t.mem (t.sp + 2840 # 64)) ∙ ap (zext 32) checksum.expected;
+        expected_ptr = checksum.expected_ptr ∙ ap (λ at. at + 3752 # 64) (sym checksum.sp);
+    } in
+    let (u, connect, ready) = connects_packed_adler_to_comparison {svc = svc} l ok t text_t checksum.pc checksum.running packed setup in
+    let sp = ready.sp ∙ checksum.sp in
+    let perms = λ (a : Bits 64). ready.permissions a ∙ checksum.permissions a in
+    let keeps = λ (a : Bits 64) (away : Outside (block_base s) (128 + 3860) a).
+        let beyond_setup : Outside (t.sp + 2848 # 64) 1012 a =
+            grind only (away, stack.room, access.roof, ap toNat checksum.sp, BitVec.toNat_lt a, BitVec.toNat_lt s.sp) in
+        let beyond_checksum : Outside (block_base s) (128 + frame_bytes) a = omega away in
+        ready.cells a beyond_setup ∙ checksum.cells a beyond_checksum in
+    let text_u : TextIntact l u = λ address low high.
+        keeps address (grind only (high, stack.room, access.roof, BitVec.toNat_lt address, BitVec.toNat_lt s.sp)) ∙ text address low high in
+    let old_slot = λ (i : ℕ) (inside : i + 8 ≤ 2848).
+        ap (λ a. Mem-read64 u.mem (a + i # 64)) ready.sp ∙
+        read64_agree u.mem t.mem (t.sp + i # 64) (λ j small.
+            ready.cells (t.sp + i # 64 + j # 64)
+                (grind only (inside, small, access.roof, ap toNat checksum.sp))) in
+    let expected = s.sp + 3752 # 64 in
+    let right_perm = λ (i : ℕ) (small : i < 4).
+        perms (expected + i # 64) ∙ ap (Mem-perm s.mem) (add_add s.sp 3752 i) ∙ access.writable (3752 + i) (omega small) in
+    let fields : ValidateFrame u trailer expected count_left produced = record {
+        aligned = rw sp stack.aligned; room = rw sp (omega stack.room); roof = rw sp stack.roof;
+        writable = λ i small. perms (u.sp + i # 64) ∙ (rw sp (access.writable i (omega small)));
+        trailer_word = old_slot 2728 omega ∙ checksum.trailer;
+        expected_word = old_slot 2712 omega ∙ checksum.expected_ptr;
+        length_word = old_slot 2736 omega ∙ checksum.available;
+        produced_word = old_slot 2552 omega ∙ checksum.produced_word;
+        readable = λ four. record {
+            left = λ i small. unfold AArch64.Memory.Mem-allPerm in
+                ap (λ perm. Option-r perm && true) (perms (trailer + i # 64)) ∙ access.readable four i small;
+            right = λ i small. unfold AArch64.Memory.Mem-allPerm in
+                ap (λ perm. Option-r perm && true) (right_perm i small);
+        };
+    } in
+    let (q, validation, final) = validates_prepared_trailer {svc = svc} l ok u text_u ready.pc ready.running
+        trailer expected count_left produced fields in
+    let same : accepts u.mem trailer expected count_left ≡ accepts_output s consumed bytes =
+        by_cases (count_left == 4 # 64)
+            (λ four.
+                let actual = read32_agree u.mem s.mem trailer (λ i small. keeps (trailer + i # 64) (access.separate four i small)) in
+                let wanted = ap (λ base. Mem-read32 u.mem (base + 3752 # 64)) (sym sp) ∙ ready.word in
+                rw four (four_bytes_equal_word u.mem trailer expected ∙
+                    (λ k. actual k == wanted k)))
+            (λ wrong. rw wrong refl) in
+    (q, steps_app prepare (steps_app connect validation), record {
+        pc = final.pc; running = final.running; sp = final.sp ∙ sp;
+        limit = final.limit ∙ ready.limit ∙ checksum.limit;
+        tag = final.tag ∙ ap (λ accept. cond accept (0 # 64) (1 # 64)) same;
+        success_length = λ yes. final.success_length (same ∙ yes);
+        error_value = λ no. final.error_value (same ∙ no);
+        permissions = λ address. final.permissions address ∙ perms address;
+        cells = λ address away.
+            final.cells address (grind only (away, stack.room, access.roof, ap toNat sp, BitVec.toNat_lt s.sp, BitVec.toNat_lt address)) ∙ keeps address away;
+    })

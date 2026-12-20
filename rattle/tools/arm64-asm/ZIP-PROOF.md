@@ -212,12 +212,15 @@ byte-specific proofs and rerun the native tests on the new file.
    returns through its link register. The decoder's call at `0x41bfdc`
    has a four-byte comparison proof through the actual return to
    `0x41bfe0`, given the two pointer slots and the four-byte length.
-   From the prepared trailer and comparison-word slots, the checked path
-   through `0x41c050` sets the decoder success tag exactly when
-   the remaining length is four and the bytes match. The failure path sets
-   the error tag, including lengths for which the trailer is unreadable.
-   Connecting the packed Adler word to those slots, connecting all nine
-   native copies, and proving the decoder return remain open.
+   The composed trailer theorem starts at `0x41bd18` after block cleanup
+   and reaches `0x41c050` with the decoder's result tag. It includes the
+   distance-one repeat call, the little-endian probe, the expected word
+   stores, and the comparison. It accepts exactly when the remaining
+   length is four and the trailer bytes encode the Adler-32 of the supplied
+   output slice. The proof assumes the final cursors, readable trailer bytes
+   when the length is four, disjoint buffers, and enough writable stack.
+   Connecting all nine native stored-block copies to this state and proving
+   decoder return remain open.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -326,7 +329,7 @@ byte-specific proofs and rerun the native tests on the new file.
 | Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
 | Optimized decoder match dispatch | Checked end-of-block and reserved length-symbol classification, shared lookup and table loads with layout and memory premises, invalid-distance rejection, inline and far copies, and near-match helper calls through the join. |
 | Stored blocks of the 512 KiB fixture | Launch through the second copy return. All 98,304 output bytes match the two original input slices, under the fixture header, placement, and runtime premises. |
-| Adler checksum | Native checksum block through return, and final decoder cursors through checksum initialization, exhaustion, and byte-order packing for an admitted output slice. Given the prepared trailer slots, the linked length check and byte comparison set the decoder result tag. Connecting the packed Adler word to those slots and proving decoder return remain open. |
+| Adler checksum | Native checksum block through return, and final decoder cursors through checksum initialization, exhaustion, and byte-order packing for an admitted output slice. From final decoder cursors and an admitted output slice, native checksum and trailer validation set the decoder result tag. Linking earlier native decoder iterations and proving decoder return remain open. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |
