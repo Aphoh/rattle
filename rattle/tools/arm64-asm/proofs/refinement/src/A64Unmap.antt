@@ -1,0 +1,319 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- `__rt_unmap` makes the request that the stubs' `DoesUnmap` asks of it: for size 0 it just returns;
+-- otherwise it asks Linux to unmap the range, then returns `unit`.
+
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{Bool, true, false, ◌#◌, ◌==◌, eqBits, if◌then◌else◌}
+use X86.Std.BitVec
+use AArch64.Proofs.Sym.{AllCode, adv, gam, jump, lit, val}
+from X86.Proofs.Basics use eq_of_beq
+from Arm64.RtRun use or_lsl
+from Arm64.RtUnmap use at_unmap_svc, atUnmap, unmapRet, unmapSvc, unmapP, unmapWords, unmap_branch, unmap_fits, unmap_ret,
+    unmap_run, zero_ret
+from Arm64Refinement.A64Args use ptr_arg
+from Arm64Refinement.A64Kernel use Resumes, has_code, reg, runtime_numbers, service_at
+from Arm64Refinement.A64Wake use KeptRegs, bits_of, kept_bytes, map_eq_on
+from Arm64Refinement.Convention use aarch64_linux, arm64, callee_saved, sp_of, x
+from Arm64Refinement.Processor use Registers, lift
+from Arm64Refinement.Run use Model, Stands, shape_of
+from Arm64Refinement.RunsSym use Unwritten, runs_step, runs_sym
+from Arm64Refinement.SymRun use SafePlan
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, suc, zero
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_int, holds_unit
+from RattleDenotation.Operations use Request, on_world
+from RattleFunction.Operations use number
+from RattleFunction.Processor use Cpu, Image, Rights, Routine, plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Syntax use u64
+from RattleLanguage.Value use Pointer, ptr, unit
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Kernel use unmaps
+from RattleThreads.Stubs use Condition, Does, IsCalled, Knowledge, RunsTo, has_run, knows_image
+from native.Bool use ltb
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- `svc #0` with 215 (munmap) in x8, a page-aligned x0 and a nonzero x1.
+pub munmap_req : (image : Image) (registers : Registers)
+    → has_code image (Bits.toNat registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+    → reg registers 8 ≡ 215 → reg registers 0 % 4096 ≡ 0 → ltb 0 (reg registers 1) ≡ true
+    → service_at image registers ≡ some (unmaps (range (reg registers 0) (reg registers 1)))
+unfolding service_at
+munmap_req image registers svc h8 h0 h1 = rw (svc, h8, runtime_numbers.1, h0, h1) refl
+
+pub ltb_suc : (n : ℕ) → ltb 0 (suc n) ≡ true
+ltb_suc n = grind
+
+-- `__rt_unmap`'s plan reads and writes no memory.
+pub safe_unmap : (b : Model) (image : Image) (rights : Rights) → SafePlan unmapP b image rights
+unfolding unmapP AArch64.Proofs.Sym.permV AArch64.Proofs.Sym.inRws AArch64.Proofs.Sym.inFrame
+    AArch64.Proofs.Sym.inTls AArch64.Proofs.Sym.within
+safe_unmap b image rights (lit y) n p _ _ = absurd (grind_qf only p)
+safe_unmap b image rights (AArch64.Proofs.Sym.rel c) n p c2 _ = grind p
+safe_unmap b image rights (AArch64.Proofs.Sym.tls c) n p _ _ = absurd (grind p)
+safe_unmap b image rights (AArch64.Proofs.Sym.arg i) n p _ _ = absurd (grind_qf only p)
+
+pub svc_mem : (b : Model) (r : Bits 5 → Bits 64) (s : Bits 64) → b.mem ≡ (gam b (unmapSvc r s)).mem
+unfolding gam AArch64.Proofs.Sym.applyW
+svc_mem b r s = sym (ap (AArch64.Proofs.Sym.applyW b) (at_unmap_svc r s).5)
+
+pub back_mem : (b : Model) (r : Bits 5 → Bits 64) (s t : Bits 64) → b.mem ≡ (gam b (jump (unmapRet r s) t)).mem
+unfolding gam jump unmapRet AArch64.Proofs.Sym.applyW
+back_mem b r s t = refl
+
+pub next_pc : Bits.toNat (0x410c24 # 64) + 4 ≡ 0x410c28
+unfolding BitVec.toNat BitVec.ofNat
+next_pc = refl
+
+-- x19..x30 at the `svc` are as at entry.
+pub svc_keeps : (b : Model) (r : Bits 5 → Bits 64) (s : Bits 64)
+    → KeptRegs (λ i. val b ((unmapSvc r s).regs i)) r [ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 ]
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run unmapP unmapWords atUnmap unmapSvc Arm64.Args.get val
+svc_keeps b r s = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))))))
+
+mod _ {room : Routine → ℕ} (build : Build (arm64 room))
+    (unmap_code : (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+        → AllCode (lift build.host.image rights cpu fails).mem (0x410c14 # 64) unmapWords) where
+  abbrev pub Rest : (readable writable : ℕ → Bool) → Condition build → Model → AArch64.Proofs.Sym.Sym → Cpu Registers → Type 0
+  Rest readable writable Then b σ start =
+      (last : Cpu Registers)
+      → Stands build.host.image (plain readable writable) last (gam b σ)
+      → Unwritten (plain readable writable) start last
+      → RunsTo build (plain readable writable) Then last
+
+  -- With x10 = 0, `__rt_unmap` branches to its `ret` and returns.
+  pub to_zero : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410c14 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ true
+      → Rest readable writable Then (lift build.host.image (plain readable writable) start [])
+          (jump (unmapRet start.registers.regs start.registers.sp) (start.registers.regs (30 # 5))) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding lift gam atUnmap val AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.applyW
+  to_zero readable writable start pc al h rest =
+      let rights = plain readable writable in
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      let b = lift build.host.image rights start [] in
+      let st0 : Stands build.host.image rights start (gam b (atUnmap r s)) =
+          λ fails. λ i. record (lift build.host.image rights start fails) { pc = pc i } in
+      let F = unmap_fits b al (unmap_code rights start []) in
+      let S = shape_of build.host.image rights {s = b} (λ _. refl) in
+      runs_step build readable writable F S (safe_unmap b build.host.image rights) (atUnmap r s) (unmapRet r s) st0
+        (unmap_branch r s ∙ ap (λ z. some (if z then jump (atUnmap r s) (0x410c28 # 64) else adv (atUnmap r s))) h
+          ∙ ap some (zero_ret r s))
+        λ l1 s1 u1.
+      runs_step build readable writable F S (safe_unmap b build.host.image rights) (unmapRet r s) _ s1
+        (unmap_ret r s)
+        λ l2 s2 u2. rest l2 s2 (λ n nw. u2 n nw ∙ u1 n nw)
+
+  -- With x10 ≠ 0, it runs to its munmap `svc`.
+  pub to_svc : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410c14 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ false
+      → Rest readable writable Then (lift build.host.image (plain readable writable) start [])
+          (unmapSvc start.registers.regs start.registers.sp) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding lift gam atUnmap val AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.applyW
+  to_svc readable writable start pc al h rest =
+      let rights = plain readable writable in
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      let b = lift build.host.image rights start [] in
+      let st0 : Stands build.host.image rights start (gam b (atUnmap r s)) =
+          λ fails. λ i. record (lift build.host.image rights start fails) { pc = pc i } in
+      let F = unmap_fits b al (unmap_code rights start []) in
+      let S = shape_of build.host.image rights {s = b} (λ _. refl) in
+      runs_step build readable writable F S (safe_unmap b build.host.image rights) (atUnmap r s) (adv (atUnmap r s)) st0
+        (unmap_branch r s ∙ ap (λ z. some (if z then jump (atUnmap r s) (0x410c28 # 64) else adv (atUnmap r s))) h)
+        λ l1 s1 u1.
+      runs_sym build readable writable F S (safe_unmap b build.host.image rights) 3 (0x410c24 # 64)
+        (adv (atUnmap r s)) (unmapSvc r s) s1 (unmap_run r s)
+        λ l2 s2 u2. rest l2 s2 (λ n nw. u2 n nw ∙ u1 n nw)
+
+  -- What the registers are at the `svc`.
+  pub svc_regs : (rights : Rights) (start last : Cpu Registers)
+      → Stands build.host.image rights last
+          (gam (lift build.host.image rights start []) (unmapSvc start.registers.regs start.registers.sp))
+      → (last.registers.pc ≡ 0x410c24 # 64) × (last.registers.sp ≡ start.registers.sp)
+        × (reg last.registers 8 ≡ 215) × (reg last.registers 0 ≡ x start 9)
+        × (reg last.registers 1 ≡ x start 10)
+  unfolding lift gam val reg x BitVec.toNat BitVec.ofNat
+  svc_regs rights start last st =
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      let b = lift build.host.image rights start [] in
+      let f = at_unmap_svc r s in
+      let m = st [] in
+      let pc_eq = ap (λ (z : Model). z.pc) m ∙ f.4 in
+      let sp_eq = ap (λ (z : Model). z.sp) m ∙ ap (val b) f.3 in
+      let x8 = ap (λ (z : Model). Bits.toNat (z.regs (8 # 5))) m ∙ ap (λ v. Bits.toNat (val b v)) f.2 in
+      let x0 = ap (λ (z : Model). Bits.toNat (z.regs (0 # 5))) m ∙ ap (λ v. Bits.toNat (val b v)) f.0
+          ∙ ap Bits.toNat (or_lsl (r (9 # 5))) in
+      let x1 = ap (λ (z : Model). Bits.toNat (z.regs (1 # 5))) m ∙ ap (λ v. Bits.toNat (val b v)) f.1
+          ∙ ap Bits.toNat (or_lsl (r (10 # 5))) in
+      (pc_eq, sp_eq, x8, x0, x1)
+
+  -- From the `ret`, back to x30.
+  pub to_back : (readable writable : ℕ → Bool) {Then : Condition build} (after : Cpu Registers)
+      → after.registers.pc ≡ 0x410c28 # 64 → Bits.toNat after.registers.sp % 16 ≡ 0
+      → Rest readable writable Then (lift build.host.image (plain readable writable) after [])
+          (jump (unmapRet after.registers.regs after.registers.sp) (after.registers.regs (30 # 5))) after
+      → RunsTo build (plain readable writable) Then after
+  unfolding lift gam unmapRet val AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.applyW
+  to_back readable writable after pc al rest =
+      let rights = plain readable writable in
+      let b = lift build.host.image rights after [] in
+      let st0 : Stands build.host.image rights after (gam b (unmapRet after.registers.regs after.registers.sp)) =
+          λ fails. λ i. record (lift build.host.image rights after fails) { pc = pc i } in
+      runs_step build readable writable (unmap_fits b al (unmap_code rights after []))
+        (shape_of build.host.image rights {s = b} (λ _. refl)) (safe_unmap b build.host.image rights)
+        (unmapRet after.registers.regs after.registers.sp) _ st0
+        (unmap_ret after.registers.regs after.registers.sp) rest
+
+  mod _ (region : Region) (known : Knowledge build)
+      (asks : (registers : Registers)
+          → build.host.kernel.service_at registers ≡ service_at build.host.image registers)
+      (resumes : (before : Registers) (result : ℤ) (after : Registers)
+          → build.host.kernel.Resumes before result after → Resumes before result after)
+      (unmap_at : build.host.image.entry Routine.unmap_pages ≡ some 0x410c14)
+      (svc_code : has_code build.host.image 0x410c24 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+      (is_arm : build.source.program.declarations.target ≡ aarch64_linux) where
+    -- The entry, and what x9 and x10 hold.
+    pub args_of : (pointer : Pointer) (size : ℕ) (start : Cpu Registers)
+        → IsCalled build (setting_of build region) known Routine.unmap_pages
+            [ ptr pointer, number u64 size ] start
+        → (start.registers.pc ≡ 0x410c14 # 64) × (x start 9 ≡ pointer.address) × (x start 10 ≡ size)
+    unfolding x BitVec.toNat BitVec.ofNat
+    args_of pointer size start called =
+        let passes = called.1 in
+        let at_n : 0x410c14 ≡ Bits.toNat start.registers.pc =
+            ap (λ (o : Option ℕ). elim o [ some n ↦ n | none ↦ 0 ]) (sym unmap_at ∙ called.0) in
+        let Desc = ((arm64 room).cache build.source.program build.host.image).Describes known.tables in
+        let pa = ptr_arg build.source.program.declarations is_arm Desc known.memory pointer (x start 9)
+            (BitVec.toNat_lt (start.registers.regs (Bits.ofNat 5 9))) passes.has_arguments.0 in
+        let held = (holds_int build.source.program.declarations is_arm Desc known.memory
+            u64 (pos size) (x start 10)).0 passes.has_arguments.1.0 in
+        (bits_of start.registers.pc 0x410c14 (sym at_n), pa.0,
+         grind (held.0, held.1, BitVec.toNat_lt (start.registers.regs (Bits.ofNat 5 10))))
+
+    -- `__rt_unmap` meets the framework's `DoesUnmap`.
+    pub does_unmap : (pointer : Pointer) (size : ℕ) (start : Cpu Registers)
+        → IsCalled build (setting_of build region) known Routine.unmap_pages
+            [ ptr pointer, number u64 size ] start
+        → Does build region known Routine.unmap_pages [ ptr pointer, number u64 size ] start
+            (on_world (Request.plain (MemoryOp.unmap_pages pointer size)))
+    unfolding sp_of x number lift gam jump unmapRet val BitVec.toNat BitVec.ofNat
+    does_unmap pointer zero start called =
+        let image = build.host.image in
+        let passes = called.1 in
+        let ar = args_of pointer zero start called in
+        let h10 : start.registers.regs (10 # 5) == 0 # 64 ≡ true =
+            rw (bits_of (start.registers.regs (10 # 5)) 0 ar.2) refl in
+        λ readable writable _ _.
+          let rights = plain readable writable in
+          let r = start.registers.regs in
+          let s = start.registers.sp in
+          let b = lift image rights start [] in
+          knows_image λ hi0.
+          to_zero readable writable start ar.0 passes.is_aligned h10 λ last st u.
+          knows_image λ hi1.
+          let k : (j : ℕ) → x last j ≡ x start j =
+              λ j. ap Bits.toNat (ap (λ (z : Model). z.regs (Bits.ofNat 5 j)) (st [])) in
+          has_run (
+            (λ n _. kept_bytes image rights start last b (gam b (jump (unmapRet r s) (r (30 # 5))))
+              (λ _. refl) st (back_mem b r s (r (30 # 5))) hi0.0 hi0.1 hi1.0 hi1.1 u n),
+            λ later bytes. record {
+              has_result = holds_unit build.source.program.declarations is_arm
+                  (((arm64 room).cache build.source.program image).Describes later.tables)
+                  later.memory _;
+              is_back = (ap Bits.toNat (ap (λ (z : Model). z.pc) (st [])),
+                  ap Bits.toNat (ap (λ (z : Model). z.sp) (st [])));
+              keeps_registers = map_eq_on (x last) (x start) callee_saved
+                  (k 19, (k 20, (k 21, (k 22, (k 23, (k 24, (k 25, (k 26, (k 27, (k 28, (k 29, tt))))))))))) })
+    does_unmap pointer (suc size) start called = λ aligned.
+        let image = build.host.image in
+        let passes = called.1 in
+        let ar = args_of pointer (suc size) start called in
+        let h10 : start.registers.regs (10 # 5) == 0 # 64 ≡ false =
+            by_test (start.registers.regs (10 # 5) == 0 # 64)
+              (λ t.
+                let e : start.registers.regs (10 # 5) ≡ 0 # 64 =
+                    eq_of_beq ⦃i = eqBits {n = 64}⦄ (start.registers.regs (10 # 5)) (0 # 64) t in
+                let z : Bits.toNat (start.registers.regs (10 # 5)) ≡ Bits.toNat (0 # 64) = ap Bits.toNat e in
+                let no : ⊥ = grind (z, ar.2) in absurd no)
+              (λ f. f) in
+        inl (λ readable writable _ _.
+          let rights = plain readable writable in
+          let b = lift image rights start [] in
+          knows_image λ hi0.
+          to_svc readable writable start ar.0 passes.is_aligned h10 λ last st1 u1.
+          let f = svc_regs rights start last st1 in
+          knows_image λ hi1.
+          has_run (
+            (λ n _. kept_bytes image rights start last b
+              (gam b (unmapSvc start.registers.regs start.registers.sp)) (λ _. refl) st1
+              (svc_mem b start.registers.regs start.registers.sp) hi0.0 hi0.1 hi1.0 hi1.1 u1 n),
+            (asks last.registers
+              ∙ munmap_req image last.registers (rw f.0 svc_code) f.2
+                  (ap (λ v. v % 4096) (f.3 ∙ ar.1) ∙ aligned)
+                  (ap (ltb 0) (f.4 ∙ ar.2) ∙ ltb_suc size)
+              ∙ rw (f.3, ar.1, f.4, ar.2) refl,
+             λ result after res _.
+               let rs = resumes last.registers result after.registers res in
+               λ readable2 writable2 _ _.
+                 let rights2 = plain readable2 writable2 in
+                 let pc2 : after.registers.pc ≡ 0x410c28 # 64 =
+                     bits_of after.registers.pc 0x410c28 (rs.is_next ∙ ap (λ p. Bits.toNat p + 4) f.0 ∙ next_pc) in
+                 let sp2 : after.registers.sp ≡ start.registers.sp = rs.keeps_sp ∙ f.1 in
+                 knows_image λ hi2.
+                 to_back readable2 writable2 after pc2 (rw sp2 passes.is_aligned)
+                   λ last2 st2 u2.
+                   knows_image λ hi3.
+                   let b2 = lift image rights2 after [] in
+                   let sk = svc_keeps b start.registers.regs start.registers.sp in
+                   let a_of : (j i : ℕ) → j ≡ i + 1 → i < 31
+                       → (gam b (unmapSvc start.registers.regs start.registers.sp)).regs (Bits.ofNat 5 j)
+                         ≡ start.registers.regs (Bits.ofNat 5 j)
+                       → after.registers.regs (Bits.ofNat 5 j) ≡ start.registers.regs (Bits.ofNat 5 j) =
+                       λ j i e lt k.
+                         rw e (rs.keeps_others i lt)
+                         ∙ ap (λ (z : Model). z.regs (Bits.ofNat 5 j)) (st1 []) ∙ k in
+                   let r_of : (j i : ℕ) → j ≡ i + 1 → i < 31
+                       → (gam b (unmapSvc start.registers.regs start.registers.sp)).regs (Bits.ofNat 5 j)
+                         ≡ start.registers.regs (Bits.ofNat 5 j)
+                       → x last2 j ≡ x start j =
+                       λ j i e lt k.
+                         ap Bits.toNat
+                           (ap (λ (z : Model). z.regs (Bits.ofNat 5 j)) (st2 []) ∙ a_of j i e lt k) in
+                   has_run (
+                     (λ n _. kept_bytes image rights2 after last2 b2
+                       (gam b2 (jump (unmapRet after.registers.regs after.registers.sp) (after.registers.regs (30 # 5))))
+                       (λ _. refl) st2
+                       (back_mem b2 after.registers.regs after.registers.sp (after.registers.regs (30 # 5)))
+                       hi2.0 hi2.1 hi3.0 hi3.1 u2 n),
+                     λ later _. record {
+                       has_result = holds_unit build.source.program.declarations is_arm
+                           (((arm64 room).cache build.source.program image).Describes later.tables)
+                           later.memory _;
+                       is_back = (ap Bits.toNat (ap (λ (z : Model). z.pc) (st2 [])
+                             ∙ a_of 30 29 refl grind_qf sk.1.1.1.1.1.1.1.1.1.1.1.0),
+                           ap Bits.toNat (ap (λ (z : Model). z.sp) (st2 []) ∙ sp2));
+                       keeps_registers = map_eq_on (x last2) (x start) callee_saved
+                           (r_of 19 18 refl grind_qf sk.0,
+                            (r_of 20 19 refl grind_qf sk.1.0,
+                            (r_of 21 20 refl grind_qf sk.1.1.0,
+                            (r_of 22 21 refl grind_qf sk.1.1.1.0,
+                            (r_of 23 22 refl grind_qf sk.1.1.1.1.0,
+                            (r_of 24 23 refl grind_qf sk.1.1.1.1.1.0,
+                            (r_of 25 24 refl grind_qf sk.1.1.1.1.1.1.0,
+                            (r_of 26 25 refl grind_qf sk.1.1.1.1.1.1.1.0,
+                            (r_of 27 26 refl grind_qf sk.1.1.1.1.1.1.1.1.0,
+                            (r_of 28 27 refl grind_qf sk.1.1.1.1.1.1.1.1.1.0,
+                            (r_of 29 28 refl grind_qf sk.1.1.1.1.1.1.1.1.1.1.0,
+                            tt))))))))))) }))))

@@ -4,10 +4,9 @@ set -eu
 
 # The runtime programs' images are checked against their ELFs when those are given. With LISTING
 # (compiler/cli/listing's executable) and BODIES (a folder of the programs' `.rtb` files) set, so is
-# the MIR quoted in proofs/quoted. HELLO10_ELF and ARITH10_ELF are the PR #10 builds, which the
-# startup proofs still cover (HelloImage10, ArithImage10).
-if [ "$#" -ne 1 ] && [ "$#" -ne 3 ] && [ "$#" -ne 5 ]; then
-    echo "usage: sh $0 ADD_ELF [HELLO_ELF ARITH_ELF [HELLO10_ELF ARITH10_ELF]]" >&2
+# the MIR quoted in proofs/quoted.
+if [ "$#" -ne 1 ] && [ "$#" -ne 3 ]; then
+    echo "usage: sh $0 ADD_ELF [HELLO_ELF ARITH_ELF]" >&2
     exit 2
 fi
 
@@ -17,10 +16,6 @@ python3 -B "$verify/image-antt.py" "$1" --check "$verify/../proofs/src/AddImage.
 if [ "$#" -ge 3 ]; then
     python3 -B "$verify/image-antt.py" "$2" --check "$verify/../proofs/src/HelloImage.antt"
     python3 -B "$verify/image-antt.py" "$3" --check "$verify/../proofs/src/ArithImage.antt"
-fi
-if [ "$#" -eq 5 ]; then
-    python3 -B "$verify/image-antt.py" "$4" --check "$verify/../proofs/src/HelloImage10.antt"
-    python3 -B "$verify/image-antt.py" "$5" --check "$verify/../proofs/src/ArithImage10.antt"
 fi
 if [ "${LISTING:-}" ] && [ "${BODIES:-}" ]; then
     for program in arith hello; do
