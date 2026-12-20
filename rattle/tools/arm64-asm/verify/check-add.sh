@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 
-# The runtime programs' images are checked against their ELFs when those are given.
+# The runtime programs' images are checked against their ELFs when those are given. With LISTING
+# (compiler/cli/listing's executable) and BODIES (a folder of the programs' `.rtb` files) set, so is
+# the MIR quoted in proofs/quoted.
 if [ "$#" -ne 1 ] && [ "$#" -ne 3 ]; then
     echo "usage: sh $0 ADD_ELF [HELLO_ELF ARITH_ELF]" >&2
     exit 2
@@ -14,6 +16,13 @@ python3 -B "$verify/image-antt.py" "$1" --check "$verify/../proofs/src/AddImage.
 if [ "$#" -eq 3 ]; then
     python3 -B "$verify/image-antt.py" "$2" --check "$verify/../proofs/src/HelloImage.antt"
     python3 -B "$verify/image-antt.py" "$3" --check "$verify/../proofs/src/ArithImage.antt"
+fi
+if [ "${LISTING:-}" ] && [ "${BODIES:-}" ]; then
+    for program in arith hello; do
+        name=$(printf %s "$program" | sed 's/^./\U&/')
+        (cd "$BODIES" && CHECK=1 sh "$verify/../proofs/quoted/quote.sh" "$LISTING" "$name" "$program.rtb" \
+            core.rtb os.rtb access.rtb heap.rtb global.rtb alloc.rtb std.rtb)
+    done
 fi
 
 cache=$(mktemp -d)
@@ -41,4 +50,5 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show Arm64Refinement.AddFunction.add_implements --show Arm64Refinement.Atomic.steps \
     --show Arm64Refinement.Atomic.swaps --show Arm64Refinement.Atomic.needs_update \
     --show Arm64Refinement.Atomic.needs_its_word --show Arm64Refinement.AddExecutable.add_compiled \
-    --show Arm64Refinement.HelloExecutable.hello_compiled "$ANTT_CACHE_DIR"
+    --show Arm64Refinement.HelloExecutable.hello_compiled --show Arm64Refinement.ArithMir.has_main \
+    --show Arm64Refinement.ArithMir.has_signature "$ANTT_CACHE_DIR"
