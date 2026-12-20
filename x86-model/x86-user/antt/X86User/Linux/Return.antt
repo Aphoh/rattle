@@ -5,11 +5,11 @@
 use X86.Base.Bits
 use X86.Base.Table
 use X86.Init.{
-  Bool, Nat, Option, [], addNat, eqBits, eqNat, eqOption, false, mulNat, none, some, subBits, suc,
-  true, zero, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+  Bool, Nat, Option, [], addNat, eqBits, eqNat, eqOption, false, mulNat, none, some, suc,
+  true, zero, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌,
 }
 use X86.State.Regs.{UserRegs, eqGpr}
-use X86.State.Regs.Gpr.{rax, rsp}
+use X86.State.Regs.Gpr.{rsp}
 use X86.Std.List
 use X86.Std.Option
 use X86User.Abi.Errno.{
@@ -17,10 +17,10 @@ use X86User.Abi.Errno.{
 }
 use X86User.Abi.Flags.{has}
 use X86User.Abi.Signal.{SA_RESETHAND, SA_RESTART, SIGSEGV, SIGSTOP, SIG_DFL, SI_KERNEL, Signo}
-use X86User.Abi.Sysno
 use X86User.Abi.Sysno.Sysno.{
   clock_nanosleep, futex, kill, nanosleep, poll, restart_syscall, rt_sigprocmask, rt_sigqueueinfo,
 }
+use X86User.Linux.Arch.{Arch, amongFor, x86Arch}
 use X86User.Linux.Choose.{choose}
 use X86User.Linux.Exit.{exitGroup, exitThread}
 use X86User.Linux.External.Marshal.{disjointFrom}
@@ -28,8 +28,8 @@ use X86User.Linux.Interface.{ExitStatus, KernelChoice, Notice, SigInfo}
 use X86User.Linux.Interface.Chance.{notMigrated, orphaned, signalStolen, signalUnnoticed}
 use X86User.Linux.Mm.Freed.{fillingFreed}
 use X86User.Linux.Monad.{
-  M, anyBits, block, callNumber, chance, demand, drain, errnoOf, forM, modifyState, negErrno,
-  notify, syscallArgs, void, when,
+  M, anyBits, block, chance, demand, drain, errnoOf, forM, modifyState, negErrno,
+  notify, void, when,
 }
 use X86User.Linux.Rseq.{refreshRseq, rseqAreaBytes, updateRseqCpu}
 use X86User.Linux.Signal.Frame.{Overlay, State-sigframeRoom, findsRoom, setupSigframe}
@@ -259,34 +259,48 @@ deliverOrLeave i x regs = do
 unfoldable pub setRestart : (i : Nat) (r : Restart) → State → State
 setRestart i r = updateTask i λ t. record t { restartBlock = r }
 
--- Step back over SYSCALL (two bytes), to repeat the call or to make `restart_syscall`.
+-- Step back over the syscall instruction, to repeat the call or to make `restart_syscall`.
+abbrev pub rewindSyscallFor : (arch : Arch) (u : arch.Regs) (code : Errno) → arch.Regs
+rewindSyscallFor arch u code =
+    let timed = Bits.ofNat 64 (arch.encodeSysno restart_syscall) in
+    let number = if code == ERESTART_RESTARTBLOCK then timed else arch.rawCallNumber u in
+    arch.setCallNumber (arch.rewindPc u arch.syscallSize) number
+
 unfoldable pub rewindSyscall : (u : UserRegs) (code : Errno) → UserRegs
-rewindSyscall u code =
-    let timed = Bits.ofNat 64 (Sysno.number restart_syscall) in
-    let number = if code == ERESTART_RESTARTBLOCK then timed else Table.get u.gpr rax in
-    record u { rip = u.rip - 2 # 64; gpr = Table.set u.gpr rax number }
+rewindSyscall u code = rewindSyscallFor x86Arch u code
 
 -- The results that ask to repeat any call.
 abbrev pub asksToRepeat : (code : Errno) → Bool
 asksToRepeat code = List.contains [ ERESTARTSYS, ERESTARTNOINTR, ERESTARTNOHAND ] code
 
 -- The waits that `restart_syscall` repeats.
+abbrev pub timedWaitFor : (arch : Arch) (u : arch.Regs) → Bool
+timedWaitFor arch u = amongFor arch [ poll, nanosleep, futex, clock_nanosleep ] (arch.callNumber u)
+
 unfoldable pub timedWait : (u : UserRegs) → Bool
-timedWait u = Sysno.among [ poll, nanosleep, futex, clock_nanosleep ] (callNumber u)
+timedWait u = timedWaitFor x86Arch u
 
 -- A call that was cut short starts again, or fails with EINTR if `code` and the first handler say
 -- so.
-unfoldable pub handleRestart : (i : Nat) (u : UserRegs) (code : Errno) → M UserRegs
-handleRestart i u code = do
-  let again = rewindSyscall u code
+abbrev pub handleRestartFor :
+    (arch : Arch)
+    (onRewind : arch.Regs → Errno → arch.Regs)
+    (onDeliver : Nat → State → (Option Sigaction → arch.Regs) → M arch.Regs)
+    (i : Nat) (u : arch.Regs) (code : Errno)
+    → M arch.Regs
+handleRestartFor arch onRewind onDeliver i u code = do
+  let again = onRewind u code
   let fails : Sigaction → Bool =
       λ a. code != ERESTARTNOINTR && ! (code == ERESTARTSYS && has a.flags SA_RESTART)
-  let keep = setRestart i (Restart.again (Table.get u.gpr rax) (syscallArgs u))
+  let keep = setRestart i (Restart.again (arch.rawCallNumber u) (arch.syscallArgs u))
   x ← getModifyState λ y. if code == ERESTART_RESTARTBLOCK then keep y else y
-  deliverOrLeave i x λ handler.
+  onDeliver i x λ handler.
       if Option.any fails handler
-      then record u { gpr = Table.set u.gpr rax (negErrno EINTR) }
+      then arch.setResult u (negErrno EINTR)
       else again
+
+unfoldable pub handleRestart : (i : Nat) (u : UserRegs) (code : Errno) → M UserRegs
+handleRestart i u code = handleRestartFor x86Arch rewindSyscall deliverOrLeave i u code
 
 -- Take a due signal, or return. A thread that was woken may leave it to others if it `waited`.
 -- A thread that returns is no longer `spuriouslyWoken`.
@@ -308,25 +322,41 @@ looksForSignals i = do
 
 -- The call starts again or gets its result. A signal may come after Linux has looked for signals,
 -- during work left for the way back. Linux then updates the `rseq` area first.
-unfoldable pub syscallReturn : (i : Nat) (u : UserRegs) (result : U64) → M UserRegs
-syscallReturn i u result = do
+abbrev pub syscallReturnFor :
+    (arch : Arch)
+    (onTimedWait : arch.Regs → Bool)
+    (onRestart : Nat → arch.Regs → Errno → M arch.Regs)
+    (onExit : Nat → arch.Regs → Bool → State → M arch.Regs)
+    (i : Nat) (u : arch.Regs) (result : U64)
+    → M arch.Regs
+syscallReturnFor arch onTimedWait onRestart onExit i u result = do
   x ← get
   let code = errnoOf result
-  let restarts = asksToRepeat code || (code == ERESTART_RESTARTBLOCK && timedWait u)
-  let waited = ! Sysno.among [ kill, rt_sigqueueinfo, rt_sigprocmask ] (callNumber u)
-  if (State.task x i).sigpending && restarts then handleRestart i u code else do
+  let restarts = asksToRepeat code || (code == ERESTART_RESTARTBLOCK && onTimedWait u)
+  let waited = ! amongFor arch [ kill, rt_sigqueueinfo, rt_sigprocmask ] (arch.callNumber u)
+  if (State.task x i).sigpending && restarts then onRestart i u code else do
     refreshRseq i x
-    exitOrDeliver i (record u { gpr = Table.set u.gpr rax result }) waited x
+    onExit i (arch.setResult u result) waited x
+
+unfoldable pub syscallReturn : (i : Nat) (u : UserRegs) (result : U64) → M UserRegs
+syscallReturn i u result = syscallReturnFor x86Arch timedWait handleRestart exitOrDeliver i u result
 
 -- After `rseq`, Linux fills a new area before or after it takes the signals that it finds.
-unfoldable pub rseqReturn : (i : Nat) (u : UserRegs) (result : U64) → M UserRegs
-rseqReturn i u result = do
+abbrev pub rseqReturnFor :
+    (arch : Arch)
+    (onReturn : Nat → arch.Regs → U64 → M arch.Regs)
+    (i : Nat) (u : arch.Regs) (result : U64)
+    → M arch.Regs
+rseqReturnFor _ onReturn i u result = do
   x ← get
   let t = State.task x i
   let fill = when (result == 0 # 64 && t.rseq != 0 # 64) (updateRseqCpu i x t.rseq t.rseqLen)
   late ← chance notMigrated
   when (! late) fill
   when (← looksForSignals i) (modifyState (setSigpending i))
-  v ← syscallReturn i u result
+  v ← onReturn i u result
   when late fill
   pure v
+
+unfoldable pub rseqReturn : (i : Nat) (u : UserRegs) (result : U64) → M UserRegs
+rseqReturn i u result = rseqReturnFor x86Arch syscallReturn i u result

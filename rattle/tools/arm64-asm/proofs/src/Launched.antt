@@ -1,0 +1,129 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What every launch of a static image gives the symbolic executor: memory under `lim` as the
+-- segments make it, the vector and the strings at their places, and the stack readable and
+-- writable, for any image whose segments end under `lim`.
+use AArch64.Linux.Abi.{PageSize}
+use AArch64.Linux.Facts.{read8_agree, str_read, layout, low_cells, nat_at, ofNat_add, perm_stack, read64_agree, room, sub_add_nat, vec_read}
+use AArch64.Linux.Load.{Image, cStrings, strAt, Launch, launchOk, segCell, spAt, stackGap, start, vector}
+use AArch64.Linux.Process.{LinuxState}
+use AArch64.Memory.{vmMetaUnit, Mem, Mem-canRead, Mem-perm, Mem-read64, Mem-read8, Mem-readSized, Option-r, Perm-rw}
+use AArch64.Proofs.Mem.{allPerm_of, canRead_unit, toNat_add}
+use AArch64.Ops.{X64}
+use AArch64.Proofs.Sym.{allPerm_applyW, applyW, cells_ws, lowW}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Init.{List, Nat, Option, none, ◌++◌, ◌+++◌, [], ◌∷◌, suc, zero, addBits, subBits, addNat, false, if◌then◌else◌, mulNat, subNat, ◌*◌, ◌<◌, refl, some, true, ◌#◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌}
+use X86.Proofs.Basics.{by_cases}
+from native.Bool use ltb
+use std.Path.{ap, fun_ext, subst, ◌∙◌}
+
+-- The little-endian instruction word at file offset `o`, and `n` of them from there.
+unfoldable pub word : Image → Nat → Bits 32
+word img o = img.file (o + 3) +++ img.file (o + 2) +++ img.file (o + 1) +++ img.file o
+
+unfoldable pub words : Image → Nat → Nat → List (Option (Bits 32))
+words img o zero = []
+words img o (suc n) = some (word img o) ∷ words img (o + 4) n
+
+-- The loaded memory, with the cells under `lim` written as the segments make them.
+unfoldable pub memB : Image → Nat → PageSize → Launch → Mem (Unit {0})
+memB img lim p l = record { cells = λ x.
+    if ltb (Bits.toNat x) lim then segCell p img.file img.segments (Bits.toNat x)
+    else (start p img l).mem.cells x }
+
+unfoldable pub base : Image → Nat → PageSize → Launch → LinuxState
+base img lim p l = record (start p img l) { mem = memB img lim p l }
+
+pub base_sp : (img : Image) (lim : Nat) (p : PageSize) (l : Launch) → (start p img l).sp ≡ spAt p img l # 64
+unfolding start
+base_sp img lim p l = refl
+
+pub hi_mem : (img : Image) (lim : Nat) (p : PageSize) (l : Launch) (y : Bits 64) → lim ≤ Bits.toNat y
+    → (memB img lim p l).cells y ≡ (start p img l).mem.cells y
+unfolding memB
+hi_mem img lim p l y h = let e : ltb (Bits.toNat y) lim ≡ false = grind in rw (e) refl
+
+pub perm_hi : (img : Image) (lim : Nat) (p : PageSize) (l : Launch) (y : Bits 64) → lim ≤ Bits.toNat y
+    → Mem-perm (memB img lim p l) y ≡ Mem-perm (start p img l).mem y
+unfolding Mem-perm
+perm_hi img lim p l y h = rw (hi_mem img lim p l y h) refl
+
+module _ (img : Image) (lim : Nat) (low_ok : (p : PageSize) (l : Launch) → launchOk p img l ≡ true → lim ≤ l.top - l.size) where
+  pub start_eq : (p : PageSize) (l : Launch) → launchOk p img l ≡ true → start p img l ≡ base img lim p l
+  unfolding base memB
+  start_eq p l e =
+      ap (λ c. record (start p img l) { mem = record { cells = c } }) (fun_ext (λ x.
+        by_cases (ltb (Bits.toNat x) lim)
+          (λ h. rw (h) (low_cells (room p img l e) x (grind (low_ok p l e))))
+          (λ h. rw (h) refl)))
+
+  pub sp_low : (p : PageSize) (l : Launch) → launchOk p img l ≡ true → lim + stackGap ≤ spAt p img l
+  sp_low p l e = grind ((room p img l e).gap, low_ok p l e)
+
+  pub vec_known : (p : PageSize) (l : Launch) → launchOk p img l ≡ true → (i : Nat) → i < List.length (vector p img l)
+      → Mem-readSized (memB img lim p l) X64 false (spAt p img l # 64 + (8 * i) # 64) ≡ List.getD (vector p img l) i (0 # 64)
+  unfolding Mem-readSized
+  vec_known p l e i h =
+      let r = room p img l e in
+      let L = layout r in
+      let q = spAt p img l + 8 * i in
+      rw (ofNat_add (spAt p img l) (8 * i))
+        (read64_agree (memB img lim p l) (start p img l).mem (q # 64)
+            (λ k lt. hi_mem img lim p l (q # 64 + k # 64)
+              (rw (nat_at q k (grind (L.0, L.1, L.2, r.roof))) (grind (sp_low p l e))))
+          ∙ vec_read r i h)
+
+  -- The 552 bytes from 528 under the stack pointer: the frames of start-up.
+  pub frame_ok : (p : PageSize) (l : Launch) → launchOk p img l ≡ true → (i : Nat) → i < 552
+      → Mem-perm (memB img lim p l) (spAt p img l # 64 - 528 # 64 + i # 64) ≡ some Perm-rw
+  unfolding stackGap
+  frame_ok p l e i h =
+      let r = room p img l e in
+      let L = layout r in
+      let x = spAt p img l # 64 - 528 # 64 + i # 64 in
+      let t : Bits.toNat x ≡ spAt p img l - 528 + i =
+          sub_add_nat (spAt p img l) 528 i (grind (sp_low p l e)) (grind (L.0, L.1, L.2, r.roof))
+            (grind (L.0, L.1, L.2, r.roof)) in
+      perm_hi img lim p l x (rw (t) (grind (sp_low p l e)))
+        ∙ perm_stack r x (rw (t) (grind (sp_low p l e, r.gap))) (rw (t) (grind (L.0, L.1, L.2, r.roof)))
+
+  -- Reads of the stack, through what the start-up has written under `lim`.
+  pub stack_rd : (p : PageSize) (l : Launch) → launchOk p img l ≡ true → (ws : List AArch64.Proofs.Sym.Wr)
+      → lowW lim ws ≡ true → (x : Bits 64) (n : Nat) → l.top - l.size ≤ Bits.toNat x → Bits.toNat x + n ≤ l.top
+      → Mem-canRead (applyW (base img lim p l) ws) x n ≡ true
+  unfolding base Option-r Perm-rw
+  stack_rd p l e ws hw x n h1 h2 =
+      let r = room p img l e in
+      canRead_unit _ x n ∙ allPerm_applyW (base img lim p l) ws Option-r x n ∙ allPerm_of (memB img lim p l) Option-r x n (λ i lt.
+        let t : Bits.toNat (x + i # 64) ≡ Bits.toNat x + i =
+            grind (toNat_add x (i # 64), BitVec.toNat_ofNat 64 i, BitVec.toNat_lt x, r.roof, lt, h2) in
+        rw (perm_hi img lim p l (x + i # 64) (rw (t) (grind (low_ok p l e, h1))),
+          perm_stack r (x + i # 64) (rw (t) (grind (h1))) (rw (t) (grind (lt, h2)))) refl)
+
+  pub vec_w : (p : PageSize) (l : Launch) → launchOk p img l ≡ true → (ws : List AArch64.Proofs.Sym.Wr)
+      → lowW lim ws ≡ true → (i : Nat) → i < List.length (vector p img l)
+      → Mem-read64 (applyW (base img lim p l) ws) ((spAt p img l + 8 * i) # 64) ≡ List.getD (vector p img l) i (0 # 64)
+  unfolding base Mem-readSized
+  vec_w p l e ws hw i h =
+      let r = room p img l e in
+      let L = layout r in
+      let q = spAt p img l + 8 * i in
+      read64_agree (applyW (base img lim p l) ws) (memB img lim p l) (q # 64)
+          (λ k lt. cells_ws (base img lim p l) lim ws hw (q # 64 + k # 64)
+            (rw (nat_at q k (grind (L.0, L.1, L.2, r.roof, h, lt))) (grind (sp_low p l e))))
+        ∙ subst (λ y. Mem-read64 (memB img lim p l) y ≡ List.getD (vector p img l) i (0 # 64)) (ofNat_add (spAt p img l) (8 * i))
+            (vec_known p l e i h)
+
+  pub str_w : (p : PageSize) (l : Launch) → launchOk p img l ≡ true → (ws : List AArch64.Proofs.Sym.Wr)
+      → lowW lim ws ≡ true → (n : Nat) → strAt l ≤ n → n < strAt l + List.length (cStrings (l.args ++ l.env))
+      → Mem-read8 (applyW (base img lim p l) ws) (n # 64) ≡ List.getD (cStrings (l.args ++ l.env)) (n - strAt l) (0 # 8)
+  unfolding base
+  str_w p l e ws hw n h1 h2 =
+      let r = room p img l e in
+      let L = layout r in
+      let t : Bits.toNat (n # 64) ≡ n = grind (BitVec.toNat_ofNat 64 n, L.2, r.roof, h2) in
+      let lo : lim ≤ Bits.toNat (n # 64) = rw (t) (grind (sp_low p l e, L.0, L.1, h1)) in
+      read8_agree _ _ (n # 64) (cells_ws (base img lim p l) lim ws hw (n # 64) lo)
+        ∙ read8_agree (memB img lim p l) (start p img l).mem (n # 64) (hi_mem img lim p l (n # 64) lo) ∙ str_read r n h1 h2

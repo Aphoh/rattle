@@ -1,0 +1,331 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A two-thread AArch64 static executable linked against PR #10's `runtime.s` (`__rt_ignore_pipes`,
+-- `__rt_map`, `__rt_wait`, `__rt_wake`), run in the multi-threaded Linux/AArch64 process model
+-- (`AArch64.Linux.Threads` / `MultiRun`):
+--   1. Main thread (tid 1) installs `SIG_IGN` on `SIGPIPE` (`__rt_ignore_pipes`), maps a worker
+--      stack (`__rt_map`), spawns a worker thread (tid 2) via `clone(0xd0f00, ...)` (the exact
+--      flag set of `__rt_spawn`), and blocks on `shared_futex` via `__rt_wait` (`FUTEX_WAIT_PRIVATE`).
+--   2. Worker thread (tid 2) computes `17 + 25 = 42`, stores it to `shared_result`, publishes
+--      `shared_futex = 1` (`stlr`), wakes main via `__rt_wake` (`FUTEX_WAKE_PRIVATE`), unmaps its
+--      own stack (`munmap`), and exits only itself via `exit(0)`.
+--   3. Main thread resumes from futex wait, reads `42` from `shared_result`, and calls `exit_group(42)`.
+-- Holds for both 4 KiB and 64 KiB pages, including with external `SIGPIPE` delivery ignored.
+use AArch64.Linux.Abi.{PageSize, SIGKILL, SIGPIPE, SIG_IGN, k4, k64}
+use AArch64.Linux.Load.{Launch, launchOk}
+use AArch64.Linux.MultiRun.{SchedAction, run, runSchedule, runSchedule_sound, signal}
+use AArch64.Linux.Threads.{KernelEvent, ProcSteps, ProcessState, startProcess}
+use AArch64.State.{Exited, Signaled}
+use Arm64.TwoThreadImage
+use X86.Init.{List, [], refl, true, ◌#◌, ◌∷◌, ◌≡◌}
+
+unfoldable pub launch : Launch
+launch = record {
+    top = 0xffffffff0000;
+    size = 0x800000;
+    args = [ [ 0x74 # 8, 0x77 # 8, 0x6f # 8 ] ];
+    env = [];
+    random = [ 0x00 # 8, 0x01 # 8, 0x02 # 8, 0x03 # 8, 0x04 # 8, 0x05 # 8, 0x06 # 8, 0x07 # 8,
+      0x08 # 8, 0x09 # 8, 0x0a # 8, 0x0b # 8, 0x0c # 8, 0x0d # 8, 0x0e # 8, 0x0f # 8 ];
+    aux = [] }
+
+pub two_thread_ok : (p : PageSize) → launchOk p TwoThreadImage.image launch ≡ true
+unfolding AArch64.Unfold.all AArch64.Linux.Abi.pageBytes AArch64.Linux.Process.pages
+    AArch64.Linux.Load.launchOk AArch64.Linux.Load.segmentsOk AArch64.Linux.Load.pageDown
+    AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt AArch64.Linux.Load.vector
+    AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers AArch64.Linux.Load.cStrings
+    AArch64.Linux.Abi.AT_PHDR AArch64.Linux.Abi.AT_PHENT AArch64.Linux.Abi.AT_PHNUM AArch64.Linux.Abi.AT_PAGESZ
+    AArch64.Linux.Abi.AT_ENTRY AArch64.Linux.Abi.AT_RANDOM AArch64.Linux.Abi.AT_NULL AArch64.Linux.Load.auxOk AArch64.Linux.Load.stackGap
+    Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments launch
+two_thread_ok k4 = refl
+two_thread_ok k64 = refl
+
+-- Schedule: run main until it spawns worker and blocks on futex, then run worker until it wakes
+-- main and exits itself, then run main to `exit_group(42)`.
+unfoldable pub sched : List SchedAction
+sched = [ run 0 80, run 1 80, run 0 50 ]
+
+-- Same schedule with external SIGPIPE delivered while both threads are alive and after worker exits.
+unfoldable pub sched_sigpipe : List SchedAction
+sched_sigpipe = [ run 0 80, signal SIGPIPE, run 1 80, signal SIGPIPE, run 0 50 ]
+
+pub two_thread_runs : (p : PageSize)
+    → ((runSchedule sched (startProcess p TwoThreadImage.image launch)).status ≡ Exited (42 # 64))
+      × ((runSchedule sched (startProcess p TwoThreadImage.image launch)).nextTid ≡ 3)
+      × ((runSchedule sched (startProcess p TwoThreadImage.image launch)).os.handlers SIGPIPE ≡ SIG_IGN)
+unfolding AArch64.Unfold.all AArch64.Linux.Abi.pageBytes AArch64.Linux.Process.pages
+    AArch64.Linux.Load.pageDown AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt
+    AArch64.Linux.Load.vector AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers AArch64.Linux.Load.cStrings
+    AArch64.Linux.Load.runsByte AArch64.Linux.Load.segCell AArch64.Linux.Process.wordByte
+    AArch64.Linux.Load.stackByte AArch64.Linux.Load.cell AArch64.Linux.Load.start
+    AArch64.Linux.Abi.AT_PHDR AArch64.Linux.Abi.AT_PHENT AArch64.Linux.Abi.AT_PHNUM AArch64.Linux.Abi.AT_PAGESZ
+    AArch64.Linux.Abi.AT_ENTRY AArch64.Linux.Abi.AT_RANDOM AArch64.Linux.Abi.AT_NULL
+    AArch64.Linux.Abi.sys_exit AArch64.Linux.Abi.sys_exit_group AArch64.Linux.Abi.sys_clone
+    AArch64.Linux.Abi.sys_write AArch64.Linux.Abi.sys_futex AArch64.Linux.Abi.sys_sched_yield
+    AArch64.Linux.Abi.sys_rt_sigaction AArch64.Linux.Abi.sys_rt_sigprocmask AArch64.Linux.Abi.sys_sysinfo
+    AArch64.Linux.Abi.sys_mremap AArch64.Linux.Abi.sys_mprotect AArch64.Linux.Abi.sys_prlimit64
+    AArch64.Linux.Abi.sys_mmap AArch64.Linux.Abi.sys_munmap AArch64.Linux.Abi.sys_ppoll
+    AArch64.Linux.Abi.CLONE_VM AArch64.Linux.Abi.CLONE_FS AArch64.Linux.Abi.CLONE_FILES
+    AArch64.Linux.Abi.CLONE_SIGHAND AArch64.Linux.Abi.CLONE_THREAD AArch64.Linux.Abi.CLONE_SYSVSEM
+    AArch64.Linux.Abi.CLONE_SETTLS
+    AArch64.Linux.Abi.SIGKILL AArch64.Linux.Abi.SIGSTOP AArch64.Linux.Abi.SIGPIPE AArch64.Linux.Abi.SIG_DFL
+    AArch64.Linux.Abi.SIG_IGN AArch64.Linux.Abi.sigaction_size AArch64.Linux.Abi.sysinfo_size
+    AArch64.Linux.Abi.rlimits AArch64.Linux.Abi.timespec_size
+    AArch64.Linux.Abi.FUTEX_WAIT AArch64.Linux.Abi.FUTEX_WAKE AArch64.Linux.Abi.FUTEX_WAIT_PRIVATE
+    AArch64.Linux.Abi.FUTEX_WAKE_PRIVATE AArch64.Linux.Abi.prot_rw AArch64.Linux.Abi.map_private_anon
+    AArch64.Linux.Abi.EAGAIN AArch64.Linux.Abi.EINVAL AArch64.Linux.Abi.ENOMEM
+    AArch64.Linux.Process.x AArch64.Linux.Process.exited AArch64.Linux.Process.written
+    AArch64.Linux.Process.readBytes AArch64.Linux.Process.writeBytes
+    AArch64.Linux.Process.allFree AArch64.Linux.Process.isFree AArch64.Linux.Process.allMapped
+    AArch64.Linux.Process.mapAnon AArch64.Linux.Process.unmap AArch64.Linux.Process.handled
+    AArch64.Linux.Process.canCatch AArch64.Linux.Process.isSignal AArch64.Linux.Process.isWake
+    AArch64.Linux.Process.isWait AArch64.Linux.Process.futexHolds AArch64.Linux.Process.le64
+    AArch64.Linux.Process.ret AArch64.Linux.Process.setOs AArch64.Linux.Process.aligned
+    AArch64.Linux.Process.inRange AArch64.Linux.Process.protOf AArch64.Linux.Process.reprotect
+    AArch64.Linux.Process.protect AArch64.Linux.Process.withMeta AArch64.Linux.Process.neg
+    AArch64.Linux.Run.answerLinux AArch64.Linux.Run.orElse AArch64.Linux.Run.check
+    AArch64.Linux.Run.rExitGroup AArch64.Linux.Run.rExit AArch64.Linux.Run.rWrite
+    AArch64.Linux.Run.rSigaction AArch64.Linux.Run.rSigactionQuery AArch64.Linux.Run.rPrlimit
+    AArch64.Linux.Run.rSysinfo AArch64.Linux.Run.rYield AArch64.Linux.Run.rWake AArch64.Linux.Run.rAgain
+    AArch64.Linux.Run.rMmap AArch64.Linux.Run.rMunmap AArch64.Linux.Run.rMprotect
+    AArch64.Linux.Run.rMprotectWith AArch64.Linux.Run.below AArch64.Linux.Run.mapLength
+    AArch64.Linux.Run.info AArch64.Linux.Run.softLimit AArch64.Linux.Run.hardLimit
+    AArch64.Linux.Threads.startProcess AArch64.Linux.Threads.singleProc AArch64.Linux.Threads.mainThread
+    AArch64.Linux.Threads.threadCpu AArch64.Linux.Threads.fromCpu AArch64.Linux.Threads.nthThread
+    AArch64.Linux.Threads.setThread AArch64.Linux.Threads.isAlive AArch64.Linux.Threads.anyAlive
+    AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.updateThread AArch64.Linux.Threads.applyCpu
+    AArch64.Linux.Threads.tx AArch64.Linux.Threads.retThread AArch64.Linux.Threads.hasFlag
+    AArch64.Linux.Threads.requiredThreadFlags AArch64.Linux.Threads.allowedThreadFlags
+    AArch64.Linux.Threads.isThreadClone AArch64.Linux.Threads.spawnedChild
+    AArch64.Linux.Threads.isPlainSvc AArch64.Linux.Threads.svcEvent
+    AArch64.Linux.MultiRun.runSchedule AArch64.Linux.MultiRun.runAction AArch64.Linux.MultiRun.runSlot
+    AArch64.Linux.MultiRun.stepThread AArch64.Linux.MultiRun.stepSvc AArch64.Linux.MultiRun.pcheck
+    AArch64.Linux.MultiRun.porElse AArch64.Linux.MultiRun.hExitGroup AArch64.Linux.MultiRun.hExitThread
+    AArch64.Linux.MultiRun.hClone AArch64.Linux.MultiRun.hCloneInvalid AArch64.Linux.MultiRun.hFutexWake
+    AArch64.Linux.MultiRun.hFutexWaitUntimed AArch64.Linux.MultiRun.hFutexWaitTimed
+    AArch64.Linux.MultiRun.hFutexAgain AArch64.Linux.MultiRun.hPlainSvc
+    AArch64.Linux.MultiRun.wakeFifo AArch64.Linux.MultiRun.wakeCount
+    Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments Arm64.TwoThreadImage.runs launch sched
+two_thread_runs k4 = (refl, refl, refl)
+two_thread_runs k64 = (refl, refl, refl)
+
+pub two_thread_process : (p : PageSize)
+    → (evs : List KernelEvent) × (q : ProcessState)
+      × ProcSteps (startProcess p TwoThreadImage.image launch) evs q
+      × (q.status ≡ Exited (42 # 64))
+      × (q.nextTid ≡ 3)
+      × (q.os.handlers SIGPIPE ≡ SIG_IGN)
+two_thread_process p =
+    let r = runSchedule_sound sched (startProcess p TwoThreadImage.image launch) in
+    let h = two_thread_runs p in
+    (r.0, runSchedule sched (startProcess p TwoThreadImage.image launch), r.1, h.0, h.1, h.2)
+
+pub two_thread_sigpipe_runs : (p : PageSize)
+    → (runSchedule sched_sigpipe (startProcess p TwoThreadImage.image launch)).status ≡ Exited (42 # 64)
+unfolding AArch64.Unfold.all AArch64.Linux.Abi.pageBytes AArch64.Linux.Process.pages
+    AArch64.Linux.Load.pageDown AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt
+    AArch64.Linux.Load.vector AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers AArch64.Linux.Load.cStrings
+    AArch64.Linux.Load.runsByte AArch64.Linux.Load.segCell AArch64.Linux.Process.wordByte
+    AArch64.Linux.Load.stackByte AArch64.Linux.Load.cell AArch64.Linux.Load.start
+    AArch64.Linux.Abi.AT_PHDR AArch64.Linux.Abi.AT_PHENT AArch64.Linux.Abi.AT_PHNUM AArch64.Linux.Abi.AT_PAGESZ
+    AArch64.Linux.Abi.AT_ENTRY AArch64.Linux.Abi.AT_RANDOM AArch64.Linux.Abi.AT_NULL
+    AArch64.Linux.Abi.sys_exit AArch64.Linux.Abi.sys_exit_group AArch64.Linux.Abi.sys_clone
+    AArch64.Linux.Abi.sys_write AArch64.Linux.Abi.sys_futex AArch64.Linux.Abi.sys_sched_yield
+    AArch64.Linux.Abi.sys_rt_sigaction AArch64.Linux.Abi.sys_rt_sigprocmask AArch64.Linux.Abi.sys_sysinfo
+    AArch64.Linux.Abi.sys_mremap AArch64.Linux.Abi.sys_mprotect AArch64.Linux.Abi.sys_prlimit64
+    AArch64.Linux.Abi.sys_mmap AArch64.Linux.Abi.sys_munmap AArch64.Linux.Abi.sys_ppoll
+    AArch64.Linux.Abi.CLONE_VM AArch64.Linux.Abi.CLONE_FS AArch64.Linux.Abi.CLONE_FILES
+    AArch64.Linux.Abi.CLONE_SIGHAND AArch64.Linux.Abi.CLONE_THREAD AArch64.Linux.Abi.CLONE_SYSVSEM
+    AArch64.Linux.Abi.CLONE_SETTLS
+    AArch64.Linux.Abi.SIGKILL AArch64.Linux.Abi.SIGSTOP AArch64.Linux.Abi.SIGPIPE AArch64.Linux.Abi.SIG_DFL
+    AArch64.Linux.Abi.SIG_IGN AArch64.Linux.Abi.sigaction_size AArch64.Linux.Abi.sysinfo_size
+    AArch64.Linux.Abi.rlimits AArch64.Linux.Abi.timespec_size
+    AArch64.Linux.Abi.FUTEX_WAIT AArch64.Linux.Abi.FUTEX_WAKE AArch64.Linux.Abi.FUTEX_WAIT_PRIVATE
+    AArch64.Linux.Abi.FUTEX_WAKE_PRIVATE AArch64.Linux.Abi.prot_rw AArch64.Linux.Abi.map_private_anon
+    AArch64.Linux.Abi.EAGAIN AArch64.Linux.Abi.EINVAL AArch64.Linux.Abi.ENOMEM
+    AArch64.Linux.Process.x AArch64.Linux.Process.exited AArch64.Linux.Process.written
+    AArch64.Linux.Process.readBytes AArch64.Linux.Process.writeBytes
+    AArch64.Linux.Process.allFree AArch64.Linux.Process.isFree AArch64.Linux.Process.allMapped
+    AArch64.Linux.Process.mapAnon AArch64.Linux.Process.unmap AArch64.Linux.Process.handled
+    AArch64.Linux.Process.canCatch AArch64.Linux.Process.isSignal AArch64.Linux.Process.isWake
+    AArch64.Linux.Process.isWait AArch64.Linux.Process.futexHolds AArch64.Linux.Process.le64
+    AArch64.Linux.Process.ret AArch64.Linux.Process.setOs AArch64.Linux.Process.aligned
+    AArch64.Linux.Process.inRange AArch64.Linux.Process.protOf AArch64.Linux.Process.reprotect
+    AArch64.Linux.Process.protect AArch64.Linux.Process.withMeta AArch64.Linux.Process.neg
+    AArch64.Linux.Run.answerLinux AArch64.Linux.Run.orElse AArch64.Linux.Run.check
+    AArch64.Linux.Run.rExitGroup AArch64.Linux.Run.rExit AArch64.Linux.Run.rWrite
+    AArch64.Linux.Run.rSigaction AArch64.Linux.Run.rSigactionQuery AArch64.Linux.Run.rPrlimit
+    AArch64.Linux.Run.rSysinfo AArch64.Linux.Run.rYield AArch64.Linux.Run.rWake AArch64.Linux.Run.rAgain
+    AArch64.Linux.Run.rMmap AArch64.Linux.Run.rMunmap AArch64.Linux.Run.rMprotect
+    AArch64.Linux.Run.rMprotectWith AArch64.Linux.Run.below AArch64.Linux.Run.mapLength
+    AArch64.Linux.Run.info AArch64.Linux.Run.softLimit AArch64.Linux.Run.hardLimit
+    AArch64.Linux.Threads.startProcess AArch64.Linux.Threads.singleProc AArch64.Linux.Threads.mainThread
+    AArch64.Linux.Threads.threadCpu AArch64.Linux.Threads.fromCpu AArch64.Linux.Threads.nthThread
+    AArch64.Linux.Threads.setThread AArch64.Linux.Threads.isAlive AArch64.Linux.Threads.anyAlive
+    AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.updateThread AArch64.Linux.Threads.applyCpu
+    AArch64.Linux.Threads.tx AArch64.Linux.Threads.retThread AArch64.Linux.Threads.hasFlag
+    AArch64.Linux.Threads.requiredThreadFlags AArch64.Linux.Threads.allowedThreadFlags
+    AArch64.Linux.Threads.isThreadClone AArch64.Linux.Threads.spawnedChild
+    AArch64.Linux.Threads.isPlainSvc AArch64.Linux.Threads.svcEvent
+    AArch64.Linux.MultiRun.runSchedule AArch64.Linux.MultiRun.runAction AArch64.Linux.MultiRun.runSlot
+    AArch64.Linux.MultiRun.stepThread AArch64.Linux.MultiRun.stepSvc AArch64.Linux.MultiRun.stepSignal
+    AArch64.Linux.MultiRun.pcheck AArch64.Linux.MultiRun.porElse
+    AArch64.Linux.MultiRun.hExitGroup AArch64.Linux.MultiRun.hExitThread
+    AArch64.Linux.MultiRun.hClone AArch64.Linux.MultiRun.hCloneInvalid AArch64.Linux.MultiRun.hFutexWake
+    AArch64.Linux.MultiRun.hFutexWaitUntimed AArch64.Linux.MultiRun.hFutexWaitTimed
+    AArch64.Linux.MultiRun.hFutexAgain AArch64.Linux.MultiRun.hPlainSvc
+    AArch64.Linux.MultiRun.wakeFifo AArch64.Linux.MultiRun.wakeCount
+    Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments Arm64.TwoThreadImage.runs launch sched_sigpipe
+two_thread_sigpipe_runs k4 = refl
+two_thread_sigpipe_runs k64 = refl
+
+pub two_thread_sigpipe_ignored : (p : PageSize)
+    → (evs : List KernelEvent) × (q : ProcessState)
+      × ProcSteps (startProcess p TwoThreadImage.image launch) evs q
+      × (q.status ≡ Exited (42 # 64))
+two_thread_sigpipe_ignored p =
+    let r = runSchedule_sound sched_sigpipe (startProcess p TwoThreadImage.image launch) in
+    (r.0, runSchedule sched_sigpipe (startProcess p TwoThreadImage.image launch), r.1, two_thread_sigpipe_runs p)
+
+-- Alternative fine-grained interleaving: main runs past `clone`, then threads alternate in 5-step
+-- slices so the worker finishes before main blocks in `FUTEX_WAIT_PRIVATE`.
+unfoldable pub sched_interleaved : List SchedAction
+sched_interleaved = [
+    run 0 30, run 1 5, run 0 5, run 1 5, run 0 5, run 1 5, run 0 5, run 1 5,
+    run 0 5, run 1 5, run 0 5, run 1 5, run 0 5, run 1 20, run 0 50 ]
+
+pub two_thread_interleaved_runs : (p : PageSize)
+    → (runSchedule sched_interleaved (startProcess p TwoThreadImage.image launch)).status ≡ Exited (42 # 64)
+unfolding AArch64.Unfold.all AArch64.Linux.Abi.pageBytes AArch64.Linux.Process.pages
+    AArch64.Linux.Load.pageDown AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt
+    AArch64.Linux.Load.vector AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers AArch64.Linux.Load.cStrings
+    AArch64.Linux.Load.runsByte AArch64.Linux.Load.segCell AArch64.Linux.Process.wordByte
+    AArch64.Linux.Load.stackByte AArch64.Linux.Load.cell AArch64.Linux.Load.start
+    AArch64.Linux.Abi.AT_PHDR AArch64.Linux.Abi.AT_PHENT AArch64.Linux.Abi.AT_PHNUM AArch64.Linux.Abi.AT_PAGESZ
+    AArch64.Linux.Abi.AT_ENTRY AArch64.Linux.Abi.AT_RANDOM AArch64.Linux.Abi.AT_NULL
+    AArch64.Linux.Abi.sys_exit AArch64.Linux.Abi.sys_exit_group AArch64.Linux.Abi.sys_clone
+    AArch64.Linux.Abi.sys_write AArch64.Linux.Abi.sys_futex AArch64.Linux.Abi.sys_sched_yield
+    AArch64.Linux.Abi.sys_rt_sigaction AArch64.Linux.Abi.sys_rt_sigprocmask AArch64.Linux.Abi.sys_sysinfo
+    AArch64.Linux.Abi.sys_mremap AArch64.Linux.Abi.sys_mprotect AArch64.Linux.Abi.sys_prlimit64
+    AArch64.Linux.Abi.sys_mmap AArch64.Linux.Abi.sys_munmap AArch64.Linux.Abi.sys_ppoll
+    AArch64.Linux.Abi.CLONE_VM AArch64.Linux.Abi.CLONE_FS AArch64.Linux.Abi.CLONE_FILES
+    AArch64.Linux.Abi.CLONE_SIGHAND AArch64.Linux.Abi.CLONE_THREAD AArch64.Linux.Abi.CLONE_SYSVSEM
+    AArch64.Linux.Abi.CLONE_SETTLS
+    AArch64.Linux.Abi.SIGKILL AArch64.Linux.Abi.SIGSTOP AArch64.Linux.Abi.SIGPIPE AArch64.Linux.Abi.SIG_DFL
+    AArch64.Linux.Abi.SIG_IGN AArch64.Linux.Abi.sigaction_size AArch64.Linux.Abi.sysinfo_size
+    AArch64.Linux.Abi.rlimits AArch64.Linux.Abi.timespec_size
+    AArch64.Linux.Abi.FUTEX_WAIT AArch64.Linux.Abi.FUTEX_WAKE AArch64.Linux.Abi.FUTEX_WAIT_PRIVATE
+    AArch64.Linux.Abi.FUTEX_WAKE_PRIVATE AArch64.Linux.Abi.prot_rw AArch64.Linux.Abi.map_private_anon
+    AArch64.Linux.Abi.EAGAIN AArch64.Linux.Abi.EINVAL AArch64.Linux.Abi.ENOMEM
+    AArch64.Linux.Process.x AArch64.Linux.Process.exited AArch64.Linux.Process.written
+    AArch64.Linux.Process.readBytes AArch64.Linux.Process.writeBytes
+    AArch64.Linux.Process.allFree AArch64.Linux.Process.isFree AArch64.Linux.Process.allMapped
+    AArch64.Linux.Process.mapAnon AArch64.Linux.Process.unmap AArch64.Linux.Process.handled
+    AArch64.Linux.Process.canCatch AArch64.Linux.Process.isSignal AArch64.Linux.Process.isWake
+    AArch64.Linux.Process.isWait AArch64.Linux.Process.futexHolds AArch64.Linux.Process.le64
+    AArch64.Linux.Process.ret AArch64.Linux.Process.setOs AArch64.Linux.Process.aligned
+    AArch64.Linux.Process.inRange AArch64.Linux.Process.protOf AArch64.Linux.Process.reprotect
+    AArch64.Linux.Process.protect AArch64.Linux.Process.withMeta AArch64.Linux.Process.neg
+    AArch64.Linux.Run.answerLinux AArch64.Linux.Run.orElse AArch64.Linux.Run.check
+    AArch64.Linux.Run.rExitGroup AArch64.Linux.Run.rExit AArch64.Linux.Run.rWrite
+    AArch64.Linux.Run.rSigaction AArch64.Linux.Run.rSigactionQuery AArch64.Linux.Run.rPrlimit
+    AArch64.Linux.Run.rSysinfo AArch64.Linux.Run.rYield AArch64.Linux.Run.rWake AArch64.Linux.Run.rAgain
+    AArch64.Linux.Run.rMmap AArch64.Linux.Run.rMunmap AArch64.Linux.Run.rMprotect
+    AArch64.Linux.Run.rMprotectWith AArch64.Linux.Run.below AArch64.Linux.Run.mapLength
+    AArch64.Linux.Run.info AArch64.Linux.Run.softLimit AArch64.Linux.Run.hardLimit
+    AArch64.Linux.Threads.startProcess AArch64.Linux.Threads.singleProc AArch64.Linux.Threads.mainThread
+    AArch64.Linux.Threads.threadCpu AArch64.Linux.Threads.fromCpu AArch64.Linux.Threads.nthThread
+    AArch64.Linux.Threads.setThread AArch64.Linux.Threads.isAlive AArch64.Linux.Threads.anyAlive
+    AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.updateThread AArch64.Linux.Threads.applyCpu
+    AArch64.Linux.Threads.tx AArch64.Linux.Threads.retThread AArch64.Linux.Threads.hasFlag
+    AArch64.Linux.Threads.requiredThreadFlags AArch64.Linux.Threads.allowedThreadFlags
+    AArch64.Linux.Threads.isThreadClone AArch64.Linux.Threads.spawnedChild
+    AArch64.Linux.Threads.isPlainSvc AArch64.Linux.Threads.svcEvent
+    AArch64.Linux.MultiRun.runSchedule AArch64.Linux.MultiRun.runAction AArch64.Linux.MultiRun.runSlot
+    AArch64.Linux.MultiRun.stepThread AArch64.Linux.MultiRun.stepSvc AArch64.Linux.MultiRun.pcheck
+    AArch64.Linux.MultiRun.porElse AArch64.Linux.MultiRun.hExitGroup AArch64.Linux.MultiRun.hExitThread
+    AArch64.Linux.MultiRun.hClone AArch64.Linux.MultiRun.hCloneInvalid AArch64.Linux.MultiRun.hFutexWake
+    AArch64.Linux.MultiRun.hFutexWaitUntimed AArch64.Linux.MultiRun.hFutexWaitTimed
+    AArch64.Linux.MultiRun.hFutexAgain AArch64.Linux.MultiRun.hPlainSvc
+    AArch64.Linux.MultiRun.wakeFifo AArch64.Linux.MultiRun.wakeCount
+    Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments Arm64.TwoThreadImage.runs launch sched_interleaved
+two_thread_interleaved_runs k4 = refl
+two_thread_interleaved_runs k64 = refl
+
+pub two_thread_interleaved : (p : PageSize)
+    → (evs : List KernelEvent) × (q : ProcessState)
+      × ProcSteps (startProcess p TwoThreadImage.image launch) evs q
+      × (q.status ≡ Exited (42 # 64))
+two_thread_interleaved p =
+    let r = runSchedule_sound sched_interleaved (startProcess p TwoThreadImage.image launch) in
+    (r.0, runSchedule sched_interleaved (startProcess p TwoThreadImage.image launch), r.1, two_thread_interleaved_runs p)
+
+-- External SIGKILL terminates the running multi-threaded process immediately.
+unfoldable pub sched_sigkill : List SchedAction
+sched_sigkill = [ run 0 80, signal SIGKILL ]
+
+pub two_thread_sigkill_runs : (p : PageSize)
+    → (runSchedule sched_sigkill (startProcess p TwoThreadImage.image launch)).status ≡ Signaled (SIGKILL # 7)
+unfolding AArch64.Unfold.all AArch64.Linux.Abi.pageBytes AArch64.Linux.Process.pages
+    AArch64.Linux.Load.pageDown AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt
+    AArch64.Linux.Load.vector AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers AArch64.Linux.Load.cStrings
+    AArch64.Linux.Load.runsByte AArch64.Linux.Load.segCell AArch64.Linux.Process.wordByte
+    AArch64.Linux.Load.stackByte AArch64.Linux.Load.cell AArch64.Linux.Load.start
+    AArch64.Linux.Abi.AT_PHDR AArch64.Linux.Abi.AT_PHENT AArch64.Linux.Abi.AT_PHNUM AArch64.Linux.Abi.AT_PAGESZ
+    AArch64.Linux.Abi.AT_ENTRY AArch64.Linux.Abi.AT_RANDOM AArch64.Linux.Abi.AT_NULL
+    AArch64.Linux.Abi.sys_exit AArch64.Linux.Abi.sys_exit_group AArch64.Linux.Abi.sys_clone
+    AArch64.Linux.Abi.sys_write AArch64.Linux.Abi.sys_futex AArch64.Linux.Abi.sys_sched_yield
+    AArch64.Linux.Abi.sys_rt_sigaction AArch64.Linux.Abi.sys_rt_sigprocmask AArch64.Linux.Abi.sys_sysinfo
+    AArch64.Linux.Abi.sys_mremap AArch64.Linux.Abi.sys_mprotect AArch64.Linux.Abi.sys_prlimit64
+    AArch64.Linux.Abi.sys_mmap AArch64.Linux.Abi.sys_munmap AArch64.Linux.Abi.sys_ppoll
+    AArch64.Linux.Abi.CLONE_VM AArch64.Linux.Abi.CLONE_FS AArch64.Linux.Abi.CLONE_FILES
+    AArch64.Linux.Abi.CLONE_SIGHAND AArch64.Linux.Abi.CLONE_THREAD AArch64.Linux.Abi.CLONE_SYSVSEM
+    AArch64.Linux.Abi.CLONE_SETTLS
+    AArch64.Linux.Abi.SIGKILL AArch64.Linux.Abi.SIGSTOP AArch64.Linux.Abi.SIGPIPE AArch64.Linux.Abi.SIG_DFL
+    AArch64.Linux.Abi.SIG_IGN AArch64.Linux.Abi.sigaction_size AArch64.Linux.Abi.sysinfo_size
+    AArch64.Linux.Abi.rlimits AArch64.Linux.Abi.timespec_size
+    AArch64.Linux.Abi.FUTEX_WAIT AArch64.Linux.Abi.FUTEX_WAKE AArch64.Linux.Abi.FUTEX_WAIT_PRIVATE
+    AArch64.Linux.Abi.FUTEX_WAKE_PRIVATE AArch64.Linux.Abi.prot_rw AArch64.Linux.Abi.map_private_anon
+    AArch64.Linux.Abi.EAGAIN AArch64.Linux.Abi.EINVAL AArch64.Linux.Abi.ENOMEM
+    AArch64.Linux.Process.x AArch64.Linux.Process.exited AArch64.Linux.Process.written
+    AArch64.Linux.Process.readBytes AArch64.Linux.Process.writeBytes
+    AArch64.Linux.Process.allFree AArch64.Linux.Process.isFree AArch64.Linux.Process.allMapped
+    AArch64.Linux.Process.mapAnon AArch64.Linux.Process.unmap AArch64.Linux.Process.handled
+    AArch64.Linux.Process.canCatch AArch64.Linux.Process.isSignal AArch64.Linux.Process.isWake
+    AArch64.Linux.Process.isWait AArch64.Linux.Process.futexHolds AArch64.Linux.Process.le64
+    AArch64.Linux.Process.ret AArch64.Linux.Process.setOs AArch64.Linux.Process.aligned
+    AArch64.Linux.Process.inRange AArch64.Linux.Process.protOf AArch64.Linux.Process.reprotect
+    AArch64.Linux.Process.protect AArch64.Linux.Process.withMeta AArch64.Linux.Process.neg
+    AArch64.Linux.Run.answerLinux AArch64.Linux.Run.orElse AArch64.Linux.Run.check
+    AArch64.Linux.Run.rExitGroup AArch64.Linux.Run.rExit AArch64.Linux.Run.rWrite
+    AArch64.Linux.Run.rSigaction AArch64.Linux.Run.rSigactionQuery AArch64.Linux.Run.rPrlimit
+    AArch64.Linux.Run.rSysinfo AArch64.Linux.Run.rYield AArch64.Linux.Run.rWake AArch64.Linux.Run.rAgain
+    AArch64.Linux.Run.rMmap AArch64.Linux.Run.rMunmap AArch64.Linux.Run.rMprotect
+    AArch64.Linux.Run.rMprotectWith AArch64.Linux.Run.below AArch64.Linux.Run.mapLength
+    AArch64.Linux.Run.info AArch64.Linux.Run.softLimit AArch64.Linux.Run.hardLimit
+    AArch64.Linux.Threads.startProcess AArch64.Linux.Threads.singleProc AArch64.Linux.Threads.mainThread
+    AArch64.Linux.Threads.threadCpu AArch64.Linux.Threads.fromCpu AArch64.Linux.Threads.nthThread
+    AArch64.Linux.Threads.setThread AArch64.Linux.Threads.isAlive AArch64.Linux.Threads.anyAlive
+    AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.updateThread AArch64.Linux.Threads.applyCpu
+    AArch64.Linux.Threads.tx AArch64.Linux.Threads.retThread AArch64.Linux.Threads.hasFlag
+    AArch64.Linux.Threads.requiredThreadFlags AArch64.Linux.Threads.allowedThreadFlags
+    AArch64.Linux.Threads.isThreadClone AArch64.Linux.Threads.spawnedChild
+    AArch64.Linux.Threads.isPlainSvc AArch64.Linux.Threads.svcEvent
+    AArch64.Linux.MultiRun.runSchedule AArch64.Linux.MultiRun.runAction AArch64.Linux.MultiRun.runSlot
+    AArch64.Linux.MultiRun.stepThread AArch64.Linux.MultiRun.stepSvc AArch64.Linux.MultiRun.stepSignal
+    AArch64.Linux.MultiRun.pcheck AArch64.Linux.MultiRun.porElse
+    AArch64.Linux.MultiRun.hExitGroup AArch64.Linux.MultiRun.hExitThread
+    AArch64.Linux.MultiRun.hClone AArch64.Linux.MultiRun.hCloneInvalid AArch64.Linux.MultiRun.hFutexWake
+    AArch64.Linux.MultiRun.hFutexWaitUntimed AArch64.Linux.MultiRun.hFutexWaitTimed
+    AArch64.Linux.MultiRun.hFutexAgain AArch64.Linux.MultiRun.hPlainSvc
+    AArch64.Linux.MultiRun.wakeFifo AArch64.Linux.MultiRun.wakeCount
+    Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments Arm64.TwoThreadImage.runs launch sched_sigkill
+two_thread_sigkill_runs k4 = refl
+two_thread_sigkill_runs k64 = refl
+
+pub two_thread_sigkill : (p : PageSize)
+    → (evs : List KernelEvent) × (q : ProcessState)
+      × ProcSteps (startProcess p TwoThreadImage.image launch) evs q
+      × (q.status ≡ Signaled (SIGKILL # 7))
+two_thread_sigkill p =
+    let r = runSchedule_sound sched_sigkill (startProcess p TwoThreadImage.image launch) in
+    (r.0, runSchedule sched_sigkill (startProcess p TwoThreadImage.image launch), r.1, two_thread_sigkill_runs p)

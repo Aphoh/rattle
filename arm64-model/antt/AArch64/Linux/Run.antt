@@ -1,0 +1,327 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- An executable answer to the calls of `LinuxSvc`. Where Linux chooses, it makes one choice: all
+-- of a `write`, limits of 8 MiB and none, a machine with 4 GiB, and a mapping just below the last.
+-- It declines the rest, so every run with it is a trace of `LinuxSvc`.
+use AArch64.Linux.Abi.{
+    EAGAIN, map_private_anon, pageBytes, prot_rw, rlimits, sigaction_size, sys_exit, sys_exit_group, sys_futex, sys_mmap,
+    sys_mprotect, sys_munmap, sys_prlimit64, sys_rt_sigaction, sys_sched_yield, sys_sysinfo, sys_write, sysinfo_size
+}
+use AArch64.Linux.Process.{
+    LinuxState, LinuxSvc, aligned, allFree, allMapped, canCatch, exit, exit_group, exited, futexHolds, futex_again,
+    futex_wake, handled, isSignal, isWait, isWake, le64, mapAnon, mmap, mprotect, munmap, neg, pages, protOf, prlimit,
+    reprotect, ret, sched_yield, setOs, sigaction, sigaction_query, sysinfo, unmap, write, writeBytes, written, x
+}
+use AArch64.Memory.{Mem-canRead, Mem-canWrite, Perm, vmMetaUnit}
+use AArch64.Proofs.Run.{Answers, runWith, runWith_sound}
+use AArch64.Semantics.{Steps}
+use AArch64.State.{setMem}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, List, Nat, Option, [], addNat, divNat, eqBits, false, modNat, mulNat, none, refl, some, subNat, suc, true, zero, !◌, ◌#◌,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+}
+use X86.Proofs.Basics.{eq_of_beq}
+use X86.Std.List
+use std.Logic.{inl, inr}
+use std.Path.{subst}
+from native.Bool use eqb, leb, ltb
+
+-- `o` if `b` holds.
+unfoldable pub check : Bool → Option LinuxState → Option LinuxState
+check true o = o
+check false o = none
+
+check_true : (b : Bool) (o : Option LinuxState) (u : LinuxState) → check b o ≡ some u → b ≡ true
+unfolding check
+check_true true o u e = refl
+check_true false o u e = absurd cc
+
+check_rest : (b : Bool) (o : Option LinuxState) (u : LinuxState) → check b o ≡ some u → o ≡ some u
+unfolding check
+check_rest true o u e = e
+check_rest false o u e = absurd cc
+
+-- The first answer of two.
+unfoldable pub orElse : Option LinuxState → Option LinuxState → Option LinuxState
+orElse (some t) o = some t
+orElse none o = o
+
+orElse_sound : (s : LinuxState) (o1 o2 : Option LinuxState) (u : LinuxState)
+    → ((t : LinuxState) → o1 ≡ some t → LinuxSvc s t) → ((t : LinuxState) → o2 ≡ some t → LinuxSvc s t)
+    → orElse o1 o2 ≡ some u → LinuxSvc s u
+unfolding orElse
+orElse_sound s (some t) o2 u k1 k2 e = k1 u e
+orElse_sound s none o2 u k1 k2 e = k2 u e
+
+-- The answer `t` is right if `t` is what the call gives.
+done : (s t u : LinuxState) → LinuxSvc s t → some t ≡ some u → LinuxSvc s u
+done s t u h e = let q : t ≡ u = cc in subst (λ v. LinuxSvc s v) q h
+
+beq : (a b : Bits 64) → (a == b) ≡ true → a ≡ b
+beq a b e = eq_of_beq a b e
+
+not_true : (b : Bool) → (! b) ≡ true → b ≡ false
+not_true b e = grind
+
+some_or_none : (k : Nat) → (0 < k) ⊎ (k ≡ 0)
+some_or_none zero = inr refl
+some_or_none (suc m) = inl omega
+
+unfoldable pub rExitGroup : LinuxState → Option LinuxState
+rExitGroup s = check (x s 8 == sys_exit_group) (some (exited s))
+
+rExitGroup_sound : Answers LinuxSvc rExitGroup
+unfolding rExitGroup
+rExitGroup_sound s u e =
+    done s (exited s) u (exit_group (beq _ _ (check_true _ _ u e))) (check_rest _ _ u e)
+
+unfoldable pub rExit : LinuxState → Option LinuxState
+rExit s = check (x s 8 == sys_exit) (some (exited s))
+
+rExit_sound : Answers LinuxSvc rExit
+unfolding rExit
+rExit_sound s u e = done s (exited s) u (exit (beq _ _ (check_true _ _ u e))) (check_rest _ _ u e)
+
+-- All of the bytes.
+unfoldable pub rWrite : LinuxState → Option LinuxState
+rWrite s =
+    check (x s 8 == sys_write)
+      (check (Mem-canRead s.mem (x s 1) (Bits.toNat (x s 2))) (some (written s (Bits.toNat (x s 2)))))
+
+rWrite_sound : Answers LinuxSvc rWrite
+unfolding rWrite
+rWrite_sound s u e =
+  let e1 = check_rest _ _ u e in
+  done s _ u
+    (write (Bits.toNat (x s 2)) (beq _ _ (check_true _ _ u e)) omega (some_or_none (Bits.toNat (x s 2)))
+      (check_true _ _ u e1))
+    (check_rest _ _ u e1)
+
+unfoldable pub rSigaction : LinuxState → Option LinuxState
+rSigaction s =
+    check (x s 8 == sys_rt_sigaction) (check (x s 3 == 8 # 64) (check (x s 2 == 0 # 64)
+      (check (canCatch (Bits.toNat (x s 0))) (check (! (x s 1 == 0 # 64))
+        (check (Mem-canRead s.mem (x s 1) sigaction_size) (some (handled s)))))))
+
+rSigaction_sound : Answers LinuxSvc rSigaction
+unfolding rSigaction
+rSigaction_sound s u e =
+  let e1 = check_rest _ _ u e in
+  let e2 = check_rest _ _ u e1 in
+  let e3 = check_rest _ _ u e2 in
+  let e4 = check_rest _ _ u e3 in
+  let e5 = check_rest _ _ u e4 in
+  done s _ u
+    (sigaction (beq _ _ (check_true _ _ u e)) (beq _ _ (check_true _ _ u e1)) (beq _ _ (check_true _ _ u e2))
+      (check_true _ _ u e3) (not_true _ (check_true _ _ u e4)) (check_true _ _ u e5))
+    (check_rest _ _ u e5)
+
+unfoldable pub rSigactionQuery : LinuxState → Option LinuxState
+rSigactionQuery s =
+    check (x s 8 == sys_rt_sigaction) (check (x s 3 == 8 # 64) (check (x s 2 == 0 # 64)
+      (check (isSignal (Bits.toNat (x s 0))) (check (x s 1 == 0 # 64) (some (ret s (0 # 64)))))))
+
+rSigactionQuery_sound : Answers LinuxSvc rSigactionQuery
+unfolding rSigactionQuery
+rSigactionQuery_sound s u e =
+  let e1 = check_rest _ _ u e in
+  let e2 = check_rest _ _ u e1 in
+  let e3 = check_rest _ _ u e2 in
+  let e4 = check_rest _ _ u e3 in
+  done s _ u
+    (sigaction_query (beq _ _ (check_true _ _ u e)) (beq _ _ (check_true _ _ u e1)) (beq _ _ (check_true _ _ u e2))
+      (check_true _ _ u e3) (beq _ _ (check_true _ _ u e4)))
+    (check_rest _ _ u e4)
+
+-- RLIMIT_STACK's usual limits for every resource: 8 MiB, and none.
+unfoldable pub softLimit : Bits 64
+softLimit = 0x800000 # 64
+
+unfoldable pub hardLimit : Bits 64
+hardLimit = 0xffffffffffffffff # 64
+
+limits_ordered : Bits.toNat softLimit ≤ Bits.toNat hardLimit
+unfolding softLimit hardLimit X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+limits_ordered = omega
+
+unfoldable pub rPrlimit : LinuxState → Option LinuxState
+rPrlimit s =
+    check (x s 8 == sys_prlimit64) (check (x s 0 == 0 # 64) (check (ltb (Bits.toNat (x s 1)) rlimits)
+      (check (x s 2 == 0 # 64) (check (! (x s 3 == 0 # 64)) (check (Mem-canWrite s.mem (x s 3) 16)
+        (some (ret (setMem s (writeBytes s.mem (x s 3) (le64 softLimit ++ le64 hardLimit))) (0 # 64))))))))
+
+rPrlimit_sound : Answers LinuxSvc rPrlimit
+unfolding rPrlimit
+rPrlimit_sound s u e =
+  let e1 = check_rest _ _ u e in
+  let e2 = check_rest _ _ u e1 in
+  let e3 = check_rest _ _ u e2 in
+  let e4 = check_rest _ _ u e3 in
+  let e5 = check_rest _ _ u e4 in
+  done s _ u
+    (prlimit softLimit hardLimit (beq _ _ (check_true _ _ u e)) (beq _ _ (check_true _ _ u e1)) (check_true _ _ u e2)
+      (beq _ _ (check_true _ _ u e3)) (not_true _ (check_true _ _ u e4)) limits_ordered
+      (check_true _ _ u e5))
+    (check_rest _ _ u e5)
+
+-- One second up, 4 GiB of memory with 2 GiB free, no swap, one process, and bytes as the unit.
+unfoldable pub info : List (Bits 8)
+info = [
+    0x01 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8,
+    0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8,
+    0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x01 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x80 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8,
+    0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8,
+    0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8,
+    0x01 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8,
+    0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x01 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8 ]
+
+info_size : List.length info ≡ sysinfo_size
+unfolding info sysinfo_size
+info_size = refl
+
+unfoldable pub rSysinfo : LinuxState → Option LinuxState
+rSysinfo s =
+    check (x s 8 == sys_sysinfo) (check (Mem-canWrite s.mem (x s 0) sysinfo_size)
+      (some (ret (setMem s (writeBytes s.mem (x s 0) info)) (0 # 64))))
+
+rSysinfo_sound : Answers LinuxSvc rSysinfo
+unfolding rSysinfo
+rSysinfo_sound s u e =
+  let e1 = check_rest _ _ u e in
+  done s _ u (sysinfo info (beq _ _ (check_true _ _ u e)) info_size (check_true _ _ u e1)) (check_rest _ _ u e1)
+
+unfoldable pub rYield : LinuxState → Option LinuxState
+rYield s = check (x s 8 == sys_sched_yield) (some (ret s (0 # 64)))
+
+rYield_sound : Answers LinuxSvc rYield
+unfolding rYield
+rYield_sound s u e = done s _ u (sched_yield (beq _ _ (check_true _ _ u e))) (check_rest _ _ u e)
+
+unfoldable pub rWake : LinuxState → Option LinuxState
+rWake s = check (x s 8 == sys_futex) (check (isWake (x s 1)) (some (ret s (0 # 64))))
+
+rWake_sound : Answers LinuxSvc rWake
+unfolding rWake
+rWake_sound s u e =
+  let e1 = check_rest _ _ u e in
+  done s _ u (futex_wake (beq _ _ (check_true _ _ u e)) (check_true _ _ u e1)) (check_rest _ _ u e1)
+
+unfoldable pub rAgain : LinuxState → Option LinuxState
+rAgain s =
+    check (x s 8 == sys_futex) (check (isWait (x s 1)) (check (eqb (Bits.toNat (x s 0) % 4) 0)
+      (check (Mem-canRead s.mem (x s 0) 4) (check (! futexHolds s) (some (ret s (neg EAGAIN)))))))
+
+rAgain_sound : Answers LinuxSvc rAgain
+unfolding rAgain
+rAgain_sound s u e =
+  let e1 = check_rest _ _ u e in
+  let e2 = check_rest _ _ u e1 in
+  let e3 = check_rest _ _ u e2 in
+  let e4 = check_rest _ _ u e3 in
+  done s _ u
+    (futex_again (beq _ _ (check_true _ _ u e)) (check_true _ _ u e1) (grind (check_true _ _ u e2))
+      (check_true _ _ u e3) (not_true _ (check_true _ _ u e4)))
+    (check_rest _ _ u e4)
+
+-- The pages just below the last mapping.
+unfoldable pub below : LinuxState → Nat → Bits 64
+below s n = ((s.os.hint - n) / pageBytes s.os.page * pageBytes s.os.page) # 64
+
+unfoldable pub mapLength : LinuxState → Nat
+mapLength s = pages s.os.page (Bits.toNat (x s 1))
+
+unfoldable pub rMmap : LinuxState → Option LinuxState
+rMmap s =
+    check (x s 8 == sys_mmap) (check (x s 0 == 0 # 64) (check (x s 2 == prot_rw) (check (x s 3 == map_private_anon)
+      (check (x s 4 == 0xffffffffffffffff # 64) (check (x s 5 == 0 # 64) (check (ltb 0 (Bits.toNat (x s 1)))
+        (check (aligned s (below s (mapLength s))) (check (leb (Bits.toNat (below s (mapLength s)) + mapLength s) (2 ^ 48))
+          (check (allFree s.mem (below s (mapLength s)) (mapLength s))
+            (some (ret (setOs (setMem s (mapAnon s.mem (below s (mapLength s)) (mapLength s)))
+              (record s.os { hint = Bits.toNat (below s (mapLength s)) })) (below s (mapLength s)))))))))))))
+
+rMmap_sound : Answers LinuxSvc rMmap
+unfolding rMmap mapLength
+rMmap_sound s u e =
+  let e1 = check_rest _ _ u e in
+  let e2 = check_rest _ _ u e1 in
+  let e3 = check_rest _ _ u e2 in
+  let e4 = check_rest _ _ u e3 in
+  let e5 = check_rest _ _ u e4 in
+  let e6 = check_rest _ _ u e5 in
+  let e7 = check_rest _ _ u e6 in
+  let e8 = check_rest _ _ u e7 in
+  let e9 = check_rest _ _ u e8 in
+  done s _ u
+    (mmap (below s (pages s.os.page (Bits.toNat (x s 1))))
+      (beq _ _ (check_true _ _ u e), beq _ _ (check_true _ _ u e1), beq _ _ (check_true _ _ u e2),
+        beq _ _ (check_true _ _ u e3), beq _ _ (check_true _ _ u e4), beq _ _ (check_true _ _ u e5))
+      (grind (check_true _ _ u e6))
+      (check_true _ _ u e7, grind (check_true _ _ u e8), check_true _ _ u e9))
+    (check_rest _ _ u e9)
+
+unfoldable pub rMunmap : LinuxState → Option LinuxState
+rMunmap s =
+    check (x s 8 == sys_munmap) (check (aligned s (x s 0)) (check (ltb 0 (Bits.toNat (x s 1)))
+      (check (leb (Bits.toNat (x s 0) + mapLength s) (2 ^ 64))
+        (some (ret (setMem s (unmap s.mem (x s 0) (mapLength s))) (0 # 64))))))
+
+rMunmap_sound : Answers LinuxSvc rMunmap
+unfolding rMunmap mapLength
+rMunmap_sound s u e =
+  let e1 = check_rest _ _ u e in
+  let e2 = check_rest _ _ u e1 in
+  let e3 = check_rest _ _ u e2 in
+  done s _ u
+    (munmap (beq _ _ (check_true _ _ u e)) (check_true _ _ u e1) (grind (check_true _ _ u e2))
+      (grind (check_true _ _ u e3)))
+    (check_rest _ _ u e3)
+
+unfoldable pub rMprotectWith : LinuxState → Option (Option Perm) → Option LinuxState
+rMprotectWith s none = none
+rMprotectWith s (some q) =
+    check (x s 8 == sys_mprotect) (check (aligned s (x s 0)) (check (allMapped s.mem (x s 0) (mapLength s))
+      (some (ret (setMem s (reprotect s.mem (x s 0) (mapLength s) q)) (0 # 64)))))
+
+rMprotectWith_sound : (s u : LinuxState) (o : Option (Option Perm)) → protOf (x s 2) ≡ o
+    → rMprotectWith s o ≡ some u → LinuxSvc s u
+unfolding rMprotectWith mapLength
+rMprotectWith_sound s u none p e = absurd cc
+rMprotectWith_sound s u (some q) p e =
+  let e1 = check_rest _ _ u e in
+  let e2 = check_rest _ _ u e1 in
+  done s _ u (mprotect q (beq _ _ (check_true _ _ u e)) (check_true _ _ u e1) p (check_true _ _ u e2))
+    (check_rest _ _ u e2)
+
+unfoldable pub rMprotect : LinuxState → Option LinuxState
+rMprotect s = rMprotectWith s (protOf (x s 2))
+
+rMprotect_sound : Answers LinuxSvc rMprotect
+unfolding rMprotect
+rMprotect_sound s u e = rMprotectWith_sound s u (protOf (x s 2)) refl e
+
+unfoldable pub answerLinux : LinuxState → Option LinuxState
+answerLinux s =
+    orElse (rExitGroup s) (orElse (rExit s) (orElse (rWrite s) (orElse (rSigaction s) (orElse (rSigactionQuery s)
+      (orElse (rPrlimit s) (orElse (rSysinfo s) (orElse (rYield s) (orElse (rWake s) (orElse (rAgain s)
+        (orElse (rMmap s) (orElse (rMunmap s) (rMprotect s))))))))))))
+
+pub answers : Answers LinuxSvc answerLinux
+unfolding answerLinux
+answers s u e =
+    orElse_sound s _ _ u (rExitGroup_sound s) (λ t. orElse_sound s _ _ t (rExit_sound s)
+      (λ t. orElse_sound s _ _ t (rWrite_sound s) (λ t. orElse_sound s _ _ t (rSigaction_sound s)
+        (λ t. orElse_sound s _ _ t (rSigactionQuery_sound s) (λ t. orElse_sound s _ _ t (rPrlimit_sound s)
+          (λ t. orElse_sound s _ _ t (rSysinfo_sound s) (λ t. orElse_sound s _ _ t (rYield_sound s)
+            (λ t. orElse_sound s _ _ t (rWake_sound s) (λ t. orElse_sound s _ _ t (rAgain_sound s)
+              (λ t. orElse_sound s _ _ t (rMmap_sound s) (λ t. orElse_sound s _ _ t (rMunmap_sound s)
+                (rMprotect_sound s))))))))))))
+      e
+
+-- At most `n` steps of the process, up to a call that the answer declines.
+unfoldable pub runLinux : Nat → LinuxState → LinuxState
+runLinux n s = runWith answerLinux n s
+
+pub runLinux_sound : (n : Nat) (s : LinuxState) → Steps LinuxSvc s (runLinux n s)
+unfolding runLinux
+runLinux_sound n s = runWith_sound LinuxSvc answerLinux answers n s

@@ -1,0 +1,185 @@
+-- Copyright 2026 Google LLC
+-- SPDX-License-Identifier: Apache-2.0
+-- Translated from Lean to AnTT, 2026.
+-- Mirrors `AsmCore/Memory.lean` and `Arm64/Trusted/ISA/Memory.lean` of
+-- google-deepmind/code-verification at d0650dd: byte-addressable little-endian memory whose
+-- bytes carry an optional permission and per-byte OS metadata. `read*`/`write*` ignore
+-- permissions; the instructions check `canRead`/`canWrite`/`canExec` first. Writes keep
+-- permissions, and `canWrite` excludes executable bytes (W^X).
+use AArch64.Ops.{B8, D64, H16, M32, MemWidth, Q128, S32, SB8, SH16, SimdMemSize, X64}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, Nat, Option, addBits, eqBits, false, if◌then◌else◌, none, some, suc, true, zero, !◌, ◌#◌, ◌&&◌,
+    ◌+++◌, ◌+◌, ◌==◌, ◌||◌
+}
+
+pub record Perm : Type 0 where
+  pub r : Bool
+  pub w : Bool
+  pub x : Bool
+
+unfoldable pub Perm-rw : Perm
+Perm-rw = record { r = true; w = true; x = false }
+
+unfoldable pub Perm-rx : Perm
+Perm-rx = record { r = true; w = false; x = true }
+
+unfoldable pub Perm-ro : Perm
+Perm-ro = record { r = true; w = false; x = false }
+
+unfoldable pub Perm-frozen : Perm → Bool
+Perm-frozen p = (p.r || p.x) && ! p.w
+
+unfoldable pub Option-mapped : Option Perm → Bool
+Option-mapped none = false
+Option-mapped (some q) = true
+
+unfoldable pub Option-r : Option Perm → Bool
+Option-r none = false
+Option-r (some q) = q.r
+
+unfoldable pub Option-w : Option Perm → Bool
+Option-w none = false
+Option-w (some q) = q.w
+
+unfoldable pub Option-x : Option Perm → Bool
+Option-x none = false
+Option-x (some q) = q.x
+
+unfoldable pub Option-frozen : Option Perm → Bool
+Option-frozen none = false
+Option-frozen (some q) = Perm-frozen q
+
+-- Per-byte OS metadata: what fresh bytes get, an extra readability guard, and what a store does.
+pub record VmMeta (V : Type 0) : Type 0 where
+  pub defaultMeta : V
+  pub readable : V → Bool
+  pub onWrite : V → V
+
+instance unfoldable pub vmMetaUnit : VmMeta (Unit {0})
+vmMetaUnit = record { defaultMeta = tt; readable = λ _. true; onWrite = λ v. v }
+
+-- `none` is an untouched address: unmapped, byte 0.
+pub record Mem (V : Type 0) : Type 0 where
+  pub cells : Bits 64 → Option (Option (Perm × V) × Bits 8)
+
+module _ {V : Type 0} where
+  unfoldable pub Mem-empty : Mem V
+  Mem-empty = record { cells = λ _. none }
+
+  unfoldable pub cellPerm : Option (Option (Perm × V) × Bits 8) → Option Perm
+  cellPerm none = none
+  cellPerm (some c) = elim c.0 [ none ↦ none | some pv ↦ some pv.0 ]
+
+  unfoldable pub Mem-perm : Mem V → Bits 64 → Option Perm
+  Mem-perm m addr = cellPerm (m.cells addr)
+
+  unfoldable pub cellReadable : ⦃vm : VmMeta V⦄ → Option (Option (Perm × V) × Bits 8) → Bool
+  cellReadable ⦃vm⦄ none = true
+  cellReadable ⦃vm⦄ (some c) = elim c.0 [ none ↦ true | some pv ↦ vm.readable pv.1 ]
+
+  unfoldable pub Mem-metaReadable : ⦃vm : VmMeta V⦄ → Mem V → Bits 64 → Bool
+  Mem-metaReadable m addr = cellReadable (m.cells addr)
+
+  unfoldable pub Mem-read8 : Mem V → Bits 64 → Bits 8
+  Mem-read8 m addr = elim (m.cells addr) [ none ↦ 0 # 8 | some c ↦ c.1 ]
+
+  unfoldable pub cellOnWrite : ⦃vm : VmMeta V⦄ → Option (Option (Perm × V) × Bits 8) → Option (Perm × V)
+  cellOnWrite ⦃vm⦄ none = none
+  cellOnWrite ⦃vm⦄ (some c) = elim c.0 [ none ↦ none | some pv ↦ some (pv.0, vm.onWrite pv.1) ]
+
+  unfoldable pub Mem-write8 : ⦃vm : VmMeta V⦄ → Mem V → Bits 64 → Bits 8 → Mem V
+  Mem-write8 m addr val =
+      record { cells = λ a. if a == addr then some (cellOnWrite (m.cells addr), val) else m.cells a }
+
+  unfoldable pub Mem-read16 : Mem V → Bits 64 → Bits 16
+  Mem-read16 m addr = Mem-read8 m (addr + 1 # 64) +++ Mem-read8 m (addr + 0 # 64)
+
+  unfoldable pub Mem-write16 : ⦃vm : VmMeta V⦄ → Mem V → Bits 64 → Bits 16 → Mem V
+  Mem-write16 m addr val =
+    let m = Mem-write8 m (addr + 0 # 64) (Bits.slice val 0 8) in
+    Mem-write8 m (addr + 1 # 64) (Bits.slice val 8 8)
+
+  unfoldable pub Mem-read32 : Mem V → Bits 64 → Bits 32
+  Mem-read32 m addr =
+      Mem-read8 m (addr + 3 # 64) +++ Mem-read8 m (addr + 2 # 64) +++ Mem-read8 m (addr + 1 # 64)
+        +++ Mem-read8 m (addr + 0 # 64)
+
+  unfoldable pub Mem-write32 : ⦃vm : VmMeta V⦄ → Mem V → Bits 64 → Bits 32 → Mem V
+  Mem-write32 m addr val =
+    let m = Mem-write8 m (addr + 0 # 64) (Bits.slice val 0 8) in
+    let m = Mem-write8 m (addr + 1 # 64) (Bits.slice val 8 8) in
+    let m = Mem-write8 m (addr + 2 # 64) (Bits.slice val 16 8) in
+    Mem-write8 m (addr + 3 # 64) (Bits.slice val 24 8)
+
+  unfoldable pub Mem-read64 : Mem V → Bits 64 → Bits 64
+  Mem-read64 m addr =
+      Mem-read8 m (addr + 7 # 64) +++ Mem-read8 m (addr + 6 # 64) +++ Mem-read8 m (addr + 5 # 64)
+        +++ Mem-read8 m (addr + 4 # 64) +++ Mem-read8 m (addr + 3 # 64) +++ Mem-read8 m (addr + 2 # 64)
+        +++ Mem-read8 m (addr + 1 # 64) +++ Mem-read8 m (addr + 0 # 64)
+
+  unfoldable pub Mem-write64 : ⦃vm : VmMeta V⦄ → Mem V → Bits 64 → Bits 64 → Mem V
+  Mem-write64 m addr val =
+    let m = Mem-write8 m (addr + 0 # 64) (Bits.slice val 0 8) in
+    let m = Mem-write8 m (addr + 1 # 64) (Bits.slice val 8 8) in
+    let m = Mem-write8 m (addr + 2 # 64) (Bits.slice val 16 8) in
+    let m = Mem-write8 m (addr + 3 # 64) (Bits.slice val 24 8) in
+    let m = Mem-write8 m (addr + 4 # 64) (Bits.slice val 32 8) in
+    let m = Mem-write8 m (addr + 5 # 64) (Bits.slice val 40 8) in
+    let m = Mem-write8 m (addr + 6 # 64) (Bits.slice val 48 8) in
+    Mem-write8 m (addr + 7 # 64) (Bits.slice val 56 8)
+
+  unfoldable pub Mem-allPerm : Mem V → (Option Perm → Bool) → Bits 64 → Nat → Bool
+  Mem-allPerm m p addr zero = true
+  Mem-allPerm m p addr (suc n) = p (Mem-perm m addr) && Mem-allPerm m p (addr + 1 # 64) n
+
+  unfoldable pub Mem-allMetaReadable : ⦃vm : VmMeta V⦄ → Mem V → Bits 64 → Nat → Bool
+  Mem-allMetaReadable m addr zero = true
+  Mem-allMetaReadable m addr (suc n) = Mem-metaReadable m addr && Mem-allMetaReadable m (addr + 1 # 64) n
+
+  unfoldable pub Mem-canRead : ⦃vm : VmMeta V⦄ → Mem V → Bits 64 → Nat → Bool
+  Mem-canRead m addr n = Mem-allPerm m Option-r addr n && Mem-allMetaReadable m addr n
+
+  unfoldable pub Mem-canWrite : Mem V → Bits 64 → Nat → Bool
+  Mem-canWrite m addr n = Mem-allPerm m (λ p. Option-w p && ! Option-x p) addr n
+
+  unfoldable pub Mem-canExec : Mem V → Bits 64 → Nat → Bool
+  Mem-canExec m addr n = Mem-allPerm m Option-x addr n
+
+  unfoldable pub Mem-readSized : Mem V → MemWidth → (signed : Bool) → Bits 64 → Bits 64
+  Mem-readSized m B8 signed addr =
+      if signed then Bits.sext 64 (Mem-read8 m addr) else Bits.zext 64 (Mem-read8 m addr)
+  Mem-readSized m H16 signed addr =
+      if signed then Bits.sext 64 (Mem-read16 m addr) else Bits.zext 64 (Mem-read16 m addr)
+  Mem-readSized m M32 signed addr =
+      if signed then Bits.sext 64 (Mem-read32 m addr) else Bits.zext 64 (Mem-read32 m addr)
+  Mem-readSized m X64 signed addr = Mem-read64 m addr
+
+  unfoldable pub Mem-writeSized : ⦃vm : VmMeta V⦄ → Mem V → MemWidth → Bits 64 → Bits 64 → Mem V
+  Mem-writeSized m B8 addr val = Mem-write8 m addr (Bits.zext 8 val)
+  Mem-writeSized m H16 addr val = Mem-write16 m addr (Bits.zext 16 val)
+  Mem-writeSized m M32 addr val = Mem-write32 m addr (Bits.zext 32 val)
+  Mem-writeSized m X64 addr val = Mem-write64 m addr val
+
+  unfoldable pub Mem-read128 : Mem V → Bits 64 → Bits 128
+  Mem-read128 m addr = Mem-read64 m (addr + 8 # 64) +++ Mem-read64 m addr
+
+  unfoldable pub Mem-write128 : ⦃vm : VmMeta V⦄ → Mem V → Bits 64 → Bits 128 → Mem V
+  Mem-write128 m addr val =
+    let m = Mem-write64 m addr (Bits.slice val 0 64) in
+    Mem-write64 m (addr + 8 # 64) (Bits.slice val 64 64)
+
+  unfoldable pub Mem-readSimdSized : Mem V → SimdMemSize → Bits 64 → Bits 128
+  Mem-readSimdSized m SB8 addr = Bits.zext 128 (Mem-read8 m addr)
+  Mem-readSimdSized m SH16 addr = Bits.zext 128 (Mem-read16 m addr)
+  Mem-readSimdSized m S32 addr = Bits.zext 128 (Mem-read32 m addr)
+  Mem-readSimdSized m D64 addr = Bits.zext 128 (Mem-read64 m addr)
+  Mem-readSimdSized m Q128 addr = Mem-read128 m addr
+
+  unfoldable pub Mem-writeSimdSized : ⦃vm : VmMeta V⦄ → Mem V → SimdMemSize → Bits 64 → Bits 128 → Mem V
+  Mem-writeSimdSized m SB8 addr val = Mem-write8 m addr (Bits.zext 8 val)
+  Mem-writeSimdSized m SH16 addr val = Mem-write16 m addr (Bits.zext 16 val)
+  Mem-writeSimdSized m S32 addr val = Mem-write32 m addr (Bits.zext 32 val)
+  Mem-writeSimdSized m D64 addr val = Mem-write64 m addr (Bits.zext 64 val)
+  Mem-writeSimdSized m Q128 addr val = Mem-write128 m addr val

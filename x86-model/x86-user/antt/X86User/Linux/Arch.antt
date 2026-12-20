@@ -1,0 +1,427 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Architecture interface for the shared Linux layer (`X86User.Linux`), together with the x86-64
+-- instance and the AArch64 (asm-generic) syscall number table.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, eqNat, max, none, some, subBits, suc, zero,
+  ◌#◌, ◌&&◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Interrupt.{DebugCause, ErrorIndex, Exception}
+use X86.State.Interrupt.Exception.{
+  alignmentCheck, debug, divideError, generalProtection, invalidOpcode, stackFault,
+}
+use X86.State.Regs.{UserRegs, eqGpr}
+use X86.State.Regs.Gpr.{r10, r8, r9, rax, rdi, rdx, rsi, rsp}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Signal.{
+  BUS_ADRALN, FPE_INTDIV, ILL_ILLOPN, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, SI_KERNEL, Signo,
+  TRAP_TRACE,
+}
+use X86User.Abi.Sysno
+use X86User.Abi.Sysno.{Sysno, X32_SYSCALL_BIT, eqSysno}
+use X86User.Linux.Interface.{SigInfo}
+use X86User.Linux.Monad.{M, callNumber, syscallArgs}
+use X86User.Linux.Signal.Frame.{Overlay, State-sigframeRoom, setupSigframe}
+use X86User.Linux.State.{Sigaction, State}
+use X86User.Machine.AddressSpace.{Buffer}
+use X86User.Machine.Interface.{U64}
+
+-- Signal raised by a synchronous CPU fault.
+pub record FaultSignal : Type 0 where
+  pub signo : Signo
+  pub code : Bits 32
+  pub addr : U64
+
+-- Architecture-specific hooks for the shared Linux process model.
+pub record Arch : Type 1 where
+  -- User-mode register state and synchronous CPU exception type.
+  pub Regs : Type 0
+  pub Fault : Type 0
+
+  -- Syscall entry/return register accessors.
+  pub callNumber : Regs → Nat
+  pub rawCallNumber : Regs → U64
+  pub setCallNumber : Regs → U64 → Regs
+  pub syscallArgs : Regs → List U64
+  pub arg : Regs → Nat → U64
+  pub setResult : Regs → U64 → Regs
+
+  -- Instruction pointer, stack pointer, and syscall instruction size (bytes).
+  pub pc : Regs → U64
+  pub sp : Regs → U64
+  pub syscallSize : Nat
+  pub advancePc : Regs → Nat → Regs
+  pub rewindPc : Regs → Nat → Regs
+
+  -- Syscall-number table and unassigned-number predicate.
+  pub decodeSysno : Nat → Option Sysno
+  pub encodeSysno : Sysno → Nat
+  pub unassigned : (calls number : Nat) → Bool
+
+  -- Signal frame layout hooks (`Signal/Frame.antt`).
+  pub sigframeRoom : State → Nat → Sigaction → U64 → Buffer
+  pub setupSigframe : Nat → Sigaction → SigInfo → Overlay → Regs → M Regs
+
+  -- Fault-to-signal mapping (`Signal/Fault.antt`).
+  pub faultSignal : Regs → Fault → Option FaultSignal
+
+abbrev pub amongFor : (arch : Arch) (calls : List Sysno) (n : Nat) → Bool
+amongFor arch calls n = List.contains (List.map arch.encodeSysno calls) n
+
+-- ## x86-64 instance
+
+-- Numbers of no call on x86-64. Besides `Sysno.unimplemented`, Linux skips 337 to 423 and has none
+-- from `calls` up. Left out are those of x32, which adds `X32_SYSCALL_BIT` and has calls of its
+-- own up to 547.
+unfoldable pub x86Unassigned : (calls number : Nat) → Bool
+x86Unassigned calls number =
+    List.contains Sysno.unimplemented number
+    || (337 ≤ᵇ number && number <ᵇ 424)
+    || (calls ≤ᵇ number && (number <ᵇ X32_SYSCALL_BIT || X32_SYSCALL_BIT + max calls 548 ≤ᵇ number))
+
+abbrev pub x86Arg : (u : UserRegs) (index : Nat) → U64
+x86Arg u zero = Table.get u.gpr rdi
+x86Arg u (suc zero) = Table.get u.gpr rsi
+x86Arg u (suc (suc zero)) = Table.get u.gpr rdx
+x86Arg u (suc (suc (suc zero))) = Table.get u.gpr r10
+x86Arg u (suc (suc (suc (suc zero)))) = Table.get u.gpr r8
+x86Arg u (suc (suc (suc (suc (suc zero))))) = Table.get u.gpr r9
+x86Arg _ _ = 0 # 64
+
+abbrev pub x86FaultSignal : (u : UserRegs) (e : Exception) → Option FaultSignal
+x86FaultSignal u divideError = some (record { signo = SIGFPE; code = FPE_INTDIV; addr = u.rip })
+x86FaultSignal u (debug DebugCause.singleStep) =
+    some (record { signo = SIGTRAP; code = TRAP_TRACE; addr = u.rip })
+x86FaultSignal u invalidOpcode = some (record { signo = SIGILL; code = ILL_ILLOPN; addr = u.rip })
+x86FaultSignal _ (stackFault _) = some (record { signo = SIGBUS; code = SI_KERNEL; addr = 0 # 64 })
+x86FaultSignal _ (generalProtection record { index = ErrorIndex.none; .. }) =
+    some (record { signo = SIGSEGV; code = SI_KERNEL; addr = 0 # 64 })
+x86FaultSignal _ (alignmentCheck _) =
+    some (record { signo = SIGBUS; code = BUS_ADRALN; addr = 0 # 64 })
+x86FaultSignal _ _ = none
+
+abbrev pub x86Arch : Arch
+x86Arch = record {
+  Regs = UserRegs;
+  Fault = Exception;
+  callNumber = callNumber;
+  rawCallNumber = λ u. Table.get u.gpr rax;
+  setCallNumber = λ u n. record u { gpr = Table.set u.gpr rax n };
+  syscallArgs = syscallArgs;
+  arg = x86Arg;
+  setResult = λ u r. record u { gpr = Table.set u.gpr rax r };
+  pc = λ u. u.rip;
+  sp = λ u. Table.get u.gpr rsp;
+  syscallSize = 2;
+  advancePc = λ u n. record u { rip = u.rip + Bits.ofNat 64 n };
+  rewindPc = λ u n. record u { rip = u.rip - Bits.ofNat 64 n };
+  decodeSysno = Sysno.decode;
+  encodeSysno = Sysno.number;
+  unassigned = x86Unassigned;
+  sigframeRoom = State-sigframeRoom;
+  setupSigframe = setupSigframe;
+  faultSignal = x86FaultSignal;
+}
+
+-- ## AArch64 (asm-generic) syscall number table
+-- Mirrors `Arm64Refinement.A64Kernel.numbers`.
+
+unfoldable pub aarch64Numbers : List (Nat × Sysno)
+aarch64Numbers = [
+  (5, Sysno.setxattr),
+  (6, Sysno.lsetxattr),
+  (7, Sysno.fsetxattr),
+  (8, Sysno.getxattr),
+  (9, Sysno.lgetxattr),
+  (10, Sysno.fgetxattr),
+  (11, Sysno.listxattr),
+  (12, Sysno.llistxattr),
+  (13, Sysno.flistxattr),
+  (14, Sysno.removexattr),
+  (15, Sysno.lremovexattr),
+  (16, Sysno.fremovexattr),
+  (17, Sysno.getcwd),
+  (19, Sysno.eventfd2),
+  (20, Sysno.epoll_create1),
+  (21, Sysno.epoll_ctl),
+  (22, Sysno.epoll_pwait),
+  (23, Sysno.dup),
+  (24, Sysno.dup3),
+  (25, Sysno.fcntl),
+  (26, Sysno.inotify_init1),
+  (27, Sysno.inotify_add_watch),
+  (28, Sysno.inotify_rm_watch),
+  (29, Sysno.ioctl),
+  (30, Sysno.ioprio_set),
+  (31, Sysno.ioprio_get),
+  (32, Sysno.flock),
+  (33, Sysno.mknodat),
+  (34, Sysno.mkdirat),
+  (35, Sysno.unlinkat),
+  (36, Sysno.symlinkat),
+  (37, Sysno.linkat),
+  (38, Sysno.renameat),
+  (39, Sysno.umount2),
+  (40, Sysno.mount),
+  (41, Sysno.pivot_root),
+  (43, Sysno.statfs),
+  (44, Sysno.fstatfs),
+  (45, Sysno.truncate),
+  (46, Sysno.ftruncate),
+  (47, Sysno.fallocate),
+  (48, Sysno.faccessat),
+  (49, Sysno.chdir),
+  (50, Sysno.fchdir),
+  (51, Sysno.chroot),
+  (52, Sysno.fchmod),
+  (53, Sysno.fchmodat),
+  (54, Sysno.fchownat),
+  (55, Sysno.fchown),
+  (56, Sysno.openat),
+  (57, Sysno.close),
+  (58, Sysno.vhangup),
+  (59, Sysno.pipe2),
+  (60, Sysno.quotactl),
+  (61, Sysno.getdents64),
+  (62, Sysno.lseek),
+  (63, Sysno.read),
+  (64, Sysno.write),
+  (65, Sysno.readv),
+  (66, Sysno.writev),
+  (67, Sysno.pread64),
+  (68, Sysno.pwrite64),
+  (69, Sysno.preadv),
+  (70, Sysno.pwritev),
+  (71, Sysno.sendfile),
+  (72, Sysno.pselect6),
+  (73, Sysno.ppoll),
+  (74, Sysno.signalfd4),
+  (76, Sysno.splice),
+  (77, Sysno.tee),
+  (78, Sysno.readlinkat),
+  (79, Sysno.newfstatat),
+  (80, Sysno.fstat),
+  (81, Sysno.sync),
+  (82, Sysno.fsync),
+  (83, Sysno.fdatasync),
+  (84, Sysno.sync_file_range),
+  (85, Sysno.timerfd_create),
+  (86, Sysno.timerfd_settime),
+  (87, Sysno.timerfd_gettime),
+  (88, Sysno.utimensat),
+  (90, Sysno.capget),
+  (91, Sysno.capset),
+  (92, Sysno.personality),
+  (93, Sysno.exit),
+  (94, Sysno.exit_group),
+  (95, Sysno.waitid),
+  (96, Sysno.set_tid_address),
+  (97, Sysno.unshare),
+  (98, Sysno.futex),
+  (99, Sysno.set_robust_list),
+  (100, Sysno.get_robust_list),
+  (101, Sysno.nanosleep),
+  (102, Sysno.getitimer),
+  (103, Sysno.setitimer),
+  (107, Sysno.timer_create),
+  (108, Sysno.timer_gettime),
+  (109, Sysno.timer_getoverrun),
+  (110, Sysno.timer_settime),
+  (111, Sysno.timer_delete),
+  (112, Sysno.clock_settime),
+  (113, Sysno.clock_gettime),
+  (114, Sysno.clock_getres),
+  (115, Sysno.clock_nanosleep),
+  (116, Sysno.syslog),
+  (118, Sysno.sched_setparam),
+  (119, Sysno.sched_setscheduler),
+  (120, Sysno.sched_getscheduler),
+  (121, Sysno.sched_getparam),
+  (122, Sysno.sched_setaffinity),
+  (123, Sysno.sched_getaffinity),
+  (124, Sysno.sched_yield),
+  (125, Sysno.sched_get_priority_max),
+  (126, Sysno.sched_get_priority_min),
+  (127, Sysno.sched_rr_get_interval),
+  (128, Sysno.restart_syscall),
+  (129, Sysno.kill),
+  (130, Sysno.tkill),
+  (131, Sysno.tgkill),
+  (132, Sysno.sigaltstack),
+  (133, Sysno.rt_sigsuspend),
+  (134, Sysno.rt_sigaction),
+  (135, Sysno.rt_sigprocmask),
+  (136, Sysno.rt_sigpending),
+  (137, Sysno.rt_sigtimedwait),
+  (138, Sysno.rt_sigqueueinfo),
+  (139, Sysno.rt_sigreturn),
+  (140, Sysno.setpriority),
+  (141, Sysno.getpriority),
+  (143, Sysno.setregid),
+  (144, Sysno.setgid),
+  (145, Sysno.setreuid),
+  (146, Sysno.setuid),
+  (147, Sysno.setresuid),
+  (148, Sysno.getresuid),
+  (149, Sysno.setresgid),
+  (150, Sysno.getresgid),
+  (151, Sysno.setfsuid),
+  (152, Sysno.setfsgid),
+  (153, Sysno.times),
+  (154, Sysno.setpgid),
+  (155, Sysno.getpgid),
+  (156, Sysno.getsid),
+  (157, Sysno.setsid),
+  (158, Sysno.getgroups),
+  (159, Sysno.setgroups),
+  (160, Sysno.uname),
+  (161, Sysno.sethostname),
+  (162, Sysno.setdomainname),
+  (163, Sysno.getrlimit),
+  (164, Sysno.setrlimit),
+  (165, Sysno.getrusage),
+  (166, Sysno.umask),
+  (167, Sysno.prctl),
+  (168, Sysno.getcpu),
+  (169, Sysno.gettimeofday),
+  (170, Sysno.settimeofday),
+  (171, Sysno.adjtimex),
+  (172, Sysno.getpid),
+  (173, Sysno.getppid),
+  (174, Sysno.getuid),
+  (175, Sysno.geteuid),
+  (176, Sysno.getgid),
+  (177, Sysno.getegid),
+  (178, Sysno.gettid),
+  (179, Sysno.sysinfo),
+  (180, Sysno.mq_open),
+  (181, Sysno.mq_unlink),
+  (182, Sysno.mq_timedsend),
+  (183, Sysno.mq_timedreceive),
+  (184, Sysno.mq_notify),
+  (185, Sysno.mq_getsetattr),
+  (186, Sysno.msgget),
+  (187, Sysno.msgctl),
+  (188, Sysno.msgrcv),
+  (189, Sysno.msgsnd),
+  (190, Sysno.semget),
+  (191, Sysno.semctl),
+  (192, Sysno.semtimedop),
+  (193, Sysno.semop),
+  (194, Sysno.shmget),
+  (195, Sysno.shmctl),
+  (196, Sysno.shmat),
+  (197, Sysno.shmdt),
+  (198, Sysno.socket),
+  (199, Sysno.socketpair),
+  (200, Sysno.bind),
+  (201, Sysno.listen),
+  (202, Sysno.accept),
+  (203, Sysno.connect),
+  (204, Sysno.getsockname),
+  (205, Sysno.getpeername),
+  (206, Sysno.sendto),
+  (207, Sysno.recvfrom),
+  (208, Sysno.setsockopt),
+  (209, Sysno.getsockopt),
+  (210, Sysno.shutdown),
+  (211, Sysno.sendmsg),
+  (212, Sysno.recvmsg),
+  (213, Sysno.readahead),
+  (214, Sysno.brk),
+  (215, Sysno.munmap),
+  (216, Sysno.mremap),
+  (217, Sysno.add_key),
+  (218, Sysno.request_key),
+  (219, Sysno.keyctl),
+  (220, Sysno.clone),
+  (221, Sysno.execve),
+  (222, Sysno.mmap),
+  (223, Sysno.fadvise64),
+  (226, Sysno.mprotect),
+  (227, Sysno.msync),
+  (228, Sysno.mlock),
+  (229, Sysno.munlock),
+  (230, Sysno.mlockall),
+  (231, Sysno.munlockall),
+  (232, Sysno.mincore),
+  (233, Sysno.madvise),
+  (235, Sysno.mbind),
+  (236, Sysno.get_mempolicy),
+  (237, Sysno.set_mempolicy),
+  (240, Sysno.rt_tgsigqueueinfo),
+  (242, Sysno.accept4),
+  (243, Sysno.recvmmsg),
+  (260, Sysno.wait4),
+  (261, Sysno.prlimit64),
+  (264, Sysno.name_to_handle_at),
+  (266, Sysno.clock_adjtime),
+  (267, Sysno.syncfs),
+  (268, Sysno.setns),
+  (269, Sysno.sendmmsg),
+  (270, Sysno.process_vm_readv),
+  (271, Sysno.process_vm_writev),
+  (272, Sysno.kcmp),
+  (274, Sysno.sched_setattr),
+  (275, Sysno.sched_getattr),
+  (276, Sysno.renameat2),
+  (277, Sysno.seccomp),
+  (278, Sysno.getrandom),
+  (279, Sysno.memfd_create),
+  (281, Sysno.execveat),
+  (283, Sysno.membarrier),
+  (284, Sysno.mlock2),
+  (285, Sysno.copy_file_range),
+  (286, Sysno.preadv2),
+  (287, Sysno.pwritev2),
+  (289, Sysno.pkey_alloc),
+  (291, Sysno.statx),
+  (293, Sysno.rseq),
+  (424, Sysno.pidfd_send_signal),
+  (428, Sysno.open_tree),
+  (429, Sysno.move_mount),
+  (430, Sysno.fsopen),
+  (431, Sysno.fsconfig),
+  (432, Sysno.fsmount),
+  (433, Sysno.fspick),
+  (434, Sysno.pidfd_open),
+  (435, Sysno.clone3),
+  (436, Sysno.close_range),
+  (437, Sysno.openat2),
+  (438, Sysno.pidfd_getfd),
+  (439, Sysno.faccessat2),
+  (441, Sysno.epoll_pwait2),
+  (442, Sysno.mount_setattr),
+  (443, Sysno.quotactl_fd),
+  (444, Sysno.landlock_create_ruleset),
+  (445, Sysno.landlock_add_rule),
+  (446, Sysno.landlock_restrict_self),
+  (449, Sysno.futex_waitv),
+  (450, Sysno.set_mempolicy_home_node),
+  (451, Sysno.cachestat),
+  (452, Sysno.fchmodat2),
+  (457, Sysno.statmount),
+  (458, Sysno.listmount),
+  (459, Sysno.lsm_get_self_attr),
+  (461, Sysno.lsm_list_modules),
+  (462, Sysno.mseal),
+  (463, Sysno.setxattrat),
+  (464, Sysno.getxattrat),
+  (465, Sysno.listxattrat),
+  (466, Sysno.removexattrat),
+  (467, Sysno.open_tree_attr),
+  (468, Sysno.file_getattr),
+  (469, Sysno.file_setattr),
+]
+
+unfoldable pub aarch64Decode : (number : Nat) → Option Sysno
+aarch64Decode number = List.lookup number aarch64Numbers
+
+unfoldable pub aarch64Number : (call : Sysno) → Nat
+aarch64Number call =
+    Option.getD (Option.map (λ x. x.0) (List.find? (λ x. x.1 == call) aarch64Numbers)) 0

@@ -1,0 +1,88 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The MIR that `tools/arm64-asm`'s `--whole` compiles: the program that `main` reaches in some `.rtb`
+//! files, after the same inliner and simplifier. A proof about that backend's code quotes it.
+
+use base::ItemId;
+use codegen::{Named, Unit};
+use file_header::Header;
+use limits::CompilationConfig;
+use mir_library::{Bodies, Library};
+use mir_optimizer::Budget;
+use pool::Pool;
+
+#[unconfined]
+pub fn quote(paths: &[String]) -> Result<Vec<u8>, String> {
+    let mut crates = Vec::new();
+    let mut main = None;
+    for path in paths {
+        let b = load(path.as_str())?;
+        for def in b.functions() {
+            if let Some(prefix) = def.name.as_str().strip_suffix("::main") {
+                if !prefix.contains("::") {
+                    if main.is_some() {
+                        return Err(String::from("error: more than one `main`"));
+                    }
+                    main = Some(def.id);
+                }
+            }
+        }
+        crates.push(b);
+    }
+    let Some(entry) = main else {
+        return Err(String::from("error: no `main`"));
+    };
+    let b = Bodies::program(crates, vec![entry])
+        .map_err(|name| format!("error: two definitions of {}", name.as_str()))?;
+    let units = optimize(b)?;
+    let text = format!("-- main {}\n{}", entry.to_bits(), crate::terms::of_crates(units.as_slice()));
+    Ok(text.into_bytes())
+}
+
+fn optimize(b: Bodies) -> Result<Vec<Unit>, String> {
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    for def in b.functions() {
+        if let Some(body) = &def.source {
+            functions.push(Named::new(def.id, def.name.clone(), body.function.clone()));
+        }
+    }
+    for it in b.declarations() {
+        declarations.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
+    }
+    let units = [Unit::new(functions, declarations)];
+    let limits = CompilationConfig::default();
+    let program = [b];
+    let library = Library::new(&program, limits);
+    let budget = Budget {
+        sees_all_calls: true,
+        specializes_pointers: false,
+        ..Budget::large()
+    };
+    let run = mir_optimizer::rewrite(
+        ItemId::root("the whole program"),
+        &program[0],
+        library.lend(),
+        library.lend(),
+        budget,
+        &Pool::new(1),
+    );
+    apply::apply(&units, &[run], limits).map_err(|e| format!("error: MIR optimization: {e:?}"))
+}
+
+#[unconfined]
+fn load(path: &str) -> Result<Bodies, String> {
+    let damaged = || format!("error: {path} isn't a file of bodies");
+    let raw = std::fs::read(path).map_err(|_| format!("error: can't read {path}"))?;
+    let bytes = match mir_library::without_directory(&raw) {
+        Some(length) => raw.get(..length).ok_or_else(damaged)?,
+        None => raw.as_slice(),
+    };
+    let (header, rest) = Header::split(bytes).ok_or_else(damaged)?;
+    if header.kind != b"bodies" {
+        return Err(damaged());
+    }
+    let (_, rest) = file_header::split_versions(rest).ok_or_else(damaged)?;
+    let (_, rest) = codegen::split_limits(rest).ok_or_else(damaged)?;
+    encoding::from_bytes(rest).map_err(|_| damaged())
+}

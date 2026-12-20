@@ -1,0 +1,1819 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A symbolic executor for straight-line A64 code that runs on a stack at an unknown address, and
+-- its soundness. A value is a constant, an offset from the entry sp, an offset from `tpidr_el0`, or
+-- an entry register; memory
+-- is the entry memory under the stores so far.
+use AArch64.Memory.{
+    Mem, Mem-allPerm, Mem-canExec, Mem-canRead, Mem-canWrite, Mem-perm, Mem-read16, Mem-read32, Mem-read64, Mem-read8, Mem-readSized, Mem-write8, Mem-write16,
+    Mem-write32, Mem-write64, Mem-writeSized, Option-r, Option-w, Option-x, Perm, Perm-rw, vmMetaUnit
+}
+use AArch64.Eval.{extendVal, execAddSubExt, execCondSelect, condSelectResult, execAddSubImm, execAddSubShift, execBitfield, execLogicalImm, execLogicalShift, execMoveWide, applyWb, checkAddrSPAligned, checkRegSPAligned, evalAddrMode, execInstPure, execLdarStlr, execSysReg, execCas, execAtomicRmw, execLdrLit, casExpected, execLdp, execLdr, execStp, execStr, AddrMode-baseReg, MemWidth-regWidth, evalLogical, moveWideResult, shiftVal, evalAddSub, evalAddSubAt, AddSubOp-isSub, AddSubOp-setFlags, finishFlags, flagsIf, narrow, optionGetD, setPStateOpt}
+use AArch64.Ops.{AtomicOp, evalAtomicOp, B8, BitfieldOp, CondCode, ConditionHolds, H16, M32, MemWidth, MemWidth-bytes, MemWidth-isAligned, PState, PState-zero, RegWidth-toMemWidth, evalBitfield, RegWidth, W32, W64, X64, eqMemWidth}
+use AArch64.Proofs.Insn.{awc_add, awc_sub}
+use AArch64.State.{CpuState, Running, advancePC, setMem, setPC, spAligned, readReg, readReg32, readReg64, setPState, writeReg, writeReg64, writeRegs, writeSp}
+use AArch64.Syntax.{UXTX, addSubExt, 
+    ADD, ADDS, AddSubOp, CSEL, CSINC, CSINV, CSNEG, CondSelectOp, condSelect, AddrMode, ShiftType, Instr, LogicalOp, MOVK, MOVN, MOVZ, MoveWideOp, Offset, PostIndex, PreIndex, Reg, Reg-lr,
+    RegOffset, SUB, SUBS, UnscaledOffset, addSubImm, addSubShift, adr, b, bCond, bitfield, bl, cbz, gpr, ldarStlr, ldp, ldr,
+    logicalImm, logicalShift, moveWide, ret, sp, stp, str, sysReg, xzr, cas, atomicRmw, ldrLit
+}
+
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+from AArch64.Syntax use dataProc2, dataProc3, UDIV, MSUB
+from AArch64.Eval use execDataProc2, execDataProc3, dataProc2Result, dataProc3Result
+use X86.Init.{
+    Bool, List, Nat, Option, [], addBits, addNat, eqBits, false, subNat, if◌then◌else◌, modNat, none, refl, some, subBits, suc, true, zero,
+    eqBool, eqNat, ◌!=◌, ◌&&&◌, ◌<<<◌, ◌%◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌, ◌&&◌, ◌||◌, ◌#◌, ◌+◌, ◌==◌, ◌∷◌,
+    divBits, mulBits, ◌*◌, ◌/◌, ◌≡◌, ◌⊎◌
+}
+use std.Logic.{inl, inr}
+use X86.Proofs.Basics.{by_cases, eq_of_beq}
+use AArch64.Proofs.Mem.{
+    Apart, Outside, add_beq, add_zero, toNat_add, allPerm_of, canRead_unit, ne_of_outside, outside_shift, perm_write8, read64_write64,
+    read8_write64_outside, read8_write8
+}
+use AArch64.Decode.{decode}
+use AArch64.Semantics.{Step, Steps, SvcRel, exec, fetchMem, isSvc0, stay, step}
+from native.Bool use eqb, leb, ltb
+use native.Bits.{bit_and-two-pow-sub-one}
+use std.Path.{ap, fun_ext, subst, sym, ◌∙◌}
+
+pub data Val : Type 0 where
+  lit : Bits 64 → Val
+  rel : Bits 64 → Val
+  tls : Bits 64 → Val
+  arg : Bits 5 → Val
+
+pub record Wr : Type 0 where
+  pub w : MemWidth
+  pub a : Val
+  pub v : Val
+
+pub record Sym : Type 0 where
+  pub regs : Bits 5 → Val
+  pub sp : Val
+  pub pc : Bits 64
+  pub flags : Option PState
+  pub ws : List Wr
+
+pub add_assoc : (x y z : Bits 64) → x + (y + z) ≡ x + y + z
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+add_assoc x y z = BitVec.ext _ _ (grind (BitVec.toNat_lt x, BitVec.toNat_lt y, BitVec.toNat_lt z))
+
+module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
+  unfoldable pub val : Val → Bits 64
+  val (lit v) = v
+  val (rel c) = b.sp + c
+  val (tls c) = b.tpidrEl0 + c
+  val (arg i) = b.regs i
+
+  unfoldable pub applyW : List Wr → Mem (Unit {0})
+  applyW [] = b.mem
+  applyW (x ∷ ws) = Mem-writeSized (applyW ws) x.w (val x.a) (val x.v)
+
+  unfoldable pub flagsOf : Option PState → PState
+  flagsOf none = b.pstate
+  flagsOf (some p) = p
+
+  unfoldable pub gam : Sym → CpuState OsExt (Unit {0})
+  gam σ = record b {
+      regs = λ i. val (σ.regs i); sp = val σ.sp; pc = σ.pc; pstate = flagsOf σ.flags; mem = applyW σ.ws;
+      status = Running }
+
+unfoldable pub rdv : Sym → Reg → Val
+rdv σ (gpr i) = if i == 31 # 5 then lit (0 # 64) else σ.regs i
+rdv σ sp = σ.sp
+rdv σ xzr = lit (0 # 64)
+
+unfoldable pub wrv : Sym → Reg → Val → Sym
+wrv σ (gpr i) v = if i == 31 # 5 then σ else record σ { regs = λ j. if j == i then v else σ.regs j }
+wrv σ sp v = record σ { sp = v }
+wrv σ xzr v = σ
+
+unfoldable pub addV : Val → Bits 64 → Option Val
+addV (lit v) k = some (lit (v + k))
+addV (rel c) k = some (rel (c + k))
+addV (tls c) k = some (tls (c + k))
+addV (arg i) k = none
+
+module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
+  pub rd_ok : (σ : Sym) (r : Reg) → readReg64 (gam b σ) r ≡ val b (rdv σ r)
+  unfolding readReg64 rdv gam val
+  rd_ok σ (gpr i) = by_cases (i == 31 # 5) (λ h. rw h refl) (λ h. rw h refl)
+  rd_ok σ sp = refl
+  rd_ok σ xzr = refl
+
+  pub wr_ok : (σ : Sym) (r : Reg) (v : Val) → writeReg64 (gam b σ) r (val b v) ≡ gam b (wrv σ r v)
+  unfolding writeReg64 writeRegs writeSp wrv gam
+  wr_ok σ (gpr i) v =
+      by_cases (i == 31 # 5) (λ h. rw h refl)
+        (λ h. rw h (ap (λ f. record (gam b σ) { regs = f })
+          (fun_ext (λ j. by_cases (j == i) (λ e. rw e refl) (λ e. rw e refl)))))
+  wr_ok σ sp v = refl
+  wr_ok σ xzr v = refl
+
+  pub add_ok : (v : Val) (k : Bits 64) (u : Val) → addV v k ≡ some u → val b u ≡ val b v + k
+  unfolding addV val
+  add_ok (lit x) k u e = rw (sym (ap (λ o. elim o [ none ↦ u | some y ↦ y ]) e)) refl
+  add_ok (rel c) k u e = rw (sym (ap (λ o. elim o [ none ↦ u | some y ↦ y ]) e)) (add_assoc b.sp c k)
+  add_ok (tls c) k u e = rw (sym (ap (λ o. elim o [ none ↦ u | some y ↦ y ]) e)) (add_assoc b.tpidrEl0 c k)
+  add_ok (arg i) k u e = absurd cc
+
+pub record Plan : Type 0 where
+  -- The stack from `below` bytes under the entry sp to `above` bytes over it is read-write.
+  pub below : Nat
+  pub above : Nat
+  -- Code, read-write ranges and known values lie under `low`, and `low` under the stack.
+  pub low : Nat
+  pub code : Bits 64
+  -- `none` marks a word the plan claims nothing of but that it is executable, such as a literal.
+  pub words : List (Option (Bits 32))
+  pub rws : List (Bits 64 × Nat)
+  -- Read-only ranges under `low`: loaded headers and constants.
+  pub ros : List (Bits 64 × Nat)
+  pub known : List (Val × MemWidth × Bits 64)
+  -- The `tls_size` bytes from `tpidr_el0` are read-write, apart from the stack and from the
+  -- constants from `floor` up to `low`.
+  pub tls_size : Nat
+  pub floor : Nat
+  -- Constants also lie in these ranges, all apart from the `tls_size` bytes.
+  pub fixed : List (Bits 64 × Nat)
+
+module _ (m : Mem (Unit {0})) where
+  unfoldable pub HasWord : Bits 64 → Option (Bits 32) → Type 0
+  HasWord a none = Unit {0}
+  HasWord a (some w) = Mem-read32 m a ≡ w
+
+  unfoldable pub AllCode : Bits 64 → List (Option (Bits 32)) → Type 0
+  AllCode a [] = Unit {0}
+  AllCode a (w ∷ ws) = (Mem-canExec m a 4 ≡ true) × HasWord a w × AllCode (a + 4 # 64) ws
+
+  unfoldable pub AllRw : List (Bits 64 × Nat) → Type 0
+  AllRw [] = Unit {0}
+  AllRw (r ∷ rs) = (Mem-canWrite m r.0 r.1 ≡ true) × (Mem-allPerm m Option-r r.0 r.1 ≡ true) × AllRw rs
+
+  unfoldable pub AllRo : List (Bits 64 × Nat) → Type 0
+  AllRo [] = Unit {0}
+  AllRo (r ∷ rs) = (Mem-allPerm m Option-r r.0 r.1 ≡ true) × AllRo rs
+
+unfoldable pub AllOut : Nat → Nat → List (Bits 64 × Nat) → Type 0
+AllOut t s [] = Unit {0}
+AllOut t s (r ∷ rs) = ((t + s ≤ Bits.toNat r.0) ⊎ (Bits.toNat r.0 + r.1 ≤ t)) × AllOut t s rs
+
+module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
+  unfoldable pub AllKnown : List (Val × MemWidth × Bits 64) → Type 0
+  AllKnown [] = Unit {0}
+  AllKnown (k ∷ ks) = (Mem-readSized b.mem k.1 false (val b k.0) ≡ k.2) × AllKnown ks
+
+pub record Fits {OsExt : Type 0} (P : Plan) (b : CpuState OsExt (Unit {0})) : Type 0 where
+  pub aligned : Bits.toNat b.sp % 16 ≡ 0
+  pub room : P.low + P.below ≤ Bits.toNat b.sp
+  pub roof : Bits.toNat b.sp + P.above < 2 ^ 64
+  pub frame : (i : Nat) → i < P.below + P.above → Mem-perm b.mem (b.sp - P.below # 64 + i # 64) ≡ some Perm-rw
+  pub code : AllCode b.mem P.code P.words
+  pub rws : AllRw b.mem P.rws
+  pub ros : AllRo b.mem P.ros
+  pub known : AllKnown b P.known
+  pub tls_roof : Bits.toNat b.tpidrEl0 + P.tls_size < 2 ^ 64
+  pub tls_rw : (i : Nat) → i < P.tls_size → Mem-perm b.mem (b.tpidrEl0 + i # 64) ≡ some Perm-rw
+  pub tls_low : 0 < P.tls_size
+      → (Bits.toNat b.tpidrEl0 + P.tls_size ≤ P.floor) ⊎ (P.low ≤ Bits.toNat b.tpidrEl0)
+  pub tls_frame : 0 < P.tls_size
+      → (Bits.toNat b.tpidrEl0 + P.tls_size + P.below ≤ Bits.toNat b.sp)
+        ⊎ (Bits.toNat b.sp + P.above ≤ Bits.toNat b.tpidrEl0)
+  pub tls_out : 0 < P.tls_size → AllOut (Bits.toNat b.tpidrEl0) P.tls_size P.fixed
+
+unfoldable pub inFrame : Plan → Bits 64 → Nat → Bool
+inFrame P c n = leb ((Bits.toNat c + P.below) % 2 ^ 64 + n) (P.below + P.above)
+
+unfoldable pub inTls : Plan → Bits 64 → Nat → Bool
+inTls P c n = ltb 0 n && leb (Bits.toNat c + n) P.tls_size
+
+unfoldable pub within : List (Bits 64 × Nat) → Bits 64 → Nat → Bool
+within [] y k = false
+within (r ∷ rs) y k =
+    (leb (Bits.toNat r.0) (Bits.toNat y) && (leb (Bits.toNat y + k) (Bits.toNat r.0 + r.1) && ltb (Bits.toNat r.0 + r.1) (2 ^ 64)))
+      || within rs y k
+
+unfoldable pub outB : Bits 64 → Nat → Bits 64 → Bool
+outB a n c = leb n ((Bits.toNat c + 2 ^ 64 - Bits.toNat a) % 2 ^ 64)
+
+pub outB_ok : (a c : Bits 64) (n : Nat) → outB a n c ≡ true → Outside a n c
+unfolding outB
+outB_ok a c n h = grind
+
+pub rel_out : (s c d : Bits 64) (n : Nat) → outB c n d ≡ true → Outside (s + c) n (s + d)
+unfolding outB BitVec.add BitVec.ofNat BitVec.toNat
+rel_out s c d n h = grind (BitVec.toNat_lt s, BitVec.toNat_lt c, BitVec.toNat_lt d)
+
+module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
+  pub frame_at : (c : Bits 64) (n : Nat) → inFrame P c n ≡ true → (i : Nat) → i < n
+      → b.sp + c + i # 64 ≡ b.sp - P.below # 64 + ((Bits.toNat c + P.below) % 2 ^ 64 + i) # 64
+  unfolding inFrame BitVec.add BitVec.sub BitVec.ofNat BitVec.toNat
+  frame_at c n h i lt = BitVec.ext _ _ (grind (f.room, f.roof, BitVec.toNat_lt b.sp, BitVec.toNat_lt c))
+
+  pub frame_perm : (c : Bits 64) (n : Nat) → inFrame P c n ≡ true → (i : Nat) → i < n
+      → Mem-perm b.mem (b.sp + c + i # 64) ≡ some Perm-rw
+  unfolding inFrame
+  frame_perm c n h i lt = ap (Mem-perm b.mem) (frame_at c n h i lt) ∙ f.frame _ (grind)
+
+  pub rel_nat : (c : Bits 64) (n : Nat) → inFrame P c n ≡ true
+      → Bits.toNat (b.sp + c) ≡ Bits.toNat b.sp - P.below + (Bits.toNat c + P.below) % 2 ^ 64
+  unfolding inFrame BitVec.add BitVec.ofNat BitVec.toNat
+  rel_nat c n h = grind (f.room, f.roof, BitVec.toNat_lt b.sp, BitVec.toNat_lt c)
+
+  pub rel_lit : (c y : Bits 64) (n k : Nat) → inFrame P c n ≡ true → ltb (Bits.toNat y + k) P.low ≡ true
+      → Outside (b.sp + c) n y × Outside y k (b.sp + c)
+  unfolding inFrame
+  rel_lit c y n k h l =
+      let e = rel_nat c n h in
+      (grind (e, f.room, f.roof, BitVec.toNat_lt y), grind (e, f.room, f.roof, BitVec.toNat_lt y))
+
+
+pub and_true : (p q : Bool) → (p && q) ≡ true → (p ≡ true) × (q ≡ true)
+and_true true true e = (refl, refl)
+and_true true false e = absurd cc
+and_true false q e = absurd cc
+
+pub or_true : (p q : Bool) → (p || q) ≡ true → (p ≡ true) ⊎ (q ≡ true)
+or_true true q e = inl refl
+or_true false true e = inr refl
+or_true false false e = absurd cc
+
+pub out_of : (t s : Nat) (rs : List (Bits 64 × Nat)) (y : Bits 64) (k : Nat) → AllOut t s rs → within rs y k ≡ true
+    → ((t + s ≤ Bits.toNat y) ⊎ (Bits.toNat y + k ≤ t)) × (Bits.toNat y + k < 2 ^ 64)
+unfolding AllOut within
+out_of t s [] y k o e = absurd cc
+out_of t s (r ∷ rs) y k o e =
+    elim (or_true (leb (Bits.toNat r.0) (Bits.toNat y) && (leb (Bits.toNat y + k) (Bits.toNat r.0 + r.1) && ltb (Bits.toNat r.0 + r.1) (2 ^ 64))) (within rs y k) e) [
+      | inl a ↦
+          let m = and_true (leb (Bits.toNat r.0) (Bits.toNat y))
+            (leb (Bits.toNat y + k) (Bits.toNat r.0 + r.1) && ltb (Bits.toNat r.0 + r.1) (2 ^ 64)) a in
+          let m2 = and_true (leb (Bits.toNat y + k) (Bits.toNat r.0 + r.1)) (ltb (Bits.toNat r.0 + r.1) (2 ^ 64)) m.1 in
+          (elim o.0 [ | inl lo ↦ inl (grind (m.0, lo)) | inr hi ↦ inr (grind (m2.0, hi)) ], grind (m2.0, m2.1))
+      | inr c ↦ out_of t s rs y k o.1 c
+    ]
+
+module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
+  pub tls_nat : (c : Bits 64) (n : Nat) → inTls P c n ≡ true
+      → Bits.toNat (b.tpidrEl0 + c) ≡ Bits.toNat b.tpidrEl0 + Bits.toNat c
+  unfolding inTls BitVec.add BitVec.ofNat BitVec.toNat
+  tls_nat c n h =
+      let q = and_true (ltb 0 n) (leb (Bits.toNat c + n) P.tls_size) h in grind (q.1, f.tls_roof, BitVec.toNat_lt b.tpidrEl0, BitVec.toNat_lt c)
+
+  pub tls_pos : (c : Bits 64) (n : Nat) → inTls P c n ≡ true → 0 < P.tls_size
+  unfolding inTls
+  tls_pos c n h = let q = and_true (ltb 0 n) (leb (Bits.toNat c + n) P.tls_size) h in grind (q.0, q.1)
+
+  pub tls_lit : (c y : Bits 64) (n k : Nat) → inTls P c n ≡ true
+      → ((leb P.floor (Bits.toNat y) && ltb (Bits.toNat y + k) P.low) || (ltb 0 k && within P.fixed y k)) ≡ true
+      → Outside (b.tpidrEl0 + c) n y × Outside y k (b.tpidrEl0 + c)
+  unfolding inTls
+  tls_lit c y n k h l0 =
+      let e = tls_nat c n h in
+      let q = and_true (ltb 0 n) (leb (Bits.toNat c + n) P.tls_size) h in
+      elim (or_true (leb P.floor (Bits.toNat y) && ltb (Bits.toNat y + k) P.low) (ltb 0 k && within P.fixed y k) l0) [
+        | inr w0 ↦
+            let w = and_true (ltb 0 k) (within P.fixed y k) w0 in
+            let o = out_of _ _ P.fixed y k (f.tls_out (tls_pos c n h)) w.1 in
+            elim o.0 [
+              | inl lo ↦
+                  (grind (e, q.0, q.1, lo, o.1, w.0, f.tls_roof, BitVec.toNat_lt y),
+                   grind (e, q.0, q.1, lo, o.1, w.0, f.tls_roof, BitVec.toNat_lt y))
+              | inr hi ↦
+                  (grind (e, q.0, q.1, hi, o.1, w.0, f.tls_roof, BitVec.toNat_lt y),
+                   grind (e, q.0, q.1, hi, o.1, w.0, f.tls_roof, BitVec.toNat_lt y))
+            ]
+        | inl l ↦
+      let e = tls_nat c n h in
+      let q = and_true (ltb 0 n) (leb (Bits.toNat c + n) P.tls_size) h in
+      let m = and_true (leb P.floor (Bits.toNat y)) (ltb (Bits.toNat y + k) P.low) l in
+      elim (f.tls_low (tls_pos c n h)) [
+        | inl lo ↦
+            (grind (e, q.0, q.1, lo, m.0, m.1, f.room, BitVec.toNat_lt b.sp, BitVec.toNat_lt y),
+             grind (e, q.0, q.1, lo, m.0, m.1, f.room, BitVec.toNat_lt b.sp, BitVec.toNat_lt y))
+        | inr hi ↦
+            (grind (e, q.0, q.1, hi, m.0, m.1, f.room, BitVec.toNat_lt b.sp, BitVec.toNat_lt y),
+             grind (e, q.0, q.1, hi, m.0, m.1, f.room, BitVec.toNat_lt b.sp, BitVec.toNat_lt y))
+      ]
+      ]
+
+  pub tls_rel : (c d : Bits 64) (n k : Nat) → inTls P c n ≡ true → ltb 0 k ≡ true → inFrame P d k ≡ true
+      → Outside (b.tpidrEl0 + c) n (b.sp + d) × Outside (b.sp + d) k (b.tpidrEl0 + c)
+  unfolding inTls inFrame
+  tls_rel c d n k h z g =
+      let e = tls_nat c n h in
+      let r = rel_nat f d k g in
+      let q = and_true (ltb 0 n) (leb (Bits.toNat c + n) P.tls_size) h in
+      elim (f.tls_frame (tls_pos c n h)) [
+        | inl lo ↦
+            (grind (e, r, g, z, q.0, q.1, lo, f.room, f.roof, f.tls_roof, BitVec.toNat_lt d),
+             grind (e, r, g, z, q.0, q.1, lo, f.room, f.roof, f.tls_roof, BitVec.toNat_lt d))
+        | inr hi ↦
+            (grind (e, r, g, z, q.0, q.1, hi, f.room, f.roof, f.tls_roof, BitVec.toNat_lt d),
+             grind (e, r, g, z, q.0, q.1, hi, f.room, f.roof, f.tls_roof, BitVec.toNat_lt d))
+      ]
+
+  pub tls_at : (c : Bits 64) (n : Nat) → inTls P c n ≡ true → (i : Nat) → i < n
+      → b.tpidrEl0 + c + i # 64 ≡ b.tpidrEl0 + (Bits.toNat c + i) # 64
+  unfolding inTls BitVec.add BitVec.ofNat BitVec.toNat
+  tls_at c n h i lt =
+      let q = and_true (ltb 0 n) (leb (Bits.toNat c + n) P.tls_size) h in
+      BitVec.ext _ _ (grind (q.1, f.tls_roof, BitVec.toNat_lt b.tpidrEl0, BitVec.toNat_lt c))
+
+  pub tls_perm : (c : Bits 64) (n : Nat) → inTls P c n ≡ true → (i : Nat) → i < n
+      → Mem-perm b.mem (b.tpidrEl0 + c + i # 64) ≡ some Perm-rw
+  unfolding inTls
+  tls_perm c n h i lt = let q = and_true (ltb 0 n) (leb (Bits.toNat c + n) P.tls_size) h in ap (Mem-perm b.mem) (tls_at c n h i lt) ∙ f.tls_rw _ (grind (q.1))
+
+module _ (m : Mem (Unit {0})) where
+  unfoldable pub wordB : Bits 64 → Option (Bits 32) → Bool
+  wordB a none = true
+  wordB a (some w) = Mem-read32 m a == w
+
+  pub word_of : (a : Bits 64) (w : Option (Bits 32)) → wordB a w ≡ true → HasWord m a w
+  unfolding wordB HasWord
+  word_of a none h = tt
+  word_of a (some w) h = eq_of_beq _ _ h
+
+  unfoldable pub codeB : Bits 64 → List (Option (Bits 32)) → Bool
+  codeB a [] = true
+  codeB a (w ∷ ws) = Mem-canExec m a 4 && (wordB a w && codeB (a + 4 # 64) ws)
+
+  pub code_of : (a : Bits 64) (ws : List (Option (Bits 32))) → codeB a ws ≡ true → AllCode m a ws
+  unfolding codeB AllCode
+  code_of a [] h = tt
+  code_of a (w ∷ ws) h =
+      let q = and_true _ _ h in
+      let r = and_true _ _ q.1 in
+      (q.0, word_of a w r.0, code_of (a + 4 # 64) ws r.1)
+
+  unfoldable pub rwB : List (Bits 64 × Nat) → Bool
+  rwB [] = true
+  rwB (r ∷ rs) = Mem-canWrite m r.0 r.1 && (Mem-allPerm m Option-r r.0 r.1 && rwB rs)
+
+  pub rw_of : (rs : List (Bits 64 × Nat)) → rwB rs ≡ true → AllRw m rs
+  unfolding rwB AllRw
+  rw_of [] h = tt
+  rw_of (r ∷ rs) h =
+      let q = and_true _ _ h in
+      let t = and_true _ _ q.1 in
+      (q.0, t.0, rw_of rs t.1)
+
+  unfoldable pub roB : List (Bits 64 × Nat) → Bool
+  roB [] = true
+  roB (r ∷ rs) = Mem-allPerm m Option-r r.0 r.1 && roB rs
+
+  pub ro_of : (rs : List (Bits 64 × Nat)) → roB rs ≡ true → AllRo m rs
+  unfolding roB AllRo
+  ro_of [] h = tt
+  ro_of (r ∷ rs) h = let q = and_true _ _ h in (q.0, ro_of rs q.1)
+
+unfoldable pub apartV : Plan → Val → Nat → Val → Nat → Bool
+apartV P (lit x) n (lit y) k = outB x n y && outB y k x
+apartV P (rel c) n (rel d) k = outB c n d && outB d k c
+apartV P (rel c) n (lit y) k = inFrame P c n && ltb (Bits.toNat y + k) P.low
+apartV P (lit x) n (rel d) k = ltb (Bits.toNat x + n) P.low && inFrame P d k
+apartV P (tls c) n (tls d) k = outB c n d && outB d k c
+apartV P (tls c) n (lit y) k = inTls P c n && ((leb P.floor (Bits.toNat y) && ltb (Bits.toNat y + k) P.low) || (ltb 0 k && within P.fixed y k))
+apartV P (lit x) n (tls d) k = ((leb P.floor (Bits.toNat x) && ltb (Bits.toNat x + n) P.low) || (ltb 0 n && within P.fixed x n)) && inTls P d k
+apartV P (tls c) n (rel d) k = inTls P c n && (ltb 0 k && inFrame P d k)
+apartV P (rel c) n (tls d) k = (ltb 0 n && inFrame P c n) && inTls P d k
+apartV P (tls c) n (arg j) k = false
+apartV P (arg i) n y k = false
+apartV P (lit x) n (arg j) k = false
+apartV P (rel c) n (arg j) k = false
+
+unfoldable pub inRws : List (Bits 64 × Nat) → Bits 64 → Nat → Bool
+inRws [] a n = false
+inRws (r ∷ rs) a n = (r.0 == a && eqb r.1 n) || inRws rs a n
+
+unfoldable pub permV : Plan → Val → Nat → Bool
+permV P (lit y) n = inRws P.rws y n
+permV P (rel c) n = inFrame P c n
+permV P (tls c) n = inTls P c n
+permV P (arg i) n = false
+
+unfoldable pub roV : Plan → Val → Nat → Bool
+roV P (lit y) n = inRws P.ros y n
+roV P (rel c) n = false
+roV P (tls c) n = false
+roV P (arg i) n = false
+
+-- Where a load may read: anywhere a store may write, and the read-only ranges.
+unfoldable pub rdV : Plan → Val → Nat → Bool
+rdV P a n = permV P a n || roV P a n
+
+pub rw_facts : (m : Mem (Unit {0})) (rs : List (Bits 64 × Nat)) → AllRw m rs → (a : Bits 64) (n : Nat)
+    → inRws rs a n ≡ true → (Mem-canWrite m a n ≡ true) × (Mem-allPerm m Option-r a n ≡ true)
+unfolding inRws AllRw
+rw_facts m [] h a n e = absurd cc
+rw_facts m (r ∷ rs) h a n e =
+    by_cases (r.0 == a && eqb r.1 n)
+      (λ q.
+        let ab = and_true _ _ q in
+        let ea : r.0 ≡ a = eq_of_beq r.0 a ab.0 in
+        let en : r.1 ≡ n = grind (ab.1) in
+        subst (λ z. (Mem-canWrite m z n ≡ true) × (Mem-allPerm m Option-r z n ≡ true)) ea
+          (subst (λ k. (Mem-canWrite m r.0 k ≡ true) × (Mem-allPerm m Option-r r.0 k ≡ true)) en (h.0, h.1)))
+      (λ q. rw_facts m rs h.2 a n (rw q at e))
+
+pub ro_facts : (m : Mem (Unit {0})) (rs : List (Bits 64 × Nat)) → AllRo m rs → (a : Bits 64) (n : Nat)
+    → inRws rs a n ≡ true → Mem-allPerm m Option-r a n ≡ true
+unfolding inRws AllRo
+ro_facts m [] h a n e = absurd cc
+ro_facts m (r ∷ rs) h a n e =
+    by_cases (r.0 == a && eqb r.1 n)
+      (λ q.
+        let ab = and_true _ _ q in
+        let ea : r.0 ≡ a = eq_of_beq r.0 a ab.0 in
+        let en : r.1 ≡ n = grind (ab.1) in
+        subst (λ z. Mem-allPerm m Option-r z n ≡ true) ea (subst (λ k. Mem-allPerm m Option-r r.0 k ≡ true) en h.0))
+      (λ q. ro_facts m rs h.1 a n (rw q at e))
+
+module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
+  pub apart_ok : (x y : Val) (n k : Nat) → apartV P x n y k ≡ true → Apart (val b x) n (val b y) k
+  unfolding apartV val
+  apart_ok (lit x) (lit y) n k e = let h = and_true _ _ e in (outB_ok x y n h.0, outB_ok y x k h.1)
+  apart_ok (rel c) (rel d) n k e = let h = and_true _ _ e in (rel_out b.sp c d n h.0, rel_out b.sp d c k h.1)
+  apart_ok (rel c) (lit y) n k e = let h = and_true _ _ e in rel_lit f c y n k h.0 h.1
+  apart_ok (lit x) (rel d) n k e =
+      let h = and_true _ _ e in let q = rel_lit f d x k n h.1 h.0 in (q.1, q.0)
+  apart_ok (tls c) (tls d) n k e =
+      let h = and_true _ _ e in (rel_out b.tpidrEl0 c d n h.0, rel_out b.tpidrEl0 d c k h.1)
+  apart_ok (tls c) (lit y) n k e = let h = and_true _ _ e in tls_lit f c y n k h.0 h.1
+  apart_ok (lit x) (tls d) n k e =
+      let h = and_true _ _ e in let q = tls_lit f d x k n h.1 h.0 in (q.1, q.0)
+  apart_ok (tls c) (rel d) n k e =
+      let h = and_true _ _ e in let g = and_true _ _ h.1 in tls_rel f c d n k h.0 g.0 g.1
+  apart_ok (rel c) (tls d) n k e =
+      let h = and_true _ _ e in let g = and_true _ _ h.0 in let q = tls_rel f d c k n h.1 g.0 g.1 in (q.1, q.0)
+  apart_ok (tls c) (arg j) n k e = absurd cc
+  apart_ok (arg i) y n k e = absurd cc
+  apart_ok (lit x) (arg j) n k e = absurd cc
+  apart_ok (rel c) (arg j) n k e = absurd cc
+
+pub perm_ws : (m : Mem (Unit {0})) (w : MemWidth) (a v c : Bits 64)
+    → Mem-perm (Mem-writeSized m w a v) c ≡ Mem-perm m c
+unfolding Mem-writeSized Mem-write16 Mem-write32 Mem-write64
+perm_ws m B8 a v c = perm_write8 m a c _
+perm_ws m H16 a v c = simp (perm_write8) refl
+perm_ws m M32 a v c = simp (perm_write8) refl
+perm_ws m X64 a v c = simp (perm_write8) refl
+
+pub allPerm_ws : (m : Mem (Unit {0})) (w : MemWidth) (a v : Bits 64) (p : Option Perm → Bool) (c : Bits 64) (n : Nat)
+    → Mem-allPerm (Mem-writeSized m w a v) p c n ≡ Mem-allPerm m p c n
+unfolding Mem-allPerm
+allPerm_ws m w a v p c zero = refl
+allPerm_ws m w a v p c (suc n) = rw (perm_ws m w a v c, allPerm_ws m w a v p (c + 1 # 64) n) refl
+
+module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
+  pub allPerm_applyW : (ws : List Wr) (p : Option Perm → Bool) (c : Bits 64) (n : Nat)
+      → Mem-allPerm (applyW b ws) p c n ≡ Mem-allPerm b.mem p c n
+  unfolding applyW
+  allPerm_applyW [] p c n = refl
+  allPerm_applyW (x ∷ ws) p c n = allPerm_ws _ x.w _ _ p c n ∙ allPerm_applyW ws p c n
+
+module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
+  pub canWrite_ok : (ws : List Wr) (a : Val) (n : Nat) → permV P a n ≡ true
+      → Mem-canWrite (applyW b ws) (val b a) n ≡ true
+  unfolding Mem-canWrite Option-w Option-x Perm-rw permV val
+  canWrite_ok ws (lit y) n e = allPerm_applyW b ws _ y n ∙ (rw_facts b.mem P.rws f.rws y n e).0
+  canWrite_ok ws (rel c) n e =
+      allPerm_applyW b ws _ (b.sp + c) n
+        ∙ allPerm_of b.mem _ (b.sp + c) n (λ i lt. rw (frame_perm f c n e i lt) refl)
+  canWrite_ok ws (tls c) n e =
+      allPerm_applyW b ws _ (b.tpidrEl0 + c) n
+        ∙ allPerm_of b.mem _ (b.tpidrEl0 + c) n (λ i lt. rw (tls_perm f c n e i lt) refl)
+  canWrite_ok ws (arg j) n e = absurd cc
+
+  pub canRead_ok : (ws : List Wr) (a : Val) (n : Nat) → permV P a n ≡ true
+      → Mem-canRead (applyW b ws) (val b a) n ≡ true
+  unfolding Option-r Perm-rw permV val
+  canRead_ok ws (lit y) n e =
+      canRead_unit _ y n ∙ allPerm_applyW b ws _ y n ∙ (rw_facts b.mem P.rws f.rws y n e).1
+  canRead_ok ws (rel c) n e =
+      canRead_unit _ (b.sp + c) n ∙ allPerm_applyW b ws _ (b.sp + c) n
+        ∙ allPerm_of b.mem _ (b.sp + c) n (λ i lt. rw (frame_perm f c n e i lt) refl)
+  canRead_ok ws (tls c) n e =
+      canRead_unit _ (b.tpidrEl0 + c) n ∙ allPerm_applyW b ws _ (b.tpidrEl0 + c) n
+        ∙ allPerm_of b.mem _ (b.tpidrEl0 + c) n (λ i lt. rw (tls_perm f c n e i lt) refl)
+  canRead_ok ws (arg j) n e = absurd cc
+
+  pub canRead_ro : (ws : List Wr) (a : Val) (n : Nat) → roV P a n ≡ true
+      → Mem-canRead (applyW b ws) (val b a) n ≡ true
+  unfolding roV val
+  canRead_ro ws (lit y) n e = canRead_unit _ y n ∙ allPerm_applyW b ws _ y n ∙ ro_facts b.mem P.ros f.ros y n e
+  canRead_ro ws (rel c) n e = absurd cc
+  canRead_ro ws (tls c) n e = absurd cc
+  canRead_ro ws (arg j) n e = absurd cc
+
+  pub canRead_rd : (ws : List Wr) (a : Val) (n : Nat) → rdV P a n ≡ true
+      → Mem-canRead (applyW b ws) (val b a) n ≡ true
+  unfolding rdV
+  canRead_rd ws a n e =
+      by_cases (permV P a n) (λ q. canRead_ok ws a n q) (λ q. canRead_ro ws a n (rw q at e))
+
+unfoldable pub bind : {A B : Type 0} → Option A → (A → Option B) → Option B
+bind none f = none
+bind (some x) f = f x
+
+pub bind_some : {A B : Type 0} (o : Option A) (f : A → Option B) (y : B) → bind o f ≡ some y
+    → (x : A) × (o ≡ some x) × (f x ≡ some y)
+unfolding bind
+bind_some none f y e = absurd cc
+bind_some (some x) f y e = (x, refl, e)
+
+pub inj : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+inj {A} {x} {y} e = ap (λ o. elim o [ none ↦ x | some z ↦ z ]) e
+
+pub if_some : {A : Type 0} (c : Bool) (o : Option A) (y : A) → (if c then o else none) ≡ some y
+    → (c ≡ true) × (o ≡ some y)
+if_some true o y e = (refl, e)
+if_some false o y e = absurd cc
+
+unfoldable pub narrowV : RegWidth → Val → Option Val
+narrowV W64 u = some u
+narrowV W32 (lit v) = some (lit (Bits.zext 64 (Bits.zext 32 v)))
+narrowV W32 (rel c) = none
+narrowV W32 (tls c) = none
+narrowV W32 (arg i) = none
+
+unfoldable pub rdW : Sym → RegWidth → Reg → Option Val
+rdW σ w r = narrowV w (rdv σ r)
+
+unfoldable pub wrW : Sym → RegWidth → Reg → Val → Option Sym
+wrW σ w r u = bind (narrowV w u) (λ u'. some (wrv σ r u'))
+
+unfoldable pub setFl : Sym → Option PState → Sym
+setFl σ none = σ
+setFl σ (some ps) = record σ { flags = some ps }
+
+unfoldable pub adv : Sym → Sym
+adv σ = record σ { pc = σ.pc + 4 # 64 }
+
+unfoldable pub finV : Sym → RegWidth → Reg → Val × Option PState → Option Sym
+finV σ w rd p = bind (wrW σ w rd p.0) (λ σ1. some (adv (setFl σ1 p.1)))
+
+unfoldable pub addI : RegWidth → AddSubOp → Val → Bits 64 → Option (Val × Option PState)
+addI w op (lit x) k = let r = evalAddSub w op x k none in some (lit r.0, r.1)
+addI W64 ADD (rel c) k = some (rel (c + k), none)
+addI W64 SUB (rel c) k = some (rel (c - k), none)
+addI W64 ADDS (rel c) k = none
+addI W64 SUBS (rel c) k = none
+addI W32 op (rel c) k = none
+addI W64 ADD (tls c) k = some (tls (c + k), none)
+addI W64 SUB (tls c) k = some (tls (c - k), none)
+addI W64 ADDS (tls c) k = none
+addI W64 SUBS (tls c) k = none
+addI W32 op (tls c) k = none
+addI w op (arg i) k = none
+
+pub add_sub_assoc : (x y z : Bits 64) → x + y - z ≡ x + (y - z)
+unfolding BitVec.add BitVec.sub BitVec.ofNat BitVec.toNat
+add_sub_assoc x y z = BitVec.ext _ _ (grind (BitVec.toNat_lt x, BitVec.toNat_lt y, BitVec.toNat_lt z))
+
+module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
+  pub nar_ok : (w : RegWidth) (v u : Val) → narrowV w v ≡ some u → narrow w (val b v) ≡ val b u
+  unfolding narrowV narrow val
+  nar_ok W64 v u e = ap (val b) (inj e)
+  nar_ok W32 (lit x) u e = ap (val b) (inj e)
+  nar_ok W32 (rel c) u e = absurd cc
+  nar_ok W32 (tls c) u e = absurd cc
+  nar_ok W32 (arg i) u e = absurd cc
+
+  pub read_narrow : (s : CpuState OsExt (Unit {0})) (w : RegWidth) (r : Reg) → readReg s w r ≡ narrow w (readReg64 s r)
+  unfolding readReg readReg32 narrow
+  read_narrow s W64 r = refl
+  read_narrow s W32 r = refl
+
+  pub write_narrow : (s : CpuState OsExt (Unit {0})) (w : RegWidth) (r : Reg) (v : Bits 64)
+      → writeReg s w r v ≡ writeReg64 s r (narrow w v)
+  unfolding writeReg narrow
+  write_narrow s W64 r v = refl
+  write_narrow s W32 r v = refl
+
+  pub rdW_ok : (σ : Sym) (w : RegWidth) (r : Reg) (u : Val) → rdW σ w r ≡ some u
+      → readReg (gam b σ) w r ≡ val b u
+  unfolding rdW
+  rdW_ok σ w r u e = read_narrow (gam b σ) w r ∙ ap (narrow w) (rd_ok b σ r) ∙ nar_ok w (rdv σ r) u e
+
+  pub wrW_ok : (σ σ' : Sym) (w : RegWidth) (r : Reg) (u : Val) → wrW σ w r u ≡ some σ'
+      → writeReg (gam b σ) w r (val b u) ≡ gam b σ'
+  unfolding wrW
+  wrW_ok σ σ' w r u e =
+      let q = bind_some (narrowV w u) (λ u'. some (wrv σ r u')) σ' e in
+      write_narrow (gam b σ) w r (val b u) ∙ ap (writeReg64 (gam b σ) r) (nar_ok w u q.0 q.1)
+        ∙ wr_ok b σ r q.0 ∙ ap (gam b) (inj q.2)
+
+  pub setFl_ok : (σ : Sym) (f : Option PState) → setPStateOpt (gam b σ) f ≡ gam b (setFl σ f)
+  unfolding setPStateOpt setPState setFl gam flagsOf
+  setFl_ok σ none = refl
+  setFl_ok σ (some ps) = refl
+
+  pub fin_ok : (σ σ' : Sym) (w : RegWidth) (rd : Reg) (p : Val × Option PState) → finV σ w rd p ≡ some σ'
+      → finishFlags (gam b σ) w rd (val b p.0, p.1) ≡ gam b σ'
+  unfolding finV finishFlags advancePC adv gam
+  fin_ok σ σ' w rd p e =
+      let q = bind_some (wrW σ w rd p.0) (λ σ1. some (adv (setFl σ1 p.1))) σ' e in
+      ap (λ s. advancePC (setPStateOpt s p.1)) (wrW_ok σ q.0 w rd p.0 q.1)
+        ∙ ap advancePC (setFl_ok q.0 p.1) ∙ ap (gam b) (inj q.2)
+
+  pub addI_ok : (w : RegWidth) (op : AddSubOp) (v : Val) (k : Bits 64) (p : Val × Option PState)
+      → addI w op v k ≡ some p → evalAddSub w op (val b v) k none ≡ (val b p.0, p.1)
+  unfolding addI val evalAddSub evalAddSubAt AddSubOp-setFlags AddSubOp-isSub optionGetD flagsIf
+  addI_ok w op (lit x) k p e = ap (λ q. (val b q.0, q.1)) (inj e)
+  addI_ok W64 ADD (rel c) k p e =
+      ap (λ z. (z, none)) (awc_add (b.sp + c) k ∙ sym (add_assoc b.sp c k)) ∙ ap (λ q. (val b q.0, q.1)) (inj e)
+  addI_ok W64 SUB (rel c) k p e =
+      ap (λ z. (z, none)) (awc_sub (b.sp + c) k ∙ add_sub_assoc b.sp c k) ∙ ap (λ q. (val b q.0, q.1)) (inj e)
+  addI_ok W64 ADDS (rel c) k p e = absurd cc
+  addI_ok W64 SUBS (rel c) k p e = absurd cc
+  addI_ok W32 op (rel c) k p e = absurd cc
+  addI_ok W64 ADD (tls c) k p e =
+      ap (λ z. (z, none)) (awc_add (b.tpidrEl0 + c) k ∙ sym (add_assoc b.tpidrEl0 c k)) ∙ ap (λ q. (val b q.0, q.1)) (inj e)
+  addI_ok W64 SUB (tls c) k p e =
+      ap (λ z. (z, none)) (awc_sub (b.tpidrEl0 + c) k ∙ add_sub_assoc b.tpidrEl0 c k) ∙ ap (λ q. (val b q.0, q.1)) (inj e)
+  addI_ok W64 ADDS (tls c) k p e = absurd cc
+  addI_ok W64 SUBS (tls c) k p e = absurd cc
+  addI_ok W32 op (tls c) k p e = absurd cc
+  addI_ok w op (arg i) k p e = absurd cc
+
+pub read8_ws_out : (m : Mem (Unit {0})) (w : MemWidth) (a v c : Bits 64) → Outside a (MemWidth-bytes w) c
+    → Mem-read8 (Mem-writeSized m w a v) c ≡ Mem-read8 m c
+unfolding Mem-writeSized Mem-write16 Mem-write32 MemWidth-bytes
+read8_ws_out m B8 a v c h = rw (read8_write8 m a c _, rw (add_zero a) at (ne_of_outside a c 1 0 h omega)) refl
+read8_ws_out m H16 a v c h = simp (read8_write8, ne_of_outside a c 2 0 h omega, ne_of_outside a c 2 1 h omega) refl
+read8_ws_out m M32 a v c h =
+    simp (read8_write8, ne_of_outside a c 4 0 h omega, ne_of_outside a c 4 1 h omega, ne_of_outside a c 4 2 h omega,
+      ne_of_outside a c 4 3 h omega) refl
+read8_ws_out m X64 a v c h = read8_write64_outside m a c v h
+
+pub rs_apart : (m : Mem (Unit {0})) (wx : MemWidth) (a v : Bits 64) (w : MemWidth) (c : Bits 64)
+    → Apart a (MemWidth-bytes wx) c (MemWidth-bytes w)
+    → Mem-readSized (Mem-writeSized m wx a v) w false c ≡ Mem-readSized m w false c
+unfolding Mem-readSized Mem-read16 Mem-read32 Mem-read64 MemWidth-bytes
+rs_apart m wx a v B8 c h = rw (read8_ws_out m wx a v c h.0) refl
+rs_apart m wx a v H16 c h =
+    rw (read8_ws_out m wx a v (c + 0 # 64) (outside_shift a c _ 2 0 h omega),
+      read8_ws_out m wx a v (c + 1 # 64) (outside_shift a c _ 2 1 h omega)) refl
+rs_apart m wx a v M32 c h =
+    rw (read8_ws_out m wx a v (c + 0 # 64) (outside_shift a c _ 4 0 h omega),
+      read8_ws_out m wx a v (c + 1 # 64) (outside_shift a c _ 4 1 h omega),
+      read8_ws_out m wx a v (c + 2 # 64) (outside_shift a c _ 4 2 h omega),
+      read8_ws_out m wx a v (c + 3 # 64) (outside_shift a c _ 4 3 h omega)) refl
+rs_apart m wx a v X64 c h =
+    rw (read8_ws_out m wx a v (c + 0 # 64) (outside_shift a c _ 8 0 h omega),
+      read8_ws_out m wx a v (c + 1 # 64) (outside_shift a c _ 8 1 h omega),
+      read8_ws_out m wx a v (c + 2 # 64) (outside_shift a c _ 8 2 h omega),
+      read8_ws_out m wx a v (c + 3 # 64) (outside_shift a c _ 8 3 h omega),
+      read8_ws_out m wx a v (c + 4 # 64) (outside_shift a c _ 8 4 h omega),
+      read8_ws_out m wx a v (c + 5 # 64) (outside_shift a c _ 8 5 h omega),
+      read8_ws_out m wx a v (c + 6 # 64) (outside_shift a c _ 8 6 h omega),
+      read8_ws_out m wx a v (c + 7 # 64) (outside_shift a c _ 8 7 h omega)) refl
+
+pub read32_ws : (m : Mem (Unit {0})) (wx : MemWidth) (a v c : Bits 64) → Apart a (MemWidth-bytes wx) c 4
+    → Mem-read32 (Mem-writeSized m wx a v) c ≡ Mem-read32 m c
+unfolding Mem-read32
+read32_ws m wx a v c h =
+    rw (read8_ws_out m wx a v (c + 0 # 64) (outside_shift a c _ 4 0 h omega),
+      read8_ws_out m wx a v (c + 1 # 64) (outside_shift a c _ 4 1 h omega),
+      read8_ws_out m wx a v (c + 2 # 64) (outside_shift a c _ 4 2 h omega),
+      read8_ws_out m wx a v (c + 3 # 64) (outside_shift a c _ 4 3 h omega)) refl
+
+pub read8_w64_0 : (m : Mem (Unit {0})) (a v : Bits 64) → Mem-read8 (Mem-write64 m a v) (a + 0 # 64) ≡ Bits.slice v 0 8
+unfolding Mem-write64
+read8_w64_0 m a v = simp (read8_write8, add_beq a) refl
+
+pub read8_w64_self : (m : Mem (Unit {0})) (a v : Bits 64) → Mem-read8 (Mem-write64 m a v) a ≡ Bits.slice v 0 8
+read8_w64_self m a v = subst (λ z. Mem-read8 (Mem-write64 m a v) z ≡ Bits.slice v 0 8) (add_zero a) (read8_w64_0 m a v)
+
+unfoldable pub sameV : Val → Val → Bool
+sameV (lit x) (lit y) = x == y
+sameV (rel c) (rel d) = c == d
+sameV (tls c) (tls d) = c == d
+sameV (lit x) (rel d) = false
+sameV (lit x) (tls d) = false
+sameV (lit x) (arg j) = false
+sameV (rel c) (lit y) = false
+sameV (rel c) (tls d) = false
+sameV (rel c) (arg j) = false
+sameV (tls c) (lit y) = false
+sameV (tls c) (rel d) = false
+sameV (tls c) (arg j) = false
+sameV (arg i) y = false
+
+unfoldable pub hit64 : MemWidth → Val → Option Val
+hit64 X64 v = some v
+hit64 B8 (lit v) = some (lit (Bits.zext 64 (Bits.slice v 0 8)))
+hit64 B8 (rel c) = none
+hit64 B8 (tls c) = none
+hit64 B8 (arg i) = none
+hit64 H16 v = none
+hit64 M32 v = none
+
+unfoldable pub hit : MemWidth → MemWidth → Val → Option Val
+hit X64 w v = hit64 w v
+hit B8 w v = none
+hit H16 w v = none
+hit M32 w v = none
+
+unfoldable pub findK : List (Val × MemWidth × Bits 64) → MemWidth → Val → Option (Bits 64)
+findK [] w a = none
+findK (k ∷ ks) w a = if sameV k.0 a && k.1 == w then some k.2 else findK ks w a
+
+-- What a load of `w` at `a` reads: the last store there, past stores apart from it, or a known value.
+unfoldable pub look : Plan → List Wr → MemWidth → Val → Option Val
+look P [] w a = bind (findK P.known w a) (λ v. some (lit v))
+look P (x ∷ ws) w a =
+    if sameV x.a a then hit x.w w x.v
+    else if apartV P x.a (MemWidth-bytes x.w) a (MemWidth-bytes w) then look P ws w a
+    else none
+
+unfoldable pub codeAt : Bits 64 → List (Option (Bits 32)) → Bits 64 → Option (Bits 32)
+codeAt a [] pc = none
+codeAt a (w ∷ ws) pc = if pc == a then w else codeAt (a + 4 # 64) ws pc
+
+unfoldable pub clear : Plan → List Wr → Val → Nat → Bool
+clear P [] a n = true
+clear P (x ∷ ws) a n = apartV P x.a (MemWidth-bytes x.w) a n && clear P ws a n
+
+unfoldable pub fetchV : Plan → List Wr → Bits 64 → Option Instr
+fetchV P ws pc =
+    if Bits.toNat pc % 4 != 0 then none
+    else if clear P ws (lit pc) 4 then bind (codeAt P.code P.words pc) decode else none
+
+pub has_word : (m : Mem (Unit {0})) (a : Bits 64) (x : Option (Bits 32)) (w : Bits 32)
+    → HasWord m a x → x ≡ some w → Mem-read32 m a ≡ w
+unfolding HasWord
+has_word m a none w h e = absurd cc
+has_word m a (some x) w h e = h ∙ inj e
+
+pub codeAt_ok : (m : Mem (Unit {0})) (a : Bits 64) (ws : List (Option (Bits 32))) (pc : Bits 64) (w : Bits 32)
+    → AllCode m a ws → codeAt a ws pc ≡ some w → (Mem-canExec m pc 4 ≡ true) × (Mem-read32 m pc ≡ w)
+unfolding codeAt AllCode
+codeAt_ok m a [] pc w h e = absurd cc
+codeAt_ok m a (x ∷ ws) pc w h e =
+    by_cases (pc == a)
+      (λ q.
+        subst (λ z. (Mem-canExec m z 4 ≡ true) × (Mem-read32 m z ≡ w)) (sym (eq_of_beq pc a q))
+          (h.0, has_word m a x w h.1 (rw q at e)))
+      (λ q. codeAt_ok m (a + 4 # 64) ws pc w h.2 (rw q at e))
+
+module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
+  pub sameV_ok : (x y : Val) → sameV x y ≡ true → val b x ≡ val b y
+  unfolding sameV val
+  sameV_ok (lit x) (lit y) e = eq_of_beq x y e
+  sameV_ok (rel c) (rel d) e = ap (λ z. b.sp + z) (eq_of_beq c d e)
+  sameV_ok (tls c) (tls d) e = ap (λ z. b.tpidrEl0 + z) (eq_of_beq c d e)
+  sameV_ok (lit x) (rel d) e = absurd cc
+  sameV_ok (lit x) (tls d) e = absurd cc
+  sameV_ok (lit x) (arg j) e = absurd cc
+  sameV_ok (rel c) (lit y) e = absurd cc
+  sameV_ok (rel c) (tls d) e = absurd cc
+  sameV_ok (rel c) (arg j) e = absurd cc
+  sameV_ok (tls c) (lit y) e = absurd cc
+  sameV_ok (tls c) (rel d) e = absurd cc
+  sameV_ok (tls c) (arg j) e = absurd cc
+  sameV_ok (arg i) y e = absurd cc
+
+  pub hit_ok : (m : Mem (Unit {0})) (wx w : MemWidth) (a : Bits 64) (v u : Val) → hit wx w v ≡ some u
+      → Mem-readSized (Mem-writeSized m wx a (val b v)) w false a ≡ val b u
+  unfolding hit hit64 Mem-readSized Mem-writeSized val
+  hit_ok m X64 X64 a v u e = read64_write64 m a (val b v) ∙ ap (val b) (inj e)
+  hit_ok m X64 B8 a (lit x) u e = ap (Bits.zext 64) (read8_w64_self m a x) ∙ ap (val b) (inj e)
+  hit_ok m X64 B8 a (rel c) u e = absurd cc
+  hit_ok m X64 B8 a (tls c) u e = absurd cc
+  hit_ok m X64 B8 a (arg i) u e = absurd cc
+  hit_ok m X64 H16 a v u e = absurd cc
+  hit_ok m X64 M32 a v u e = absurd cc
+  hit_ok m B8 w a v u e = absurd cc
+  hit_ok m H16 w a v u e = absurd cc
+  hit_ok m M32 w a v u e = absurd cc
+
+  pub findK_ok : (ks : List (Val × MemWidth × Bits 64)) → AllKnown b ks → (w : MemWidth) (a : Val) (v : Bits 64)
+      → findK ks w a ≡ some v → Mem-readSized b.mem w false (val b a) ≡ v
+  unfolding findK AllKnown
+  findK_ok [] h w a v e = absurd cc
+  findK_ok (k ∷ ks) h w a v e =
+      by_cases (sameV k.0 a && k.1 == w)
+        (λ q.
+          let ab = and_true _ _ q in
+          subst (λ z. Mem-readSized b.mem w false z ≡ v) (sameV_ok k.0 a ab.0)
+            (subst (λ z. Mem-readSized b.mem z false (val b k.0) ≡ v) (eq_of_beq k.1 w ab.1)
+              (h.0 ∙ inj (rw q at e))))
+        (λ q. findK_ok ks h.1 w a v (rw q at e))
+
+module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
+  pub look_ok : (ws : List Wr) (w : MemWidth) (a u : Val) → look P ws w a ≡ some u
+      → Mem-readSized (applyW b ws) w false (val b a) ≡ val b u
+  unfolding look applyW bind_some val
+  look_ok [] w a u e =
+      let q = bind_some (findK P.known w a) (λ v. some (lit v)) u e in
+      findK_ok b P.known f.known w a q.0 q.1 ∙ ap (val b) (inj q.2)
+  look_ok (x ∷ ws) w a u e =
+      by_cases (sameV x.a a)
+        (λ q.
+          subst (λ z. Mem-readSized (Mem-writeSized (applyW b ws) x.w (val b x.a) (val b x.v)) w false z ≡ val b u)
+            (sameV_ok b x.a a q) (hit_ok b (applyW b ws) x.w w (val b x.a) x.v u (rw q at e)))
+        (λ q.
+          by_cases (apartV P x.a (MemWidth-bytes x.w) a (MemWidth-bytes w))
+            (λ r.
+              rs_apart (applyW b ws) x.w (val b x.a) (val b x.v) w (val b a) (apart_ok f x.a a _ _ r)
+                ∙ look_ok ws w a u (rw (q, r) at e))
+            (λ r. let e2 = rw (q, r) at e in absurd cc))
+
+  pub read32_clear : (ws : List Wr) (pc : Bits 64) → clear P ws (lit pc) 4 ≡ true
+      → Mem-read32 (applyW b ws) pc ≡ Mem-read32 b.mem pc
+  unfolding clear applyW val
+  read32_clear [] pc e = refl
+  read32_clear (x ∷ ws) pc e =
+      let h = and_true _ _ e in
+      read32_ws (applyW b ws) x.w (val b x.a) (val b x.v) pc (apart_ok f x.a (lit pc) _ 4 h.0) ∙ read32_clear ws pc h.1
+
+  pub fetch_ok : (ws : List Wr) (pc : Bits 64) (i : Instr) → fetchV P ws pc ≡ some i
+      → fetchMem {OsExt = OsExt} (applyW b ws) pc ≡ some i
+  unfolding fetchV fetchMem Mem-canExec
+  fetch_ok ws pc i e =
+      by_cases (Bits.toNat pc % 4 != 0)
+        (λ q. let e2 = rw q at e in absurd cc)
+        (λ q.
+          let c = if_some (clear P ws (lit pc) 4) (bind (codeAt P.code P.words pc) decode) i (rw q at e) in
+          let k = bind_some (codeAt P.code P.words pc) decode i c.1 in
+          let ce = codeAt_ok b.mem P.code P.words pc k.0 f.code k.1 in
+          rw (q, allPerm_applyW b ws Option-x pc 4, ce.0, read32_clear ws pc c.0, ce.1) k.2)
+
+abbrev pub bI : Bits 64 → Instr
+bI off = b off
+
+unfoldable pub litOf : Val → Option (Bits 64)
+litOf (lit v) = some v
+litOf (rel c) = none
+litOf (tls c) = none
+litOf (arg i) = none
+
+unfoldable pub alignedV : Val → Bool
+alignedV (lit v) = (v &&& 15 # 64) == 0 # 64
+alignedV (rel c) = eqb (Bits.toNat c % 16) 0
+alignedV (tls c) = false
+alignedV (arg i) = false
+
+unfoldable pub spOkV : Sym → Reg → Bool
+spOkV σ sp = alignedV σ.sp
+spOkV σ (gpr i) = true
+spOkV σ xzr = true
+
+unfoldable pub alV : MemWidth → Val → Bool
+alV sz (lit v) = MemWidth-isAligned sz v
+alV sz (rel c) = false
+alV sz (tls c) = false
+alV sz (arg i) = false
+
+unfoldable pub eamV : Sym → AddrMode → Option (Val × Option (Reg × Val))
+eamV σ (Offset r off) = bind (addV (rdv σ r) off) (λ a. some (a, none))
+eamV σ (UnscaledOffset r off) = bind (addV (rdv σ r) off) (λ a. some (a, none))
+eamV σ (PreIndex r off) = bind (addV (rdv σ r) off) (λ a. some (a, some (r, a)))
+eamV σ (PostIndex r off) = bind (addV (rdv σ r) off) (λ a. some (rdv σ r, some (r, a)))
+eamV σ (RegOffset r i x n) = none
+
+unfoldable pub wbV : Sym → Option (Reg × Val) → Sym
+wbV σ none = σ
+wbV σ (some p) = wrv σ p.0 p.1
+
+unfoldable pub store : Sym → MemWidth → Val → Val → Sym
+store σ sz a v = record σ { ws = record { w = sz; a = a; v = v } ∷ σ.ws }
+
+unfoldable pub lgV : RegWidth → LogicalOp → Bits 64 → Bits 64 → Val × Option PState
+lgV w op x k = let r = evalLogical w op x k PState-zero in (lit r.0, r.1)
+
+unfoldable pub mwV : MoveWideOp → Sym → RegWidth → Reg → Bits 64 → Nat → Option Val
+mwV MOVZ σ w rd sh hw = some (lit sh)
+mwV MOVN σ w rd sh hw = some (lit (moveWideResult {OsExt = Unit {0}} {VmExt = Unit {0}} MOVN (0 # 64) sh hw))
+mwV MOVK σ w rd sh hw = bind (rdW σ w rd) (λ v. bind (litOf v) (λ o. some (lit (moveWideResult {OsExt = Unit {0}} {VmExt = Unit {0}} MOVK o sh hw))))
+
+unfoldable pub jump : Sym → Bits 64 → Sym
+jump σ t = record σ { pc = t }
+
+-- `ldr rt, <literal>`: a load from `pc + off`.
+unfoldable pub ldrLitV : Plan → Sym → RegWidth → Reg → Bits 64 → Option Sym
+ldrLitV P σ w rt off =
+    if rdV P (lit (σ.pc + off)) (MemWidth-bytes (RegWidth-toMemWidth w)) then
+      bind (look P σ.ws (RegWidth-toMemWidth w) (lit (σ.pc + off))) (λ u. bind (wrW σ w rt u) (λ σ1. some (adv σ1)))
+    else none
+
+unfoldable pub ldrV : Plan → Sym → RegWidth → MemWidth → Reg → AddrMode → Option Sym
+ldrV P σ w sz rt am =
+    if spOkV σ (AddrMode-baseReg am) then
+      bind (eamV σ am) (λ r.
+        if rdV P r.0 (MemWidth-bytes sz) then
+          bind (look P σ.ws sz r.0) (λ u. bind (wrW (wbV σ r.1) w rt u) (λ σ1. some (adv σ1)))
+        else none)
+    else none
+
+unfoldable pub strV : Plan → Sym → MemWidth → Reg → AddrMode → Option Sym
+strV P σ sz rt am =
+    if spOkV σ (AddrMode-baseReg am) then
+      bind (eamV σ am) (λ r.
+        if permV P r.0 (MemWidth-bytes sz) then some (adv (wbV (store σ sz r.0 (rdv σ rt)) r.1)) else none)
+    else none
+
+unfoldable pub ldpV : Plan → Sym → RegWidth → Reg → Reg → AddrMode → Option Sym
+ldpV P σ w rt1 rt2 am =
+    if spOkV σ (AddrMode-baseReg am) then
+      bind (eamV σ am) (λ r.
+        bind (addV r.0 (MemWidth-bytes (RegWidth-toMemWidth w) # 64)) (λ a2.
+          if rdV P r.0 (MemWidth-bytes (RegWidth-toMemWidth w)) && rdV P a2 (MemWidth-bytes (RegWidth-toMemWidth w))
+          then
+            bind (look P σ.ws (RegWidth-toMemWidth w) r.0) (λ v1.
+              bind (look P σ.ws (RegWidth-toMemWidth w) a2) (λ v2.
+                bind (wrW (wbV σ r.1) w rt1 v1) (λ σ1. bind (wrW σ1 w rt2 v2) (λ σ2. some (adv σ2)))))
+          else none))
+    else none
+
+unfoldable pub stpV : Plan → Sym → RegWidth → Reg → Reg → AddrMode → Option Sym
+stpV P σ w rt1 rt2 am =
+    if spOkV σ (AddrMode-baseReg am) then
+      bind (eamV σ am) (λ r.
+        bind (addV r.0 (MemWidth-bytes (RegWidth-toMemWidth w) # 64)) (λ a2.
+          if permV P r.0 (MemWidth-bytes (RegWidth-toMemWidth w)) && permV P a2 (MemWidth-bytes (RegWidth-toMemWidth w))
+          then
+            some (adv (wbV (store (store σ (RegWidth-toMemWidth w) r.0 (rdv σ rt1)) (RegWidth-toMemWidth w) a2 (rdv σ rt2)) r.1))
+          else none))
+    else none
+
+unfoldable pub ldarV : Plan → Sym → MemWidth → Bool → Reg → Reg → Option Sym
+ldarV P σ sz true rn rt =
+    if spOkV σ rn && alV sz (rdv σ rn) && permV P (rdv σ rn) (MemWidth-bytes sz) then
+      bind (look P σ.ws sz (rdv σ rn)) (λ u. bind (wrW σ (MemWidth-regWidth sz) rt u) (λ σ1. some (adv σ1)))
+    else none
+ldarV P σ sz false rn rt =
+    if spOkV σ rn && alV sz (rdv σ rn) && permV P (rdv σ rn) (MemWidth-bytes sz) then
+      some (adv (store σ sz (rdv σ rn) (rdv σ rt)))
+    else none
+
+-- `cas` and the LSE read-modify-write instructions on a known word, with known operands.
+unfoldable pub casV : Plan → Sym → MemWidth → Reg → Reg → Reg → Option Sym
+casV P σ sz rs rn rt =
+    if spOkV σ rn && alV sz (rdv σ rn) && permV P (rdv σ rn) (MemWidth-bytes sz) then
+      bind (look P σ.ws sz (rdv σ rn)) (λ old. bind (litOf old) (λ o. bind (litOf (rdv σ rs)) (λ k.
+        bind (wrW (if o == casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} sz k then store σ sz (rdv σ rn) (rdv σ rt) else σ) (MemWidth-regWidth sz) rs (lit o))
+          (λ σ2. some (adv σ2)))))
+    else none
+
+unfoldable pub rmwV : Plan → Sym → AtomicOp → MemWidth → Reg → Reg → Reg → Option Sym
+rmwV P σ op sz rs rn rt =
+    if spOkV σ rn && alV sz (rdv σ rn) && permV P (rdv σ rn) (MemWidth-bytes sz) then
+      bind (look P σ.ws sz (rdv σ rn)) (λ old. bind (litOf old) (λ o. bind (litOf (rdv σ rs)) (λ k.
+        bind (wrW (store σ sz (rdv σ rn) (lit (evalAtomicOp op sz o k))) (MemWidth-regWidth sz) rt (lit o))
+          (λ σ2. some (adv σ2)))))
+    else none
+
+-- One instruction other than `svc`, when its operands are known well enough.
+unfoldable pub selV : Sym → RegWidth → CondSelectOp → Reg → Reg → Reg → CondCode → Option Sym
+selV σ W64 CSEL rd rn rm cond =
+    bind σ.flags (λ ps. some (adv (wrv σ rd (if ConditionHolds cond ps then rdv σ rn else rdv σ rm))))
+selV σ W64 CSINC rd rn rm cond =
+    bind σ.flags (λ ps. bind (litOf (rdv σ rm)) (λ k.
+      some (adv (wrv σ rd (if ConditionHolds cond ps then rdv σ rn else lit (k + 1 # 64))))))
+selV σ W64 CSINV rd rn rm cond = none
+selV σ W64 CSNEG rd rn rm cond = none
+selV σ W32 CSEL rd rn rm cond =
+    bind σ.flags (λ ps. bind (rdW σ W32 rn) (λ u. bind (litOf u) (λ x. bind (rdW σ W32 rm) (λ v. bind (litOf v) (λ y.
+      bind (wrW σ W32 rd (lit (if ConditionHolds cond ps then x else y))) (λ σ1. some (adv σ1)))))))
+selV σ W32 CSINC rd rn rm cond = none
+selV σ W32 CSINV rd rn rm cond = none
+selV σ W32 CSNEG rd rn rm cond = none
+
+unfoldable pub symExec : Plan → Instr → Sym → Option Sym
+symExec P (addSubImm w op rd rn imm sh) σ =
+    bind (rdW σ w rn) (λ v.
+      bind (addI w op v (if sh then Bits.zext 64 imm <<< 12 else Bits.zext 64 imm)) (finV σ w rd))
+symExec P (addSubShift w op rd rn rm sht amt) σ =
+    bind (rdW σ w rn) (λ v. bind (rdW σ w rm) (λ y. bind (litOf y) (λ k.
+      bind (addI w op v (shiftVal w k sht amt)) (finV σ w rd))))
+symExec P (logicalShift w op rd rn rm sht amt) σ =
+    bind (rdW σ w rn) (λ v. bind (litOf v) (λ x. bind (rdW σ w rm) (λ y. bind (litOf y) (λ k.
+      finV σ w rd (lgV w op x (shiftVal w k sht amt)))))) 
+symExec P (logicalImm w op rd rn mask) σ =
+    bind (rdW σ w rn) (λ v. bind (litOf v) (λ x. finV σ w rd (lgV w op x mask)))
+symExec P (moveWide w op rd imm hw) σ =
+    bind (mwV op σ w rd (Bits.zext 64 imm <<< hw) hw) (λ u. bind (wrW σ w rd u) (λ σ1. some (adv σ1)))
+symExec P (bitfield w op rd rn immr imms) σ =
+    bind (rdW σ w rd) (λ v. bind (litOf v) (λ o. bind (rdW σ w rn) (λ y. bind (litOf y) (λ x.
+      bind (wrW σ w rd (lit (evalBitfield w op o x immr imms))) (λ σ1. some (adv σ1)))))) 
+symExec P (dataProc2 W64 UDIV rd rn rm) σ =
+    bind (rdW σ W64 rn) (λ u. bind (litOf u) (λ x. bind (rdW σ W64 rm) (λ v. bind (litOf v) (λ y.
+      bind (wrW σ W64 rd (lit (if y == 0 # 64 then 0 # 64 else x / y))) (λ σ1. some (adv σ1))))))
+symExec P (dataProc3 W64 MSUB rd rn rm ra) σ =
+    bind (rdW σ W64 rn) (λ u. bind (litOf u) (λ x. bind (rdW σ W64 rm) (λ v. bind (litOf v) (λ y.
+      bind (rdW σ W64 ra) (λ t. bind (litOf t) (λ z.
+      bind (wrW σ W64 rd (lit (z - x * y))) (λ σ1. some (adv σ1))))))))
+symExec P (adr page rd off) σ =
+    some (adv (wrv σ rd (lit ((if page then σ.pc &&& 0xfffffffffffff000 # 64 else σ.pc) + off))))
+symExec P (b off) σ = some (jump σ (σ.pc + off))
+symExec P (bl off) σ = some (jump (wrv σ Reg-lr (lit (σ.pc + 4 # 64))) (σ.pc + off))
+symExec P (bCond cond off) σ =
+    bind σ.flags (λ ps. some (if ConditionHolds cond ps then jump σ (σ.pc + off) else adv σ))
+symExec P (ret rn) σ = bind (litOf (rdv σ rn)) (λ t. some (jump σ t))
+symExec P (cbz w nz rt off) σ =
+    bind (rdW σ w rt) (λ u. bind (litOf u) (λ v.
+      some (if (if nz then (v == 0 # 64) != true else v == 0 # 64) then jump σ (σ.pc + off) else adv σ)))
+symExec P (ldr w sz false rt am) σ = ldrV P σ w sz rt am
+symExec P (ldrLit w false rt off) σ = ldrLitV P σ w rt off
+symExec P (str sz rt am) σ = strV P σ sz rt am
+symExec P (ldp w false rt1 rt2 am) σ = ldpV P σ w rt1 rt2 am
+symExec P (stp w rt1 rt2 am) σ = stpV P σ w rt1 rt2 am
+symExec P (ldarStlr sz isLoad rn rt) σ = ldarV P σ sz isLoad rn rt
+symExec P (condSelect w op rd rn rm cond) σ = selV σ w op rd rn rm cond
+symExec P (cas sz aq rl rs rn rt) σ = casV P σ sz rs rn rt
+symExec P (atomicRmw op sz aq rl rs rn rt) σ = rmwV P σ op sz rs rn rt
+-- `mrs xt, tpidr_el0`.
+symExec P (sysReg isRead sysreg rt) σ =
+    if isRead && sysreg == 0x5e82 # 15 then some (adv (wrv σ rt (tls (0 # 64)))) else none
+symExec P i σ = none
+
+module _ {OsExt : Type 0} (s : CpuState OsExt (Unit {0})) where
+  pub ldr_gen : (w : RegWidth) (sz : MemWidth) (rt : Reg) (am : AddrMode) (a : Bits 64) (wb : Option (Reg × Bits 64))
+      → checkAddrSPAligned s am ≡ true → evalAddrMode s am ≡ (a, wb) → Mem-canRead s.mem a (MemWidth-bytes sz) ≡ true
+      → execInstPure (ldr w sz false rt am) s ≡ advancePC (writeReg (applyWb s wb) w rt (Mem-readSized s.mem sz false a))
+  unfolding execInstPure execLdr
+  ldr_gen w sz rt am a wb h1 h2 h3 = rw (h1, h2, h3) refl
+
+  pub str_gen : (sz : MemWidth) (rt : Reg) (am : AddrMode) (a : Bits 64) (wb : Option (Reg × Bits 64))
+      → checkAddrSPAligned s am ≡ true → evalAddrMode s am ≡ (a, wb) → Mem-canWrite s.mem a (MemWidth-bytes sz) ≡ true
+      → execInstPure (str sz rt am) s ≡ advancePC (applyWb (setMem s (Mem-writeSized s.mem sz a (readReg64 s rt))) wb)
+  unfolding execInstPure execStr
+  str_gen sz rt am a wb h1 h2 h3 = rw (h1, h2, h3) refl
+
+  pub ldp_gen : (w : RegWidth) (rt1 rt2 : Reg) (am : AddrMode) (a : Bits 64) (wb : Option (Reg × Bits 64))
+      → checkAddrSPAligned s am ≡ true → evalAddrMode s am ≡ (a, wb)
+      → Mem-canRead s.mem a (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true
+      → Mem-canRead s.mem (a + MemWidth-bytes (RegWidth-toMemWidth w) # 64) (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true
+      → execInstPure (ldp w false rt1 rt2 am) s
+        ≡ advancePC (writeReg (writeReg (applyWb s wb) w rt1 (Mem-readSized s.mem (RegWidth-toMemWidth w) false a)) w rt2
+            (Mem-readSized s.mem (RegWidth-toMemWidth w) false (a + MemWidth-bytes (RegWidth-toMemWidth w) # 64)))
+  unfolding execInstPure execLdp
+  ldp_gen w rt1 rt2 am a wb h1 h2 h3 h4 = rw (h1, h2, h3, h4) refl
+
+  pub stp_gen : (w : RegWidth) (rt1 rt2 : Reg) (am : AddrMode) (a : Bits 64) (wb : Option (Reg × Bits 64))
+      → checkAddrSPAligned s am ≡ true → evalAddrMode s am ≡ (a, wb)
+      → Mem-canWrite s.mem a (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true
+      → Mem-canWrite s.mem (a + MemWidth-bytes (RegWidth-toMemWidth w) # 64) (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true
+      → execInstPure (stp w rt1 rt2 am) s
+        ≡ advancePC (applyWb (setMem s
+            (Mem-writeSized (Mem-writeSized s.mem (RegWidth-toMemWidth w) a (readReg64 s rt1)) (RegWidth-toMemWidth w)
+              (a + MemWidth-bytes (RegWidth-toMemWidth w) # 64) (readReg64 s rt2))) wb)
+  unfolding execInstPure execStp
+  stp_gen w rt1 rt2 am a wb h1 h2 h3 h4 = rw (h1, h2, h3, h4) refl
+
+  pub ldar_gen : (sz : MemWidth) (rn rt : Reg) (a : Bits 64) → readReg64 s rn ≡ a
+      → checkRegSPAligned s rn ≡ true → MemWidth-isAligned sz a ≡ true → Mem-canRead s.mem a (MemWidth-bytes sz) ≡ true
+      → execInstPure (ldarStlr sz true rn rt) s ≡ advancePC (writeReg s (MemWidth-regWidth sz) rt (Mem-readSized s.mem sz false a))
+  unfolding execInstPure execLdarStlr
+  ldar_gen sz rn rt a h0 h1 h2 h3 = rw (h0, h1, h2, h3) refl
+
+  pub stlr_gen : (sz : MemWidth) (rn rt : Reg) (a : Bits 64) → readReg64 s rn ≡ a
+      → checkRegSPAligned s rn ≡ true → MemWidth-isAligned sz a ≡ true → Mem-canWrite s.mem a (MemWidth-bytes sz) ≡ true
+      → execInstPure (ldarStlr sz false rn rt) s ≡ advancePC (setMem s (Mem-writeSized s.mem sz a (readReg64 s rt)))
+  unfolding execInstPure execLdarStlr
+  stlr_gen sz rn rt a h0 h1 h2 h3 = rw (h0, h1, h2, h3) refl
+
+  pub cas_gen : (sz : MemWidth) (aq rl : Bool) (rs rn rt : Reg) (a : Bits 64) → readReg64 s rn ≡ a
+      → checkRegSPAligned s rn ≡ true → MemWidth-isAligned sz a ≡ true
+      → Mem-canRead s.mem a (MemWidth-bytes sz) ≡ true → Mem-canWrite s.mem a (MemWidth-bytes sz) ≡ true
+      → execInstPure (cas sz aq rl rs rn rt) s
+        ≡ advancePC (writeReg
+            (if Mem-readSized s.mem sz false a == casExpected {OsExt = OsExt} {VmExt = Unit {0}} sz (readReg64 s rs)
+             then setMem s (Mem-writeSized s.mem sz a (readReg64 s rt)) else s)
+            (MemWidth-regWidth sz) rs (Mem-readSized s.mem sz false a))
+  unfolding execInstPure execCas
+  cas_gen sz aq rl rs rn rt a h0 h1 h2 h3 h4 = rw (h0, h1, h2, h3, h4) refl
+
+  pub rmw_gen : (op : AtomicOp) (sz : MemWidth) (aq rl : Bool) (rs rn rt : Reg) (a : Bits 64) → readReg64 s rn ≡ a
+      → checkRegSPAligned s rn ≡ true → MemWidth-isAligned sz a ≡ true
+      → Mem-canRead s.mem a (MemWidth-bytes sz) ≡ true → Mem-canWrite s.mem a (MemWidth-bytes sz) ≡ true
+      → execInstPure (atomicRmw op sz aq rl rs rn rt) s
+        ≡ advancePC (writeReg
+            (setMem s (Mem-writeSized s.mem sz a (evalAtomicOp op sz (Mem-readSized s.mem sz false a) (readReg64 s rs))))
+            (MemWidth-regWidth sz) rt (Mem-readSized s.mem sz false a))
+  unfolding execInstPure execAtomicRmw
+  rmw_gen op sz aq rl rs rn rt a h0 h1 h2 h3 h4 = rw (h0, h1, h2, h3, h4) refl
+
+module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
+  unfoldable pub wbB : Option (Reg × Val) → Option (Reg × Bits 64)
+  wbB none = none
+  wbB (some p) = some (p.0, val b p.1)
+
+  pub litOf_ok : (u : Val) (v : Bits 64) → litOf u ≡ some v → val b u ≡ v
+  unfolding litOf val
+  litOf_ok (lit x) v e = inj e
+  litOf_ok (rel c) v e = absurd cc
+  litOf_ok (tls c) v e = absurd cc
+  litOf_ok (arg i) v e = absurd cc
+
+  pub if_gam : (c : Bool) (σ1 σ2 : Sym) → (if c then gam b σ1 else gam b σ2) ≡ gam b (if c then σ1 else σ2)
+  if_gam true σ1 σ2 = refl
+  if_gam false σ1 σ2 = refl
+
+  pub lg_ps : (w : RegWidth) (op : LogicalOp) (x y : Bits 64) (ps ps' : PState)
+      → evalLogical w op x y ps ≡ evalLogical w op x y ps'
+  unfolding evalLogical
+  lg_ps W32 op x y ps ps' = refl
+  lg_ps W64 op x y ps ps' = refl
+
+  pub wb_ok : (σ : Sym) (o : Option (Reg × Val)) → applyWb (gam b σ) (wbB o) ≡ gam b (wbV σ o)
+  unfolding applyWb wbB wbV
+  wb_ok σ none = refl
+  wb_ok σ (some p) = wr_ok b σ p.0 p.1
+
+  pub eam_ok : (σ : Sym) (am : AddrMode) (r : Val × Option (Reg × Val)) → eamV σ am ≡ some r
+      → evalAddrMode (gam b σ) am ≡ (val b r.0, wbB r.1)
+  unfolding eamV evalAddrMode wbB
+  eam_ok σ (Offset x off) r e =
+      let q = bind_some _ _ r e in
+      subst (λ z. evalAddrMode (gam b σ) (Offset x off) ≡ (val b z.0, wbB z.1)) (inj q.2)
+        (ap (λ z. (z, none)) (ap (λ z. z + off) (rd_ok b σ x) ∙ sym (add_ok b (rdv σ x) off q.0 q.1)))
+  eam_ok σ (UnscaledOffset x off) r e =
+      let q = bind_some _ _ r e in
+      subst (λ z. evalAddrMode (gam b σ) (UnscaledOffset x off) ≡ (val b z.0, wbB z.1)) (inj q.2)
+        (ap (λ z. (z, none)) (ap (λ z. z + off) (rd_ok b σ x) ∙ sym (add_ok b (rdv σ x) off q.0 q.1)))
+  eam_ok σ (PreIndex x off) r e =
+      let q = bind_some _ _ r e in
+      subst (λ z. evalAddrMode (gam b σ) (PreIndex x off) ≡ (val b z.0, wbB z.1)) (inj q.2)
+        (ap (λ z. (z, some (x, z))) (ap (λ z. z + off) (rd_ok b σ x) ∙ sym (add_ok b (rdv σ x) off q.0 q.1)))
+  eam_ok σ (PostIndex x off) r e =
+      let q = bind_some _ _ r e in
+      subst (λ z. evalAddrMode (gam b σ) (PostIndex x off) ≡ (val b z.0, wbB z.1)) (inj q.2)
+        (rw (rd_ok b σ x, sym (add_ok b (rdv σ x) off q.0 q.1)) refl)
+  eam_ok σ (RegOffset x i y n) r e = absurd cc
+
+  pub alV_ok : (sz : MemWidth) (a : Val) → alV sz a ≡ true → MemWidth-isAligned sz (val b a) ≡ true
+  unfolding alV val
+  alV_ok sz (lit v) e = e
+  alV_ok sz (rel c) e = absurd cc
+  alV_ok sz (tls c) e = absurd cc
+  alV_ok sz (arg i) e = absurd cc
+
+  pub mw_ok : (σ : Sym) (op : MoveWideOp) (w : RegWidth) (rd : Reg) (sh : Bits 64) (hw : Nat) (u : Val)
+      → mwV op σ w rd sh hw ≡ some u → moveWideResult {OsExt = OsExt} {VmExt = Unit {0}} op (readReg (gam b σ) w rd) sh hw ≡ val b u
+  unfolding mwV moveWideResult val
+  mw_ok σ MOVZ w rd sh hw u e = ap (val b) (inj e)
+  mw_ok σ MOVN w rd sh hw u e = ap (val b) (inj e)
+  mw_ok σ MOVK w rd sh hw u e =
+      let q1 = bind_some _ _ u e in
+      let q2 = bind_some _ _ u q1.2 in
+      rw (rdW_ok b σ w rd q1.0 q1.1, litOf_ok q1.0 q2.0 q2.1) (ap (val b) (inj q2.2))
+
+  pub flags_ok : (σ : Sym) (ps : PState) → σ.flags ≡ some ps → (gam b σ).pstate ≡ ps
+  unfolding gam flagsOf
+  flags_ok σ ps e = ap (flagsOf b) e
+
+module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
+  pub al_rel : (c : Bits 64) → eqb (Bits.toNat c % 16) 0 ≡ true → ((b.sp + c) &&& 15 # 64 == 0 # 64) ≡ true
+  unfolding BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat BitVec.add
+  al_rel c e =
+      grind (bit_and-two-pow-sub-one 4 ((Bits.toNat b.sp + Bits.toNat c) % 2 ^ 64), f.aligned, e, BitVec.toNat_lt b.sp,
+        BitVec.toNat_lt c)
+
+  pub spOk_ok : (σ : Sym) (r : Reg) → spOkV σ r ≡ true → checkRegSPAligned (gam b σ) r ≡ true
+  unfolding spOkV checkRegSPAligned spAligned gam alignedV val
+  spOk_ok σ (gpr i) e = refl
+  spOk_ok σ xzr e = refl
+  spOk_ok σ sp e =
+      elim σ.sp as (λ v. alignedV v ≡ true → (val b v &&& 15 # 64 == 0 # 64) ≡ true) [
+        lit v ↦ λ h. h
+      | rel c ↦ λ h. al_rel c h
+      | tls c ↦ λ h. absurd cc
+      | arg i ↦ λ h. absurd cc ] e
+
+  pub addImm_ok : (σ σ' : Sym) (w : RegWidth) (op : AddSubOp) (rd rn : Reg) (imm : Bits 12) (sh : Bool)
+      → symExec P (addSubImm w op rd rn imm sh) σ ≡ some σ'
+      → execInstPure (addSubImm w op rd rn imm sh) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure execAddSubImm
+  addImm_ok σ σ' w op rd rn imm sh e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      rw (rdW_ok b σ w rn q1.0 q1.1, addI_ok b w op q1.0 _ q2.0 q2.1) (fin_ok b σ σ' w rd q2.0 q2.2)
+
+  pub addShift_ok : (σ σ' : Sym) (w : RegWidth) (op : AddSubOp) (rd rn rm : Reg) (sht : ShiftType) (amt : Nat)
+      → symExec P (addSubShift w op rd rn rm sht amt) σ ≡ some σ'
+      → execInstPure (addSubShift w op rd rn rm sht amt) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure execAddSubShift
+  addShift_ok σ σ' w op rd rn rm sht amt e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      let q3 = bind_some _ _ σ' q2.2 in
+      let q4 = bind_some _ _ σ' q3.2 in
+      rw (rdW_ok b σ w rn q1.0 q1.1, rdW_ok b σ w rm q2.0 q2.1, litOf_ok b q2.0 q3.0 q3.1,
+        addI_ok b w op q1.0 _ q4.0 q4.1) (fin_ok b σ σ' w rd q4.0 q4.2)
+
+  pub logShift_ok : (σ σ' : Sym) (w : RegWidth) (op : LogicalOp) (rd rn rm : Reg) (sht : ShiftType) (amt : Nat)
+      → symExec P (logicalShift w op rd rn rm sht amt) σ ≡ some σ'
+      → execInstPure (logicalShift w op rd rn rm sht amt) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure execLogicalShift lgV val
+  logShift_ok σ σ' w op rd rn rm sht amt e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      let q3 = bind_some _ _ σ' q2.2 in
+      let q4 = bind_some _ _ σ' q3.2 in
+      rw (rdW_ok b σ w rn q1.0 q1.1, litOf_ok b q1.0 q2.0 q2.1, rdW_ok b σ w rm q3.0 q3.1, litOf_ok b q3.0 q4.0 q4.1,
+        lg_ps b w op q2.0 (shiftVal w q4.0 sht amt) (gam b σ).pstate PState-zero)
+        (fin_ok b σ σ' w rd _ q4.2)
+
+  pub logImm_ok : (σ σ' : Sym) (w : RegWidth) (op : LogicalOp) (rd rn : Reg) (mask : Bits 64)
+      → symExec P (logicalImm w op rd rn mask) σ ≡ some σ'
+      → execInstPure (logicalImm w op rd rn mask) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure execLogicalImm lgV val
+  logImm_ok σ σ' w op rd rn mask e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      rw (rdW_ok b σ w rn q1.0 q1.1, litOf_ok b q1.0 q2.0 q2.1, lg_ps b w op q2.0 mask (gam b σ).pstate PState-zero)
+        (fin_ok b σ σ' w rd _ q2.2)
+
+  pub moveWide_ok : (σ σ' : Sym) (w : RegWidth) (op : MoveWideOp) (rd : Reg) (imm : Bits 16) (hw : Nat)
+      → symExec P (moveWide w op rd imm hw) σ ≡ some σ'
+      → execInstPure (moveWide w op rd imm hw) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure execMoveWide advancePC adv gam
+  moveWide_ok σ σ' w op rd imm hw e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      ap (λ z. advancePC (writeReg (gam b σ) w rd z)) (mw_ok b σ op w rd _ hw q1.0 q1.1)
+        ∙ ap advancePC (wrW_ok b σ q2.0 w rd q1.0 q2.1) ∙ ap (gam b) (inj q2.2)
+
+  pub udiv_ok : (σ σ' : Sym) (rd rn rm : Reg)
+      → symExec P (dataProc2 W64 UDIV rd rn rm) σ ≡ some σ'
+      → execInstPure (dataProc2 W64 UDIV rd rn rm) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure execDataProc2 dataProc2Result readReg advancePC adv gam val
+  udiv_ok σ σ' rd rn rm e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      let q3 = bind_some _ _ σ' q2.2 in
+      let q4 = bind_some _ _ σ' q3.2 in
+      let q5 = bind_some _ _ σ' q4.2 in
+      ap (λ z. advancePC (writeReg (gam b σ) W64 rd
+            (if readReg64 (gam b σ) rm == 0 # 64 then 0 # 64 else z / readReg64 (gam b σ) rm)))
+          (rdW_ok b σ W64 rn q1.0 q1.1 ∙ litOf_ok b q1.0 q2.0 q2.1)
+        ∙ ap (λ z. advancePC (writeReg (gam b σ) W64 rd (if z == 0 # 64 then 0 # 64 else q2.0 / z)))
+          (rdW_ok b σ W64 rm q3.0 q3.1 ∙ litOf_ok b q3.0 q4.0 q4.1)
+        ∙ ap advancePC (wrW_ok b σ q5.0 W64 rd _ q5.1) ∙ ap (gam b) (inj q5.2)
+
+  pub msub_ok : (σ σ' : Sym) (rd rn rm ra : Reg)
+      → symExec P (dataProc3 W64 MSUB rd rn rm ra) σ ≡ some σ'
+      → execInstPure (dataProc3 W64 MSUB rd rn rm ra) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure execDataProc3 dataProc3Result readReg advancePC adv gam val
+  msub_ok σ σ' rd rn rm ra e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      let q3 = bind_some _ _ σ' q2.2 in
+      let q4 = bind_some _ _ σ' q3.2 in
+      let q5 = bind_some _ _ σ' q4.2 in
+      let q6 = bind_some _ _ σ' q5.2 in
+      let q7 = bind_some _ _ σ' q6.2 in
+      ap (λ z. advancePC (writeReg (gam b σ) W64 rd
+            (readReg64 (gam b σ) ra - z * readReg64 (gam b σ) rm)))
+          (rdW_ok b σ W64 rn q1.0 q1.1 ∙ litOf_ok b q1.0 q2.0 q2.1)
+        ∙ ap (λ z. advancePC (writeReg (gam b σ) W64 rd (readReg64 (gam b σ) ra - q2.0 * z)))
+          (rdW_ok b σ W64 rm q3.0 q3.1 ∙ litOf_ok b q3.0 q4.0 q4.1)
+        ∙ ap (λ z. advancePC (writeReg (gam b σ) W64 rd (z - q2.0 * q4.0)))
+          (rdW_ok b σ W64 ra q5.0 q5.1 ∙ litOf_ok b q5.0 q6.0 q6.1)
+        ∙ ap advancePC (wrW_ok b σ q7.0 W64 rd _ q7.1) ∙ ap (gam b) (inj q7.2)
+
+  pub bitfield_ok : (σ σ' : Sym) (w : RegWidth) (op : BitfieldOp) (rd rn : Reg) (immr imms : Nat)
+      → symExec P (bitfield w op rd rn immr imms) σ ≡ some σ'
+      → execInstPure (bitfield w op rd rn immr imms) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure execBitfield advancePC adv gam evalBitfield val
+  bitfield_ok σ σ' w op rd rn immr imms e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      let q3 = bind_some _ _ σ' q2.2 in
+      let q4 = bind_some _ _ σ' q3.2 in
+      let q5 = bind_some _ _ σ' q4.2 in
+      ap (λ z. advancePC (writeReg (gam b σ) w rd (evalBitfield w op z (readReg (gam b σ) w rn) immr imms)))
+          (rdW_ok b σ w rd q1.0 q1.1 ∙ litOf_ok b q1.0 q2.0 q2.1)
+        ∙ ap (λ z. advancePC (writeReg (gam b σ) w rd (evalBitfield w op q2.0 z immr imms)))
+          (rdW_ok b σ w rn q3.0 q3.1 ∙ litOf_ok b q3.0 q4.0 q4.1)
+        ∙ ap advancePC (wrW_ok b σ q5.0 w rd _ q5.1) ∙ ap (gam b) (inj q5.2)
+
+  pub adr_ok : (σ σ' : Sym) (page : Bool) (rd : Reg) (off : Bits 64) → symExec P (adr page rd off) σ ≡ some σ'
+      → execInstPure (adr page rd off) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure advancePC adv gam val
+  adr_ok σ σ' page rd off e = ap advancePC (wr_ok b σ rd (lit _)) ∙ ap (gam b) (inj e)
+
+  pub b_ok : (σ σ' : Sym) (off : Bits 64) → symExec P (bI off) σ ≡ some σ' → execInstPure (bI off) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure setPC jump gam
+  b_ok σ σ' off e = ap (gam b) (inj e)
+
+  pub bl_ok : (σ σ' : Sym) (off : Bits 64) → symExec P (bl off) σ ≡ some σ' → execInstPure (bl off) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure setPC jump gam val
+  bl_ok σ σ' off e = ap (λ t. setPC t (σ.pc + off)) (wr_ok b σ Reg-lr (lit (σ.pc + 4 # 64))) ∙ ap (gam b) (inj e)
+
+  pub bCond_ok : (σ σ' : Sym) (cond : CondCode) (off : Bits 64) → symExec P (bCond cond off) σ ≡ some σ'
+      → execInstPure (bCond cond off) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure setPC jump advancePC adv gam
+  bCond_ok σ σ' cond off e =
+      let q = bind_some _ _ σ' e in
+      ap (λ c. if ConditionHolds cond c then setPC (gam b σ) (σ.pc + off) else advancePC (gam b σ)) (flags_ok b σ q.0 q.1)
+        ∙ if_gam b (ConditionHolds cond q.0) (jump σ (σ.pc + off)) (adv σ) ∙ ap (gam b) (inj q.2)
+
+  pub ret_ok : (σ σ' : Sym) (rn : Reg) → symExec P (ret rn) σ ≡ some σ' → execInstPure (ret rn) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure setPC jump gam
+  ret_ok σ σ' rn e =
+      let q = bind_some _ _ σ' e in
+      ap (setPC (gam b σ)) (rd_ok b σ rn ∙ litOf_ok b (rdv σ rn) q.0 q.1) ∙ ap (gam b) (inj q.2)
+
+  pub cbz_ok : (σ σ' : Sym) (w : RegWidth) (nz : Bool) (rt : Reg) (off : Bits 64)
+      → symExec P (cbz w nz rt off) σ ≡ some σ' → execInstPure (cbz w nz rt off) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure setPC jump advancePC adv gam
+  cbz_ok σ σ' w nz rt off e =
+      let q1 = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q1.2 in
+      ap (λ v. if (if nz then (v == 0 # 64) != true else v == 0 # 64) then setPC (gam b σ) (σ.pc + off)
+            else advancePC (gam b σ))
+          (rdW_ok b σ w rt q1.0 q1.1 ∙ litOf_ok b q1.0 q2.0 q2.1)
+        ∙ if_gam b _ (jump σ (σ.pc + off)) (adv σ) ∙ ap (gam b) (inj q2.2)
+
+  pub ldr_ok : (σ σ' : Sym) (w : RegWidth) (sz : MemWidth) (rt : Reg) (am : AddrMode)
+      → ldrV P σ w sz rt am ≡ some σ' → execInstPure (ldr w sz false rt am) (gam b σ) ≡ gam b σ'
+  unfolding ldrV checkAddrSPAligned gam applyW advancePC adv
+  ldr_ok σ σ' w sz rt am e =
+      let c1 = if_some _ _ σ' e in
+      let k = bind_some _ _ σ' c1.1 in
+      let c2 = if_some _ _ σ' k.2 in
+      let l = bind_some _ _ σ' c2.1 in
+      let m = bind_some _ _ σ' l.2 in
+      ldr_gen (gam b σ) w sz rt am (val b k.0.0) (wbB b k.0.1) (spOk_ok σ _ c1.0) (eam_ok b σ am k.0 k.1)
+          (canRead_rd f σ.ws k.0.0 _ c2.0)
+        ∙ ap (λ v. advancePC (writeReg (applyWb (gam b σ) (wbB b k.0.1)) w rt v)) (look_ok f σ.ws sz k.0.0 l.0 l.1)
+        ∙ ap (λ t. advancePC (writeReg t w rt (val b l.0))) (wb_ok b σ k.0.1)
+        ∙ ap advancePC (wrW_ok b (wbV σ k.0.1) m.0 w rt l.0 m.1) ∙ ap (gam b) (inj m.2)
+
+  pub str_ok : (σ σ' : Sym) (sz : MemWidth) (rt : Reg) (am : AddrMode)
+      → strV P σ sz rt am ≡ some σ' → execInstPure (str sz rt am) (gam b σ) ≡ gam b σ'
+  unfolding strV checkAddrSPAligned store gam applyW advancePC adv setMem
+  str_ok σ σ' sz rt am e =
+      let c1 = if_some _ _ σ' e in
+      let k = bind_some _ _ σ' c1.1 in
+      let c2 = if_some _ _ σ' k.2 in
+      str_gen (gam b σ) sz rt am (val b k.0.0) (wbB b k.0.1) (spOk_ok σ _ c1.0) (eam_ok b σ am k.0 k.1)
+          (canWrite_ok f σ.ws k.0.0 _ c2.0)
+        ∙ ap (λ v. advancePC (applyWb (setMem (gam b σ) (Mem-writeSized (applyW b σ.ws) sz (val b k.0.0) v)) (wbB b k.0.1)))
+          (rd_ok b σ rt)
+        ∙ ap advancePC (wb_ok b (store σ sz k.0.0 (rdv σ rt)) k.0.1) ∙ ap (gam b) (inj c2.1)
+
+  pub ldp_ok : (σ σ' : Sym) (w : RegWidth) (rt1 rt2 : Reg) (am : AddrMode)
+      → ldpV P σ w rt1 rt2 am ≡ some σ' → execInstPure (ldp w false rt1 rt2 am) (gam b σ) ≡ gam b σ'
+  unfolding ldpV checkAddrSPAligned gam applyW advancePC adv
+  ldp_ok σ σ' w rt1 rt2 am e =
+      let c1 = if_some _ _ σ' e in
+      let k = bind_some _ _ σ' c1.1 in
+      let a2 = bind_some _ _ σ' k.2 in
+      let c2 = if_some _ _ σ' a2.2 in
+      let pp = and_true _ _ c2.0 in
+      let l1 = bind_some _ _ σ' c2.1 in
+      let l2 = bind_some _ _ σ' l1.2 in
+      let m1 = bind_some _ _ σ' l2.2 in
+      let m2 = bind_some _ _ σ' m1.2 in
+      let ea = add_ok b k.0.0 _ a2.0 a2.1 in
+      ldp_gen (gam b σ) w rt1 rt2 am (val b k.0.0) (wbB b k.0.1) (spOk_ok σ _ c1.0) (eam_ok b σ am k.0 k.1)
+          (canRead_rd f σ.ws k.0.0 _ pp.0)
+          (subst (λ z. Mem-canRead (applyW b σ.ws) z (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true) ea (canRead_rd f σ.ws a2.0 _ pp.1))
+        ∙ ap (λ v. advancePC (writeReg (writeReg (applyWb (gam b σ) (wbB b k.0.1)) w rt1 v) w rt2
+              (Mem-readSized (applyW b σ.ws) (RegWidth-toMemWidth w) false
+                (val b k.0.0 + MemWidth-bytes (RegWidth-toMemWidth w) # 64))))
+          (look_ok f σ.ws _ k.0.0 l1.0 l1.1)
+        ∙ ap (λ v. advancePC (writeReg (writeReg (applyWb (gam b σ) (wbB b k.0.1)) w rt1 (val b l1.0)) w rt2 v))
+          (ap (Mem-readSized (applyW b σ.ws) (RegWidth-toMemWidth w) false) (sym ea) ∙ look_ok f σ.ws _ a2.0 l2.0 l2.1)
+        ∙ ap (λ t. advancePC (writeReg (writeReg t w rt1 (val b l1.0)) w rt2 (val b l2.0))) (wb_ok b σ k.0.1)
+        ∙ ap (λ t. advancePC (writeReg t w rt2 (val b l2.0))) (wrW_ok b (wbV σ k.0.1) m1.0 w rt1 l1.0 m1.1)
+        ∙ ap advancePC (wrW_ok b m1.0 m2.0 w rt2 l2.0 m2.1) ∙ ap (gam b) (inj m2.2)
+
+  pub stp_ok : (σ σ' : Sym) (w : RegWidth) (rt1 rt2 : Reg) (am : AddrMode)
+      → stpV P σ w rt1 rt2 am ≡ some σ' → execInstPure (stp w rt1 rt2 am) (gam b σ) ≡ gam b σ'
+  unfolding stpV checkAddrSPAligned store gam applyW advancePC adv setMem
+  stp_ok σ σ' w rt1 rt2 am e =
+      let c1 = if_some _ _ σ' e in
+      let k = bind_some _ _ σ' c1.1 in
+      let a2 = bind_some _ _ σ' k.2 in
+      let c2 = if_some _ _ σ' a2.2 in
+      let pp = and_true _ _ c2.0 in
+      let ea = add_ok b k.0.0 _ a2.0 a2.1 in
+      let sz = RegWidth-toMemWidth w in
+      stp_gen (gam b σ) w rt1 rt2 am (val b k.0.0) (wbB b k.0.1) (spOk_ok σ _ c1.0) (eam_ok b σ am k.0 k.1)
+          (canWrite_ok f σ.ws k.0.0 _ pp.0)
+          (subst (λ z. Mem-canWrite (applyW b σ.ws) z (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true) ea (canWrite_ok f σ.ws a2.0 _ pp.1))
+        ∙ ap (λ v. advancePC (applyWb (setMem (gam b σ) (Mem-writeSized (Mem-writeSized (applyW b σ.ws) sz (val b k.0.0) v) sz
+              (val b k.0.0 + MemWidth-bytes sz # 64) (readReg64 (gam b σ) rt2))) (wbB b k.0.1)))
+          (rd_ok b σ rt1)
+        ∙ ap (λ v. advancePC (applyWb (setMem (gam b σ) (Mem-writeSized (Mem-writeSized (applyW b σ.ws) sz (val b k.0.0)
+              (val b (rdv σ rt1))) sz (val b k.0.0 + MemWidth-bytes sz # 64) v)) (wbB b k.0.1)))
+          (rd_ok b σ rt2)
+        ∙ ap (λ a. advancePC (applyWb (setMem (gam b σ) (Mem-writeSized (Mem-writeSized (applyW b σ.ws) sz (val b k.0.0)
+              (val b (rdv σ rt1))) sz a (val b (rdv σ rt2)))) (wbB b k.0.1)))
+          (sym ea)
+        ∙ ap advancePC (wb_ok b (store (store σ sz k.0.0 (rdv σ rt1)) sz a2.0 (rdv σ rt2)) k.0.1) ∙ ap (gam b) (inj c2.1)
+
+  pub ldar_ok : (σ σ' : Sym) (sz : MemWidth) (rn rt : Reg)
+      → ldarV P σ sz true rn rt ≡ some σ' → execInstPure (ldarStlr sz true rn rt) (gam b σ) ≡ gam b σ'
+  unfolding ldarV gam advancePC adv
+  ldar_ok σ σ' sz rn rt e =
+      let c = if_some _ _ σ' e in
+      let h1 = and_true _ _ c.0 in
+      let h2 = and_true _ _ h1.0 in
+      let l = bind_some _ _ σ' c.1 in
+      let m = bind_some _ _ σ' l.2 in
+      ldar_gen (gam b σ) sz rn rt (val b (rdv σ rn)) (rd_ok b σ rn) (spOk_ok σ rn h2.0) (alV_ok b sz _ h2.1)
+          (canRead_ok f σ.ws _ _ h1.1)
+        ∙ ap (λ v. advancePC (writeReg (gam b σ) (MemWidth-regWidth sz) rt v)) (look_ok f σ.ws sz _ l.0 l.1)
+        ∙ ap advancePC (wrW_ok b σ m.0 (MemWidth-regWidth sz) rt l.0 m.1) ∙ ap (gam b) (inj m.2)
+
+  pub stlr_ok : (σ σ' : Sym) (sz : MemWidth) (rn rt : Reg)
+      → ldarV P σ sz false rn rt ≡ some σ' → execInstPure (ldarStlr sz false rn rt) (gam b σ) ≡ gam b σ'
+  unfolding ldarV store gam applyW advancePC adv setMem
+  stlr_ok σ σ' sz rn rt e =
+      let c = if_some _ _ σ' e in
+      let h1 = and_true _ _ c.0 in
+      let h2 = and_true _ _ h1.0 in
+      stlr_gen (gam b σ) sz rn rt (val b (rdv σ rn)) (rd_ok b σ rn) (spOk_ok σ rn h2.0) (alV_ok b sz _ h2.1)
+          (canWrite_ok f σ.ws _ _ h1.1)
+        ∙ ap (λ v. advancePC (setMem (gam b σ) (Mem-writeSized (applyW b σ.ws) sz (val b (rdv σ rn)) v))) (rd_ok b σ rt)
+        ∙ ap (gam b) (inj c.1)
+
+  pub cas_ok : (σ σ' : Sym) (sz : MemWidth) (aq rl : Bool) (rs rn rt : Reg)
+      → casV P σ sz rs rn rt ≡ some σ' → execInstPure (cas sz aq rl rs rn rt) (gam b σ) ≡ gam b σ'
+  unfolding casV store gam applyW advancePC adv setMem val casExpected
+  cas_ok σ σ' sz aq rl rs rn rt e =
+      let c = if_some _ _ σ' e in
+      let h1 = and_true _ _ c.0 in
+      let h2 = and_true _ _ h1.0 in
+      let l = bind_some _ _ σ' c.1 in
+      let m = bind_some _ _ σ' l.2 in
+      let k = bind_some _ _ σ' m.2 in
+      let n = bind_some _ _ σ' k.2 in
+      let A = val b (rdv σ rn) in
+      let rd : Mem-readSized (applyW b σ.ws) sz false A ≡ m.0 = look_ok f σ.ws sz _ l.0 l.1 ∙ litOf_ok b l.0 m.0 m.1 in
+      let rsv : readReg64 (gam b σ) rs ≡ k.0 = rd_ok b σ rs ∙ litOf_ok b _ k.0 k.1 in
+      cas_gen (gam b σ) sz aq rl rs rn rt A (rd_ok b σ rn) (spOk_ok σ rn h2.0) (alV_ok b sz _ h2.1)
+          (canRead_ok f σ.ws _ _ h1.1) (canWrite_ok f σ.ws _ _ h1.1)
+        ∙ ap (λ v. advancePC (writeReg
+            (if v == casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} sz (readReg64 (gam b σ) rs)
+             then setMem (gam b σ) (Mem-writeSized (applyW b σ.ws) sz A (readReg64 (gam b σ) rt)) else gam b σ)
+            (MemWidth-regWidth sz) rs v)) rd
+        ∙ ap (λ v. advancePC (writeReg
+            (if m.0 == casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} sz v
+             then setMem (gam b σ) (Mem-writeSized (applyW b σ.ws) sz A (readReg64 (gam b σ) rt)) else gam b σ)
+            (MemWidth-regWidth sz) rs m.0)) rsv
+        ∙ ap (λ v. advancePC (writeReg
+            (if m.0 == casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} sz k.0
+             then setMem (gam b σ) (Mem-writeSized (applyW b σ.ws) sz A v) else gam b σ)
+            (MemWidth-regWidth sz) rs m.0)) (rd_ok b σ rt)
+        ∙ ap (λ t. advancePC (writeReg t (MemWidth-regWidth sz) rs m.0))
+            (if_gam b (m.0 == casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} sz k.0) (store σ sz (rdv σ rn) (rdv σ rt)) σ)
+        ∙ ap advancePC (wrW_ok b _ n.0 (MemWidth-regWidth sz) rs (lit m.0) n.1)
+        ∙ ap (gam b) (inj n.2)
+
+  pub rmw_ok : (σ σ' : Sym) (op : AtomicOp) (sz : MemWidth) (aq rl : Bool) (rs rn rt : Reg)
+      → rmwV P σ op sz rs rn rt ≡ some σ' → execInstPure (atomicRmw op sz aq rl rs rn rt) (gam b σ) ≡ gam b σ'
+  unfolding rmwV store gam applyW advancePC adv setMem val
+  rmw_ok σ σ' op sz aq rl rs rn rt e =
+      let c = if_some _ _ σ' e in
+      let h1 = and_true _ _ c.0 in
+      let h2 = and_true _ _ h1.0 in
+      let l = bind_some _ _ σ' c.1 in
+      let m = bind_some _ _ σ' l.2 in
+      let k = bind_some _ _ σ' m.2 in
+      let n = bind_some _ _ σ' k.2 in
+      let A = val b (rdv σ rn) in
+      let rd : Mem-readSized (applyW b σ.ws) sz false A ≡ m.0 = look_ok f σ.ws sz _ l.0 l.1 ∙ litOf_ok b l.0 m.0 m.1 in
+      let rsv : readReg64 (gam b σ) rs ≡ k.0 = rd_ok b σ rs ∙ litOf_ok b _ k.0 k.1 in
+      rmw_gen (gam b σ) op sz aq rl rs rn rt A (rd_ok b σ rn) (spOk_ok σ rn h2.0) (alV_ok b sz _ h2.1)
+          (canRead_ok f σ.ws _ _ h1.1) (canWrite_ok f σ.ws _ _ h1.1)
+        ∙ ap (λ v. advancePC (writeReg
+            (setMem (gam b σ) (Mem-writeSized (applyW b σ.ws) sz A (evalAtomicOp op sz v (readReg64 (gam b σ) rs))))
+            (MemWidth-regWidth sz) rt v)) rd
+        ∙ ap (λ v. advancePC (writeReg
+            (setMem (gam b σ) (Mem-writeSized (applyW b σ.ws) sz A (evalAtomicOp op sz m.0 v)))
+            (MemWidth-regWidth sz) rt m.0)) rsv
+        ∙ ap advancePC (wrW_ok b _ n.0 (MemWidth-regWidth sz) rt (lit m.0) n.1)
+        ∙ ap (gam b) (inj n.2)
+
+  -- A literal load whose permission and value come from elsewhere than the plan.
+  pub ldrLit_by : (σ σ1 : Sym) (w : RegWidth) (rt : Reg) (off : Bits 64) (u : Val)
+      → Mem-canRead (applyW b σ.ws) (σ.pc + off) (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true
+      → Mem-readSized (applyW b σ.ws) (RegWidth-toMemWidth w) false (σ.pc + off) ≡ val b u
+      → wrW σ w rt u ≡ some σ1
+      → execInstPure (ldrLit w false rt off) (gam b σ) ≡ gam b (adv σ1)
+  unfolding execInstPure execLdrLit gam applyW advancePC adv
+  ldrLit_by σ σ1 w rt off u h1 h2 h3 =
+      rw (h1) (ap (λ v. advancePC (writeReg (gam b σ) w rt v)) h2 ∙ ap advancePC (wrW_ok b σ σ1 w rt u h3))
+
+  pub sel_ok : (σ σ' : Sym) (w : RegWidth) (op : CondSelectOp) (rd rn rm : Reg) (cond : CondCode)
+      → selV σ w op rd rn rm cond ≡ some σ' → execInstPure (condSelect w op rd rn rm cond) (gam b σ) ≡ gam b σ'
+  unfolding selV execInstPure execCondSelect condSelectResult gam advancePC adv narrow flagsOf val
+  sel_ok σ σ' W64 CSEL rd rn rm cond e =
+      let q = bind_some _ _ σ' e in
+      let pick : (if ConditionHolds cond q.0 then readReg (gam b σ) W64 rn else readReg (gam b σ) W64 rm)
+            ≡ val b (if ConditionHolds cond q.0 then rdv σ rn else rdv σ rm) =
+          by_cases (ConditionHolds cond q.0)
+            (λ h. rw (h) (read_narrow b (gam b σ) W64 rn ∙ rd_ok b σ rn))
+            (λ h. rw (h) (read_narrow b (gam b σ) W64 rm ∙ rd_ok b σ rm)) in
+      ap (λ fl. advancePC (writeReg (gam b σ) W64 rd
+          (if ConditionHolds cond (flagsOf b fl) then readReg (gam b σ) W64 rn else readReg (gam b σ) W64 rm))) q.1
+        ∙ ap (λ v. advancePC (writeReg (gam b σ) W64 rd v)) pick
+        ∙ ap advancePC (write_narrow b (gam b σ) W64 rd (val b (if ConditionHolds cond q.0 then rdv σ rn else rdv σ rm))
+            ∙ wr_ok b σ rd (if ConditionHolds cond q.0 then rdv σ rn else rdv σ rm))
+        ∙ ap (gam b) (inj q.2)
+  sel_ok σ σ' W64 CSINC rd rn rm cond e =
+      let q = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q.2 in
+      let res : Val = if ConditionHolds cond q.0 then rdv σ rn else lit (q2.0 + 1 # 64) in
+      let pick : (if ConditionHolds cond q.0 then readReg (gam b σ) W64 rn else readReg (gam b σ) W64 rm + 1 # 64)
+            ≡ val b res =
+          by_cases (ConditionHolds cond q.0)
+            (λ h. rw (h) (read_narrow b (gam b σ) W64 rn ∙ rd_ok b σ rn))
+            (λ h. rw (h) (ap (λ v. v + 1 # 64) (read_narrow b (gam b σ) W64 rm ∙ rd_ok b σ rm ∙ litOf_ok b (rdv σ rm) q2.0 q2.1))) in
+      ap (λ fl. advancePC (writeReg (gam b σ) W64 rd
+          (if ConditionHolds cond (flagsOf b fl) then readReg (gam b σ) W64 rn else readReg (gam b σ) W64 rm + 1 # 64))) q.1
+        ∙ ap (λ v. advancePC (writeReg (gam b σ) W64 rd v)) pick
+        ∙ ap advancePC (write_narrow b (gam b σ) W64 rd (val b res) ∙ wr_ok b σ rd res)
+        ∙ ap (gam b) (inj q2.2)
+  sel_ok σ σ' W64 CSINV rd rn rm cond e = absurd cc
+  sel_ok σ σ' W64 CSNEG rd rn rm cond e = absurd cc
+  sel_ok σ σ' W32 CSEL rd rn rm cond e =
+      let q = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q.2 in
+      let q3 = bind_some _ _ σ' q2.2 in
+      let q4 = bind_some _ _ σ' q3.2 in
+      let q5 = bind_some _ _ σ' q4.2 in
+      let q6 = bind_some _ _ σ' q5.2 in
+      let res : Val = lit (if ConditionHolds cond q.0 then q3.0 else q5.0) in
+      let pick : (if ConditionHolds cond q.0 then readReg (gam b σ) W32 rn else readReg (gam b σ) W32 rm)
+            ≡ val b res =
+          by_cases (ConditionHolds cond q.0)
+            (λ h. rw (h) (rdW_ok b σ W32 rn q2.0 q2.1 ∙ litOf_ok b q2.0 q3.0 q3.1))
+            (λ h. rw (h) (rdW_ok b σ W32 rm q4.0 q4.1 ∙ litOf_ok b q4.0 q5.0 q5.1)) in
+      ap (λ fl. advancePC (writeReg (gam b σ) W32 rd
+          (if ConditionHolds cond (flagsOf b fl) then readReg (gam b σ) W32 rn else readReg (gam b σ) W32 rm))) q.1
+        ∙ ap (λ v. advancePC (writeReg (gam b σ) W32 rd v)) pick
+        ∙ ap advancePC (wrW_ok b σ q6.0 W32 rd res q6.1)
+        ∙ ap (gam b) (inj q6.2)
+  sel_ok σ σ' W32 CSINC rd rn rm cond e = absurd cc
+  sel_ok σ σ' W32 CSINV rd rn rm cond e = absurd cc
+  sel_ok σ σ' W32 CSNEG rd rn rm cond e = absurd cc
+
+  -- A load whose permission and value come from elsewhere than the plan.
+  pub ldr_by : (σ σ1 : Sym) (w : RegWidth) (sz : MemWidth) (rt : Reg) (am : AddrMode)
+      (r : Val × Option (Reg × Val)) (u : Val)
+      → spOkV σ (AddrMode-baseReg am) ≡ true → eamV σ am ≡ some r
+      → Mem-canRead (applyW b σ.ws) (val b r.0) (MemWidth-bytes sz) ≡ true
+      → Mem-readSized (applyW b σ.ws) sz false (val b r.0) ≡ val b u
+      → wrW (wbV σ r.1) w rt u ≡ some σ1
+      → execInstPure (ldr w sz false rt am) (gam b σ) ≡ gam b (adv σ1)
+  unfolding gam applyW advancePC adv checkAddrSPAligned checkRegSPAligned
+  ldr_by σ σ1 w sz rt am r u h1 h2 h3 h4 h5 =
+      ldr_gen (gam b σ) w sz rt am (val b r.0) (wbB b r.1) (spOk_ok σ _ h1) (eam_ok b σ am r h2) h3
+        ∙ ap (λ v. advancePC (writeReg (applyWb (gam b σ) (wbB b r.1)) w rt v)) h4
+        ∙ ap (λ t. advancePC (writeReg t w rt (val b u))) (wb_ok b σ r.1)
+        ∙ ap advancePC (wrW_ok b (wbV σ r.1) σ1 w rt u h5)
+
+  pub ldp_by : (σ σ1 σ2 : Sym) (w : RegWidth) (rt1 rt2 : Reg) (am : AddrMode) (r : Val × Option (Reg × Val)) (u1 u2 : Val)
+      → spOkV σ (AddrMode-baseReg am) ≡ true → eamV σ am ≡ some r
+      → Mem-canRead (applyW b σ.ws) (val b r.0) (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true
+      → Mem-canRead (applyW b σ.ws) (val b r.0 + MemWidth-bytes (RegWidth-toMemWidth w) # 64) (MemWidth-bytes (RegWidth-toMemWidth w)) ≡ true
+      → Mem-readSized (applyW b σ.ws) (RegWidth-toMemWidth w) false (val b r.0) ≡ val b u1
+      → Mem-readSized (applyW b σ.ws) (RegWidth-toMemWidth w) false (val b r.0 + MemWidth-bytes (RegWidth-toMemWidth w) # 64) ≡ val b u2
+      → wrW (wbV σ r.1) w rt1 u1 ≡ some σ1 → wrW σ1 w rt2 u2 ≡ some σ2
+      → execInstPure (ldp w false rt1 rt2 am) (gam b σ) ≡ gam b (adv σ2)
+  unfolding gam applyW advancePC adv checkAddrSPAligned checkRegSPAligned
+  ldp_by σ σ1 σ2 w rt1 rt2 am r u1 u2 h1 h2 h3 h4 h5 h6 h7 h8 =
+      let n = MemWidth-bytes (RegWidth-toMemWidth w) in
+      let m = RegWidth-toMemWidth w in
+      ldp_gen (gam b σ) w rt1 rt2 am (val b r.0) (wbB b r.1) (spOk_ok σ _ h1) (eam_ok b σ am r h2) h3 h4
+        ∙ ap (λ v. advancePC (writeReg (writeReg (applyWb (gam b σ) (wbB b r.1)) w rt1 v) w rt2
+              (Mem-readSized (applyW b σ.ws) m false (val b r.0 + n # 64)))) h5
+        ∙ ap (λ v. advancePC (writeReg (writeReg (applyWb (gam b σ) (wbB b r.1)) w rt1 (val b u1)) w rt2 v)) h6
+        ∙ ap (λ t. advancePC (writeReg (writeReg t w rt1 (val b u1)) w rt2 (val b u2))) (wb_ok b σ r.1)
+        ∙ ap (λ t. advancePC (writeReg t w rt2 (val b u2))) (wrW_ok b (wbV σ r.1) σ1 w rt1 u1 h7)
+        ∙ ap advancePC (wrW_ok b σ1 σ2 w rt2 u2 h8)
+
+module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
+  pub sysReg_ok : (σ σ' : Sym) (isRead : Bool) (sysreg : Bits 15) (rt : Reg)
+      → symExec P (sysReg isRead sysreg rt) σ ≡ some σ'
+      → execInstPure (sysReg isRead sysreg rt) (gam b σ) ≡ gam b σ'
+  unfolding symExec execInstPure execSysReg advancePC adv gam writeReg64 val
+  sysReg_ok σ σ' true sysreg rt e =
+      by_cases (sysreg == 0x5e82 # 15)
+        (λ h. rw (h)
+          (ap (λ v. advancePC (writeReg64 (gam b σ) rt v)) (sym (add_zero b.tpidrEl0))
+            ∙ ap advancePC (wr_ok b σ rt (tls (0 # 64))) ∙ ap (gam b) (inj (rw h at e))))
+        (λ h. let e2 = rw h at e in absurd cc)
+  sysReg_ok σ σ' false sysreg rt e = absurd cc
+
+module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
+  pub ldrLit_ok : (σ σ' : Sym) (w : RegWidth) (rt : Reg) (off : Bits 64)
+      → ldrLitV P σ w rt off ≡ some σ' → execInstPure (ldrLit w false rt off) (gam b σ) ≡ gam b σ'
+  unfolding ldrLitV val
+  ldrLit_ok σ σ' w rt off e =
+      let c1 = if_some _ _ σ' e in
+      let l = bind_some _ _ σ' c1.1 in
+      let m = bind_some _ _ σ' l.2 in
+      ldrLit_by f σ m.0 w rt off l.0 (canRead_rd f σ.ws (lit (σ.pc + off)) _ c1.0)
+          (look_ok f σ.ws _ (lit (σ.pc + off)) l.0 l.1) m.1
+        ∙ ap (gam b) (inj m.2)
+
+module _ {OsExt : Type 0} {P : Plan} {c : CpuState OsExt (Unit {0})} (f : Fits P c) where
+  pub exec_ok : (i : Instr) (σ σ' : Sym) → symExec P i σ ≡ some σ' → execInstPure i (gam c σ) ≡ gam c σ'
+  unfolding symExec
+  exec_ok (addSubImm w op rd rn imm sh) σ σ' e = addImm_ok f σ σ' w op rd rn imm sh e
+  exec_ok (addSubShift w op rd rn rm sht amt) σ σ' e = addShift_ok f σ σ' w op rd rn rm sht amt e
+  exec_ok (logicalShift w op rd rn rm sht amt) σ σ' e = logShift_ok f σ σ' w op rd rn rm sht amt e
+  exec_ok (logicalImm w op rd rn mask) σ σ' e = logImm_ok f σ σ' w op rd rn mask e
+  exec_ok (moveWide w op rd imm hw) σ σ' e = moveWide_ok f σ σ' w op rd imm hw e
+  exec_ok (dataProc2 W64 UDIV rd rn rm) σ σ' e = udiv_ok f σ σ' rd rn rm e
+  exec_ok (dataProc3 W64 MSUB rd rn rm ra) σ σ' e = msub_ok f σ σ' rd rn rm ra e
+  exec_ok (bitfield w op rd rn immr imms) σ σ' e = bitfield_ok f σ σ' w op rd rn immr imms e
+  exec_ok (adr page rd off) σ σ' e = adr_ok f σ σ' page rd off e
+  exec_ok (b off) σ σ' e = b_ok f σ σ' off e
+  exec_ok (bl off) σ σ' e = bl_ok f σ σ' off e
+  exec_ok (bCond cond off) σ σ' e = bCond_ok f σ σ' cond off e
+  exec_ok (ret rn) σ σ' e = ret_ok f σ σ' rn e
+  exec_ok (cbz w nz rt off) σ σ' e = cbz_ok f σ σ' w nz rt off e
+  exec_ok (ldr w sz false rt am) σ σ' e = ldr_ok f σ σ' w sz rt am e
+  exec_ok (ldrLit w false rt off) σ σ' e = ldrLit_ok f σ σ' w rt off e
+  exec_ok (str sz rt am) σ σ' e = str_ok f σ σ' sz rt am e
+  exec_ok (ldp w false rt1 rt2 am) σ σ' e = ldp_ok f σ σ' w rt1 rt2 am e
+  exec_ok (stp w rt1 rt2 am) σ σ' e = stp_ok f σ σ' w rt1 rt2 am e
+  exec_ok (ldarStlr sz true rn rt) σ σ' e = ldar_ok f σ σ' sz rn rt e
+  exec_ok (ldarStlr sz false rn rt) σ σ' e = stlr_ok f σ σ' sz rn rt e
+  exec_ok (condSelect w op rd rn rm cond) σ σ' e = sel_ok f σ σ' w op rd rn rm cond e
+  exec_ok (cas sz aq rl rs rn rt) σ σ' e = cas_ok f σ σ' sz aq rl rs rn rt e
+  exec_ok (atomicRmw op sz aq rl rs rn rt) σ σ' e = rmw_ok f σ σ' op sz aq rl rs rn rt e
+  exec_ok (sysReg isRead sysreg rt) σ σ' e = sysReg_ok f σ σ' isRead sysreg rt e
+  exec_ok i σ σ' e = absurd cc
+
+unfoldable pub symStep : Plan → Sym → Option Sym
+symStep P σ = bind (fetchV P σ.ws σ.pc) (λ i. if isSvc0 i then none else symExec P i σ)
+
+-- Steps until pc is `t`, at most `n` of them.
+unfoldable pub symTo : Plan → Nat → Bits 64 → Sym → Option Sym
+symTo P zero t σ = if σ.pc == t then some σ else none
+symTo P (suc n) t σ = if σ.pc == t then some σ else bind (symStep P σ) (symTo P n t)
+
+pub steps_app : {OsExt : Type 0} {svc : SvcRel OsExt (Unit {0})} {s1 s2 s3 : CpuState OsExt (Unit {0})}
+    → Steps svc s1 s2 → Steps svc s2 s3 → Steps svc s1 s3
+steps_app (stay s) h = h
+steps_app (step x r) h = step x (steps_app r h)
+
+module _ {OsExt : Type 0} {P : Plan} {c : CpuState OsExt (Unit {0})} (f : Fits P c) (svc : SvcRel OsExt (Unit {0})) where
+  pub step_ok : (σ σ' : Sym) → symStep P σ ≡ some σ' → Step svc (gam c σ) (gam c σ')
+  unfolding symStep gam
+  step_ok σ σ' e =
+      let q = bind_some _ _ σ' e in
+      by_cases (isSvc0 q.0)
+        (λ h. let e2 = rw h at q.2 in absurd cc)
+        (λ h. subst (λ z. Step svc (gam c σ) z) (exec_ok f q.0 σ σ' (rw h at q.2))
+          (exec {s = gam c σ} refl (fetch_ok f σ.ws σ.pc q.0 q.1) h))
+
+  pub run_ok : (n : Nat) (t : Bits 64) (σ τ : Sym) → symTo P n t σ ≡ some τ → Steps svc (gam c σ) (gam c τ)
+  unfolding symTo
+  run_ok zero t σ τ e =
+      by_cases (σ.pc == t)
+        (λ h. subst (λ z. Steps svc (gam c σ) (gam c z)) (inj (rw h at e)) (stay _))
+        (λ h. let e2 = rw h at e in absurd cc)
+  run_ok (suc n) t σ τ e =
+      by_cases (σ.pc == t)
+        (λ h. subst (λ z. Steps svc (gam c σ) (gam c z)) (inj (rw h at e)) (stay _))
+        (λ h. let q = bind_some _ _ τ (rw h at e) in step (step_ok σ q.0 q.1) (run_ok n t q.0 τ q.2))
+
+  pub step_by : (σ σ' : Sym) (i : Instr) → fetchV P σ.ws σ.pc ≡ some i → isSvc0 i ≡ false
+      → execInstPure i (gam c σ) ≡ gam c σ' → Step svc (gam c σ) (gam c σ')
+  unfolding gam
+  step_by σ σ' i h1 h2 h3 =
+      subst (λ z. Step svc (gam c σ) z) h3 (exec {s = gam c σ} refl (fetch_ok f σ.ws σ.pc i h1) h2)
+
+  pub step_sym : (σ σ' : Sym) (i : Instr) → fetchV P σ.ws σ.pc ≡ some i → isSvc0 i ≡ false
+      → symExec P i σ ≡ some σ' → Step svc (gam c σ) (gam c σ')
+  step_sym σ σ' i h1 h2 h3 = step_by σ σ' i h1 h2 (exec_ok f i σ σ' h3)
+
+-- Writes that all lie under `n`.
+unfoldable pub lowA : Nat → Val → Bool
+lowA n (lit y) = leb (Bits.toNat y + 8) n
+lowA n (rel c) = false
+lowA n (tls c) = false
+lowA n (arg i) = false
+
+unfoldable pub lowW : Nat → List Wr → Bool
+lowW n [] = true
+lowW n (x ∷ ws) = lowA n x.a && lowW n ws
+
+pub ne_low : (x y : Bits 64) (k : Nat) → Bits.toNat y + 8 ≤ Bits.toNat x → k < 8 → (x == y + k # 64) ≡ false
+unfolding BitVec.toNat BitVec.add BitVec.ofNat
+ne_low x y k h1 h2 = grind (toNat_add y (k # 64), BitVec.toNat_lt x, BitVec.toNat_lt y)
+
+pub ne_low0 : (x y : Bits 64) → Bits.toNat y + 8 ≤ Bits.toNat x → (x == y) ≡ false
+unfolding BitVec.toNat
+ne_low0 x y h = grind (BitVec.toNat_lt x, BitVec.toNat_lt y)
+
+pub cells_wsz : (m : Mem (Unit {0})) (sz : MemWidth) (y v x : Bits 64) → Bits.toNat y + 8 ≤ Bits.toNat x
+    → (Mem-writeSized m sz y v).cells x ≡ m.cells x
+unfolding Mem-writeSized Mem-write8 Mem-write16 Mem-write32 Mem-write64
+cells_wsz m B8 y v x h = rw (ne_low0 x y h) refl
+cells_wsz m H16 y v x h = rw (ne_low x y 0 h omega, ne_low x y 1 h omega) refl
+cells_wsz m M32 y v x h = rw (ne_low x y 0 h omega, ne_low x y 1 h omega, ne_low x y 2 h omega, ne_low x y 3 h omega) refl
+cells_wsz m X64 y v x h =
+    rw (ne_low x y 0 h omega, ne_low x y 1 h omega, ne_low x y 2 h omega, ne_low x y 3 h omega,
+      ne_low x y 4 h omega, ne_low x y 5 h omega, ne_low x y 6 h omega, ne_low x y 7 h omega) refl
+
+module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
+  pub lowA_ok : (n : Nat) (a : Val) → lowA n a ≡ true → (x : Bits 64) → n ≤ Bits.toNat x
+      → Bits.toNat (val b a) + 8 ≤ Bits.toNat x
+  unfolding lowA val
+  lowA_ok n (lit y) h x hx = grind
+  lowA_ok n (rel c) h x hx = absurd cc
+  lowA_ok n (tls c) h x hx = absurd cc
+  lowA_ok n (arg i) h x hx = absurd cc
+
+  -- Writes under `n` leave the cells from `n` up as they were.
+  pub cells_ws : (n : Nat) (ws : List Wr) → lowW n ws ≡ true → (x : Bits 64) → n ≤ Bits.toNat x
+      → (applyW b ws).cells x ≡ b.mem.cells x
+  unfolding lowW applyW
+  cells_ws n [] h x hx = refl
+  cells_ws n (w ∷ ws) h x hx =
+      let a = and_true _ _ h in
+      cells_wsz (applyW b ws) w.w (val b w.a) (val b w.v) x (lowA_ok n w.a a.0 x hx) ∙ cells_ws n ws a.1 x hx
+
+-- `unfolding AArch64.Proofs.Sym.run` evaluates the symbolic executor.
+unfoldable pub run : Unit {0}
+unfolding
+  AArch64.Proofs.Sym.val
+  AArch64.Proofs.Sym.applyW
+  AArch64.Proofs.Sym.flagsOf
+  AArch64.Proofs.Sym.gam
+  AArch64.Proofs.Sym.rdv
+  AArch64.Proofs.Sym.wrv
+  AArch64.Proofs.Sym.addV
+  AArch64.Proofs.Sym.inFrame
+  AArch64.Proofs.Sym.outB
+  AArch64.Proofs.Sym.apartV
+  AArch64.Proofs.Sym.inRws
+  AArch64.Proofs.Sym.permV
+  AArch64.Proofs.Sym.roV
+  AArch64.Proofs.Sym.rdV
+  AArch64.Proofs.Sym.inTls
+  AArch64.Proofs.Sym.bind
+  AArch64.Proofs.Sym.narrowV
+  AArch64.Proofs.Sym.rdW
+  AArch64.Proofs.Sym.wrW
+  AArch64.Proofs.Sym.setFl
+  AArch64.Proofs.Sym.adv
+  AArch64.Proofs.Sym.finV
+  AArch64.Proofs.Sym.addI
+  AArch64.Proofs.Sym.sameV
+  AArch64.Proofs.Sym.hit64
+  AArch64.Proofs.Sym.hit
+  AArch64.Proofs.Sym.findK
+  AArch64.Proofs.Sym.look
+  AArch64.Proofs.Sym.codeAt
+  AArch64.Proofs.Sym.clear
+  AArch64.Proofs.Sym.fetchV
+  AArch64.Proofs.Sym.litOf
+  AArch64.Proofs.Sym.alignedV
+  AArch64.Proofs.Sym.spOkV
+  AArch64.Proofs.Sym.alV
+  AArch64.Proofs.Sym.eamV
+  AArch64.Proofs.Sym.wbV
+  AArch64.Proofs.Sym.store
+  AArch64.Proofs.Sym.lgV
+  AArch64.Proofs.Sym.mwV
+  AArch64.Proofs.Sym.jump
+  AArch64.Proofs.Sym.ldrV
+  AArch64.Proofs.Sym.strV
+  AArch64.Proofs.Sym.ldpV
+  AArch64.Proofs.Sym.stpV
+  AArch64.Proofs.Sym.ldarV
+  AArch64.Proofs.Sym.rmwV
+  AArch64.Proofs.Sym.casV
+  AArch64.Proofs.Sym.symExec
+  AArch64.Proofs.Sym.selV
+  AArch64.Proofs.Sym.wbB
+  AArch64.Proofs.Sym.symStep
+  AArch64.Proofs.Sym.symTo
+  AArch64.Proofs.Sym.lowA
+  AArch64.Proofs.Sym.lowW
+  AArch64.Proofs.Sym.codeB
+  AArch64.Proofs.Sym.wordB
+  AArch64.Proofs.Sym.rwB
+  AArch64.Proofs.Sym.roB
+run = tt
+
+module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
+  -- After `cmp rn, rm` in the extended-register form: flags known only through `b`.
+  unfoldable pub extF : Sym → AddSubOp → Reg → Reg → Sym
+  extF σ op rn rm = adv (setFl σ (evalAddSub W64 op (val b (rdv σ rn)) (extendVal W64 (val b (rdv σ rm)) UXTX 0) none).1)
+
+  pub ext_ok : (σ : Sym) (op : AddSubOp) (rn rm : Reg)
+      → execInstPure (addSubExt W64 op xzr rn rm UXTX 0) (gam b σ) ≡ gam b (extF σ op rn rm)
+  unfolding execInstPure execAddSubExt readReg extF finV wrW narrowV wrv bind evalAddSub evalAddSubAt AArch64.Ops.AddWithCarry64 val
+  ext_ok σ op rn rm =
+      let r = evalAddSub W64 op (val b (rdv σ rn)) (extendVal W64 (val b (rdv σ rm)) UXTX 0) none in
+      rw (rd_ok b σ rn, rd_ok b σ rm) (fin_ok b σ (extF σ op rn rm) W64 xzr (lit r.0, r.1) refl)

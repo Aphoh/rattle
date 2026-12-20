@@ -1,0 +1,994 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Running AArch64 read-modify-write atomics (`casal`, `swpal`) through `Reaches.by_atomic`.
+use AArch64.Eval.{casExpected, execInstPure}
+use AArch64.Memory.{Mem, Mem-canRead, Mem-canWrite, Mem-read32, Mem-read8, Mem-readSized, Mem-write32, Mem-writeSized, Option-r, Option-w, vmMetaUnit}
+use AArch64.Proofs.Mem.{allPerm_of, canRead_unit}
+use AArch64.Ops.{M32, SWP, W32, evalAtomicOp}
+use AArch64.State.{CpuState, advancePC, readReg64, setMem, writeReg, writeRegs}
+use AArch64.Syntax.{atomicRmw, cas, gpr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{List, [], addBits, addNat, eqBits, modNat, some, ◌∷◌, ◌≤◌, ◌==◌, ◌#◌, ◌%◌, ◌+◌, ◌<◌, ◌^◌}
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌/◌
+from RattleDenotation.Operations use atomic, compare_exchange, on_world, swap
+from Arm64Refinement.AtomicRun use byte_of_u32, stays_shared, updates_then, write32_byte_in
+from Arm64Refinement.Processor use Abi, Registers, aarch64, after, fetched, is_code, lift, lower
+from RattleFunction.Agreement use Encodes, is_private
+from RattleFunction.Processor use Cpu, Image, Rights, Setting, updates
+from RattleFunction.Proofs.Frame use InFrame, Start, callers_stay_private, frame_after_others, no_slots
+from RattleFunction.Simulation use HoldsTables, Reaches, State, Synchronizes, TablesGrow, the_cache
+from RattleLanguage.Bytes use in_range
+from RattleFunction.Operations use IsAtomic, IsShared, at_builtin, perform_atomic, resumed
+from RattleLanguage.Bytes use Bytes, number_bytes, range, read_digits, read_number
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Pointer, Provenance, byte, no_provenance, uninit
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, impossible, require, undefined, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from RattleMachine.World use needs_a_number
+from std.Option use Option, none
+from RattleFunction.Proofs.Moves use frame_after_store, from_done, has_reached_bytes, loaded_from, store_keeps_private
+from RattleFunction.Proofs.Blocks use by_test, store_writes
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Option use some-injective
+
+-- The little-endian number in `size` machine bytes.
+abbrev pub nat_digits : ℕ → (ℕ → ℕ) → ℕ
+nat_digits zero _ = 0
+nat_digits (suc size) bs = bs 0 + 256 * nat_digits size λ i. bs (suc i)
+
+-- MIR's bytes, when they read as a number, are the number in the machine bytes that encode them.
+pub read_digits_encoded : (Describes : Provenance → Type 0) (memory : Memory)
+    (size : ℕ) (bytes : Bytes) (bs : ℕ → ℕ) (n : ℕ)
+    → ((i : ℕ) → i < size → Encodes Describes memory (bytes i) (bs i))
+    → read_digits size bytes ≡ some n
+    → n ≡ nat_digits size bs
+read_digits_encoded D memory zero bytes bs n _ e = sym (std.Option.some-injective _ _ e)
+read_digits_encoded D memory (suc size) bytes bs n enc e =
+    elim (bytes 0) as (λ b.
+        Encodes D memory b (bs 0)
+        → RattleLanguage.Options.◌>>=◌ (RattleLanguage.Bytes.byte_number b) (λ low.
+            RattleLanguage.Options.◌>>=◌ (read_digits size λ i. bytes (suc i)) (λ high.
+              some (low + 256 * high))) ≡ some n
+        → n ≡ nat_digits (suc size) bs) [
+      | uninit ↦ λ _ e1. absurd (grind_qf only e1)
+      | byte m p ↦ λ en e1.
+          elim (read_digits size λ i. bytes (suc i)) as (λ r.
+              r ≡ read_digits size (λ i. bytes (suc i))
+              → RattleLanguage.Options.◌>>=◌ r (λ high. some (m + 256 * high)) ≡ some n
+              → n ≡ nat_digits (suc size) bs) [
+            | std.Option.none ↦ λ _ e2. absurd (grind_qf only e2)
+            | some h ↦ λ eh e2.
+                let rec = read_digits_encoded D memory size (λ i. bytes (suc i)) (λ i. bs (suc i)) h
+                    (λ i lt. enc (suc i) omega) (sym eh) in
+                let hn : n ≡ m + 256 * h = sym (std.Option.some-injective _ _ e2) in
+                hn ∙ rw (en.0, rec) refl
+          ] refl e1
+    ] (enc 0 omega) e
+
+-- Four model bytes read as one little-endian word.
+pub read32_bytes : (m : Mem (Unit {0})) (a : Bits 64) (bs : ℕ → ℕ)
+    → ((i : ℕ) → i < 4 → bs i < 256)
+    → ((i : ℕ) → i < 4 → Bits.toNat (Mem-read8 m (a + i # 64)) ≡ bs i)
+    → Bits.toNat (Mem-read32 m a) ≡ nat_digits 4 bs
+unfolding Mem-read32 BitVec.append BitVec.toNat BitVec.ofNat
+read32_bytes m a bs small at =
+    let h0 = at 0 omega in
+    let h1 = at 1 omega in
+    let h2 = at 2 omega in
+    let h3 = at 3 omega in
+    let s0 = small 0 omega in
+    let s1 = small 1 omega in
+    let s2 = small 2 omega in
+    let s3 = small 3 omega in
+    rw (h0, h1, h2, h3) (grind (s0, s1, s2, s3))
+
+pub bind_cases : {A B C : Type 0} {r : Result A} {f : A → Result B} {b : B}
+    → (r >>= f) ≡ done b → ((a : A) → r ≡ done a → f a ≡ done b → C) → C
+bind_cases {r = done a} e k = k a refl e
+bind_cases {r = undefined} e _ = absurd (grind_qf only e)
+bind_cases {r = impossible} e _ = absurd (grind_qf only e)
+
+require_done : {c : Bool} {u : Unit {0}} → require c ≡ done u → c ≡ true
+require_done {c = true} _ = refl
+require_done {c = false} e = absurd (grind_qf only e)
+
+some_cases : {A C : Type 0} {o : Option A} → is_some o ≡ true → ((a : A) → o ≡ some a → C) → C
+some_cases {o = some a} _ k = k a refl
+some_cases {o = none} e _ = absurd (grind_qf only e)
+
+-- MIR's compare-exchange of a 32-bit word: it reads a number, and stores `new` or the old bytes.
+pub cas_of_perform : {pointer : Pointer} {expected : ℕ} {new : Bytes} {next : Bytes → Computation}
+    {callers : List Caller} {memory after_mem : Memory} {thread : Thread} {C : Type 0}
+    → perform_atomic
+        (at_builtin (on_world (atomic acquire_release (compare_exchange expected new) pointer 4)) next callers)
+        memory
+      ≡ done (thread, after_mem)
+    → ((old : Bytes) (n : ℕ) → load_bytes memory pointer 4 4 ≡ done old
+        → read_number little_endian 4 old ≡ some n
+        → thread ≡ resumed (next old) callers
+        → store_bytes memory pointer 4 4 (cond (eqb n expected) new old) ≡ done after_mem
+        → C)
+    → C
+cas_of_perform {pointer} {expected} {new} {next} {callers} {memory} {after_mem} {thread} h k =
+    bind_cases h λ old loaded e1.
+    bind_cases e1 λ u req e2.
+    some_cases (require_done req) λ n rn.
+    let e3 = rw rn at e2 in
+    bind_cases e3 λ after st e4.
+    let pair = from_done _ _ e4 in
+    let same : after ≡ after_mem = ap (λ (p : Thread × Memory). p.1) pair in
+    let st2 : store_bytes memory pointer 4 4 (cond (eqb n expected) new old) ≡ done after_mem =
+        by_test (eqb n expected)
+          (λ y. rw y (rw y at st) ∙ ap done same)
+          (λ no. rw no (rw no at st) ∙ ap done same) in
+    k old n loaded rn (sym (ap (λ (p : Thread × Memory). p.0) pair)) st2
+
+-- MIR's swap of a 32-bit word.
+pub swap_of_perform : {pointer : Pointer} {new : Bytes} {next : Bytes → Computation}
+    {callers : List Caller} {memory after_mem : Memory} {thread : Thread} {C : Type 0}
+    → perform_atomic
+        (at_builtin (on_world (atomic acquire_release (swap new) pointer 4)) next callers)
+        memory
+      ≡ done (thread, after_mem)
+    → ((old : Bytes) → load_bytes memory pointer 4 4 ≡ done old
+        → thread ≡ resumed (next old) callers
+        → store_bytes memory pointer 4 4 new ≡ done after_mem
+        → C)
+    → C
+swap_of_perform {pointer} {new} {next} {callers} {memory} {after_mem} {thread} h k =
+    bind_cases h λ old loaded e1.
+    bind_cases {r = require (not (needs_a_number (swap new)) || is_some (read_number little_endian 4 old))} e1 λ u req e2.
+    bind_cases e2 λ after st e4.
+    let pair = from_done _ _ e4 in
+    k old loaded (sym (ap (λ (p : Thread × Memory). p.0) pair)) (st ∙ ap done (ap (λ (p : Thread × Memory). p.1) pair))
+
+-- Outside the code, the model's byte is the machine's.
+pub byte_not_code : (image : Image) (cpu : Cpu Registers) (n : ℕ)
+    → is_code image n ≡ false → Arm64Refinement.Processor.byte image cpu n ≡ cpu.bytes n
+unfolding Arm64Refinement.Processor.byte is_code
+byte_not_code image cpu n nc =
+    elim (image.bytes n) as (λ o.
+        o ≡ image.bytes n
+        → elim (cond (in_range image.code n) o none) [ some b ↦ b | none ↦ cpu.bytes n ] ≡ cpu.bytes n) [
+      | none ↦ λ _. by_test (in_range image.code n) (λ y. rw y refl) (λ no. rw no refl)
+      | some b ↦ λ e.
+          by_test (in_range image.code n)
+            (λ y. absurd (grind_qf only (nc, y, e)))
+            (λ no. rw no refl)
+    ] refl
+
+-- The word the model reads at `a`, outside the code, from the machine's bytes.
+pub lift_word : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (a : Bits 64) (bs : ℕ → ℕ)
+    → Bits.toNat a + 4 < 2 ^ 64
+    → ((i : ℕ) → i < 4 → is_code image (Bits.toNat a + i) ≡ false)
+    → ((i : ℕ) → i < 4 → cpu.bytes (Bits.toNat a + i) ≡ bs i)
+    → ((i : ℕ) → i < 4 → bs i < 256)
+    → Bits.toNat (Mem-read32 (lift image rights cpu fails).mem a) ≡ nat_digits 4 bs
+unfolding lift Mem-read8 BitVec.toNat BitVec.ofNat BitVec.add
+lift_word image rights cpu fails a bs roof nc same small =
+    read32_bytes (lift image rights cpu fails).mem a bs small λ i lt.
+      let at_i : Bits.toNat (a + i # 64) ≡ Bits.toNat a + i = grind (roof, lt, BitVec.toNat_lt a) in
+      rw (at_i, byte_not_code image cpu (Bits.toNat a + i) (nc i lt), same i lt)
+        (grind (small i lt))
+
+-- Exact execution of `swpal ws, wt, [xn]` on `lift image rights cpu fails`.
+pub exec_swpal32 : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (rs rn rt : Bits 5)
+    → (rn == 31 # 5) ≡ false
+    → Bits.toNat (cpu.registers.regs rn) % 4 ≡ 0
+    → Mem-canRead (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → Mem-canWrite (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → execInstPure (atomicRmw SWP M32 true true (gpr rs) (gpr rn) (gpr rt)) (lift image rights cpu fails)
+      ≡ advancePC (writeReg
+          (setMem (lift image rights cpu fails)
+            (Mem-writeSized (lift image rights cpu fails).mem M32 (cpu.registers.regs rn)
+              (evalAtomicOp SWP M32
+                (Mem-readSized (lift image rights cpu fails).mem M32 false (cpu.registers.regs rn))
+                (readReg64 (lift image rights cpu fails) (gpr rs)))))
+          W32 (gpr rt)
+          (Mem-readSized (lift image rights cpu fails).mem M32 false (cpu.registers.regs rn)))
+unfolding AArch64.State.readReg64 AArch64.Eval.checkRegSPAligned AArch64.Ops.MemWidth-isAligned
+    AArch64.Ops.MemWidth-bytes lift BitVec.toNat BitVec.◌&&&◌ BitVec.ofNat AArch64.Eval.MemWidth-regWidth
+exec_swpal32 image rights cpu fails rs rn rt rn_ne aligned cr cw =
+    let s = lift image rights cpu fails in
+    let al : AArch64.Ops.MemWidth-isAligned M32 (cpu.registers.regs rn) ≡ true =
+        rw (native.Bits.bit_and-two-pow-sub-one 2 (Bits.toNat (cpu.registers.regs rn)), aligned) refl in
+    AArch64.Proofs.Sym.rmw_gen s SWP M32 true true (gpr rs) (gpr rn) (gpr rt) (cpu.registers.regs rn)
+      (rw rn_ne refl) refl al cr cw
+
+-- `swp` on a word: the register masked to its low 32 bits.
+pub swp_eq : (old r : Bits 64)
+    → evalAtomicOp SWP M32 old r
+      ≡ BitVec.◌&&&◌ (BitVec.◌&&&◌ r (4294967295 # 64)) (4294967295 # 64)
+unfolding BitVec.◌&&&◌ evalAtomicOp BitVec.ofNat AArch64.Ops.atomicResult AArch64.Ops.MemWidth-bytes BitVec.sub BitVec.toNat BitVec.◌<<<◌
+swp_eq old r = refl
+
+-- What `swp` stores, in 32 bits: the register's low word.
+pub swp_value : (old r : Bits 64)
+    → Bits.toNat (BitVec.setWidth 32 (evalAtomicOp SWP M32 old r)) ≡ Bits.toNat r % 2 ^ 32
+unfolding BitVec.setWidth Bits.zext BitVec.toNat BitVec.◌&&&◌ BitVec.ofNat
+swp_value old r =
+    rw (swp_eq old r, native.Bits.bit_and-two-pow-sub-one 32 (Bits.toNat r),
+        native.Bits.bit_and-two-pow-sub-one 32 (Bits.toNat r % 2 ^ 32 % 2 ^ 64))
+      (grind (BitVec.toNat_lt r))
+
+-- The 32-bit load a `W32` register write keeps.
+pub w32_value : (m : Mem (Unit {0})) (a : Bits 64)
+    → Bits.toNat (Bits.zext 64 (Bits.zext 32 (Mem-readSized m M32 false a)))
+      ≡ Bits.toNat (Mem-read32 m a)
+unfolding AArch64.Memory.Mem-readSized Bits.zext BitVec.toNat BitVec.ofNat Mem-read32 BitVec.setWidth
+w32_value m a = grind (BitVec.toNat_lt (Mem-read32 m a))
+
+-- So it is below 2^32.
+pub w32_lt : (m : Mem (Unit {0})) (a : Bits 64)
+    → Bits.toNat (Bits.zext 64 (Bits.zext 32 (Mem-readSized m M32 false a))) < 2 ^ 32
+w32_lt m a = rw (w32_value m a) (BitVec.toNat_lt (Mem-read32 m a))
+
+-- The machine after `swpal ws, wt, [a]`.
+abbrev pub swpal_after : (rs rt : Bits 5) (a : Bits 64) → CpuState (Unit {0}) (Unit {0}) → CpuState (Unit {0}) (Unit {0})
+swpal_after rs rt a s = record s {
+    regs = writeRegs s.regs (gpr rt) (Bits.zext 64 (Bits.zext 32 (Mem-readSized s.mem M32 false a)));
+    mem = Mem-write32 s.mem a
+      (Bits.zext 32 (evalAtomicOp SWP M32 (Mem-readSized s.mem M32 false a) (readReg64 s (gpr rs))));
+    pc = s.pc + 4 # 64 }
+
+pub exec_swpal32b : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (rs rn rt : Bits 5)
+    → (rn == 31 # 5) ≡ false
+    → Bits.toNat (cpu.registers.regs rn) % 4 ≡ 0
+    → Mem-canRead (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → Mem-canWrite (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → execInstPure (atomicRmw SWP M32 true true (gpr rs) (gpr rn) (gpr rt)) (lift image rights cpu fails)
+      ≡ swpal_after rs rt (cpu.registers.regs rn) (lift image rights cpu fails)
+unfolding advancePC writeReg AArch64.State.writeReg64 setMem Mem-writeSized AArch64.State.writeSp
+    AArch64.Eval.MemWidth-regWidth
+exec_swpal32b image rights cpu fails rs rn rt rn_ne al cr cw =
+    exec_swpal32 image rights cpu fails rs rn rt rn_ne al cr cw
+
+-- Boolean equality of words is equality of their numbers.
+pub beq_toNat : (x y : Bits 64) → (x == y) ≡ eqb (Bits.toNat x) (Bits.toNat y)
+beq_toNat x y =
+    by_test (eqb (Bits.toNat x) (Bits.toNat y))
+      (λ e. rw e (grind (e)))
+      (λ e. rw e (grind (e)))
+
+-- What `casal` compares with, in 32 bits.
+pub cas_expected_value : (r : Bits 64) → Bits.toNat (casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} M32 r) ≡ Bits.toNat r % 2 ^ 32
+unfolding casExpected Bits.zext BitVec.setWidth BitVec.toNat BitVec.ofNat
+cas_expected_value r = grind (BitVec.toNat_lt r)
+
+-- The machine after `casal ws, wt, [a]` that finds `ws`'s word, and after one that does not.
+abbrev pub casal_hit : (rs rt : Bits 5) (a : Bits 64) → CpuState (Unit {0}) (Unit {0}) → CpuState (Unit {0}) (Unit {0})
+casal_hit rs rt a s = record s {
+    regs = writeRegs s.regs (gpr rs) (Bits.zext 64 (Bits.zext 32 (Mem-readSized s.mem M32 false a)));
+    mem = Mem-write32 s.mem a (Bits.zext 32 (readReg64 s (gpr rt)));
+    pc = s.pc + 4 # 64 }
+
+abbrev pub casal_miss : (rs : Bits 5) (a : Bits 64) → CpuState (Unit {0}) (Unit {0}) → CpuState (Unit {0}) (Unit {0})
+casal_miss rs a s = record s {
+    regs = writeRegs s.regs (gpr rs) (Bits.zext 64 (Bits.zext 32 (Mem-readSized s.mem M32 false a)));
+    pc = s.pc + 4 # 64 }
+
+abbrev pub casal_finds : (rs : Bits 5) (a : Bits 64) → CpuState (Unit {0}) (Unit {0}) → Bool
+casal_finds rs a s = Mem-readSized s.mem M32 false a == casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} M32 (readReg64 s (gpr rs))
+
+pub exec_casal32_hit : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (rs rn rt : Bits 5)
+    → (rn == 31 # 5) ≡ false
+    → Bits.toNat (cpu.registers.regs rn) % 4 ≡ 0
+    → Mem-canRead (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → Mem-canWrite (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → casal_finds rs (cpu.registers.regs rn) (lift image rights cpu fails) ≡ true
+    → execInstPure (cas M32 true true (gpr rs) (gpr rn) (gpr rt)) (lift image rights cpu fails)
+      ≡ casal_hit rs rt (cpu.registers.regs rn) (lift image rights cpu fails)
+unfolding AArch64.State.readReg64 AArch64.Eval.checkRegSPAligned AArch64.Ops.MemWidth-isAligned
+    AArch64.Ops.MemWidth-bytes lift BitVec.toNat BitVec.◌&&&◌ BitVec.ofNat AArch64.Eval.MemWidth-regWidth
+    advancePC writeReg AArch64.State.writeReg64 setMem Mem-writeSized AArch64.State.writeSp
+exec_casal32_hit image rights cpu fails rs rn rt rn_ne aligned cr cw hit =
+    let s = lift image rights cpu fails in
+    let al : AArch64.Ops.MemWidth-isAligned M32 (cpu.registers.regs rn) ≡ true =
+        rw (native.Bits.bit_and-two-pow-sub-one 2 (Bits.toNat (cpu.registers.regs rn)), aligned) refl in
+    AArch64.Proofs.Sym.cas_gen s M32 true true (gpr rs) (gpr rn) (gpr rt) (cpu.registers.regs rn)
+      (rw rn_ne refl) refl al cr cw
+    ∙ rw hit refl
+
+pub exec_casal32_miss : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (rs rn rt : Bits 5)
+    → (rn == 31 # 5) ≡ false
+    → Bits.toNat (cpu.registers.regs rn) % 4 ≡ 0
+    → Mem-canRead (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → Mem-canWrite (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → casal_finds rs (cpu.registers.regs rn) (lift image rights cpu fails) ≡ false
+    → execInstPure (cas M32 true true (gpr rs) (gpr rn) (gpr rt)) (lift image rights cpu fails)
+      ≡ casal_miss rs (cpu.registers.regs rn) (lift image rights cpu fails)
+unfolding AArch64.State.readReg64 AArch64.Eval.checkRegSPAligned AArch64.Ops.MemWidth-isAligned
+    AArch64.Ops.MemWidth-bytes lift BitVec.toNat BitVec.◌&&&◌ BitVec.ofNat AArch64.Eval.MemWidth-regWidth
+    advancePC writeReg AArch64.State.writeReg64 setMem Mem-writeSized AArch64.State.writeSp
+exec_casal32_miss image rights cpu fails rs rn rt rn_ne aligned cr cw miss =
+    let s = lift image rights cpu fails in
+    let al : AArch64.Ops.MemWidth-isAligned M32 (cpu.registers.regs rn) ≡ true =
+        rw (native.Bits.bit_and-two-pow-sub-one 2 (Bits.toNat (cpu.registers.regs rn)), aligned) refl in
+    AArch64.Proofs.Sym.cas_gen s M32 true true (gpr rs) (gpr rn) (gpr rt) (cpu.registers.regs rn)
+      (rw rn_ne refl) refl al cr cw
+    ∙ rw miss refl
+
+-- Step a 32-bit `swpal ws, wt, [xn]` through `Reaches.by_atomic`.
+mod _ (abi : Abi) (setting : Setting) {Goal : State (aarch64 abi) → Type 0} where
+  pub by_swpal32 :
+      {now : State (aarch64 abi)} {fstart : Start setting}
+      {pointer : Pointer} {next : Bytes → Computation} {callers : List Caller}
+      (addr val : ℕ) (rs rn rt : Bits 5)
+      → (rs == 31 # 5) ≡ false
+      → (rn == 31 # 5) ≡ false
+      → pointer.address ≡ addr
+      → addr % 4 ≡ 0
+      → addr + 4 < 2 ^ 64
+      → IsShared now.memory pointer
+      → now.thread
+        ≡ at_builtin
+            (on_world (atomic acquire_release (swap (number_bytes little_endian 4 val no_provenance)) pointer 4))
+            next callers
+      → Bits.toNat (now.cpu.registers.regs rn) ≡ addr
+      → Bits.toNat (now.cpu.registers.regs rs) % 2 ^ 32 ≡ val
+      → ((cpu : Cpu Registers) → cpu.registers ≡ now.cpu.registers
+          → fetched setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) cpu
+            ≡ some (atomicRmw SWP M32 true true (gpr rs) (gpr rn) (gpr rt)))
+      → InFrame fstart ((the_cache (aarch64 abi) setting).Describes now.tables) no_slots now.memory now.cpu.bytes
+      → ((after_s : State (aarch64 abi)) (old : Bytes) (v : Bits 64)
+          → after_s.thread ≡ resumed (next old) callers
+          → after_s.cpu.registers
+            ≡ record now.cpu.registers {
+                regs = writeRegs now.cpu.registers.regs (gpr rt) v;
+                pc = now.cpu.registers.pc + 4 # 64 }
+          → ((n : ℕ) → read_number little_endian 4 old ≡ some n → Bits.toNat v ≡ n)
+          → Bits.toNat v < 2 ^ 32
+          → InFrame fstart ((the_cache (aarch64 abi) setting).Describes after_s.tables) no_slots after_s.memory after_s.cpu.bytes
+          → HoldsTables (aarch64 abi) setting after_s.tables after_s.cpu.bytes
+          → TablesGrow (aarch64 abi) setting now.tables after_s.tables
+          → after_s.touched ≡ []
+          → now.steps < after_s.steps
+          → now.instructions < after_s.instructions
+          → ((a : ℕ) → is_private setting now.memory a ≡ true → after_s.cpu.bytes a ≡ now.cpu.bytes a)
+          → Reaches (aarch64 abi) setting Goal after_s)
+      → Reaches (aarch64 abi) setting Goal now
+  unfolding Mem-canWrite AArch64.Memory.Mem-perm AArch64.Memory.cellPerm Option-w Option-r AArch64.Memory.Option-x
+      lift Arm64Refinement.Processor.perm lower AArch64.State.readReg64 AArch64.Semantics.isSvc0 AArch64.Ops.MemWidth-bytes
+      BitVec.toNat BitVec.add BitVec.ofNat BitVec.setWidth Bits.zext
+  by_swpal32 {now} {fstart} {pointer} {next} {callers} addr val rs rn rt rs_ne rn_ne p_at aligned roof
+        shared thread_eq x_rn x_rs fetches frame rest =
+      let is_at : IsAtomic setting now.memory now.thread (updates (range pointer.address 4)) =
+          subst⁻¹ (λ th. IsAtomic setting now.memory th (updates (range pointer.address 4))) thread_eq
+            (IsAtomic.is_atomic shared refl false) in
+      Reaches.assumes λ valid_now.
+      let wf_now = valid_now.0 in
+      Reaches.by_atomic is_at frame.agree
+        (on_before wf_now)
+        (on_after wf_now)
+    where
+      any_at : {A : Type 0} (p : A → Bool) (xs : List A) (i : ℕ) (x : A)
+          → native.List.get_elem? xs i ≡ some x → p x ≡ true → RattleLanguage.Options.any p xs ≡ true
+      any_at p [] zero x e _ = absurd (grind_qf only e)
+      any_at p [] (suc _) x e _ = absurd (grind_qf only e)
+      any_at p (y ∷ ys) zero x e px =
+          let eq = some-injective _ _ e in
+          rw (eq, px) refl
+      any_at p (y ∷ ys) (suc i) x e px =
+          let rec = any_at p ys i x e px in
+          rw rec (by_test (p y) (λ h. rw h refl) (λ h. rw h refl))
+
+      store_writable : (mem : Memory) (after_m : Memory) (id : RattleLanguage.Value.BlockId)
+          (old : RattleMemory.Memory.Block)
+          → RattleMemory.Memory.block_id pointer ≡ some id
+          → native.List.get_elem? mem id ≡ some old
+          → store_bytes mem pointer 4 4 (number_bytes little_endian 4 val no_provenance) ≡ done after_m
+          → old.writable ≡ true
+      store_writable mem after_m id old h_id h_get st =
+          by_test old.writable (λ y. y)
+            (λ no.
+              elim (RattleMemory.Memory.access mem pointer 4) as (λ r.
+                  (r ≡ RattleMemory.Memory.access mem pointer 4)
+                  → RattleMemory.Result.require (eqb (pointer.address % 4) 0)
+                      RattleMemory.Result.>> (r >>= RattleMemory.Memory.write_block mem pointer 4 (number_bytes little_endian 4 val no_provenance))
+                    ≡ done after_m
+                  → old.writable ≡ true) [
+                | impossible ↦ λ _ e. absurd (by_test (eqb (pointer.address % 4) 0) (λ y. grind_qf only (y, e)) (λ n. grind_qf only (n, e)))
+                | undefined ↦ λ _ e. absurd (by_test (eqb (pointer.address % 4) 0) (λ y. grind_qf only (y, e)) (λ n. grind_qf only (n, e)))
+                | done found ↦ λ eq e.
+                    let eq1 = rw (h_id, h_get) at eq in
+                    let eq_p : found ≡ (id, old) =
+                        by_test (std.Bool.◌&&◌ old.live (RattleLanguage.Bytes.is_inside (range pointer.address 4) old.addresses))
+                          (λ y1.
+                            let eq2 = rw y1 at eq1 in
+                            by_test (std.Bool.not (RattleLanguage.Options.any (RattleLanguage.Bytes.overlap (range pointer.address 4)) old.holes))
+                              (λ y2. from_done _ _ (rw y2 at eq2))
+                              (λ n2. absurd (grind_qf only (n2, eq2))))
+                          (λ n1. absurd (grind_qf only (n1, eq1))) in
+                    let w_eq : found.1.writable ≡ false = ap (λ (p : RattleLanguage.Value.BlockId × RattleMemory.Memory.Block). p.1.writable) eq_p ∙ no in
+                    absurd (by_test (eqb (pointer.address % 4) 0)
+                      (λ y. grind_qf only (y, w_eq, e))
+                      (λ n. grind_qf only (n, e)))
+              ] refl st)
+
+      stays_priv : {mem_b : Memory} {bytes_b : ℕ → ℕ}
+          → RattleFunction.Agreement.IsWellFormed setting mem_b bytes_b
+          → RattleFunction.Agreement.MayBecome setting (λ _. true) now.memory now.cpu.bytes mem_b bytes_b
+          → (a : ℕ) → is_private setting now.memory a ≡ true → is_private setting mem_b a ≡ true
+      stays_priv {mem_b} {bytes_b} wf_b becomes a pa =
+          RattleFunction.Proofs.Frame.private_unless_owned setting mem_b bytes_b a wf_b (grind_qf only pa)
+            (λ id part found has.
+              let was = sym (becomes.same_stack_blocks id) ∙ found in
+              let orig = RattleFunction.Proofs.Frame.own_found setting now.memory id part was in
+              let hb : RattleFunction.Agreement.has_byte a orig.0 ≡ true =
+                  grind_qf only (orig.2, has) in
+              absurd (grind_qf only (pa, any_at (RattleFunction.Agreement.has_byte a) now.memory id orig.0 orig.1 hb)))
+
+      -- The swapped word lies outside the code.
+      not_code : (mem_b : Memory) (bytes_b : ℕ → ℕ) (after_mem : Memory)
+          → RattleFunction.Agreement.MayBecome setting (λ _. true) now.memory now.cpu.bytes mem_b bytes_b
+          → RattleFunction.Agreement.IsWellFormed setting mem_b bytes_b
+          → store_bytes mem_b pointer 4 4 (number_bytes little_endian 4 val no_provenance) ≡ done after_mem
+          → (i : ℕ) → i < 4 → is_code setting.image (addr + i) ≡ false
+      not_code mem_b bytes_b after_mem becomes_b wf_b stored i hi =
+          let (id, old, points, _) = store_writes mem_b pointer 4 4 (number_bytes little_endian 4 val no_provenance) after_mem omega stored in
+          let reached = has_reached_bytes mem_b pointer 4 id old (stays_shared {setting = setting} {p = pointer} (record { keeps = becomes_b.same_addresses }) shared) points in
+          let in_r : in_range (range pointer.address 4) (addr + i) ≡ true = grind (p_at, hi) in
+          by_test (is_code setting.image (addr + i))
+            (λ yes.
+              let hb = reached.1 (addr + i) in_r in
+              let ow = store_writable mem_b after_mem id old points.0 points.1 stored in
+              let any_h = any_at (λ b. std.Bool.◌&&◌ (RattleFunction.Agreement.has_byte (addr + i) b) b.writable) mem_b id old points.1 (rw (hb, ow) refl) in
+              absurd (grind_qf only (wf_b.image_is_apart (addr + i) (grind_qf only yes), any_h)))
+            (λ no. no)
+
+      can_write : (bytes_b : ℕ → ℕ) (fails : List Bool)
+          → ((i : ℕ) → i < 4 → is_code setting.image (addr + i) ≡ false)
+          → Mem-canWrite (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem (now.cpu.registers.regs rn) 4 ≡ true
+      can_write bytes_b fails nc =
+          allPerm_of (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem
+            (λ p. X86.Init.◌&&◌ (Option-w p) (std.Bool.not (AArch64.Memory.Option-x p))) (now.cpu.registers.regs rn) 4
+            (λ i hi.
+              let at_i : Bits.toNat (now.cpu.registers.regs rn + i # 64) ≡ addr + i =
+                  grind (x_rn, roof, hi, BitVec.toNat_lt (now.cpu.registers.regs rn)) in
+              let in_r : in_range (range pointer.address 4) (addr + i) ≡ true = grind (p_at, hi) in
+              rw (at_i, nc i hi, in_r) refl)
+
+      can_read : (bytes_b : ℕ → ℕ) (fails : List Bool)
+          → Mem-canRead (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem (now.cpu.registers.regs rn) 4 ≡ true
+      can_read bytes_b fails =
+          canRead_unit _ _ _ ∙
+          allPerm_of (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem
+            Option-r (now.cpu.registers.regs rn) 4
+            (λ i hi.
+              let at_i : Bits.toNat (now.cpu.registers.regs rn + i # 64) ≡ addr + i =
+                  grind (x_rn, roof, hi, BitVec.toNat_lt (now.cpu.registers.regs rn)) in
+              let in_r : in_range (range pointer.address 4) (addr + i) ≡ true = grind (p_at, hi) in
+              rw (at_i, in_r) refl)
+
+      -- The bytes after the swap: MIR's new bytes in the word, the old ones elsewhere.
+      after_bytes : (mem_b : Memory) (bytes_b : ℕ → ℕ) (tables_b : (aarch64 abi).Tables) (fails : List Bool)
+          (cpu_next : Cpu Registers)
+          → cpu_next ≡ lower (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b })
+              (swpal_after rs rt (now.cpu.registers.regs rn)
+                (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails))
+          → ((a : ℕ) → in_range (range pointer.address 4) a ≡ true
+              → Encodes ((the_cache (aarch64 abi) setting).Describes tables_b) mem_b
+                  (number_bytes little_endian 4 val no_provenance (a - pointer.address)) (cpu_next.bytes a))
+            × ((a : ℕ) → in_range (range pointer.address 4) a ≡ false → cpu_next.bytes a ≡ bytes_b a)
+      after_bytes mem_b bytes_b tables_b fails cpu_next next_eq =
+          let L = lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails in
+          let stored_v : Bits 32 = Bits.zext 32 (evalAtomicOp SWP M32
+              (Mem-readSized L.mem M32 false (now.cpu.registers.regs rn)) (readReg64 L (gpr rs))) in
+          ((λ a ina.
+              let lo : Bits.toNat (now.cpu.registers.regs rn) ≤ a = grind (ina, p_at, x_rn) in
+              let hi : a < Bits.toNat (now.cpu.registers.regs rn) + 4 = grind (ina, p_at, x_rn) in
+              let r_ok : Bits.toNat (now.cpu.registers.regs rn) + 4 < 2 ^ 64 = grind (x_rn, roof) in
+              let w = write32_byte_in L.mem (now.cpu.registers.regs rn) stored_v a r_ok lo hi in
+              let tv : Bits.toNat stored_v ≡ val =
+                  swp_value _ (readReg64 L (gpr rs)) ∙ rw rs_ne x_rs in
+              let a_lt : native.Bool.ltb a (2 ^ 64) ≡ true = grind (ina, p_at, roof) in
+              let bv : cpu_next.bytes a ≡ val / 256 ^ (a - pointer.address) % 256 =
+                  ap (λ c. c.bytes a) next_eq ∙ rw (ina, a_lt, w, tv, x_rn, p_at) refl in
+              rw (byte_of_u32 val (a - pointer.address) (grind (ina, p_at)), bv) (refl, tt)),
+           (λ a outa. ap (λ c. c.bytes a) next_eq ∙ rw outa refl))
+
+      on_before : (wf_now : RattleFunction.Agreement.IsWellFormed setting now.memory now.cpu.bytes)
+          → (before : State (aarch64 abi)) (thread : Thread) (after_mem : Memory)
+          → Synchronizes (aarch64 abi) setting now before
+          → perform_atomic before.thread before.memory ≡ done (thread, after_mem)
+          → RattleFunction.Simulation.Executes (aarch64 abi) setting
+              (RattleFunction.Processor.atomic (updates (range pointer.address 4)))
+              before
+              (λ cpu. RattleFunction.Simulation.InSync (aarch64 abi) setting (record before { memory = after_mem; cpu = cpu }))
+      on_before wf_now _ thread after_mem
+            (Synchronizes.synchronizes {memory = mem_b} {bytes = bytes_b} {tables = tables_b} becomes_b _ in_sync_b valid_b)
+            perf =
+          let new : Bytes = number_bytes little_endian 4 val no_provenance in
+          let rights = RattleFunction.Processor.atomic (updates (range pointer.address 4)) in
+          let inst = atomicRmw SWP M32 true true (gpr rs) (gpr rn) (gpr rt) in
+          let cpu_b = record now.cpu { bytes = bytes_b } in
+          let wf_b = valid_b.0 in
+          let frame_b = frame_after_others frame ((the_cache (aarch64 abi) setting).Describes tables_b) (callers_stay_private frame wf_now) becomes_b (λ _ _ _. refl) in_sync_b in
+          swap_of_perform {pointer = pointer} {new = new} {next = next} {callers = callers} {memory = mem_b} (rw thread_eq at perf)
+            λ old loaded th_eq stored.
+          let nc = not_code mem_b bytes_b after_mem becomes_b wf_b stored in
+          let f_b = fetches cpu_b refl in
+          let ex : (fails : List Bool)
+                → execInstPure inst (lift setting.image rights cpu_b fails)
+                  ≡ swpal_after rs rt (now.cpu.registers.regs rn) (lift setting.image rights cpu_b fails) =
+              λ fails. exec_swpal32b setting.image rights cpu_b fails rs rn rt rn_ne (rw x_rn aligned)
+                (can_read bytes_b fails) (can_write bytes_b fails nc) in
+          let may : (aarch64 abi).MayRun setting.image rights cpu_b =
+              (inst, f_b, refl, (λ fails. ap (λ s. s.status) (ex fails)), rw (rn_ne, x_rn, p_at) refl) in
+          (may, λ cpu_next step_b.
+            let same_i : step_b.0 ≡ inst = some-injective _ _ (sym step_b.1 ∙ f_b) in
+            let fails = step_b.3 in
+            let next_eq = step_b.5 ∙ ap (λ i. after setting.image rights cpu_b i fails) same_i
+                ∙ ap (lower rights cpu_b) (ex fails) in
+            let bs = after_bytes mem_b bytes_b tables_b fails cpu_next next_eq in
+            (frame_after_store frame_b wf_b pointer 4 4 new after_mem cpu_next.bytes
+              (stays_shared {setting = setting} {p = pointer} (record { keeps = becomes_b.same_addresses }) shared) omega stored bs.0 bs.1).0.agree)
+
+      on_after : (wf_now : RattleFunction.Agreement.IsWellFormed setting now.memory now.cpu.bytes)
+          → (before after_s : State (aarch64 abi)) (thread : Thread) (after_mem : Memory)
+          (cpu_next : Cpu Registers)
+          → Synchronizes (aarch64 abi) setting now before
+          → perform_atomic before.thread before.memory ≡ done (thread, after_mem)
+          → (aarch64 abi).Step setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) before.cpu cpu_next
+          → Synchronizes (aarch64 abi) setting
+              (RattleFunction.Simulation.after_instruction (aarch64 abi) setting
+                (RattleFunction.Simulation.after_step (aarch64 abi) setting before thread after_mem) cpu_next)
+              after_s
+          → Reaches (aarch64 abi) setting Goal after_s
+      on_after wf_now _ _ thread after_mem cpu_next
+            (Synchronizes.synchronizes {memory = mem_b} {bytes = bytes_b} {tables = tables_b} becomes_b tg_b in_sync_b valid_b)
+            perf step_b
+            (Synchronizes.synchronizes {memory = mem_a} {bytes = bytes_a} {tables = tables_a} becomes_a tg_a in_sync_a valid_a) =
+          let new : Bytes = number_bytes little_endian 4 val no_provenance in
+          let rights = RattleFunction.Processor.atomic (updates (range pointer.address 4)) in
+          let inst = atomicRmw SWP M32 true true (gpr rs) (gpr rn) (gpr rt) in
+          let cpu_b = record now.cpu { bytes = bytes_b } in
+          let wf_b = valid_b.0 in
+          let frame_b = frame_after_others frame ((the_cache (aarch64 abi) setting).Describes tables_b) (callers_stay_private frame wf_now) becomes_b (λ _ _ _. refl) in_sync_b in
+          let sh_b = stays_shared {setting = setting} {p = pointer} (record { keeps = becomes_b.same_addresses }) shared in
+          swap_of_perform {pointer = pointer} {new = new} {next = next} {callers = callers} {memory = mem_b} (rw thread_eq at perf)
+            λ old loaded th_eq stored.
+          let nc = not_code mem_b bytes_b after_mem becomes_b wf_b stored in
+          let f_b = fetches cpu_b refl in
+          let (id, oldb, points, _) = store_writes mem_b pointer 4 4 new after_mem omega stored in
+          let reached = has_reached_bytes mem_b pointer 4 id oldb sh_b points in
+          let same_i : step_b.0 ≡ inst = some-injective _ _ (sym step_b.1 ∙ f_b) in
+          let fails = step_b.3 in
+          let L = lift setting.image rights cpu_b fails in
+          let ex = exec_swpal32b setting.image rights cpu_b fails rs rn rt rn_ne (rw x_rn aligned)
+              (can_read bytes_b fails) (can_write bytes_b fails nc) in
+          let next_eq = step_b.5 ∙ ap (λ i. after setting.image rights cpu_b i fails) same_i
+              ∙ ap (lower rights cpu_b) ex in
+          let bs = after_bytes mem_b bytes_b tables_b fails cpu_next next_eq in
+          let fr_mid = (frame_after_store frame_b wf_b pointer 4 4 new after_mem cpu_next.bytes sh_b omega stored bs.0 bs.1).0 in
+          let fr_after = frame_after_others fr_mid ((the_cache (aarch64 abi) setting).Describes tables_a)
+              (λ a above was.
+                store_keeps_private setting mem_b pointer 4 4 new after_mem omega stored a
+                  ∙ callers_stay_private frame_b wf_b a above was)
+              becomes_a (λ _ _ _. refl) in_sync_a in
+          let priv_kept : (a : ℕ) → is_private setting now.memory a ≡ true → bytes_a a ≡ now.cpu.bytes a =
+              λ a pa.
+                let pb = becomes_b.same_private_bytes a refl pa in
+                let sp : is_private setting mem_b a ≡ true = stays_priv wf_b becomes_b a pa in
+                let not_in : in_range (range pointer.address 4) a ≡ false =
+                    by_test (in_range (range pointer.address 4) a)
+                      (λ y. absurd (grind_qf only (sp, any_at (RattleFunction.Agreement.has_byte a) mem_b id oldb points.1 (reached.1 a y))))
+                      (λ n. n) in
+                let p_mid : is_private setting after_mem a ≡ true =
+                    store_keeps_private setting mem_b pointer 4 4 new after_mem omega stored a ∙ sp in
+                becomes_a.same_private_bytes a refl p_mid ∙ bs.1 a not_in ∙ pb in
+          let v : Bits 64 = Bits.zext 64 (Bits.zext 32 (Mem-readSized L.mem M32 false (now.cpu.registers.regs rn))) in
+          let v_is : (n : ℕ) → read_number little_endian 4 old ≡ some n → Bits.toNat v ≡ n =
+              λ n rn_eq.
+                let enc : (i : ℕ) → i < 4
+                      → Encodes ((the_cache (aarch64 abi) setting).Describes tables_b) mem_b (old i) (bytes_b (addr + i)) =
+                    λ i lt.
+                      let (bid, block, _, got, has, cont) = loaded_from mem_b pointer 4 4 old sh_b loaded i lt in
+                      rw (sym cont, sym p_at) (in_sync_b bid block (pointer.address + i) got has) in
+                let digits = read_digits_encoded ((the_cache (aarch64 abi) setting).Describes tables_b) mem_b
+                    4 old (λ i. bytes_b (addr + i)) n enc rn_eq in
+                let word = lift_word setting.image rights cpu_b fails (now.cpu.registers.regs rn) (λ i. bytes_b (addr + i))
+                    (rw x_rn roof) (λ i lt. rw x_rn (nc i lt)) (λ i lt. rw x_rn refl) (λ i lt. wf_b.has_bytes (addr + i)) in
+                w32_value L.mem (now.cpu.registers.regs rn) ∙ word ∙ sym digits in
+          rest _ old v
+            th_eq
+            (ap (λ c. c.registers) next_eq)
+            v_is
+            (w32_lt L.mem (now.cpu.registers.regs rn))
+            fr_after
+            valid_a.2
+            (updates_then tg_b tg_a)
+            refl
+            omega
+            omega
+            priv_kept
+
+-- A zero-extended 32-bit load is the loaded word.
+pub readSized_value : (m : Mem (Unit {0})) (a : Bits 64)
+    → Bits.toNat (Mem-readSized m M32 false a) ≡ Bits.toNat (Mem-read32 m a)
+unfolding AArch64.Memory.Mem-readSized Bits.zext BitVec.toNat BitVec.ofNat Mem-read32 BitVec.setWidth
+readSized_value m a = grind (BitVec.toNat_lt (Mem-read32 m a))
+
+-- Outside the code, the model's byte at `a` is the machine's.
+pub lift_byte_at : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool) (a : ℕ)
+    → a < 2 ^ 64 → is_code image a ≡ false → cpu.bytes a < 256
+    → Bits.toNat (Mem-read8 (lift image rights cpu fails).mem (a # 64)) ≡ cpu.bytes a
+unfolding lift Mem-read8 BitVec.toNat BitVec.ofNat
+lift_byte_at image rights cpu fails a lt nc small =
+    let e : Bits.toNat (a # 64) ≡ a = grind (lt) in
+    rw (e, byte_not_code image cpu a nc) (grind (small))
+
+-- Step a 32-bit `casal ws, wt, [xn]` through `Reaches.by_atomic`.
+mod _ (abi : Abi) (setting : Setting) {Goal : State (aarch64 abi) → Type 0} where
+  pub by_casal32 :
+      {now : State (aarch64 abi)} {fstart : Start setting}
+      {pointer : Pointer} {next : Bytes → Computation} {callers : List Caller}
+      (addr expected val : ℕ) (rs rn rt : Bits 5)
+      → (rs == 31 # 5) ≡ false
+      → (rn == 31 # 5) ≡ false
+      → (rt == 31 # 5) ≡ false
+      → pointer.address ≡ addr
+      → addr % 4 ≡ 0
+      → addr + 4 < 2 ^ 64
+      → IsShared now.memory pointer
+      → now.thread
+        ≡ at_builtin
+            (on_world (atomic acquire_release
+              (compare_exchange expected (number_bytes little_endian 4 val no_provenance)) pointer 4))
+            next callers
+      → Bits.toNat (now.cpu.registers.regs rn) ≡ addr
+      → Bits.toNat (now.cpu.registers.regs rs) % 2 ^ 32 ≡ expected
+      → Bits.toNat (now.cpu.registers.regs rt) % 2 ^ 32 ≡ val
+      → ((cpu : Cpu Registers) → cpu.registers ≡ now.cpu.registers
+          → fetched setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) cpu
+            ≡ some (cas M32 true true (gpr rs) (gpr rn) (gpr rt)))
+      → InFrame fstart ((the_cache (aarch64 abi) setting).Describes now.tables) no_slots now.memory now.cpu.bytes
+      → ((after_s : State (aarch64 abi)) (old : Bytes) (n : ℕ) (v : Bits 64)
+          → after_s.thread ≡ resumed (next old) callers
+          → read_number little_endian 4 old ≡ some n
+          → after_s.cpu.registers
+            ≡ record now.cpu.registers {
+                regs = writeRegs now.cpu.registers.regs (gpr rs) v;
+                pc = now.cpu.registers.pc + 4 # 64 }
+          → Bits.toNat v ≡ n
+          → Bits.toNat v < 2 ^ 32
+          → InFrame fstart ((the_cache (aarch64 abi) setting).Describes after_s.tables) no_slots after_s.memory after_s.cpu.bytes
+          → HoldsTables (aarch64 abi) setting after_s.tables after_s.cpu.bytes
+          → TablesGrow (aarch64 abi) setting now.tables after_s.tables
+          → after_s.touched ≡ []
+          → now.steps < after_s.steps
+          → now.instructions < after_s.instructions
+          → ((a : ℕ) → is_private setting now.memory a ≡ true → after_s.cpu.bytes a ≡ now.cpu.bytes a)
+          → Reaches (aarch64 abi) setting Goal after_s)
+      → Reaches (aarch64 abi) setting Goal now
+  unfolding Mem-canWrite AArch64.Memory.Mem-perm AArch64.Memory.cellPerm Option-w Option-r AArch64.Memory.Option-x
+      lift Arm64Refinement.Processor.perm lower AArch64.State.readReg64 AArch64.Semantics.isSvc0 AArch64.Ops.MemWidth-bytes
+      BitVec.toNat BitVec.add BitVec.ofNat BitVec.setWidth Bits.zext
+  by_casal32 {now} {fstart} {pointer} {next} {callers} addr expected val rs rn rt rs_ne rn_ne rt_ne p_at aligned roof
+        shared thread_eq x_rn x_rs x_rt fetches frame rest =
+      let is_at : IsAtomic setting now.memory now.thread (updates (range pointer.address 4)) =
+          subst⁻¹ (λ th. IsAtomic setting now.memory th (updates (range pointer.address 4))) thread_eq
+            (IsAtomic.is_atomic shared refl false) in
+      Reaches.assumes λ valid_now.
+      let wf_now = valid_now.0 in
+      Reaches.by_atomic is_at frame.agree
+        (on_before wf_now)
+        (on_after wf_now)
+    where
+      any_at : {A : Type 0} (p : A → Bool) (xs : List A) (i : ℕ) (x : A)
+          → native.List.get_elem? xs i ≡ some x → p x ≡ true → RattleLanguage.Options.any p xs ≡ true
+      any_at p [] zero x e _ = absurd (grind_qf only e)
+      any_at p [] (suc _) x e _ = absurd (grind_qf only e)
+      any_at p (y ∷ ys) zero x e px =
+          let eq = some-injective _ _ e in
+          rw (eq, px) refl
+      any_at p (y ∷ ys) (suc i) x e px =
+          let rec = any_at p ys i x e px in
+          rw rec (by_test (p y) (λ h. rw h refl) (λ h. rw h refl))
+
+      store_writable : (mem : Memory) (after_m : Memory) (id : RattleLanguage.Value.BlockId)
+          (old : RattleMemory.Memory.Block) (bytes : Bytes)
+          → RattleMemory.Memory.block_id pointer ≡ some id
+          → native.List.get_elem? mem id ≡ some old
+          → store_bytes mem pointer 4 4 bytes ≡ done after_m
+          → old.writable ≡ true
+      store_writable mem after_m id old bytes h_id h_get st =
+          by_test old.writable (λ y. y)
+            (λ no.
+              elim (RattleMemory.Memory.access mem pointer 4) as (λ r.
+                  (r ≡ RattleMemory.Memory.access mem pointer 4)
+                  → RattleMemory.Result.require (eqb (pointer.address % 4) 0)
+                      RattleMemory.Result.>> (r >>= RattleMemory.Memory.write_block mem pointer 4 bytes)
+                    ≡ done after_m
+                  → old.writable ≡ true) [
+                | impossible ↦ λ _ e. absurd (by_test (eqb (pointer.address % 4) 0) (λ y. grind_qf only (y, e)) (λ n. grind_qf only (n, e)))
+                | undefined ↦ λ _ e. absurd (by_test (eqb (pointer.address % 4) 0) (λ y. grind_qf only (y, e)) (λ n. grind_qf only (n, e)))
+                | done found ↦ λ eq e.
+                    let eq1 = rw (h_id, h_get) at eq in
+                    let eq_p : found ≡ (id, old) =
+                        by_test (std.Bool.◌&&◌ old.live (RattleLanguage.Bytes.is_inside (range pointer.address 4) old.addresses))
+                          (λ y1.
+                            let eq2 = rw y1 at eq1 in
+                            by_test (std.Bool.not (RattleLanguage.Options.any (RattleLanguage.Bytes.overlap (range pointer.address 4)) old.holes))
+                              (λ y2. from_done _ _ (rw y2 at eq2))
+                              (λ n2. absurd (grind_qf only (n2, eq2))))
+                          (λ n1. absurd (grind_qf only (n1, eq1))) in
+                    let w_eq : found.1.writable ≡ false = ap (λ (p : RattleLanguage.Value.BlockId × RattleMemory.Memory.Block). p.1.writable) eq_p ∙ no in
+                    absurd (by_test (eqb (pointer.address % 4) 0)
+                      (λ y. grind_qf only (y, w_eq, e))
+                      (λ n. grind_qf only (n, e)))
+              ] refl st)
+
+      stays_priv : {mem_b : Memory} {bytes_b : ℕ → ℕ}
+          → RattleFunction.Agreement.IsWellFormed setting mem_b bytes_b
+          → RattleFunction.Agreement.MayBecome setting (λ _. true) now.memory now.cpu.bytes mem_b bytes_b
+          → (a : ℕ) → is_private setting now.memory a ≡ true → is_private setting mem_b a ≡ true
+      stays_priv {mem_b} {bytes_b} wf_b becomes a pa =
+          RattleFunction.Proofs.Frame.private_unless_owned setting mem_b bytes_b a wf_b (grind_qf only pa)
+            (λ id part found has.
+              let was = sym (becomes.same_stack_blocks id) ∙ found in
+              let orig = RattleFunction.Proofs.Frame.own_found setting now.memory id part was in
+              let hb : RattleFunction.Agreement.has_byte a orig.0 ≡ true =
+                  grind_qf only (orig.2, has) in
+              absurd (grind_qf only (pa, any_at (RattleFunction.Agreement.has_byte a) now.memory id orig.0 orig.1 hb)))
+
+      not_code : (mem_b : Memory) (bytes_b : ℕ → ℕ) (after_mem : Memory) (bytes : Bytes)
+          → RattleFunction.Agreement.MayBecome setting (λ _. true) now.memory now.cpu.bytes mem_b bytes_b
+          → RattleFunction.Agreement.IsWellFormed setting mem_b bytes_b
+          → store_bytes mem_b pointer 4 4 bytes ≡ done after_mem
+          → (i : ℕ) → i < 4 → is_code setting.image (addr + i) ≡ false
+      not_code mem_b bytes_b after_mem bytes becomes_b wf_b stored i hi =
+          let (id, old, points, _) = store_writes mem_b pointer 4 4 bytes after_mem omega stored in
+          let reached = has_reached_bytes mem_b pointer 4 id old (stays_shared {setting = setting} {p = pointer} (record { keeps = becomes_b.same_addresses }) shared) points in
+          let in_r : in_range (range pointer.address 4) (addr + i) ≡ true = grind (p_at, hi) in
+          by_test (is_code setting.image (addr + i))
+            (λ yes.
+              let hb = reached.1 (addr + i) in_r in
+              let ow = store_writable mem_b after_mem id old bytes points.0 points.1 stored in
+              let any_h = any_at (λ b. std.Bool.◌&&◌ (RattleFunction.Agreement.has_byte (addr + i) b) b.writable) mem_b id old points.1 (rw (hb, ow) refl) in
+              absurd (grind_qf only (wf_b.image_is_apart (addr + i) (grind_qf only yes), any_h)))
+            (λ no. no)
+
+      can_write : (bytes_b : ℕ → ℕ) (fails : List Bool)
+          → ((i : ℕ) → i < 4 → is_code setting.image (addr + i) ≡ false)
+          → Mem-canWrite (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem (now.cpu.registers.regs rn) 4 ≡ true
+      can_write bytes_b fails nc =
+          allPerm_of (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem
+            (λ p. X86.Init.◌&&◌ (Option-w p) (std.Bool.not (AArch64.Memory.Option-x p))) (now.cpu.registers.regs rn) 4
+            (λ i hi.
+              let at_i : Bits.toNat (now.cpu.registers.regs rn + i # 64) ≡ addr + i =
+                  grind (x_rn, roof, hi, BitVec.toNat_lt (now.cpu.registers.regs rn)) in
+              let in_r : in_range (range pointer.address 4) (addr + i) ≡ true = grind (p_at, hi) in
+              rw (at_i, nc i hi, in_r) refl)
+
+      can_read : (bytes_b : ℕ → ℕ) (fails : List Bool)
+          → Mem-canRead (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem (now.cpu.registers.regs rn) 4 ≡ true
+      can_read bytes_b fails =
+          canRead_unit _ _ _ ∙
+          allPerm_of (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem
+            Option-r (now.cpu.registers.regs rn) 4
+            (λ i hi.
+              let at_i : Bits.toNat (now.cpu.registers.regs rn + i # 64) ≡ addr + i =
+                  grind (x_rn, roof, hi, BitVec.toNat_lt (now.cpu.registers.regs rn)) in
+              let in_r : in_range (range pointer.address 4) (addr + i) ≡ true = grind (p_at, hi) in
+              rw (at_i, in_r) refl)
+
+      -- One run of `casal` on the machine MIR's compare-exchange agrees with, hit or miss.
+      run : (mem_b : Memory) (bytes_b : ℕ → ℕ) (tables_b : (aarch64 abi).Tables) (after_mem : Memory)
+          → RattleFunction.Agreement.MayBecome setting (λ _. true) now.memory now.cpu.bytes mem_b bytes_b
+          → RattleFunction.Agreement.Agree ((the_cache (aarch64 abi) setting).Describes tables_b) mem_b bytes_b
+          → RattleFunction.Agreement.IsWellFormed setting mem_b bytes_b
+          → (old : Bytes) (n : ℕ)
+          → load_bytes mem_b pointer 4 4 ≡ done old
+          → read_number little_endian 4 old ≡ some n
+          → store_bytes mem_b pointer 4 4 (cond (eqb n expected) (number_bytes little_endian 4 val no_provenance) old)
+            ≡ done after_mem
+          → (fails : List Bool)
+          → (s' : CpuState (Unit {0}) (Unit {0}))
+            × (execInstPure (cas M32 true true (gpr rs) (gpr rn) (gpr rt))
+                (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails)
+              ≡ s')
+            × (s'.status ≡ (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).status)
+            × ((cpu_next : Cpu Registers)
+                → cpu_next ≡ lower (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) s'
+                → ((a : ℕ) → in_range (range pointer.address 4) a ≡ true
+                    → Encodes ((the_cache (aarch64 abi) setting).Describes tables_b) mem_b
+                        ((cond (eqb n expected) (number_bytes little_endian 4 val no_provenance) old) (a - pointer.address))
+                        (cpu_next.bytes a))
+                  × ((a : ℕ) → in_range (range pointer.address 4) a ≡ false → cpu_next.bytes a ≡ bytes_b a)
+                  × (cpu_next.registers
+                      ≡ record now.cpu.registers {
+                          regs = writeRegs now.cpu.registers.regs (gpr rs)
+                            (Bits.zext 64 (Bits.zext 32 (Mem-readSized
+                              (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem
+                              M32 false (now.cpu.registers.regs rn))));
+                          pc = now.cpu.registers.pc + 4 # 64 }))
+            × (Bits.toNat (Bits.zext 64 (Bits.zext 32 (Mem-readSized
+                  (lift setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) (record now.cpu { bytes = bytes_b }) fails).mem
+                  M32 false (now.cpu.registers.regs rn))))
+                ≡ n)
+      run mem_b bytes_b tables_b after_mem becomes_b in_sync_b wf_b old n loaded rn_eq stored fails =
+          let new : Bytes = number_bytes little_endian 4 val no_provenance in
+          let rights = RattleFunction.Processor.atomic (updates (range pointer.address 4)) in
+          let cpu_b = record now.cpu { bytes = bytes_b } in
+          let L = lift setting.image rights cpu_b fails in
+          let A = now.cpu.registers.regs rn in
+          let sh_b = stays_shared {setting = setting} {p = pointer} (record { keeps = becomes_b.same_addresses }) shared in
+          let nc = not_code mem_b bytes_b after_mem (cond (eqb n expected) new old) becomes_b wf_b stored in
+          let enc : (i : ℕ) → i < 4
+                → Encodes ((the_cache (aarch64 abi) setting).Describes tables_b) mem_b (old i) (bytes_b (addr + i)) =
+              λ i lt.
+                let (bid, block, _, got, has, cont) = loaded_from mem_b pointer 4 4 old sh_b loaded i lt in
+                rw (sym cont, sym p_at) (in_sync_b bid block (pointer.address + i) got has) in
+          let digits = read_digits_encoded ((the_cache (aarch64 abi) setting).Describes tables_b) mem_b
+              4 old (λ i. bytes_b (addr + i)) n enc rn_eq in
+          let word = lift_word setting.image rights cpu_b fails A (λ i. bytes_b (addr + i))
+              (rw x_rn roof) (λ i lt. rw x_rn (nc i lt)) (λ i lt. rw x_rn refl) (λ i lt. wf_b.has_bytes (addr + i)) in
+          let read_val : Bits.toNat (Mem-read32 L.mem A) ≡ n = word ∙ sym digits in
+          let sized : Bits.toNat (Mem-readSized L.mem M32 false A) ≡ n = readSized_value L.mem A ∙ read_val in
+          let exp_v : Bits.toNat (casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} M32 (readReg64 L (gpr rs))) ≡ expected =
+              cas_expected_value (readReg64 L (gpr rs)) ∙ rw rs_ne x_rs in
+          let finds : casal_finds rs A L ≡ eqb n expected =
+              beq_toNat (Mem-readSized L.mem M32 false A)
+                (casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} M32 (readReg64 L (gpr rs)))
+              ∙ rw (sized, exp_v) refl in
+          let cr = can_read bytes_b fails in
+          let cw = can_write bytes_b fails nc in
+          let v_n = w32_value L.mem A ∙ read_val in
+          by_test (eqb n expected)
+            (λ y.
+              (casal_hit rs rt A L,
+               exec_casal32_hit setting.image rights cpu_b fails rs rn rt rn_ne (rw x_rn aligned) cr cw (finds ∙ y),
+               refl,
+               (λ cpu_next next_eq.
+                 let stored_v : Bits 32 = Bits.zext 32 (readReg64 L (gpr rt)) in
+                 ((λ a ina.
+                    let lo : Bits.toNat A ≤ a = grind (ina, p_at, x_rn) in
+                    let hi : a < Bits.toNat A + 4 = grind (ina, p_at, x_rn) in
+                    let r_ok : Bits.toNat A + 4 < 2 ^ 64 = grind (x_rn, roof) in
+                    let w = write32_byte_in L.mem A stored_v a r_ok lo hi in
+                    let tv : Bits.toNat stored_v ≡ val =
+                        rw rt_ne (grind (x_rt, BitVec.toNat_lt (now.cpu.registers.regs rt))) in
+                    let a_lt : native.Bool.ltb a (2 ^ 64) ≡ true = grind (ina, p_at, roof) in
+                    let bv : cpu_next.bytes a ≡ val / 256 ^ (a - pointer.address) % 256 =
+                        ap (λ c. c.bytes a) next_eq ∙ rw (ina, a_lt, w, tv, x_rn, p_at) refl in
+                    rw (y, byte_of_u32 val (a - pointer.address) (grind (ina, p_at)), bv) (refl, tt)),
+                  (λ a outa. ap (λ c. c.bytes a) next_eq ∙ rw outa refl),
+                  ap (λ c. c.registers) next_eq)),
+               v_n))
+            (λ no.
+              (casal_miss rs A L,
+               exec_casal32_miss setting.image rights cpu_b fails rs rn rt rn_ne (rw x_rn aligned) cr cw (finds ∙ no),
+               refl,
+               (λ cpu_next next_eq.
+                 let same_b : (a : ℕ) → cpu_next.bytes a ≡ bytes_b a =
+                     λ a. by_test (in_range (range pointer.address 4) a)
+                       (λ ina.
+                         let a_lt : native.Bool.ltb a (2 ^ 64) ≡ true = grind (ina, p_at, roof) in
+                         let back : addr + (a - addr) ≡ a = grind (ina, p_at) in
+                         let ncode : is_code setting.image a ≡ false =
+                             subst (λ z. is_code setting.image z ≡ false) back (nc (a - addr) (grind (ina, p_at))) in
+                         ap (λ c. c.bytes a) next_eq
+                         ∙ rw (ina, a_lt)
+                             (lift_byte_at setting.image rights cpu_b fails a (grind (ina, p_at, roof)) ncode (wf_b.has_bytes a)))
+                       (λ outa. ap (λ c. c.bytes a) next_eq ∙ rw outa refl) in
+                 ((λ a ina.
+                    let k = a - pointer.address in
+                    let lt : k < 4 = grind (ina) in
+                    let (bid, block, _, got, has, cont) = loaded_from mem_b pointer 4 4 old sh_b loaded k lt in
+                    let pa : pointer.address + k ≡ a = grind (ina) in
+                    let e0 = rw cont at (in_sync_b bid block (pointer.address + k) got has) in
+                    rw (no, same_b a)
+                      (subst (λ z. Encodes ((the_cache (aarch64 abi) setting).Describes tables_b) mem_b (old k) (bytes_b z)) pa e0)),
+                  (λ a outa. same_b a),
+                  ap (λ c. c.registers) next_eq)),
+               v_n))
+
+      on_before : (wf_now : RattleFunction.Agreement.IsWellFormed setting now.memory now.cpu.bytes)
+          → (before : State (aarch64 abi)) (thread : Thread) (after_mem : Memory)
+          → Synchronizes (aarch64 abi) setting now before
+          → perform_atomic before.thread before.memory ≡ done (thread, after_mem)
+          → RattleFunction.Simulation.Executes (aarch64 abi) setting
+              (RattleFunction.Processor.atomic (updates (range pointer.address 4)))
+              before
+              (λ cpu. RattleFunction.Simulation.InSync (aarch64 abi) setting (record before { memory = after_mem; cpu = cpu }))
+      on_before wf_now _ thread after_mem
+            (Synchronizes.synchronizes {memory = mem_b} {bytes = bytes_b} {tables = tables_b} becomes_b _ in_sync_b valid_b)
+            perf =
+          let new : Bytes = number_bytes little_endian 4 val no_provenance in
+          let rights = RattleFunction.Processor.atomic (updates (range pointer.address 4)) in
+          let inst = cas M32 true true (gpr rs) (gpr rn) (gpr rt) in
+          let cpu_b = record now.cpu { bytes = bytes_b } in
+          let wf_b = valid_b.0 in
+          let frame_b = frame_after_others frame ((the_cache (aarch64 abi) setting).Describes tables_b) (callers_stay_private frame wf_now) becomes_b (λ _ _ _. refl) in_sync_b in
+          let sh_b = stays_shared {setting = setting} {p = pointer} (record { keeps = becomes_b.same_addresses }) shared in
+          cas_of_perform {pointer = pointer} {expected = expected} {new = new} {next = next} {callers = callers} {memory = mem_b} (rw thread_eq at perf)
+            λ old n loaded rn_eq th_eq stored.
+          let f_b = fetches cpu_b refl in
+          let r = run mem_b bytes_b tables_b after_mem becomes_b in_sync_b wf_b old n loaded rn_eq stored in
+          let may : (aarch64 abi).MayRun setting.image rights cpu_b =
+              (inst, f_b, refl, (λ fails. ap (λ s. s.status) (r fails).1 ∙ (r fails).2), rw (rn_ne, x_rn, p_at) refl) in
+          (may, λ cpu_next step_b.
+            let same_i : step_b.0 ≡ inst = some-injective _ _ (sym step_b.1 ∙ f_b) in
+            let fails = step_b.3 in
+            let next_eq = step_b.5 ∙ ap (λ i. after setting.image rights cpu_b i fails) same_i
+                ∙ ap (lower rights cpu_b) (r fails).1 in
+            let facts = (r fails).3 cpu_next next_eq in
+            (frame_after_store frame_b wf_b pointer 4 4 (cond (eqb n expected) new old) after_mem cpu_next.bytes
+              sh_b omega stored facts.0 facts.1).0.agree)
+
+      on_after : (wf_now : RattleFunction.Agreement.IsWellFormed setting now.memory now.cpu.bytes)
+          → (before after_s : State (aarch64 abi)) (thread : Thread) (after_mem : Memory)
+          (cpu_next : Cpu Registers)
+          → Synchronizes (aarch64 abi) setting now before
+          → perform_atomic before.thread before.memory ≡ done (thread, after_mem)
+          → (aarch64 abi).Step setting.image (RattleFunction.Processor.atomic (updates (range pointer.address 4))) before.cpu cpu_next
+          → Synchronizes (aarch64 abi) setting
+              (RattleFunction.Simulation.after_instruction (aarch64 abi) setting
+                (RattleFunction.Simulation.after_step (aarch64 abi) setting before thread after_mem) cpu_next)
+              after_s
+          → Reaches (aarch64 abi) setting Goal after_s
+      on_after wf_now _ _ thread after_mem cpu_next
+            (Synchronizes.synchronizes {memory = mem_b} {bytes = bytes_b} {tables = tables_b} becomes_b tg_b in_sync_b valid_b)
+            perf step_b
+            (Synchronizes.synchronizes {memory = mem_a} {bytes = bytes_a} {tables = tables_a} becomes_a tg_a in_sync_a valid_a) =
+          let new : Bytes = number_bytes little_endian 4 val no_provenance in
+          let rights = RattleFunction.Processor.atomic (updates (range pointer.address 4)) in
+          let inst = cas M32 true true (gpr rs) (gpr rn) (gpr rt) in
+          let cpu_b = record now.cpu { bytes = bytes_b } in
+          let wf_b = valid_b.0 in
+          let frame_b = frame_after_others frame ((the_cache (aarch64 abi) setting).Describes tables_b) (callers_stay_private frame wf_now) becomes_b (λ _ _ _. refl) in_sync_b in
+          let sh_b = stays_shared {setting = setting} {p = pointer} (record { keeps = becomes_b.same_addresses }) shared in
+          cas_of_perform {pointer = pointer} {expected = expected} {new = new} {next = next} {callers = callers} {memory = mem_b} (rw thread_eq at perf)
+            λ old n loaded rn_eq th_eq stored.
+          let written : Bytes = cond (eqb n expected) new old in
+          let f_b = fetches cpu_b refl in
+          let (id, oldb, points, _) = store_writes mem_b pointer 4 4 written after_mem omega stored in
+          let reached = has_reached_bytes mem_b pointer 4 id oldb sh_b points in
+          let same_i : step_b.0 ≡ inst = some-injective _ _ (sym step_b.1 ∙ f_b) in
+          let fails = step_b.3 in
+          let r = run mem_b bytes_b tables_b after_mem becomes_b in_sync_b wf_b old n loaded rn_eq stored fails in
+          let next_eq = step_b.5 ∙ ap (λ i. after setting.image rights cpu_b i fails) same_i
+              ∙ ap (lower rights cpu_b) r.1 in
+          let facts = r.3 cpu_next next_eq in
+          let fr_mid = (frame_after_store frame_b wf_b pointer 4 4 written after_mem cpu_next.bytes sh_b omega stored facts.0 facts.1).0 in
+          let fr_after = frame_after_others fr_mid ((the_cache (aarch64 abi) setting).Describes tables_a)
+              (λ a above was.
+                store_keeps_private setting mem_b pointer 4 4 written after_mem omega stored a
+                  ∙ callers_stay_private frame_b wf_b a above was)
+              becomes_a (λ _ _ _. refl) in_sync_a in
+          let priv_kept : (a : ℕ) → is_private setting now.memory a ≡ true → bytes_a a ≡ now.cpu.bytes a =
+              λ a pa.
+                let pb = becomes_b.same_private_bytes a refl pa in
+                let sp : is_private setting mem_b a ≡ true = stays_priv wf_b becomes_b a pa in
+                let not_in : in_range (range pointer.address 4) a ≡ false =
+                    by_test (in_range (range pointer.address 4) a)
+                      (λ y. absurd (grind_qf only (sp, any_at (RattleFunction.Agreement.has_byte a) mem_b id oldb points.1 (reached.1 a y))))
+                      (λ n. n) in
+                let p_mid : is_private setting after_mem a ≡ true =
+                    store_keeps_private setting mem_b pointer 4 4 written after_mem omega stored a ∙ sp in
+                becomes_a.same_private_bytes a refl p_mid ∙ facts.1 a not_in ∙ pb in
+          rest _ old n _
+            th_eq
+            rn_eq
+            facts.2
+            r.4
+            (w32_lt _ (now.cpu.registers.regs rn))
+            fr_after
+            valid_a.2
+            (updates_then tg_b tg_a)
+            refl
+            omega
+            omega
+            priv_kept

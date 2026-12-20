@@ -1,0 +1,213 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- `add.elf` is compiled, for AArch64 Linux, from any program whose `main` calls a wrapping add of
+-- 17 and 25 and returns the sum as a `u8`: under every launch that the loader accepts, it runs as
+-- that program does. The function `add` is the one that `AddFunction.add_implements` is about.
+
+from Arm64.AddImage use image
+from Arm64.AddStart use add_ends
+from Arm64Refinement.AddFunction use add_node, u64_type
+from Arm64Refinement.Convention use aarch64_linux
+from Arm64Refinement.Linux use IsCompiledFrom, quietly, runs_to_exit
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBehavior.Behavior use
+    Allows, HangingCalls, Source, all_statics, as_loaded, exited, has_returned, is_running, running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Executable use MayShow
+from RattleDenotation.Denotation use reserving
+from RattleDenotation.Operations use Call, Invocation, Op, call, for_frame
+from RattleDenotation.Program use Program, enter
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use Function, FunctionId, Static, Ty, u64, u8
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, int
+from RattleLinux.SystemCalls use linux_calls
+from RattleMachine.Fairness use Run, access_count, missed_writes
+from RattleMachine.History use Message, empty_history
+from RattleMachine.Machine use
+    Starts, State, Step, halted, halts, moves, pauses, returned, running, schedules, start
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, new_thread, reserves, returns
+from RattleMachine.World use World
+from RattleMemory.Result use done
+from RattleTrees.Node use Node, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.Bool use leb
+from native.List use get_or
+from std.Bool use false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, ◌≡◌
+
+abbrev pub add_arguments : List Value
+add_arguments = [ int u64 (pos 17), int u64 (pos 25) ]
+
+abbrev pub add_call : FunctionId → Invocation
+add_call add = call (record { id = add; generic_args = [] }) add_arguments u64_type
+
+abbrev pub main_call : FunctionId → Invocation
+main_call main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8))
+
+abbrev pub sum : Value
+sum = int u8 (pos 42)
+
+pub record IsAddProgram (program : Program) (main add : FunctionId) : Type 0 where
+  pub is_for_linux :
+      (program.declarations.target ≡ aarch64_linux) × (program.system_calls ≡ linux_calls)
+  pub has_no_statics : program.statics ≡ []
+  pub has_signature : (f : Function)
+      → program.functions main ≡ some f
+      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  -- `main` reserves its frame and calls `add`, then returns what that returns as a `u8`.
+  pub after : Caller
+  pub calls_add :
+      enter program (main_call main) ≡ reserving true for_frame (node (op (inr (add_call add)) after))
+  pub returns_sum : root (after (int u64 (pos 42))) ≡ ret sum
+  pub adds :
+      enter program (add_call add) ≡ reserving true for_frame (node (add_node add_arguments u64_type))
+
+adds_up : add_node add_arguments u64_type ≡ ret (int u64 (pos 42))
+adds_up = refl
+
+no_memory : (program : Program) (placement : Placement program.declarations.target)
+    (statics : List Static) → statics ≡ []
+    → initial_memory (record program { statics = statics }) placement ≡ done []
+no_memory program placement statics e =
+    subst⁻¹ (λ (own : List Static). initial_memory (record program { statics = own }) placement ≡ done [])
+      e refl
+
+mod _ {program : Program} {main add : FunctionId} (it : IsAddProgram program main add) where
+  abbrev thread_at : ℕ → Thread
+  thread_at time =
+      get_or [
+        new_thread (main_call main),
+        at_node (root (enter program (main_call main))) [ pure ],
+        at_node (op (inr (add_call add)) it.after) [ pure ],
+        at_node (root (enter program (add_call add))) [ it.after, pure ],
+        at_node (ret (int u64 (pos 42))) [ it.after, pure ],
+        at_node (ret sum) [ pure ],
+      ] time (at_node (ret sum) [])
+
+  abbrev world : World
+  world = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+
+  abbrev state_at : ℕ → State
+  state_at (suc (suc (suc (suc (suc (suc (suc _))))))) = halted (returned sum) []
+  state_at time = running [ thread_at time ] world
+
+  arrives : {before : Thread} (top : Node (Op ⊕ Call) Value Computation) (callers : List Caller)
+      → ThreadStep program before (at_node (root (node top)) callers)
+      → ThreadStep program before (at_node top callers)
+  arrives {before} top callers =
+      subst (λ own. ThreadStep program before (at_node own callers)) (root-node top)
+
+  begins : {after : Thread} (top : Node (Op ⊕ Call) Value Computation) (callers : List Caller)
+      → ThreadStep program (at_node top callers) after
+      → ThreadStep program (at_node (root (node top)) callers) after
+  begins {after} top callers =
+      subst⁻¹ (λ own. ThreadStep program (at_node own callers) after) (root-node top)
+
+  -- Into a function that first reserves its frame.
+  enters : (invocation : Invocation) (top : Node (Op ⊕ Call) Value Computation)
+      (callers : List Caller)
+      → enter program invocation ≡ reserving true for_frame (node top)
+      → ThreadStep program (at_node (root (enter program invocation)) callers) (at_node top callers)
+  enters invocation top callers e =
+      subst⁻¹ (λ tree. ThreadStep program (at_node (root tree) callers) (at_node top callers)) e
+        (begins _ callers (arrives top callers (reserves for_frame (λ _. node top) callers)))
+
+  abbrev step_at : (time : ℕ) → Step program (state_at time) (state_at (suc time))
+  step_at zero =
+      schedules _ _ 0 (thread_at 0) refl refl (moves (calls (main_call main) pure []))
+  step_at (suc zero) =
+      schedules _ _ 0 (thread_at 1) refl refl
+        (moves (enters (main_call main) _ [ pure ] it.calls_add))
+  step_at (suc (suc zero)) =
+      schedules _ _ 0 (thread_at 2) refl refl (moves (calls (add_call add) it.after [ pure ]))
+  step_at (suc (suc (suc zero))) =
+      schedules _ _ 0 (thread_at 3) refl refl (moves (
+        subst (λ top. ThreadStep program (thread_at 3) (at_node top [ it.after, pure ])) adds_up
+          (enters (add_call add) _ [ it.after, pure ] it.adds)))
+  step_at (suc (suc (suc (suc zero)))) =
+      schedules _ _ 0 (thread_at 4) refl refl (moves (
+        subst (λ top. ThreadStep program (thread_at 4) (at_node top [ pure ])) it.returns_sum
+          (returns (int u64 (pos 42)) it.after [ pure ])))
+  step_at (suc (suc (suc (suc (suc zero))))) =
+      schedules _ _ 0 (thread_at 5) refl refl (moves (arrives (ret sum) [] (returns sum pure [])))
+  step_at (suc (suc (suc (suc (suc (suc zero)))))) =
+      schedules _ _ 0 _ refl refl (halts (thread_at 6) (returned sum) refl)
+  step_at _ = pauses _
+
+  abbrev the_run : Run program
+  the_run = record { state = state_at; step = step_at }
+
+  abbrev after_the_end : ℕ → ℕ
+  after_the_end time = suc (suc (suc (suc (suc (suc (suc time))))))
+
+  nothing_missed : (time : ℕ) → missed_writes (step_at time) ≡ []
+  nothing_missed (suc (suc (suc (suc (suc (suc (suc _))))))) = refl
+  nothing_missed _ = refl
+
+  abbrev source : RuntimeConfig → Source
+  source defaults = record { program = program; main = main_call main; config = defaults }
+
+  starts : (defaults : RuntimeConfig) → defaults.inputs ≡ none
+      → Starts (as_loaded defaults program) (main_call main) (state_at 0)
+  starts defaults no_inputs =
+      let placement : Placement program.declarations.target =
+          subst⁻¹ Placement it.is_for_linux.0 (record {
+            of_static = λ _. 0;
+            of_nans = λ _. 0;
+            of_function = λ _ _. (0, omega);
+            of_table = λ _ _. (0, omega);
+          }) in
+      (placement,
+        ap (start (main_call main))
+          (no_memory program placement _ (ap₂ all_statics no_inputs it.has_no_statics)))
+
+  shows_start : (defaults : RuntimeConfig) → defaults.inputs ≡ none
+      → MayShow (source defaults) (quietly running)
+  shows_start defaults no_inputs =
+      ∣ (the_run, 0, starts defaults no_inputs, (is_running, λ _. omega, λ _. omega, λ _. omega)) ∣₁
+
+  shows_end : (defaults : RuntimeConfig) → defaults.inputs ≡ none
+      → MayShow (source defaults) (quietly (exited 42))
+  shows_end defaults no_inputs =
+      ∣ (the_run, 7, starts defaults no_inputs, (has_returned, tt, λ _. omega, λ _. omega)) ∣₁
+
+  ends_well : (defaults : RuntimeConfig) → defaults.inputs ≡ none → (may_hang : HangingCalls)
+      → Allows (source defaults) may_hang (λ _. quietly (exited 42))
+  ends_well defaults no_inputs may_hang = ∣ record {
+    run = the_run;
+    starts = starts defaults no_inputs;
+    is_fair = record {
+      to_threads = λ _ now. (after_the_end now, omega, λ never. absurd (false≢true never));
+      to_writes = λ now. (0,
+          λ time _.
+            ap (all λ (write : Message). leb (access_count (state_at now)) write.access)
+              (nothing_missed time));
+    };
+    clock = after_the_end;
+    never_goes_back = λ time. omega;
+    never_stops = λ target. (target, omega);
+    explains = λ time. (has_returned, tt, λ _. omega, λ _. omega);
+  } ∣₁
+
+-- The theorem: `add.elf` is compiled from such a program.
+pub add_compiled : {program : Program} {main add : FunctionId} → IsAddProgram program main add
+    → (defaults : RuntimeConfig) → defaults.inputs ≡ none
+    → IsCompiledFrom defaults program main image
+unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+add_compiled it defaults no_inputs = record {
+  is_for_linux = it.is_for_linux;
+  has_signature = it.has_signature;
+  is_executable = record {
+    runs = λ page launch ok _.
+      let ended = add_ends page launch ok in
+      runs_to_exit ended.2 ended.1 (shows_start it defaults no_inputs)
+        (shows_end it defaults no_inputs) (ends_well it defaults no_inputs);
+  };
+}

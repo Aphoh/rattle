@@ -1,0 +1,541 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- `rt_f1`, the backend's wrapping add of two `u64`s, implements its MIR function through
+-- `RattleFunction.Function.Implements`, with AAPCS64 as the convention. The words at its entry are
+-- a premise, which the ELF discharges; the run is `AArch64.Proofs.Add`'s, step by step.
+use AArch64.Memory.{Mem-canExec, Mem-perm, Mem-read32, Mem-read8, Option-x, Perm, Perm-rw, cellPerm, vmMetaUnit}
+use AArch64.Proofs.Add.{
+    Ready, Returns, a0, a16, a32, a40, a8, entry, outside_slot, pcAt, returns, run, slot_a0, slot_a16, slot_a32,
+    slot_a40, slot_a8, step0, step1, step10, step11, step12, step13, step2, step3, step4, step5, step6,
+    step7, step8, step9, t1, t10, t11, t12, t13, t14, t2, t3, t4, t5, t6, t7, t8, t9, wordAt
+}
+use AArch64.Proofs.Mem.{Outside, allPerm_of, toNat_add}
+use AArch64.Semantics.{isSvc0}
+use AArch64.State.{readReg64}
+use AArch64.Syntax.{gpr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{
+    addBits, addNat, eqBits, modNat, mulNat, subBits, subNat, ◌#◌, ◌%◌, ◌==◌, ◌*◌, ◌+++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+}
+from Arm64Mir use unsigned, wrapping_add
+from Arm64Refinement.Convention use
+    HasArgument, HasArguments, HasReturned, aapcs64, aarch64_linux, arguments_end, arm64, callee_saved,
+    first_word,
+    is_paired, paired_of, result_bytes_by, result_place, signature_for, words_of, x
+from Arm64Refinement.Processor use Registers, byte, grants_write, is_code, lift, perm
+from Arm64Refinement.Run use
+    Fixed, Model, Stands, by_model, moves_none, moves_then, moves_write64, read_of, shape_of,
+    shape_write64
+from Arm64Refinement.Straight use HasCall, RunsToExit, straight_line
+from Prim.Native.Nat use ℕ, ◌/◌
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_bits, holds_int
+from Rattle.x64_refinement.specs.Convention use Holds, Passing, in_word, passing_by_size, type_size, word_bytes
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Agreement use Agree, Encodes, IsWellFormed, has_byte, is_private, lies_on, own_part
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use CallSite, Implements, IsEntry, routine_of
+from RattleFunction.Operations use HasFaulted, is_writable
+from RattleFunction.Processor use Cpu, Encoding, Image, Rights, Routine, Setting, plain
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use
+    InFrame, Start, byte_is_in_range, frame_at_exit, grows_reflexive, no_slots, private_unless_owned,
+    stack_is_low
+from RattleFunction.Simulation use State, arrives, assumes, encoding, faults, plain_rights, the_cache
+from RattleFunctionTests.Goes use IsPlacedAt
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout, scalar_layout
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-lt
+from RattleLanguage.Syntax use FunctionId, Ty, add, u64, wrapping
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, same_type, scalar
+from RattleLanguage.Value use BlockId, Value, fits, from_bits, int, to_bits, width
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use Block, Memory
+from RattleTrees.Node use Node, fault, ret, ◌⊕◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The fifteen words of `rt_f1`, byte by byte, are code at `entry`.
+abbrev pub HasWords : Image → Type 0
+HasWords image = (k j : ℕ) → k < 15 → j < 4
+    → (image.bytes (0x4109dc + 4 * k + j) ≡ some (Bits.toNat (wordAt k) / 256 ^ j % 256))
+      × (in_range image.code (0x4109dc + 4 * k + j) ≡ true)
+
+pack32 : (v : Bits 32)
+    → Bits.ofNat 8 (Bits.toNat v / 256 ^ 3 % 256) +++ Bits.ofNat 8 (Bits.toNat v / 256 ^ 2 % 256)
+      +++ Bits.ofNat 8 (Bits.toNat v / 256 ^ 1 % 256) +++ Bits.ofNat 8 (Bits.toNat v / 256 ^ 0 % 256) ≡ v
+unfolding BitVec.append BitVec.toNat BitVec.ofNat
+pack32 v = BitVec.ext _ _ (omega (BitVec.toNat_lt v))
+
+pc_byte : (k j : ℕ) → k < 15 → j < 4 → Bits.toNat (pcAt k + j # 64) ≡ 0x4109dc + 4 * k + j
+unfolding pcAt entry BitVec.toNat BitVec.add BitVec.ofNat
+pc_byte k j hk hj = omega
+
+mod _ (image : Image) (rights : Rights) where
+  byte_code : (cpu : Cpu Registers) (n v : ℕ)
+      → image.bytes n ≡ some v → in_range image.code n ≡ true → byte image cpu n ≡ v
+  unfolding byte
+  byte_code cpu n v has code = rw (code, has) refl
+
+  perm_x : (n : ℕ) (b : Bits 8) → is_code image n ≡ true
+      → Option-x (cellPerm (some (perm image rights n, b))) ≡ true
+  unfolding perm cellPerm Option-x
+  perm_x n b code =
+      by_test (grants_write rights n) (λ w. rw (code, w) refl) (λ w. rw (code, w) refl)
+
+  perm_rw : (n : ℕ) → is_code image n ≡ false → grants_write rights n ≡ true
+      → perm image rights n ≡ some (Perm-rw, tt)
+  unfolding perm Perm-rw
+  perm_rw n code w = rw (code, w) refl
+
+  mod _ (has_words : HasWords image) (cpu : Cpu Registers) (fails : List Bool) where
+    code_byte : (k j : ℕ) → k < 15 → j < 4
+        → (is_code image (Bits.toNat (pcAt k + j # 64)) ≡ true)
+          × (byte image cpu (Bits.toNat (pcAt k + j # 64)) ≡ Bits.toNat (wordAt k) / 256 ^ j % 256)
+    code_byte k j hk hj =
+        let at = pc_byte k j hk hj in
+        let w = has_words k j hk hj in
+        (rw (at, w.0, w.1) refl, ap (byte image cpu) at ∙ byte_code cpu _ _ w.0 w.1)
+
+    pub loaded : (k : ℕ) → k < 15
+        → (Mem-canExec (lift image rights cpu fails).mem (pcAt k) 4 ≡ true)
+          × (Mem-read32 (lift image rights cpu fails).mem (pcAt k) ≡ wordAt k)
+    unfolding Mem-canExec Mem-perm Mem-read32 Mem-read8 lift
+    loaded k hk =
+        (allPerm_of (lift image rights cpu fails).mem Option-x (pcAt k) 4
+            λ j hj. perm_x _ _ (code_byte k j hk hj).0,
+          rw ((code_byte k 3 hk omega).1, (code_byte k 2 hk omega).1, (code_byte k 1 hk omega).1,
+              (code_byte k 0 hk omega).1)
+            (pack32 (wordAt k)))
+
+-- A call's 48 bytes below sp are private to it, and not code.
+mod _ (setting : Setting) (memory : Memory) (rights : Rights) (cpu : Cpu Registers) (top : ℕ)
+    (wf : IsWellFormed setting memory cpu.bytes)
+    (free : (id : BlockId) (block : Block) → own_part setting memory id ≡ some block
+        → lies_on (range top (end_of setting.stack - top)) block.addresses ≡ true)
+    (writes : (n : ℕ) → is_private setting memory n ≡ true → grants_write rights n ≡ true)
+    (low_room : setting.stack.start + 48 ≤ Bits.toNat cpu.registers.sp)
+    (below_top : Bits.toNat cpu.registers.sp ≤ top)
+    (top_on : top ≤ end_of setting.stack) where
+  room48 : 48 ≤ Bits.toNat cpu.registers.sp
+  room48 = omega
+
+  pub in_frame : (n : ℕ) → Bits.toNat cpu.registers.sp - 48 ≤ n → n < Bits.toNat cpu.registers.sp
+      → (is_private setting memory n ≡ true) × (is_some (setting.image.bytes n) ≡ false)
+  in_frame n lo hi =
+      let on_stack : in_range setting.stack n ≡ true =
+          grind_qf only (low_room, below_top, top_on, lo, hi) in
+      let low = stack_is_low setting memory cpu.bytes n wf on_stack in
+      (private_unless_owned setting memory cpu.bytes n wf on_stack
+          (λ id part found has. grind_qf only (free id part found, byte_is_in_range part n has, hi, below_top, low.1)),
+        by_test (is_some (setting.image.bytes n))
+          (λ yes. absurd (grind_qf only (wf.image_is_apart n (grind_qf only yes), on_stack)))
+          (λ no. no))
+
+  window : (c : Bits 64)
+      → (Bits.toNat c + 2 ^ 64 - Bits.toNat (cpu.registers.sp - 48 # 64)) % 2 ^ 64 < 48
+      → (Bits.toNat cpu.registers.sp - 48 ≤ Bits.toNat c) × (Bits.toNat c < Bits.toNat cpu.registers.sp)
+  unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+  window c h =
+      (grind (h, room48, BitVec.toNat_lt cpu.registers.sp, BitVec.toNat_lt c),
+        grind (h, room48, BitVec.toNat_lt cpu.registers.sp, BitVec.toNat_lt c))
+
+  -- What the rights keep is outside the frame.
+  pub fixed_outside : (c : Bits 64) → Fixed setting.image rights (Bits.toNat c) ≡ true
+      → Outside (cpu.registers.sp - 48 # 64) 48 c
+  fixed_outside c h =
+      by_test (leb 48 ((Bits.toNat c + 2 ^ 64 - Bits.toNat (cpu.registers.sp - 48 # 64)) % 2 ^ 64))
+        (λ yes. grind_qf only yes)
+        (λ no.
+          let inside = window c (grind_qf only no) in
+          let fr = in_frame (Bits.toNat c) inside.0 inside.1 in
+          absurd (grind_qf only (h, fr.0, fr.1, writes (Bits.toNat c) fr.0)))
+
+  frame_addr : (i : ℕ) → i < 48
+      → Bits.toNat (cpu.registers.sp - 48 # 64 + i # 64) ≡ Bits.toNat cpu.registers.sp - 48 + i
+  unfolding BitVec.toNat BitVec.sub BitVec.add BitVec.ofNat
+  frame_addr i hi = grind (room48, hi, BitVec.toNat_lt cpu.registers.sp)
+
+  pub outside_low : (n : ℕ) → n < 2 ^ 64 → n < Bits.toNat cpu.registers.sp - 48
+      → Outside (cpu.registers.sp - 48 # 64) 48 (Bits.ofNat 64 n)
+  unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+  outside_low n lt h = grind (lt, h, room48, BitVec.toNat_lt cpu.registers.sp)
+
+  pub outside_high : (n : ℕ) → n < 2 ^ 64 → Bits.toNat cpu.registers.sp ≤ n
+      → Outside (cpu.registers.sp - 48 # 64) 48 (Bits.ofNat 64 n)
+  unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+  outside_high n lt h = grind (lt, h, room48, BitVec.toNat_lt cpu.registers.sp)
+
+  pub outside_of : (n : ℕ) → n < 2 ^ 64
+      → (Bits.toNat cpu.registers.sp - 48 ≤ n → n < Bits.toNat cpu.registers.sp → ⊥)
+      → Outside (cpu.registers.sp - 48 # 64) 48 (Bits.ofNat 64 n)
+  outside_of n lt f =
+      by_test (ltb n (Bits.toNat cpu.registers.sp - 48)) (λ y. outside_low n lt (grind_qf only y)) λ y.
+        by_test (ltb n (Bits.toNat cpu.registers.sp))
+          (λ z. absurd (f (grind_qf only y) (grind_qf only z)))
+          (λ z. outside_high n lt (grind_qf only z))
+
+  mod _ (has_words : HasWords setting.image) where
+    code_at : (n : ℕ) → 0x4109dc ≤ n → n < 0x4109dc + 60 → is_some (setting.image.bytes n) ≡ true
+    code_at n lo hi =
+        let k = (n - 0x4109dc) / 4 in
+        let j = (n - 0x4109dc) % 4 in
+        let same : 0x4109dc + 4 * k + j ≡ n = omega in
+        subst (λ a. is_some (setting.image.bytes a) ≡ true) same
+          (ap is_some (has_words k j omega omega).0)
+
+    clash : (n : ℕ) → Bits.toNat cpu.registers.sp - 48 ≤ n → n < Bits.toNat cpu.registers.sp
+        → 0x4109dc ≤ n → n < 0x4109dc + 60 → ⊥
+    clash n lo hi lo2 hi2 = grind_qf only ((in_frame n lo hi).1, code_at n lo2 hi2)
+
+    apart : (Bits.toNat cpu.registers.sp ≤ 0x4109dc) ⊎ (0x4109dc + 60 + 48 ≤ Bits.toNat cpu.registers.sp)
+    apart =
+        by_test (leb (Bits.toNat cpu.registers.sp) 0x4109dc) (λ y. inl (grind_qf only y)) λ n1.
+          by_test (leb (0x4109dc + 108) (Bits.toNat cpu.registers.sp)) (λ y. inr (grind_qf only y)) λ n2.
+            absurd (by_test (leb (Bits.toNat cpu.registers.sp - 48) 0x4109dc)
+              (λ y. clash 0x4109dc (grind_qf only y) (grind_qf only n1) omega omega)
+              (λ y. clash (Bits.toNat cpu.registers.sp - 48) omega (omega room48)
+                  (grind_qf only y) (grind_qf only n2)))
+
+    pub ready : (fails : List Bool) → cpu.registers.pc ≡ entry
+        → Bits.toNat cpu.registers.sp % 16 ≡ 0
+        → Ready (lift setting.image rights cpu fails)
+    unfolding lift Mem-perm cellPerm
+    ready fails at aligned = record {
+      at_entry = at;
+      running = refl;
+      loaded = loaded setting.image rights has_words cpu fails;
+      aligned = aligned;
+      room = room48;
+      frame = λ i hi.
+          let n = Bits.toNat cpu.registers.sp - 48 + i in
+          let fr = in_frame n omega (omega room48) in
+          ap (λ (q : Option (Perm × Unit {0})). elim q [ none ↦ none | some pv ↦ some pv.0 ])
+            (ap (perm setting.image rights) (frame_addr i hi)
+              ∙ perm_rw setting.image rights n (grind_qf only fr.1) (writes n fr.0));
+      apart = apart;
+    }
+
+-- What the MIR function computes.
+abbrev pub u64_type : Concrete
+u64_type = scalar (Ty.int u64)
+
+abbrev pub returning : Option Value → Node (Op ⊕ Call) Value Computation
+returning (some value) = ret value
+returning none = fault
+
+abbrev pub add_node : List Value → Concrete → Node (Op ⊕ Call) Value Computation
+add_node (int u64 m ∷ int u64 n ∷ []) result =
+    cond (same_type result u64_type) (returning (binary_value (add wrapping) (int u64 m) (int u64 n))) fault
+add_node _ _ = fault
+
+-- Two one-word arguments come in x0 and x1.
+mod _ (setting : Setting) (arguments : List Value) (result : Concrete) (start : Cpu Registers)
+    (Stands : Encoding) (priv : ℕ → Bool) where
+  pub two_words : (a b : Value) (p : Passing) (qa qb : Bool) → p ≡ in_word → qa ≡ false → qb ≡ false
+      → HasArgument setting arguments result start Stands priv p a (first_word p qa 0)
+      → HasArgument setting arguments result start Stands priv p b
+          (first_word p qb (first_word p qa 0 + words_of p))
+      → Holds setting.program.declarations Stands a (word_bytes (x start 0))
+        × Holds setting.program.declarations Stands b (word_bytes (x start 1))
+  two_words a b p qa qb ep ea eb ha hb =
+      (subst (λ q. HasArgument setting arguments result start Stands priv in_word a (first_word in_word q 0)) ea
+          (subst (λ r. HasArgument setting arguments result start Stands priv r a (first_word r qa 0)) ep ha),
+        subst (λ q. HasArgument setting arguments result start Stands priv in_word b (first_word in_word q 1)) eb
+          (subst (λ q. HasArgument setting arguments result start Stands priv in_word b
+                (first_word in_word qb (first_word in_word q 0 + 1))) ea
+            (subst (λ r. HasArgument setting arguments result start Stands priv r b
+                (first_word r qb (first_word r qa 0 + words_of r))) ep hb)))
+
+after_two : (p : Passing) (qa qb : Bool) → p ≡ in_word → qa ≡ false → qb ≡ false
+    → first_word p qb (first_word p qa 0 + words_of p) + words_of p ≡ 2
+after_two p qa qb ep ea eb = rw (ep, ea, eb) refl
+
+byte_inj : (a b : ℕ) → a < 256 → b < 256 → Bits.ofNat 8 a ≡ Bits.ofNat 8 b → a ≡ b
+unfolding BitVec.toNat BitVec.ofNat
+byte_inj a b ha hb h = let e = ap Bits.toNat h in grind (ha, hb, e)
+
+to_of_64 : (n : ℕ) → n < 2 ^ 64 → Bits.toNat (Bits.ofNat 64 n) ≡ n
+unfolding BitVec.toNat BitVec.ofNat
+to_of_64 n h = grind (h)
+
+elim_bytes : (o : Option ℕ) (d : ℕ) → ((b : ℕ) → o ≡ some b → d ≡ b)
+    → elim o [ | some b ↦ b | none ↦ d ] ≡ d
+elim_bytes none d h = refl
+elim_bytes (some b) d h = sym (h b refl)
+
+byte_is : (setting : Setting) (memory : Memory) (c : Cpu Registers) → IsWellFormed setting memory c.bytes
+    → (n : ℕ) → byte setting.image c n ≡ c.bytes n
+unfolding byte
+byte_is setting memory c wf n =
+    by_test (in_range setting.image.code n)
+      (λ y. rw y (elim_bytes (setting.image.bytes n) (c.bytes n) (λ b e. wf.has_image n b e)))
+      (λ y. rw y refl)
+
+pc_is : (pc : Bits 64) → 0x4109dc ≡ Bits.toNat pc → pc ≡ entry
+unfolding entry BitVec.toNat BitVec.ofNat
+pc_is pc h = BitVec.ext _ _ (grind (h, BitVec.toNat_lt pc))
+
+read_gpr : (z : Model) (i : Bits 5) → (i == 31 # 5) ≡ false → readReg64 z (gpr i) ≡ z.regs i
+unfolding readReg64
+read_gpr z i h = grind_qf only h
+
+-- What `Returns` says of the registers that AAPCS64 reads back.
+mod _ {s t : Model} (back : Returns s t) where
+  pub sum_reg : Bits.toNat (t.regs (Bits.ofNat 5 0))
+      ≡ (Bits.toNat (s.regs (Bits.ofNat 5 0)) + Bits.toNat (s.regs (Bits.ofNat 5 1))) % 2 ^ 64
+  unfolding BitVec.toNat BitVec.ofNat
+  sum_reg =
+      ap Bits.toNat (sym (read_gpr t (0x0 # 5) refl) ∙ back.result
+          ∙ ap₂ (λ a b. a + b) (read_gpr s (0x0 # 5) refl) (read_gpr s (0x1 # 5) refl))
+      ∙ toNat_add _ _
+
+  pub pc_reg : t.pc ≡ s.regs (Bits.ofNat 5 30)
+  unfolding BitVec.toNat BitVec.ofNat
+  pc_reg = back.return_pc ∙ read_gpr s (0x1e # 5) refl
+
+  pub kept_regs : map (λ i. Bits.toNat (t.regs (Bits.ofNat 5 i))) callee_saved
+      ≡ map (λ i. Bits.toNat (s.regs (Bits.ofNat 5 i))) callee_saved
+  unfolding BitVec.toNat BitVec.ofNat
+  kept_regs = λ k.
+      ap Bits.toNat (back.kept (Bits.ofNat 5 19) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 20) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 21) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 22) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 23) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 24) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 25) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 26) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 27) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 28) refl refl refl) k
+      ∷ ap Bits.toNat (back.kept (Bits.ofNat 5 29) refl refl refl) k
+      ∷ []
+
+pub from_bits_pos : (b : ℕ) → b < 2 ^ 64 → from_bits u64 b ≡ pos b
+from_bits_pos b small = grind_qf (small)
+
+as_pos : (m : ℤ) (w : ℕ) → w < 2 ^ 64
+    → (fits u64 m ≡ true) × (w % 256 ^ (width u64 / 8) ≡ to_bits u64 m % 256 ^ (width u64 / 8))
+    → m ≡ pos w
+as_pos m w lt held =
+    let same : to_bits u64 m ≡ w = grind (lt, held.1, to_bits-lt u64 m) in
+    sym (from_bits-to_bits u64 m held.0) ∙ ap (from_bits u64) same ∙ from_bits_pos w lt
+
+mod _ (room : Routine → ℕ) (setting : Setting) (id : FunctionId)
+    (is_arm : setting.program.declarations.target ≡ aarch64_linux)
+    (has_room : (routine : Routine) → 48 ≤ room routine)
+    (has_words : HasWords setting.image) where
+  layout_u64 : layout_of setting.program.declarations u64_type ≡ scalar_layout x86_64 (Ty.int u64)
+  layout_u64 = ap (λ target. scalar_layout target (Ty.int u64)) is_arm
+
+  word_passing : passing_by_size (type_size setting.program.declarations u64_type) ≡ in_word
+  word_passing =
+      ap (λ (found : Option Layout). passing_by_size (elim found [ | some layout ↦ layout.size | none ↦ 0 ]))
+        layout_u64
+
+  unpaired : (v : ℤ) → is_paired setting.program.declarations (int u64 v) ≡ false
+  unpaired v = ap paired_of layout_u64
+
+  adds : (site : CallSite) (start : State (arm64 room)) → IsEntry (arm64 room) setting site start
+      → 0x4109dc ≡ Bits.toNat start.cpu.registers.pc
+      → (m n : ℤ) → site.arguments ≡ int u64 m ∷ int u64 n ∷ []
+      → same_type site.result_type u64_type ≡ true
+      → RunsToExit (arm64 room) setting id 0x4109dc add_node site start start.cpu.registers
+  unfolding run lift readReg64 isSvc0
+  adds site start e at m n same typed =
+      let declarations = setting.program.declarations in
+      let call = e.is_call in
+      let is_start = call.passes in
+      let cpu0 = start.cpu in
+      let E = encoding (arm64 room) setting start in
+      let D = (the_cache (arm64 room) setting).Describes start.tables in
+      let priv = is_private setting start.memory in
+      let rights = plain_rights (arm64 room) setting start in
+      let is_u64 : site.result_type ≡ u64_type = (same_type_iff site.result_type u64_type).0 typed in
+      let values = int u64 m ∷ int u64 n ∷ [] in
+      let args = subst
+          (λ vs. HasArguments setting vs site.result_type cpu0 E priv
+              (signature_for declarations vs site.result_type).parameters vs 0)
+          same is_start.has_arguments in
+      let P = passing_by_size (type_size declarations u64_type) in
+      let held = two_words setting values site.result_type cpu0 E priv (int u64 m) (int u64 n) P
+          (is_paired declarations (int u64 m)) (is_paired declarations (int u64 n))
+          word_passing (unpaired m) (unpaired n) args.0 args.1.0 in
+      let x0 = x cpu0 0 in
+      let x1 = x cpu0 1 in
+      let is_m : m ≡ pos x0 =
+          as_pos m x0 (BitVec.toNat_lt (cpu0.registers.regs (Bits.ofNat 5 0))) ((holds_int declarations is_arm D start.memory u64 m x0).0 held.0) in
+      let is_n : n ≡ pos x1 =
+          as_pos n x1 (BitVec.toNat_lt (cpu0.registers.regs (Bits.ofNat 5 1))) ((holds_int declarations is_arm D start.memory u64 n x1).0 held.1) in
+      let v = unsigned ((x0 + x1) % 2 ^ 64) in
+      let adds_up : binary_value (add wrapping) (int u64 m) (int u64 n) ≡ some v =
+          ap₂ (λ a b. binary_value (add wrapping) (int u64 a) (int u64 b)) is_m is_n ∙ wrapping_add x0 x1 in
+      let is_returning : at_node (add_node site.arguments site.result_type) site.callers
+            ≡ at_node (ret v) site.callers =
+          ap (λ vs. at_node (add_node vs site.result_type) site.callers) same
+          ∙ ap (λ ty. at_node (add_node values ty) site.callers) is_u64
+          ∙ ap (λ found. at_node (returning found) site.callers) adds_up in
+      let top = arguments_end setting site.arguments site.result_type cpu0 in
+      let top_eq : top ≡ Bits.toNat cpu0.registers.sp =
+          ap (λ vs. arguments_end setting vs site.result_type cpu0) same
+          ∙ ap (λ k. Bits.toNat cpu0.registers.sp + 8 * (k - 8))
+              (after_two P (is_paired declarations (int u64 m)) (is_paired declarations (int u64 n))
+                word_passing (unpaired m) (unpaired n))
+          ∙ grind (BitVec.toNat_lt cpu0.registers.sp) in
+      assumes λ valid0.
+      let wf0 = valid0.0 in
+      let low_room : setting.stack.start + 48 ≤ Bits.toNat cpu0.registers.sp =
+          grind (is_start.has_room, has_room (routine_of site)) in
+      let below_top : Bits.toNat cpu0.registers.sp ≤ top = grind (top_eq) in
+      let writes : (k : ℕ) → is_private setting start.memory k ≡ true → grants_write rights k ≡ true =
+          λ k p. grind_qf only p in
+      let free = call.stack_is_free in
+      let on = is_start.is_on_stack in
+      let rd = λ (fails : List Bool).
+          ready setting start.memory rights cpu0 top wf0 free writes low_room below_top on has_words fails
+            (pc_is _ at) is_start.is_aligned in
+      let fixed = fixed_outside setting start.memory rights cpu0 top wf0 free writes low_room below_top on in
+      let r0 = rd [] in
+      let s0 = lift setting.image rights cpu0 [] in
+      let st0 : Stands setting.image rights cpu0 s0 = λ fails. refl in
+      let abi = aapcs64 room in
+      by_model abi setting s0 (t1 s0) _ st0 (step0 r0).0 refl (λ f. (step0 (rd f)).1) refl
+        (shape_write64 {image = setting.image} {rights = rights} _ _ _ (shape_write64 {image = setting.image} {rights = rights} _ _ _ (shape_of setting.image rights {cpu = cpu0} {s = s0} st0)))
+        (moves_then {image = setting.image} {rights = rights}
+          (moves_write64 {image = setting.image} {rights = rights} _ _ _ λ c h. outside_slot r0 (a32 s0) c 32 (slot_a32 r0) omega (fixed c h))
+          (moves_write64 {image = setting.image} {rights = rights} _ _ _ λ c h. outside_slot r0 (a40 s0) c 40 (slot_a40 r0) omega (fixed c h)))
+        λ cpu1 _ st1.
+      by_model abi setting (t1 s0) (t2 s0) _ st1 (step1 r0).0 refl (λ f. (step1 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu1} {s = t1 s0} st1) (moves_none {image = setting.image} {rights = rights} _) λ cpu2 _ st2.
+      by_model abi setting (t2 s0) (t3 s0) _ st2 (step2 r0).0 refl (λ f. (step2 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu2} {s = t2 s0} st2) (moves_none {image = setting.image} {rights = rights} _) λ cpu3 _ st3.
+      by_model abi setting (t3 s0) (t4 s0) _ st3 (step3 r0).0 refl (λ f. (step3 (rd f)).1) refl
+        (shape_write64 {image = setting.image} {rights = rights} _ _ _ (shape_of setting.image rights {cpu = cpu3} {s = t3 s0} st3))
+        (moves_write64 {image = setting.image} {rights = rights} _ _ _ λ c h. outside_slot r0 (a0 s0) c 0 (slot_a0 r0) omega (fixed c h))
+        λ cpu4 _ st4.
+      by_model abi setting (t4 s0) (t5 s0) _ st4 (step4 r0).0 refl (λ f. (step4 (rd f)).1) refl
+        (shape_write64 {image = setting.image} {rights = rights} _ _ _ (shape_of setting.image rights {cpu = cpu4} {s = t4 s0} st4))
+        (moves_write64 {image = setting.image} {rights = rights} _ _ _ λ c h. outside_slot r0 (a8 s0) c 8 (slot_a8 r0) omega (fixed c h))
+        λ cpu5 _ st5.
+      by_model abi setting (t5 s0) (t6 s0) _ st5 (step5 r0).0 refl (λ f. (step5 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu5} {s = t5 s0} st5) (moves_none {image = setting.image} {rights = rights} _) λ cpu6 _ st6.
+      by_model abi setting (t6 s0) (t7 s0) _ st6 (step6 r0).0 refl (λ f. (step6 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu6} {s = t6 s0} st6) (moves_none {image = setting.image} {rights = rights} _) λ cpu7 _ st7.
+      by_model abi setting (t7 s0) (t8 s0) _ st7 (step7 r0).0 refl (λ f. (step7 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu7} {s = t7 s0} st7) (moves_none {image = setting.image} {rights = rights} _) λ cpu8 _ st8.
+      by_model abi setting (t8 s0) (t9 s0) _ st8 (step8 r0).0 refl (λ f. (step8 (rd f)).1) refl
+        (shape_write64 {image = setting.image} {rights = rights} _ _ _ (shape_of setting.image rights {cpu = cpu8} {s = t8 s0} st8))
+        (moves_write64 {image = setting.image} {rights = rights} _ _ _ λ c h. outside_slot r0 (a16 s0) c 16 (slot_a16 r0) omega (fixed c h))
+        λ cpu9 _ st9.
+      by_model abi setting (t9 s0) (t10 s0) _ st9 (step9 r0).0 refl (λ f. (step9 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu9} {s = t9 s0} st9) (moves_none {image = setting.image} {rights = rights} _) λ cpu10 _ st10.
+      by_model abi setting (t10 s0) (t11 s0) _ st10 (step10 r0).0 refl (λ f. (step10 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu10} {s = t10 s0} st10) (moves_none {image = setting.image} {rights = rights} _) λ cpu11 _ st11.
+      by_model abi setting (t11 s0) (t12 s0) _ st11 (step11 r0).0 refl (λ f. (step11 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu11} {s = t11 s0} st11) (moves_none {image = setting.image} {rights = rights} _) λ cpu12 _ st12.
+      by_model abi setting (t12 s0) (t13 s0) _ st12 (step12 r0).0 refl (λ f. (step12 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu12} {s = t12 s0} st12) (moves_none {image = setting.image} {rights = rights} _) λ cpu13 _ st13.
+      by_model abi setting (t13 s0) (t14 s0) _ st13 (step13 r0).0 refl (λ f. (step13 (rd f)).1) refl
+        (shape_of setting.image rights {cpu = cpu13} {s = t13 s0} st13) (moves_none {image = setting.image} {rights = rights} _) λ cpu14 _ st14.
+      assumes λ valid14.
+      let wf14 = valid14.0 in
+      let back = returns r0 in
+      let regs14 : cpu14.registers.regs ≡ (t14 s0).regs = ap (λ (z : Model). z.regs) (st14 []) in
+      let bits = x cpu14 0 in
+      let sum : bits ≡ (x0 + x1) % 2 ^ 64 =
+          ap (λ r. Bits.toNat (r (Bits.ofNat 5 0))) regs14 ∙ sum_reg back in
+      let held_result : Holds declarations E v (word_bytes bits) =
+          subst (λ z. Holds declarations E (int u64 z) (word_bytes bits))
+            (from_bits_pos bits (BitVec.toNat_lt (cpu14.registers.regs (Bits.ofNat 5 0))) ∙ ap pos sum)
+            (holds_bits declarations is_arm D start.memory u64 bits (BitVec.toNat_lt (cpu14.registers.regs (Bits.ofNat 5 0)))) in
+      let returned : HasReturned setting site.arguments site.result_type cpu0 E v cpu14 = record {
+        has_result = subst⁻¹ (λ b. Holds declarations E v b)
+            (ap (λ p. result_bytes_by p (x cpu0 8) cpu14)
+              (ap (λ ty. passing_by_size (type_size declarations ty)) is_u64 ∙ word_passing))
+            held_result;
+        is_back = (ap Bits.toNat (ap (λ (z : Model). z.pc) (st14 []) ∙ pc_reg back),
+            ap Bits.toNat (ap (λ (z : Model). z.sp) (st14 []) ∙ back.restored_sp));
+        keeps_registers =
+            ap (λ r. map (λ i. Bits.toNat (r (Bits.ofNat 5 i))) callee_saved) regs14 ∙ kept_regs back;
+      } in
+      let kept : (k : ℕ) → k < 2 ^ 64 → Outside (cpu0.registers.sp - 48 # 64) 48 (Bits.ofNat 64 k)
+            → cpu14.bytes k ≡ cpu0.bytes k =
+          λ k lt out.
+            let tn = to_of_64 k lt in
+            byte_inj _ _ (wf14.has_bytes k) (wf0.has_bytes k) (
+              sym (ap (Bits.ofNat 8) (byte_is setting start.memory cpu14 wf14 k))
+              ∙ sym (ap (λ j. Bits.ofNat 8 (byte setting.image cpu14 j)) tn)
+              ∙ sym (read_of setting.image rights {cpu = cpu14} {s = t14 s0} st14 (Bits.ofNat 64 k))
+              ∙ back.outside (Bits.ofNat 64 k) out
+              ∙ read_of setting.image rights {cpu = cpu0} {s = s0} st0 (Bits.ofNat 64 k)
+              ∙ ap (λ j. Bits.ofNat 8 (byte setting.image cpu0 j)) tn
+              ∙ ap (Bits.ofNat 8) (byte_is setting start.memory cpu0 wf0 k)) in
+      let sync14 : Agree D start.memory cpu14.bytes = λ ident block k found_block has.
+          let any = any_at (has_byte k) start.memory ident block found_block has in
+          let lt : k < 2 ^ 64 = grind ((wf0.is_mapped k (grind_qf only any)).1) in
+          subst⁻¹ (λ b. Encodes D start.memory (block.contents k) b)
+            (kept k lt
+              (outside_of setting start.memory rights cpu0 top wf0 free writes low_room below_top on k lt
+                λ lo hi. grind_qf only
+                  ((in_frame setting start.memory rights cpu0 top wf0 free writes low_room below_top on k lo hi).0,
+                    any)))
+            (call.in_sync ident block k found_block has) in
+      let found : Start setting = record {
+        top = top;
+        is_lent = in_range (result_place setting site.arguments site.result_type cpu0);
+        memory = start.memory;
+        bytes = cpu0.bytes;
+        stack_is_free = free;
+      } in
+      let frame14 : InFrame found D no_slots start.memory cpu14.bytes = record {
+        agree = sync14;
+        grows = grows_reflexive;
+        blocks = λ _. refl;
+        are_new = λ _ block never. absurd (none-ne-some block never);
+        keeps_callers = λ k above callers.
+            let on_stack : in_range setting.stack k ≡ true = grind_qf only callers in
+            let low = stack_is_low setting start.memory cpu0.bytes k wf0 on_stack in
+            let lt : k < 2 ^ 64 = grind (low.1) in
+            kept k lt
+              (outside_high setting start.memory rights cpu0 top wf0 free writes low_room below_top on k lt
+                (grind (above, top_eq)));
+      } in
+      arrives (record {
+        result = v;
+        is_returning = is_returning;
+        is_return = record {
+          in_sync = sync14;
+          returns = returned;
+          memory = frame_at_exit frame14 (λ _. refl);
+          tables = no_updates;
+        };
+        same_frames = refl;
+      })
+
+  runs_with : (site : CallSite) (start : State (arm64 room)) → IsEntry (arm64 room) setting site start
+      → 0x4109dc ≡ Bits.toNat start.cpu.registers.pc
+      → (vs : List Value) → site.arguments ≡ vs
+      → RunsToExit (arm64 room) setting id 0x4109dc add_node site start start.cpu.registers
+  runs_with site start e at (int u64 m ∷ int u64 n ∷ []) same =
+      by_test (same_type site.result_type u64_type) (adds site start e at m n same)
+        (λ no. faults (subst⁻¹ (λ vs. HasFaulted (at_node (add_node vs site.result_type) site.callers)) same
+          (rw no tt)))
+  runs_with site start e at _ same =
+      faults (subst⁻¹ (λ vs. HasFaulted (at_node (add_node vs site.result_type) site.callers)) same tt)
+
+  -- `rt_f1`, placed at 0x4109dc, implements a wrapping add of two `u64`s under AAPCS64.
+  pub add_implements : IsPlacedAt setting id 0x4109dc → HasCall setting id add_node
+      → Implements (arm64 room) setting id
+  add_implements placed has_call =
+      straight_line (arm64 room) setting id 0x4109dc add_node placed has_call
+        λ site start e at. runs_with site start e at site.arguments refl
