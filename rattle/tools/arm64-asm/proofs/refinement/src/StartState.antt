@@ -1,0 +1,217 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What startup leaves behind that the post-claim proof at `0x41063c` needs, as one record: the
+-- thread pointer, `_start`'s return address, and the bytes of the image, the statics, the two
+-- empty slots and the main thread's locals. `__rt_main_tls` makes it; `prlimit64`, `sysinfo`, the
+-- clamps and the claim loop carry it, by `state_moves`.
+use AArch64.Memory.{Mem-read64, Mem-read8, Mem-readSized}
+use AArch64.Ops.{X64}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{addBits, addNat, false, modNat, none, some, true, ◌#◌, ◌%◌, ◌+◌, ◌+++◌, ◌<◌, ◌^◌, ◌≤◌}
+use X86.Std.BitVec
+use X86.Proofs.Basics.{by_cases}
+from AArch64.Linux.Abi use k4
+from AArch64.Linux.Facts use nat_at
+from AArch64.Linux.Load use Launch
+from AArch64.Ops use ConditionHolds, LS
+from Arm64.StackDefault use flgD, hB
+from Arm64Refinement.Processor use Registers, byte, is_code, lift
+from Prim.Native.Nat use ℕ
+from RattleFunction.Agreement use Agree, Encodes, has_byte
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleFunctionTests.Toy use no_cache
+from RattleLanguage.Bytes use in_range, range
+from RattleMemory.Memory use Memory
+from RattleThreads.Machine use long_at, word_at
+from native.Bool use leb
+from native.List use get_elem?
+from std.List use []
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where `_start`'s return address `0x41002c` is: in `x30`, or saved at `p` once
+-- `__rt_main_limit` has made its frame.
+unfoldable pub SavedLr : Image → Option ℕ → Cpu Registers → Type 0
+SavedLr image none cpu = cpu.registers.regs (30 # 5) ≡ 0x41002c # 64
+SavedLr image (some p) cpu = (rights : Rights) → Mem-readSized (lift image rights cpu []).mem X64 false (p # 64) ≡ 0x41002c # 64
+
+pub record StartState (image : Image) (statics : Memory) (lr : Option ℕ) (cpu : Cpu Registers) : Type 0 where
+  pub at_tp : cpu.registers.tpidr ≡ 0x442ff0 # 64
+  pub saved_lr : SavedLr image lr cpu
+  pub bytes_lt : (a : ℕ) → cpu.bytes a < 256
+  pub holds_image : (a v : ℕ) → image.bytes a ≡ some v → cpu.bytes a ≡ v
+  pub statics_agree : Agree ((no_cache image).Describes tt) statics cpu.bytes
+  pub slots_zero : (a : ℕ) → in_range (range 0x440488 16) a ≡ true → cpu.bytes a ≡ 0
+  pub locals_zero : (a : ℕ) → in_range (range 0x443000 4096) a ≡ true → cpu.bytes a ≡ 0
+
+-- A byte the model reads the same, and that is not code (or is code and was not written), is kept.
+pub byte_kept : (image : Image) {R R' : Rights} (c c' : Cpu Registers)
+    → ((k : ℕ) → c.bytes k < 256) → ((k : ℕ) → c'.bytes k < 256)
+    → ((k : ℕ) → is_code image k ≡ true → c'.bytes k ≡ c.bytes k)
+    → (a : ℕ) → a < 2 ^ 64
+    → Mem-read8 (lift image R' c' []).mem (a # 64) ≡ Mem-read8 (lift image R c []).mem (a # 64)
+    → c'.bytes a ≡ c.bytes a
+unfolding lift Mem-read8 byte X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+byte_kept image {R} {R'} c c' lt lt' code a ha eq =
+    by_cases (is_code image a)
+      (λ ic. code a ic)
+      (λ nc.
+        let a_mod : a % 2 ^ 64 ≡ a = grind_qf only ha in
+        let e : Bits.toNat (Mem-read8 (lift image R' c' []).mem (a # 64)) ≡ Bits.toNat (Mem-read8 (lift image R c []).mem (a # 64)) =
+            ap Bits.toNat eq in
+        let e1 : Bits.toNat (Mem-read8 (lift image R' c' []).mem (a # 64)) ≡ c'.bytes a =
+            rw (a_mod) (grind_qf only (nc, lt' a)) in
+        let e0 : Bits.toNat (Mem-read8 (lift image R c []).mem (a # 64)) ≡ c.bytes a =
+            rw (a_mod) (grind_qf only (nc, lt a)) in
+        sym e1 ∙ e ∙ e0)
+
+-- Reading a word of the model does not depend on the rights.
+pub read64_rights : (image : Image) (R R' : Rights) (c : Cpu Registers) (a : Bits 64)
+    → Mem-readSized (lift image R c []).mem X64 false a ≡ Mem-readSized (lift image R' c []).mem X64 false a
+unfolding lift Mem-readSized Mem-read64 Mem-read8
+read64_rights image R R' c a = refl
+
+pub read64_of_bytes : (m m' : AArch64.Memory.Mem (Unit {0})) (a : Bits 64)
+    → ((i : ℕ) → i < 8 → Mem-read8 m (a + i # 64) ≡ Mem-read8 m' (a + i # 64))
+    → Mem-readSized m X64 false a ≡ Mem-readSized m' X64 false a
+unfolding Mem-readSized Mem-read64
+read64_of_bytes m m' a h =
+    rw (h 7 omega, h 6 omega, h 5 omega, h 4 omega, h 3 omega, h 2 omega, h 1 omega, h 0 omega) refl
+
+-- The saved return address stays where its eight bytes read the same.
+pub lr_kept : (image : Image) (p : ℕ) {R R' : Rights} (c c' : Cpu Registers)
+    → SavedLr image (some p) c
+    → ((i : ℕ) → i < 8 → Mem-read8 (lift image R' c' []).mem (p # 64 + i # 64) ≡ Mem-read8 (lift image R c []).mem (p # 64 + i # 64))
+    → SavedLr image (some p) c'
+unfolding SavedLr
+lr_kept image p {R} {R'} c c' s h = λ rights.
+    read64_rights image rights R' c' (p # 64)
+      ∙ read64_of_bytes (lift image R' c' []).mem (lift image R c []).mem (p # 64) h
+      ∙ read64_rights image R rights c (p # 64)
+      ∙ s rights
+
+-- A byte of the model is kept where the CPU's byte is.
+pub read8_bytes : (image : Image) (R : Rights) (c c' : Cpu Registers) (a : Bits 64)
+    → c'.bytes (Bits.toNat a) ≡ c.bytes (Bits.toNat a)
+    → Mem-read8 (lift image R c' []).mem a ≡ Mem-read8 (lift image R c []).mem a
+unfolding lift Mem-read8 byte
+read8_bytes image R c c' a h = rw h refl
+
+-- The saved return address stays where its eight bytes are kept.
+pub lr_kept_bytes : (image : Image) (p : ℕ) (c c' : Cpu Registers)
+    → SavedLr image (some p) c → p + 8 < 2 ^ 64
+    → ((i : ℕ) → i < 8 → c'.bytes (p + i) ≡ c.bytes (p + i))
+    → SavedLr image (some p) c'
+unfolding SavedLr
+lr_kept_bytes image p c c' s hp h = λ rights.
+    read64_of_bytes (lift image rights c' []).mem (lift image rights c []).mem (p # 64)
+      (λ i hi. read8_bytes image rights c c' (p # 64 + i # 64) (rw (nat_at p i (omega (hp, hi))) (h i hi)))
+      ∙ s rights
+
+pub lr_of_reg : (image : Image) (c : Cpu Registers) → c.registers.regs (30 # 5) ≡ 0x41002c # 64 → SavedLr image none c
+unfolding SavedLr
+lr_of_reg image c h = h
+
+pub read8_low : (image : Image) (R : Rights) (c : Cpu Registers) (b : Bits 64)
+    → is_code image (Bits.toNat b) ≡ false → c.bytes (Bits.toNat b) < 256
+    → Bits.toNat (Mem-read8 (lift image R c []).mem b) ≡ c.bytes (Bits.toNat b)
+unfolding lift Mem-read8 byte X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+read8_low image R c b nc lt = grind_qf only (nc, lt)
+
+pub cat_long : (bs : ℕ → ℕ) (s : ℕ) (r7 r6 r5 r4 r3 r2 r1 r0 : Bits 8)
+    → Bits.toNat r0 ≡ bs s → Bits.toNat r1 ≡ bs (s + 1) → Bits.toNat r2 ≡ bs (s + 2) → Bits.toNat r3 ≡ bs (s + 3)
+    → Bits.toNat r4 ≡ bs (s + 4) → Bits.toNat r5 ≡ bs (s + 4 + 1) → Bits.toNat r6 ≡ bs (s + 4 + 2)
+    → Bits.toNat r7 ≡ bs (s + 4 + 3)
+    → Bits.toNat (r7 +++ r6 +++ r5 +++ r4 +++ r3 +++ r2 +++ r1 +++ r0) ≡ long_at bs s
+unfolding long_at word_at BitVec.append BitVec.toNat BitVec.ofNat
+cat_long bs s r7 r6 r5 r4 r3 r2 r1 r0 h0 h1 h2 h3 h4 h5 h6 h7 =
+    grind (h0, h1, h2, h3, h4, h5, h6, h7, BitVec.toNat_lt r0, BitVec.toNat_lt r1, BitVec.toNat_lt r2,
+      BitVec.toNat_lt r3, BitVec.toNat_lt r4, BitVec.toNat_lt r5, BitVec.toNat_lt r6, BitVec.toNat_lt r7)
+
+-- A word of the model over non-code bytes is the long of the CPU's bytes.
+pub read64_long : (image : Image) (R : Rights) (c : Cpu Registers) (a : ℕ) → a + 8 < 2 ^ 64
+    → ((j : ℕ) → j < 8 → is_code image (a + j) ≡ false)
+    → ((k : ℕ) → c.bytes k < 256)
+    → Bits.toNat (Mem-readSized (lift image R c []).mem X64 false (a # 64)) ≡ long_at c.bytes a
+unfolding Mem-readSized Mem-read64
+read64_long image R c a ha nc lt =
+    let m = (lift image R c []).mem in
+    let r : (j : ℕ) → j < 8 → Bits.toNat (Mem-read8 m (a # 64 + j # 64)) ≡ c.bytes (a + j) = λ j hj.
+        let e : Bits.toNat (a # 64 + j # 64) ≡ a + j = nat_at a j (omega (ha, hj)) in
+        read8_low image R c (a # 64 + j # 64) (ap (is_code image) e ∙ nc j hj) (lt _) ∙ ap c.bytes e in
+    cat_long c.bytes a _ _ _ _ _ _ _ _
+      (r 0 omega ∙ ap c.bytes omega) (r 1 omega) (r 2 omega) (r 3 omega) (r 4 omega)
+      (r 5 omega ∙ ap c.bytes omega) (r 6 omega ∙ ap c.bytes omega) (r 7 omega ∙ ap c.bytes omega)
+
+pub lr_none : (image : Image) (c : Cpu Registers) → SavedLr image none c → c.registers.regs (30 # 5) ≡ 0x41002c # 64
+unfolding SavedLr
+lr_none image c h = h
+
+pub lr_of_read64 : (image : Image) (p : ℕ) {R : Rights} (c : Cpu Registers)
+    → Mem-readSized (lift image R c []).mem X64 false (p # 64) ≡ 0x41002c # 64
+    → SavedLr image (some p) c
+unfolding SavedLr
+lr_of_read64 image p {R} c h = λ rights. read64_rights image rights R c (p # 64) ∙ h
+
+mod _ (image : Image) (statics : Memory)
+    (image_low : (a v : ℕ) → image.bytes a ≡ some v → a < 0x445000)
+    (statics_low : (id : ℕ) (blk : RattleMemory.Memory.Block) (a : ℕ) → get_elem? statics id ≡ some blk
+        → has_byte a blk ≡ true → a < 0x445000) where
+  -- The record moves to a state with the same thread pointer whose bytes below `0x445000` are kept.
+  pub state_moves : {lr lr' : Option ℕ} {c c' : Cpu Registers}
+      → StartState image statics lr c
+      → c'.registers.tpidr ≡ c.registers.tpidr
+      → SavedLr image lr' c'
+      → ((k : ℕ) → c'.bytes k < 256)
+      → ((a : ℕ) → a < 0x445000 → c'.bytes a ≡ c.bytes a)
+      → StartState image statics lr' c'
+  state_moves s tp lr lt kept = record {
+    at_tp = tp ∙ s.at_tp;
+    saved_lr = lr;
+    bytes_lt = lt;
+    holds_image = λ a v hv. kept a (image_low a v hv) ∙ s.holds_image a v hv;
+    statics_agree = λ id blk a hid ha.
+      subst (λ v. Encodes ((no_cache image).Describes tt) statics (blk.contents a) v)
+        (sym (kept a (statics_low id blk a hid ha))) (s.statics_agree id blk a hid ha);
+    slots_zero = λ a ha. kept a (grind_qf only ha) ∙ s.slots_zero a ha;
+    locals_zero = λ a ha. kept a (grind_qf only ha) ∙ s.locals_zero a ha;
+  }
+
+  -- The record moves across a run whose model memory is unchanged.
+  pub mem_moves : {p : ℕ} {R R' : Rights} {c c' : Cpu Registers}
+      → StartState image statics (some p) c
+      → c'.registers.tpidr ≡ c.registers.tpidr
+      → (lift image R' c' []).mem ≡ (lift image R c []).mem
+      → ((k : ℕ) → c'.bytes k < 256)
+      → ((k : ℕ) → is_code image k ≡ true → c'.bytes k ≡ c.bytes k)
+      → StartState image statics (some p) c'
+  mem_moves {p} {R} {R'} {c} {c'} s tp e lt code =
+      state_moves s tp
+        (lr_kept image p c c' s.saved_lr (λ i _. ap (λ m. Mem-read8 m (p # 64 + i # 64)) e))
+        lt
+        (λ a ha. byte_kept image c c' s.bytes_lt lt code a (omega ha) (ap (λ m. Mem-read8 m (a # 64)) e))
+
+  -- The record moves across an answer written above the saved return address.
+  pub bytes_moves : {p : ℕ} {c c' : Cpu Registers}
+      → StartState image statics (some p) c
+      → c'.registers.tpidr ≡ c.registers.tpidr
+      → p + 8 < 2 ^ 64 → 0x445000 ≤ p
+      → ((k : ℕ) → c'.bytes k < 256)
+      → ((a : ℕ) → a < p + 8 → c'.bytes a ≡ c.bytes a)
+      → StartState image statics (some p) c'
+  bytes_moves {p} {c} {c'} s tp hp hlo lt keep =
+      state_moves s tp
+        (lr_kept_bytes image p c c' s.saved_lr hp (λ i hi. keep (p + i) (omega hi)))
+        lt
+        (λ a ha. keep a (omega (ha, hlo)))
+
+-- `__rt_stack_default`'s `b.ls`: the soft limit is at most 4 GiB.
+pub hb_ls : (l : Launch) (sf hd : Bits 64)
+    → ConditionHolds LS (flgD (hB k4 l sf hd).flags) ≡ leb (BitVec.toNat sf) (2 ^ 32)
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run Arm64.HelloLaunch.plan Arm64.HelloLaunch.entry Arm64.HelloLaunch.words
+    Arm64.Launched.words Arm64.Launched.word Arm64.HelloImage.image AArch64.Linux.Load.runsByte Arm64.HelloImage.runs
+    Arm64.HelloLaunch.bss Arm64.HelloLaunch.phdrs Arm64.HelloLaunch.lits Arm64.Args.get Arm64.StackDefault.g12
+    Arm64.StackDefault.gS hB Arm64.Answers.retS Arm64.Written.wsOf Arm64.StackDefault.kf flgD
+    ConditionHolds AArch64.Ops.AddWithCarry64 AArch64.Eval.evalAddSub AArch64.Eval.evalLogical AArch64.Eval.shiftVal
+    BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub BitVec.◌|||◌
+hb_ls l sf hd = grind (BitVec.toNat_lt sf)
