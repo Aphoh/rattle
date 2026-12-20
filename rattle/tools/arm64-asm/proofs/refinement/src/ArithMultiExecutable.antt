@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- `arith` is compiled for multi-threaded Linux on AArch64 (`MultiLinux.IsMultiCompiledFrom`) for
--- every config with no inputs, a default stack of 4 GiB to 64 TiB and room for a thread's region: under every launch the loader accepts with 4 KiB pages it runs as its
--- MIR does. It composes what `ArithMulti.arith_runs_as`
+-- every config with a default stack of 4 GiB to 64 TiB and room for a thread's region, given
+-- `ArithInputsGaps`: under every launch the loader accepts with 4 KiB pages it runs as its MIR
+-- does, with that launch's arguments and environment as its inputs. It composes what `ArithMulti.arith_runs_as`
 -- does, with `ArithBounds.arith_follows_bounded`. The runtime's default thread stack is what
 -- `__rt_stack_default` stores (`arith_runtime_default l`) and the stack room is `[0x441000, l.top - l.size)`.
 
@@ -13,13 +14,13 @@ from ArmMirArith use main
 from Arm64Refinement.A64Linux use linux_runs_as
 from Arm64Refinement.ArithBounds use
     arith_elf_stack_room, arith_elf_stack_room_pos, arith_follows_bounded, arith_runtime_default,
-    arith_runtime_default_below, arith_runtime_default_pos
+    arith_runtime_default_below, arith_runtime_default_pos, launched_overhead_ok
 from Arm64Refinement.ArithLaunchFacts use
     arith_first, arith_init_stack_low, arith_stack_above_elf, arith_start_explained, launch_stack
 from Arm64Refinement.ArithLinux use arith_base_is_linux
-from Arm64Refinement.ArithLinked use arith_host_base, arith_source
+from Arm64Refinement.ArithLinked use arith_host_base, arith_layouts, arith_source
 from Arm64Refinement.ArithMir use arith_program, has_main as main_is, has_signature as signature_is
-from Arm64Refinement.ArithPostClaim use ArithPostClaim, arith_main_region, arith_post_claim
+from Arm64Refinement.ArithPostClaim use ArithPostClaim, arith_main_region
 from Arm64Refinement.A64Build use a64_overhead
 from Arm64Refinement.ArithPreClaim use claim1_run
 from Arm64Refinement.ArithPreLimit use toNat_lit
@@ -28,15 +29,21 @@ from Arm64Refinement.ClaimProbe use claim_probe_high, claim_probe_inside, spAt_b
 from Arm64Refinement.StartState use SavedLr, StartState
 from AArch64.Linux.Load use spAt
 from Arm64Refinement.ArithPreClaimGlue use arith_launch_is_start
-from Arm64Refinement.ArithSource use arith_initial_memory
-from Arm64Refinement.MultiLinux use IsMultiCompiledFrom, IsMultiExecutableOf
+from Arm64Refinement.MultiLinux use IsMultiCompiledFrom, IsMultiExecutableOf, a64_launched
 from Arm64Refinement.Processor use Registers, lift
 from Prim.Native.Nat use ℕ, ◌≤◌
 from RattleBehavior.Budget use RuntimeConfig
 from RattleFunction.Processor use Cpu
+from RattleInstances.Behavior use as_loaded
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Program use initial_memory
+from RattleLanguage.Bytes use Range
+from RattleMachine.Statics use Placement
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
 from RattleLanguage.Syntax use Function, Ty, u8
 from RattleThreads.Machine use stack_above
-from RattleThreads.Start use AreFree, rights_with
+from RattleThreads.Start use AreFree, IsPreparedIn, Prepares, rights_with
 use X86.Base.Bits
 from X86.Init use false, ◌#◌
 use X86.Std.BitVec
@@ -119,29 +126,51 @@ arith_on_ok l ok head cur hm hs hx hsp hle h13 h10 =
         locals_zero = st.locals_zero;
       }
 
--- For every config the proof's bounds allow. `IsMultiExecutableOf` takes the source's config as it is
--- for every launch, so its `inputs` must be `none`, the only value that agrees with every launch's
--- arguments, and its default stack must cover the 4 GiB that `__rt_stack_default` may store.
-mod _ (config : RuntimeConfig) (no_inputs : config.inputs ≡ none)
+-- What a launch's inputs leave open, for the next stages: MIR's first memory with the inputs'
+-- three read-only statics, and the post-claim handoff, which has to place them as well.
+pub record ArithInputsGaps (config : RuntimeConfig) : Type 0 where
+  pub first_memory : (l : Launch) → launchOk k4 elf_image l ≡ true
+      → let source = plain_source (a64_launched l 0 (arith_source config)) in
+        (placement : Placement source.program.declarations.target) × (statics : Memory)
+        × (initial_memory (as_loaded source.config source.program) placement ≡ done statics)
+  pub post_claim : (l : Launch) → launchOk k4 elf_image l ≡ true
+      → let launched = (a64_launched l 0 (arith_source config)).config in
+        let default = arith_runtime_default l in
+        let stack_limit = Bits.toNat l.stackSoft in
+        let room = arith_elf_stack_room l in
+        let host = arith_host_base default stack_limit (launch_stack l) room in
+        let layouts = arith_layouts launched default stack_limit (launch_stack l) room (arith_main_region l) in
+        (ps : Range) (cpu : Cpu Registers)
+        → ArithPostClaim l ps cpu → Prepares host (IsPreparedIn host layouts) (some ps) cpu
+
+-- For every config the proof's bounds allow, with no thread locals. The default stack must cover
+-- the 4 GiB that `__rt_stack_default` may store, since the launched source keeps the config's.
+mod _ (config : RuntimeConfig)
     (stack_big : 2 ^ 32 ≤ config.stack_size) (stack_small : config.stack_size ≤ 2 ^ 46)
-    (overhead_ok : a64_overhead 4096 ≤ config.thread_overhead) where
+    (overhead_ok : a64_overhead 4096 ≤ config.thread_overhead)
+    (overhead_small : config.thread_overhead ≤ 2 ^ 47 - 8192)
+    (gaps : ArithInputsGaps config) where
   -- Every launch with 4 KiB pages runs as `arith`'s MIR does.
   pub arith_multi_executable : IsMultiExecutableOf (arith_source config) elf_image
   arith_multi_executable = record {
+    locals_size = 0;
+    locals_need_it = ([], tt, omega);
     runs = λ l ok safe.
-      let (placement, statics, init) = arith_initial_memory config no_inputs in
+      let launched = (a64_launched l 0 (arith_source config)).config in
+      let (placement, statics, init) = gaps.first_memory l ok in
       let default = arith_runtime_default l in
       let stack_limit = Bits.toNat l.stackSoft in
       let room = arith_elf_stack_room l in
       let host = arith_host_base default stack_limit (launch_stack l) room in
-      let is_start = arith_launch_is_start config default room (arith_main_region l) l ok refl
+      let is_start = arith_launch_is_start launched default room (arith_main_region l) l ok refl
           (arith_elf_stack_room_pos l) omega omega placement statics init (ArithPostClaim l)
-          (arith_post_claim config no_inputs l ok)
+          (gaps.post_claim l ok)
           (arith_on_ok l ok) in
-      let follows = arith_follows_bounded config default l (arith_main_region l) (arith_first k4 elf_image l)
-          no_inputs stack_small overhead_ok ok
-          (arith_runtime_default_pos l (soft_pos k4 elf_image l ok)) (arith_runtime_default_below config stack_big l) is_start in
-      linux_runs_as host (arith_source config) safe follows
+      let follows = arith_follows_bounded launched default l (arith_main_region l) (arith_first k4 elf_image l)
+          stack_small (launched_overhead_ok config.thread_overhead 0 overhead_ok overhead_small) ok
+          (arith_runtime_default_pos l (soft_pos k4 elf_image l ok)) (arith_runtime_default_below config stack_big l)
+          safe is_start in
+      linux_runs_as host (arith_source launched) safe follows
         (arith_start_explained default room l ok)
         (arith_base_is_linux default stack_limit (launch_stack l) room (arith_init_stack_low l ok));
   }
