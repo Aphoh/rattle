@@ -79,6 +79,8 @@ byte-specific proofs and rerun the native tests on the new file.
    vector descriptor and used length, checks the strict subtraction, and
    follows the address-1 branch for a zero count. The MIR proofs check the
    count, pointer rebase, and typed read request at their captured locals.
+   The process proof records the actual blocking request and the response
+   before returning to the linked continuation.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -101,6 +103,11 @@ byte-specific proofs and rerun the native tests on the new file.
    padding stores across multiple iterations, from explicit ABI, window
    ownership, and layout premises. The caller still needs to establish
    those premises.
+   The linked `rt_f27` near-match dispatch follows the guards, helper
+   call, result store, and join. Its shared proof takes the actual MIR
+   call step and resumes the caller with the helper's exit witness.
+   The decoder still needs to establish the helper entry and lift the
+   native guard and resume to the shared state.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the
    first direct allocator call now has a native proof from an admitted
    first-growth launch, given stack-limit headroom. A checked MIR
@@ -139,6 +146,7 @@ byte-specific proofs and rerun the native tests on the new file.
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
 | Optimized repeat routine | Native entry-to-return and shared simulation for every legal run at distances 2–31, with ABI and window premises. |
+| Optimized decoder's near-match dispatch | Checked native guards, call, helper return and join. The shared call-and-return proof uses the helper's entry premises. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

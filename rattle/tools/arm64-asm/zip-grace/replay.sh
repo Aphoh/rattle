@@ -64,4 +64,6 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceReadArgs.descriptor_to_read \
     --show ZipGraceReadArgs.Mir.mir_read_count \
     --show ZipGraceReadArgs.Mir.mir_calls_read \
+    --show ZipGraceReadArgs.Process.process_read_request \
+    --show ZipGraceReadArgs.Process.process_read_return \
     "$ANTT_CACHE_DIR"

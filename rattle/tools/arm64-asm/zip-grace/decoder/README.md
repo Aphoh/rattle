@@ -36,3 +36,7 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   run length at distances 2–31. Each iteration proves the overlapping
   32-byte copy from the memory at that iteration, including the padding
   stored by the last iteration.
+- [Fast decoder call site](projects/caller/) checks the linked dispatch
+  to `rt_f26` and the continuation at `0x421714`. Its shared theorem
+  follows the actual MIR call and return at distances 2–31 given the
+  helper's entry and memory premises.

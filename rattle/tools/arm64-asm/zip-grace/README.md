@@ -92,7 +92,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   permission, text, and argument slot premises.
 - `zip-read-args-check` derives those argument slots from the linked
   vector descriptor and used length. It checks the optimized MIR
-  count, pointer rebase, and syscall expressions.
+  count, pointer rebase, and syscall expressions. Its process lemmas
+  cover blocking at the exact read site and resuming after an available
+  reply.
 - `zip-svc-check` checks all 49,152 aligned words in the executable mapping
   and proves that a finite modeled process trace stays single threaded if
   each executed `RET` targets a continuation of a certified direct call.
