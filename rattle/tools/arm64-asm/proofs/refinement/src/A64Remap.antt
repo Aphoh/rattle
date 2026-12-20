@@ -1,0 +1,590 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- `__rt_remap` makes the request that the stubs' `DoesRemap` asks of it: unless 0 < size ≤ new_size
+-- ≤ 2^47 - 8192 and the pointer is at most min(2^47 - 8192 - new_size, sp) it returns null; otherwise
+-- it asks Linux to grow the pages, and returns Linux's answer, or null if Linux refuses.
+
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{Bool, true, false, ◌#◌, ◌==◌, eqBits, if◌then◌else◌}
+use X86.Std.BitVec
+use AArch64.Proofs.Sym.{AllCode, Sym, adv, gam, jump, lit, symStep, symTo, val}
+from AArch64.Proofs.Loop use gam_pin
+from X86.Proofs.Basics use eq_of_beq
+from Arm64.RtRun use or_lsl
+from Arm64.Rebase use litOf
+from Arm64.HelloLimit use pinL
+from Arm64.RtRemap use remapP, remapWords, atRemap, rB1, rB2, rB3a, rB3b, rB3c, rB3, rSvc, rBack, rEndB, rEnd, nullOf,
+    remap_zero, b1_run, b2_run, b3a_run, b3b_run, b3c_run, b3_run, svc_run, endb_run, end_run, end_ret, hi1, hi2, hi3,
+    hi1_step, hi2_step, hi3_step, ge, m_le, r12, x9_end, at_end, at_remap_svc, remap_fits, nullz_run, null1_run,
+    null2_run, null3_run, nullz_ret, null1_ret, null2_ret, null3_ret, at_nullz, at_null1, at_null2, at_null3
+from Arm64.RtRun use kept
+from Arm64.HelloMap use flg
+use AArch64.Ops.{ConditionHolds, HI, GE}
+from Arm64Refinement.A64Args use ptr_arg
+from Arm64Refinement.RunsSym use Unwritten, runs_step, runs_sym
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_int, holds_of_represents
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use Request, on_world
+from RattleFunction.Operations use number
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Syntax use u64
+from RattleLanguage.Value use BlockId, Pointer, Value, ptr
+from RattleMemory.Memory use pointer_into
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Stubs use Condition, Does, IsCalled, IsPublicIn, JustReturns, Knowledge, OnResult, ReturnsValue,
+    RunsTo, encoding_in, has_run, knows_image, provenance_of, scratch_of
+from std.Logic use inl, inr
+from Arm64Refinement.A64Kernel use Resumes, has_code, reg, runtime_numbers, service_at
+from Arm64Refinement.A64Wake use KeptRegs, bits_of, kept_bytes, map_eq_on
+from Arm64Refinement.Convention use aarch64_linux, arm64, callee_saved, sp_of, x
+from Arm64Refinement.Processor use Registers, lift
+from Arm64Refinement.Run use Model, Stands, shape_of
+from Arm64Refinement.SymRun use SafePlan
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌, suc, zero
+from RattleFunction.Processor use Cpu, Image, Rights, Routine, plain
+from RattleIntegers.Integer use pos, negsuc, ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Kernel use remaps
+from native.Bool use ltb, leb
+from std.List use map, List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `svc #0` with 216 (mremap) in x8, 0 < x1 ≤ x2 ≤ 2^47 - 8192 and MREMAP_MAYMOVE in x3.
+pub mremap_req : (image : Image) (registers : Registers)
+    → has_code image (Bits.toNat registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+    → reg registers 8 ≡ 216 → ltb 0 (reg registers 1) ≡ true → leb (reg registers 1) (reg registers 2) ≡ true
+    → leb (reg registers 2 + 8192) (2 ^ 47) ≡ true → reg registers 3 ≡ 1
+    → service_at image registers ≡ some (remaps (range (reg registers 0) (reg registers 1)) (reg registers 2))
+unfolding service_at
+mremap_req image registers svc h8 h1 h2 h3 h4 = rw (svc, h8, runtime_numbers.5, h1, h2, h3, h4) refl
+
+-- `__rt_remap`'s plan reads and writes no memory.
+pub safe_remap : (b : Model) (image : Image) (rights : Rights) → SafePlan remapP b image rights
+unfolding remapP AArch64.Proofs.Sym.permV AArch64.Proofs.Sym.inRws AArch64.Proofs.Sym.inFrame
+    AArch64.Proofs.Sym.inTls AArch64.Proofs.Sym.within
+safe_remap b image rights (lit y) n p _ _ = absurd (grind_qf only p)
+safe_remap b image rights (AArch64.Proofs.Sym.rel c) n p c2 _ = grind p
+safe_remap b image rights (AArch64.Proofs.Sym.tls c) n p _ _ = absurd (grind p)
+safe_remap b image rights (AArch64.Proofs.Sym.arg i) n p _ _ = absurd (grind_qf only p)
+
+-- A state with nothing written keeps memory.
+pub mem_of : (b : Model) (σ : Sym) → σ.ws ≡ [] → b.mem ≡ (gam b σ).mem
+unfolding gam AArch64.Proofs.Sym.applyW
+mem_of b σ e = sym (ap (AArch64.Proofs.Sym.applyW b) e)
+
+pub jump_mem : (b : Model) (σ : Sym) (t : Bits 64) → σ.ws ≡ [] → b.mem ≡ (gam b (jump σ t)).mem
+unfolding gam jump AArch64.Proofs.Sym.applyW
+jump_mem b σ t e = sym (ap (AArch64.Proofs.Sym.applyW b) e)
+
+-- Pinning a register already known to be a literal changes nothing.
+pub pinned : (b : Model) (σ : Sym) (j : Bits 5) (X : Bits 64) → σ.regs j ≡ lit X → gam b (pinL σ j) ≡ gam b σ
+unfolding litOf pinL AArch64.Proofs.Loop.pinR
+pinned b σ j X e = sym (gam_pin b σ j (lit (litOf (σ.regs j))) (e ∙ sym (ap (λ z. lit (litOf z)) e)))
+
+pub next_pc : Bits.toNat (0x410bfc # 64) + 4 ≡ 0x410c00
+unfolding BitVec.toNat BitVec.ofNat
+next_pc = refl
+
+-- x19..x30 at the `svc`, and at each `ret`, are as at entry.
+pub svc_keeps : (b : Model) (r : Bits 5 → Bits 64) (s : Bits 64)
+    → KeptRegs (λ i. val b ((rSvc r s).regs i)) r [ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 ]
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run remapP remapWords atRemap rB1 rB2 rB3a rB3b rB3c rB3 rSvc
+    Arm64.Args.get pinL AArch64.Proofs.Loop.pinR litOf val
+svc_keeps b r s = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))))))
+
+pub end_keeps : (b : Model) (r : Bits 5 → Bits 64) (s : Bits 64)
+    → KeptRegs (λ i. val b ((rEnd r s).regs i)) r [ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 ]
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run remapP remapWords rBack rEndB rEnd Arm64.Args.get val
+end_keeps b r s = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))))))
+
+-- What x9 ends as.
+pub sel_nat : (c : Bool) (a : Bits 64)
+    → Bits.toNat (litOf (if c then lit a else lit (0 # 64))) ≡ (if c then Bits.toNat a else 0)
+unfolding litOf BitVec.toNat BitVec.ofNat
+sel_nat true a = refl
+sel_nat false a = refl
+
+-- Linux's answer, read back from x0.
+pub fb_neg : (w e : ℕ) → w < 2 ^ 64 → from_bits i64 w ≡ negsuc e → ltb w 0x8000000000000000 ≡ false
+unfolding from_bits RattleLanguage.Value.fits
+fb_neg w e lt h = grind (lt, h)
+
+pub fb_pos : (w a : ℕ) → w < 2 ^ 64 → from_bits i64 w ≡ pos a → (w ≡ a) × (ltb w 0x8000000000000000 ≡ true)
+unfolding from_bits RattleLanguage.Value.fits
+fb_pos w a lt h = grind (lt, h)
+
+pub nullz_keeps : (b : Model) (r : Bits 5 → Bits 64) (s : Bits 64)
+    → KeptRegs (λ i. val b ((nullOf (atRemap r s)).regs i)) r [ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 ]
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run remapP remapWords atRemap rB1 rB2 rB3a rB3b rB3c rB3 nullOf
+    Arm64.Args.get pinL AArch64.Proofs.Loop.pinR litOf val
+nullz_keeps b r s = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))))))
+
+pub null1_keeps : (b : Model) (r : Bits 5 → Bits 64) (s : Bits 64)
+    → KeptRegs (λ i. val b ((nullOf (rB1 r s)).regs i)) r [ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 ]
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run remapP remapWords atRemap rB1 rB2 rB3a rB3b rB3c rB3 nullOf
+    Arm64.Args.get pinL AArch64.Proofs.Loop.pinR litOf val
+null1_keeps b r s = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))))))
+
+pub null2_keeps : (b : Model) (r : Bits 5 → Bits 64) (s : Bits 64)
+    → KeptRegs (λ i. val b ((nullOf (rB2 r s)).regs i)) r [ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 ]
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run remapP remapWords atRemap rB1 rB2 rB3a rB3b rB3c rB3 nullOf
+    Arm64.Args.get pinL AArch64.Proofs.Loop.pinR litOf val
+null2_keeps b r s = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))))))
+
+pub null3_keeps : (b : Model) (r : Bits 5 → Bits 64) (s : Bits 64)
+    → KeptRegs (λ i. val b ((nullOf (rB3 r s)).regs i)) r [ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 ]
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run remapP remapWords atRemap rB1 rB2 rB3a rB3b rB3c rB3 nullOf
+    Arm64.Args.get pinL AArch64.Proofs.Loop.pinR litOf val
+null3_keeps b r s = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))))))
+
+-- A nonzero word is positive.
+pub nz_pos : (w : Bits 64) → w == 0 # 64 ≡ false → 0 < Bits.toNat w
+nz_pos w h =
+    by_test (ltb 0 (Bits.toNat w)) (λ t. grind (t))
+      (λ f.
+        let e : w ≡ Bits.ofNat 64 0 = bits_of w 0 (grind (f)) in
+        let c : (Bits.ofNat 64 0 == 0 # 64) ≡ false = subst (λ v. (v == 0 # 64) ≡ false) e h in
+        let no : ⊥ = grind c in absurd no)
+
+mod _ {room : Routine → ℕ} (build : Build (arm64 room))
+    (remap_code : (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+        → AllCode (lift build.host.image rights cpu fails).mem (0x410bb0 # 64) remapWords) where
+  abbrev pub Rest : (readable writable : ℕ → Bool) → Condition build → Model → Sym → Cpu Registers → Type 0
+  Rest readable writable Then b σ start =
+      (last : Cpu Registers)
+      → Stands build.host.image (plain readable writable) last (gam b σ)
+      → Unwritten (plain readable writable) start last
+      → RunsTo build (plain readable writable) Then last
+
+  abbrev pub Base : (readable writable : ℕ → Bool) → Cpu Registers → Model
+  Base readable writable start = lift build.host.image (plain readable writable) start []
+
+  -- From a cpu at σ, through a refusal's `b.hi` (or `cbz`), `mov x9, xzr` and `ret`.
+  pub null_tail : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → Bits.toNat start.registers.sp % 16 ≡ 0
+      → (σ : Sym) (t : Bits 64) (cur : Cpu Registers)
+      → Stands build.host.image (plain readable writable) cur (gam (Base readable writable start) σ)
+      → symStep remapP σ ≡ some (jump σ (0x410c0c # 64))
+      → symTo remapP 1 (0x410c10 # 64) (jump σ (0x410c0c # 64)) ≡ some (nullOf σ)
+      → symStep remapP (nullOf σ) ≡ some (jump (nullOf σ) t)
+      → Rest readable writable Then (Base readable writable start) (jump (nullOf σ) t) cur
+      → RunsTo build (plain readable writable) Then cur
+  unfolding Base lift
+  null_tail readable writable start al σ t cur st e1 e2 e3 rest =
+      let rights = plain readable writable in
+      let b = lift build.host.image rights start [] in
+      let F = remap_fits b al (remap_code rights start []) in
+      let S = shape_of build.host.image rights {s = b} (λ _. refl) in
+      let P = safe_remap b build.host.image rights in
+      runs_step build readable writable F S P σ (jump σ (0x410c0c # 64)) st e1 λ l1 s1 u1.
+      runs_sym build readable writable F S P 1 (0x410c10 # 64) (jump σ (0x410c0c # 64)) (nullOf σ) s1 e2 λ l2 s2 u2.
+      runs_step build readable writable F S P (nullOf σ) (jump (nullOf σ) t) s2 e3 λ l3 s3 u3.
+      rest l3 s3 (λ n nw. u3 n nw ∙ u2 n nw ∙ u1 n nw)
+
+  pub at_entry : (rights : Rights) (start : Cpu Registers) → start.registers.pc ≡ 0x410bb0 # 64
+      → Stands build.host.image rights start
+          (gam (lift build.host.image rights start []) (atRemap start.registers.regs start.registers.sp))
+  unfolding lift gam atRemap val AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.applyW
+  at_entry rights start pc = λ fails. λ i. record (lift build.host.image rights start fails) { pc = pc i }
+
+  -- With x10 ≠ 0, to the first `b.hi`.
+  pub pre1 : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410bb0 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ false
+      → Rest readable writable Then (Base readable writable start) (rB1 start.registers.regs start.registers.sp) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding Base lift
+  pre1 readable writable start pc al h rest =
+      let rights = plain readable writable in
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      let b = lift build.host.image rights start [] in
+      let F = remap_fits b al (remap_code rights start []) in
+      let S = shape_of build.host.image rights {s = b} (λ _. refl) in
+      let P = safe_remap b build.host.image rights in
+      runs_step build readable writable F S P (atRemap r s) (adv (atRemap r s)) (at_entry rights start pc)
+        (remap_zero r s ∙ ap (λ z. some (if z then jump (atRemap r s) (0x410c0c # 64) else adv (atRemap r s))) h)
+        λ l1 s1 u1.
+      runs_sym build readable writable F S P 1 (0x410bb8 # 64) (adv (atRemap r s)) (rB1 r s) s1 (b1_run r s)
+        λ l2 s2 u2. rest l2 s2 (λ n nw. u2 n nw ∙ u1 n nw)
+
+  pub pre2 : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410bb0 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ false
+      → ConditionHolds HI (flg (rB1 start.registers.regs start.registers.sp).flags) ≡ false
+      → Rest readable writable Then (Base readable writable start) (rB2 start.registers.regs start.registers.sp) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding Base lift
+  pre2 readable writable start pc al h h1 rest =
+      let rights = plain readable writable in
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      let b = lift build.host.image rights start [] in
+      let F = remap_fits b al (remap_code rights start []) in
+      let S = shape_of build.host.image rights {s = b} (λ _. refl) in
+      let P = safe_remap b build.host.image rights in
+      pre1 readable writable start pc al h λ l1 s1 u1.
+      runs_step build readable writable F S P (rB1 r s) (adv (rB1 r s)) s1
+        (hi1_step r s ∙ ap (λ z. some (if z then jump (rB1 r s) (0x410c0c # 64) else adv (rB1 r s))) h1)
+        λ l2 s2 u2.
+      runs_sym build readable writable F S P 4 (0x410bcc # 64) (adv (rB1 r s)) (rB2 r s) s2 (b2_run r s)
+        λ l3 s3 u3. rest l3 s3 (λ n nw. u3 n nw ∙ u2 n nw ∙ u1 n nw)
+
+  pub pre3 : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410bb0 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ false
+      → ConditionHolds HI (flg (rB1 start.registers.regs start.registers.sp).flags) ≡ false
+      → ConditionHolds HI (flg (rB2 start.registers.regs start.registers.sp).flags) ≡ false
+      → Rest readable writable Then (Base readable writable start) (rB3 start.registers.regs start.registers.sp) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding Base lift
+  pre3 readable writable start pc al h h1 h2 rest =
+      let rights = plain readable writable in
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      let b = lift build.host.image rights start [] in
+      let F = remap_fits b al (remap_code rights start []) in
+      let S = shape_of build.host.image rights {s = b} (λ _. refl) in
+      let P = safe_remap b build.host.image rights in
+      pre2 readable writable start pc al h h1 λ l1 s1 u1.
+      runs_step build readable writable F S P (rB2 r s) (adv (rB2 r s)) s1
+        (hi2_step r s ∙ ap (λ z. some (if z then jump (rB2 r s) (0x410c0c # 64) else adv (rB2 r s))) h2)
+        λ l2 s2 u2.
+      runs_sym build readable writable F S P 2 (0x410bd8 # 64) (adv (rB2 r s)) (rB3a r s) s2 (b3a_run r s)
+        λ l3 s3 u3.
+      runs_sym build readable writable F S P 1 (0x410bdc # 64) (rB3a r s) (rB3b r s) s3 (b3b_run r s)
+        λ l4 s4 u4.
+      runs_sym build readable writable F S P 1 (0x410be0 # 64) (rB3b r s) (rB3c r s) s4 (b3c_run r s)
+        λ l5 s5 u5.
+      let s5' : Stands build.host.image rights l5 (gam b (pinL (rB3c r s) (12 # 5))) =
+          rw (pinned b (rB3c r s) (12 # 5) _ (r12 r s)) s5 in
+      runs_sym build readable writable F S P 1 (0x410be4 # 64) (pinL (rB3c r s) (12 # 5)) (rB3 r s) s5' (b3_run r s)
+        λ l6 s6 u6. rest l6 s6 (λ n nw. u6 n nw ∙ u5 n nw ∙ u4 n nw ∙ u3 n nw ∙ u2 n nw ∙ u1 n nw)
+
+  pub pre_svc : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410bb0 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ false
+      → ConditionHolds HI (flg (rB1 start.registers.regs start.registers.sp).flags) ≡ false
+      → ConditionHolds HI (flg (rB2 start.registers.regs start.registers.sp).flags) ≡ false
+      → ConditionHolds HI (flg (rB3 start.registers.regs start.registers.sp).flags) ≡ false
+      → Rest readable writable Then (Base readable writable start) (rSvc start.registers.regs start.registers.sp) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding Base lift
+  pre_svc readable writable start pc al h h1 h2 h3 rest =
+      let rights = plain readable writable in
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      let b = lift build.host.image rights start [] in
+      let F = remap_fits b al (remap_code rights start []) in
+      let S = shape_of build.host.image rights {s = b} (λ _. refl) in
+      let P = safe_remap b build.host.image rights in
+      pre3 readable writable start pc al h h1 h2 λ l1 s1 u1.
+      runs_step build readable writable F S P (rB3 r s) (adv (rB3 r s)) s1
+        (hi3_step r s ∙ ap (λ z. some (if z then jump (rB3 r s) (0x410c0c # 64) else adv (rB3 r s))) h3)
+        λ l2 s2 u2.
+      runs_sym build readable writable F S P 5 (0x410bfc # 64) (adv (rB3 r s)) (rSvc r s) s2 (svc_run r s)
+        λ l3 s3 u3. rest l3 s3 (λ n nw. u3 n nw ∙ u2 n nw ∙ u1 n nw)
+
+  pub path_z : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410bb0 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ true
+      → Rest readable writable Then (Base readable writable start)
+          (jump (nullOf (atRemap start.registers.regs start.registers.sp)) (start.registers.regs (30 # 5))) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding Base lift
+  path_z readable writable start pc al h rest =
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      null_tail readable writable start al (atRemap r s) (r (30 # 5)) start (at_entry (plain readable writable) start pc)
+        (remap_zero r s ∙ ap (λ z. some (if z then jump (atRemap r s) (0x410c0c # 64) else adv (atRemap r s))) h)
+        (nullz_run r s) (nullz_ret r s) rest
+
+  pub path_1 : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410bb0 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ false
+      → ConditionHolds HI (flg (rB1 start.registers.regs start.registers.sp).flags) ≡ true
+      → Rest readable writable Then (Base readable writable start)
+          (jump (nullOf (rB1 start.registers.regs start.registers.sp)) (start.registers.regs (30 # 5))) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding Base lift
+  path_1 readable writable start pc al h t1 rest =
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      pre1 readable writable start pc al h λ l1 s1 u1.
+      null_tail readable writable start al (rB1 r s) (r (30 # 5)) l1 s1
+        (hi1_step r s ∙ ap (λ z. some (if z then jump (rB1 r s) (0x410c0c # 64) else adv (rB1 r s))) t1)
+        (null1_run r s) (null1_ret r s) (λ l s' u. rest l s' (λ n nw. u n nw ∙ u1 n nw))
+
+  pub path_2 : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410bb0 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ false
+      → ConditionHolds HI (flg (rB1 start.registers.regs start.registers.sp).flags) ≡ false
+      → ConditionHolds HI (flg (rB2 start.registers.regs start.registers.sp).flags) ≡ true
+      → Rest readable writable Then (Base readable writable start)
+          (jump (nullOf (rB2 start.registers.regs start.registers.sp)) (start.registers.regs (30 # 5))) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding Base lift
+  path_2 readable writable start pc al h h1 t2 rest =
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      pre2 readable writable start pc al h h1 λ l1 s1 u1.
+      null_tail readable writable start al (rB2 r s) (r (30 # 5)) l1 s1
+        (hi2_step r s ∙ ap (λ z. some (if z then jump (rB2 r s) (0x410c0c # 64) else adv (rB2 r s))) t2)
+        (null2_run r s) (null2_ret r s) (λ l s' u. rest l s' (λ n nw. u n nw ∙ u1 n nw))
+
+  pub path_3 : (readable writable : ℕ → Bool) {Then : Condition build} (start : Cpu Registers)
+      → start.registers.pc ≡ 0x410bb0 # 64 → Bits.toNat start.registers.sp % 16 ≡ 0
+      → start.registers.regs (10 # 5) == 0 # 64 ≡ false
+      → ConditionHolds HI (flg (rB1 start.registers.regs start.registers.sp).flags) ≡ false
+      → ConditionHolds HI (flg (rB2 start.registers.regs start.registers.sp).flags) ≡ false
+      → ConditionHolds HI (flg (rB3 start.registers.regs start.registers.sp).flags) ≡ true
+      → Rest readable writable Then (Base readable writable start)
+          (jump (nullOf (rB3 start.registers.regs start.registers.sp)) (start.registers.regs (30 # 5))) start
+      → RunsTo build (plain readable writable) Then start
+  unfolding Base lift
+  path_3 readable writable start pc al h h1 h2 t3 rest =
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      pre3 readable writable start pc al h h1 h2 λ l1 s1 u1.
+      null_tail readable writable start al (rB3 r s) (r (30 # 5)) l1 s1
+        (hi3_step r s ∙ ap (λ z. some (if z then jump (rB3 r s) (0x410c0c # 64) else adv (rB3 r s))) t3)
+        (null3_run r s) (null3_ret r s) (λ l s' u. rest l s' (λ n nw. u n nw ∙ u1 n nw))
+
+  -- What the registers are at the `svc`.
+  pub svc_regs : (rights : Rights) (start last : Cpu Registers)
+      → Stands build.host.image rights last
+          (gam (lift build.host.image rights start []) (rSvc start.registers.regs start.registers.sp))
+      → (last.registers.pc ≡ 0x410bfc # 64) × (last.registers.sp ≡ start.registers.sp)
+        × (reg last.registers 8 ≡ 216) × (reg last.registers 0 ≡ x start 9)
+        × (reg last.registers 1 ≡ x start 10) × (reg last.registers 2 ≡ x start 11) × (reg last.registers 3 ≡ 1)
+  unfolding lift gam val reg x BitVec.toNat BitVec.ofNat
+  svc_regs rights start last st =
+      let r = start.registers.regs in
+      let s = start.registers.sp in
+      let b = lift build.host.image rights start [] in
+      let f = at_remap_svc r s in
+      let m = st [] in
+      let pc_eq = ap (λ (z : Model). z.pc) m ∙ f.6 in
+      let sp_eq = ap (λ (z : Model). z.sp) m ∙ ap (val b) f.5 in
+      let x8 = ap (λ (z : Model). Bits.toNat (z.regs (8 # 5))) m ∙ ap (λ v. Bits.toNat (val b v)) f.4 in
+      let x0 = ap (λ (z : Model). Bits.toNat (z.regs (0 # 5))) m ∙ ap (λ v. Bits.toNat (val b v)) f.0
+          ∙ ap Bits.toNat (or_lsl (r (9 # 5))) in
+      let x1 = ap (λ (z : Model). Bits.toNat (z.regs (1 # 5))) m ∙ ap (λ v. Bits.toNat (val b v)) f.1
+          ∙ ap Bits.toNat (or_lsl (r (10 # 5))) in
+      let x2 = ap (λ (z : Model). Bits.toNat (z.regs (2 # 5))) m ∙ ap (λ v. Bits.toNat (val b v)) f.2
+          ∙ ap Bits.toNat (or_lsl (r (11 # 5))) in
+      let x3 = ap (λ (z : Model). Bits.toNat (z.regs (3 # 5))) m ∙ ap (λ v. Bits.toNat (val b v)) f.3 in
+      (pc_eq, sp_eq, x8, x0, x1, x2, x3)
+
+  -- From after the `svc`: `cmp x0, #0`, `csel x9, x0, xzr, ge`, `ret`.
+  pub to_end : (readable writable : ℕ → Bool) {Then : Condition build} (after : Cpu Registers)
+      → after.registers.pc ≡ 0x410c00 # 64 → Bits.toNat after.registers.sp % 16 ≡ 0
+      → Rest readable writable Then (lift build.host.image (plain readable writable) after [])
+          (jump (rEnd after.registers.regs after.registers.sp) (after.registers.regs (30 # 5))) after
+      → RunsTo build (plain readable writable) Then after
+  unfolding lift gam rBack val AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.applyW
+  to_end readable writable after pc al rest =
+      let rights = plain readable writable in
+      let r2 = after.registers.regs in
+      let s2 = after.registers.sp in
+      let b = lift build.host.image rights after [] in
+      let st0 : Stands build.host.image rights after (gam b (rBack r2 s2)) =
+          λ fails. λ i. record (lift build.host.image rights after fails) { pc = pc i } in
+      let F = remap_fits b al (remap_code rights after []) in
+      let S = shape_of build.host.image rights {s = b} (λ _. refl) in
+      let P = safe_remap b build.host.image rights in
+      runs_sym build readable writable F S P 1 (0x410c04 # 64) (rBack r2 s2) (rEndB r2 s2) st0 (endb_run r2 s2)
+        λ l1 s1 u1.
+      runs_sym build readable writable F S P 1 (0x410c08 # 64) (rEndB r2 s2) (rEnd r2 s2) s1 (end_run r2 s2)
+        λ l2 t2 u2.
+      runs_step build readable writable F S P (rEnd r2 s2) _ t2 (end_ret r2 s2)
+        λ l3 t3 u3. rest l3 t3 (λ n nw. u3 n nw ∙ u2 n nw ∙ u1 n nw)
+
+  mod _ (region : Region) (known : Knowledge build)
+      (asks : (registers : Registers)
+          → build.host.kernel.service_at registers ≡ service_at build.host.image registers)
+      (resumes : (before : Registers) (result : ℤ) (after : Registers)
+          → build.host.kernel.Resumes before result after → Resumes before result after)
+      (remap_at : build.host.image.entry Routine.remap_pages ≡ some 0x410bb0)
+      (svc_code : has_code build.host.image 0x410bfc [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+      (is_arm : build.source.program.declarations.target ≡ aarch64_linux) where
+    -- The entry, and what x9, x10 and x11 hold.
+    pub args_of : (pointer : Pointer) (size new_size : ℕ) (start : Cpu Registers)
+        → IsCalled build (setting_of build region) known Routine.remap_pages
+            [ ptr pointer, number u64 size, number u64 new_size ] start
+        → (start.registers.pc ≡ 0x410bb0 # 64) × (x start 9 ≡ pointer.address) × (x start 10 ≡ size)
+          × (x start 11 ≡ new_size)
+    unfolding x BitVec.toNat BitVec.ofNat
+    args_of pointer size new_size start called =
+        let passes = called.1 in
+        let at_n : 0x410bb0 ≡ Bits.toNat start.registers.pc =
+            ap (λ (o : Option ℕ). elim o [ some n ↦ n | none ↦ 0 ]) (sym remap_at ∙ called.0) in
+        let Desc = ((arm64 room).cache build.source.program build.host.image).Describes known.tables in
+        let pa = ptr_arg build.source.program.declarations is_arm Desc known.memory pointer (x start 9)
+            (BitVec.toNat_lt (start.registers.regs (Bits.ofNat 5 9))) passes.has_arguments.0 in
+        let h1 = (holds_int build.source.program.declarations is_arm Desc known.memory
+            u64 (pos size) (x start 10)).0 passes.has_arguments.1.0 in
+        let h2 = (holds_int build.source.program.declarations is_arm Desc known.memory
+            u64 (pos new_size) (x start 11)).0 passes.has_arguments.1.1.0 in
+        (bits_of start.registers.pc 0x410bb0 (sym at_n), pa.0,
+         grind (h1.0, h1.1, BitVec.toNat_lt (start.registers.regs (Bits.ofNat 5 10))),
+         grind (h2.0, h2.1, BitVec.toNat_lt (start.registers.regs (Bits.ofNat 5 11))))
+
+    -- A refusal returns null, with nothing asked of Linux.
+    pub null_returns : (args : List Value) (start : Cpu Registers) (σ : Sym)
+        → ((nullOf σ).regs (9 # 5) ≡ lit (0 # 64)) × ((nullOf σ).regs (30 # 5) ≡ lit (start.registers.regs (30 # 5)))
+          × ((nullOf σ).sp ≡ lit start.registers.sp) × ((nullOf σ).ws ≡ [])
+          × (map (nullOf σ).regs kept ≡ map (λ i. lit (start.registers.regs i)) kept)
+        → ((b : Model) → KeptRegs (λ i. val b ((nullOf σ).regs i)) start.registers.regs [ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 ])
+        → ((readable writable : ℕ → Bool) (Then : Condition build)
+            → Rest readable writable Then (Base readable writable start)
+                (jump (nullOf σ) (start.registers.regs (30 # 5))) start
+            → RunsTo build (plain readable writable) Then start)
+        → JustReturns build region known Routine.remap_pages args start (ptr null)
+    unfolding Base lift x gam jump val null sp_of BitVec.toNat BitVec.ofNat
+    null_returns args start σ f keeps path = λ readable writable _ _.
+        let image = build.host.image in
+        let rights = plain readable writable in
+        let r = start.registers.regs in
+        let b = lift image rights start [] in
+        knows_image λ hi0.
+        path readable writable _ λ last st u.
+        knows_image λ hi1.
+        let k = keeps b in
+        let xr : (j : ℕ) → val b ((nullOf σ).regs (Bits.ofNat 5 j)) ≡ r (Bits.ofNat 5 j) → x last j ≡ x start j =
+            λ j e. ap Bits.toNat (ap (λ (z : Model). z.regs (Bits.ofNat 5 j)) (st []) ∙ e) in
+        let x9 : x last 9 ≡ 0 = ap Bits.toNat (ap (λ (z : Model). z.regs (9 # 5)) (st []) ∙ ap (val b) f.0) in
+        has_run (
+          (λ n _. kept_bytes image rights start last b (gam b (jump (nullOf σ) (r (30 # 5)))) (λ _. refl) st
+            (jump_mem b (nullOf σ) (r (30 # 5)) f.3) hi0.0 hi0.1 hi1.0 hi1.1 u n),
+          λ later bytes. record {
+            has_result = rw x9 (holds_of_represents build.source.program.declarations is_arm (((arm64 room).cache build.source.program image).Describes later.tables) later.memory 0 (ptr null) (grind_qf, refl, tt));
+            is_back = (ap Bits.toNat (ap (λ (z : Model). z.pc) (st [])),
+                ap Bits.toNat (ap (λ (z : Model). z.sp) (st []) ∙ ap (val b) f.2));
+            keeps_registers = map_eq_on (x last) (x start) callee_saved
+                (xr 19 k.0, (xr 20 k.1.0, (xr 21 k.1.1.0, (xr 22 k.1.1.1.0, (xr 23 k.1.1.1.1.0, (xr 24 k.1.1.1.1.1.0, (xr 25 k.1.1.1.1.1.1.0, (xr 26 k.1.1.1.1.1.1.1.0, (xr 27 k.1.1.1.1.1.1.1.1.0, (xr 28 k.1.1.1.1.1.1.1.1.1.0, (xr 29 k.1.1.1.1.1.1.1.1.1.1.0, tt))))))))))) })
+
+    -- After Linux's answer, x9 holds the answer if it isn't negative, else 0, and the routine returns.
+    pub back : (args : List Value) (start last : Cpu Registers) (rights : Rights)
+        → Stands build.host.image rights last
+            (gam (lift build.host.image rights start []) (rSvc start.registers.regs start.registers.sp))
+        → Bits.toNat start.registers.sp % 16 ≡ 0
+        → (value : Value) (result : ℤ)
+        → ((w : Bits 64) → from_bits i64 (Bits.toNat w) ≡ result
+            → (later : Knowledge build) → IsPublicIn build later (provenance_of value)
+            → Holds build.source.program.declarations (encoding_in build later) value
+                (word_bytes (if ltb (Bits.toNat w) 0x8000000000000000 then Bits.toNat w else 0)))
+        → OnResult build (scratch_of build region known Routine.remap_pages args start) result
+            (ReturnsValue build region known Routine.remap_pages args start value) last
+    unfolding lift x gam jump val reg sp_of BitVec.toNat BitVec.ofNat
+    back args start last rights st1 al value result hv = λ after res _.
+        let image = build.host.image in
+        let r = start.registers.regs in
+        let s = start.registers.sp in
+        let b = lift image rights start [] in
+        let f = svc_regs rights start last st1 in
+        let rs = resumes last.registers result after.registers res in
+        λ readable2 writable2 _ _.
+          let rights2 = plain readable2 writable2 in
+          let r2 = after.registers.regs in
+          let s2 = after.registers.sp in
+          let pc2 : after.registers.pc ≡ 0x410c00 # 64 =
+              bits_of after.registers.pc 0x410c00 (rs.is_next ∙ ap (λ p. Bits.toNat p + 4) f.0 ∙ next_pc) in
+          let sp2 : after.registers.sp ≡ start.registers.sp = rs.keeps_sp ∙ f.1 in
+          knows_image λ hi2.
+          to_end readable2 writable2 after pc2 (rw sp2 al) λ last2 st2 u2.
+          knows_image λ hi3.
+          let b2 = lift image rights2 after [] in
+          let sk = svc_keeps b r s in
+          let ek = end_keeps b2 r2 s2 in
+          let a_of : (j i : ℕ) → j ≡ i + 1 → i < 31
+              → val b ((rSvc r s).regs (Bits.ofNat 5 j)) ≡ r (Bits.ofNat 5 j)
+              → r2 (Bits.ofNat 5 j) ≡ r (Bits.ofNat 5 j) =
+              λ j i e lt k.
+                rw e (rs.keeps_others i lt) ∙ ap (λ (z : Model). z.regs (Bits.ofNat 5 j)) (st1 []) ∙ k in
+          let r_of : (j i : ℕ) → j ≡ i + 1 → i < 31
+              → val b ((rSvc r s).regs (Bits.ofNat 5 j)) ≡ r (Bits.ofNat 5 j)
+              → val b2 ((rEnd r2 s2).regs (Bits.ofNat 5 j)) ≡ r2 (Bits.ofNat 5 j)
+              → x last2 j ≡ x start j =
+              λ j i e lt k k2.
+                ap Bits.toNat (ap (λ (z : Model). z.regs (Bits.ofNat 5 j)) (st2 []) ∙ k2 ∙ a_of j i e lt k) in
+          let x9v : x last2 9 ≡ (if ltb (Bits.toNat (r2 (0 # 5))) 0x8000000000000000 then Bits.toNat (r2 (0 # 5)) else 0) =
+              ap Bits.toNat (ap (λ (z : Model). z.regs (9 # 5)) (st2 []) ∙ ap (val b2) (x9_end r2 s2))
+              ∙ sel_nat (ConditionHolds GE (flg (rEndB r2 s2).flags)) (r2 (0 # 5))
+              ∙ ap (λ c. if c then Bits.toNat (r2 (0 # 5)) else 0) (ge r2 s2) in
+          has_run (
+            (λ n _. kept_bytes image rights2 after last2 b2 (gam b2 (jump (rEnd r2 s2) (r2 (30 # 5))))
+              (λ _. refl) st2 (jump_mem b2 (rEnd r2 s2) (r2 (30 # 5)) (at_end r2 s2).2)
+              hi2.0 hi2.1 hi3.0 hi3.1 u2 n),
+            λ later lp. record {
+              has_result = rw x9v (hv (r2 (0 # 5)) rs.has_result later lp);
+              is_back = (ap Bits.toNat (ap (λ (z : Model). z.pc) (st2 [])
+                    ∙ a_of 30 29 refl grind_qf sk.1.1.1.1.1.1.1.1.1.1.1.0),
+                  ap Bits.toNat (ap (λ (z : Model). z.sp) (st2 []) ∙ ap (val b2) (at_end r2 s2).1 ∙ sp2));
+              keeps_registers = map_eq_on (x last2) (x start) callee_saved
+                  (r_of 19 18 refl grind_qf sk.0 ek.0, (r_of 20 19 refl grind_qf sk.1.0 ek.1.0, (r_of 21 20 refl grind_qf sk.1.1.0 ek.1.1.0, (r_of 22 21 refl grind_qf sk.1.1.1.0 ek.1.1.1.0, (r_of 23 22 refl grind_qf sk.1.1.1.1.0 ek.1.1.1.1.0, (r_of 24 23 refl grind_qf sk.1.1.1.1.1.0 ek.1.1.1.1.1.0, (r_of 25 24 refl grind_qf sk.1.1.1.1.1.1.0 ek.1.1.1.1.1.1.0, (r_of 26 25 refl grind_qf sk.1.1.1.1.1.1.1.0 ek.1.1.1.1.1.1.1.0, (r_of 27 26 refl grind_qf sk.1.1.1.1.1.1.1.1.0 ek.1.1.1.1.1.1.1.1.0, (r_of 28 27 refl grind_qf sk.1.1.1.1.1.1.1.1.1.0 ek.1.1.1.1.1.1.1.1.1.0, (r_of 29 28 refl grind_qf sk.1.1.1.1.1.1.1.1.1.1.0 ek.1.1.1.1.1.1.1.1.1.1.0, tt))))))))))) })
+
+    -- `__rt_remap` meets the framework's `DoesRemap`.
+    pub does_remap : (pointer : Pointer) (size new_size : ℕ) (start : Cpu Registers)
+        → IsCalled build (setting_of build region) known Routine.remap_pages
+            [ ptr pointer, number u64 size, number u64 new_size ] start
+        → Does build region known Routine.remap_pages [ ptr pointer, number u64 size, number u64 new_size ] start
+            (on_world (Request.remap_pages pointer size new_size))
+    unfolding sp_of x number BitVec.toNat BitVec.ofNat lift
+    does_remap pointer size new_size start called =
+        let image = build.host.image in
+        let args = [ ptr pointer, number u64 size, number u64 new_size ] in
+        let passes = called.1 in
+        let ar = args_of pointer size new_size start called in
+        let r = start.registers.regs in
+        let s = start.registers.sp in
+        let al = passes.is_aligned in
+        by_test (r (10 # 5) == 0 # 64)
+          (λ hz. inl (null_returns args start (atRemap r s) (at_nullz r s) (λ b. nullz_keeps b r s)
+              (λ readable writable _. path_z readable writable start ar.0 al hz)))
+          (λ nz. by_test (ConditionHolds HI (flg (rB1 r s).flags))
+            (λ t1. inl (null_returns args start (rB1 r s) (at_null1 r s) (λ b. null1_keeps b r s)
+                (λ readable writable _. path_1 readable writable start ar.0 al nz t1)))
+            (λ f1. by_test (ConditionHolds HI (flg (rB2 r s).flags))
+              (λ t2. inl (null_returns args start (rB2 r s) (at_null2 r s) (λ b. null2_keeps b r s)
+                  (λ readable writable _. path_2 readable writable start ar.0 al nz f1 t2)))
+              (λ f2. by_test (ConditionHolds HI (flg (rB3 r s).flags))
+                (λ t3. inl (null_returns args start (rB3 r s) (at_null3 r s) (λ b. null3_keeps b r s)
+                    (λ readable writable _. path_3 readable writable start ar.0 al nz f1 f2 t3)))
+                (λ f3.
+                  let size_pos : 0 < size = rw (sym ar.2) (nz_pos (r (10 # 5)) nz) in
+                  let le1 : size ≤ new_size = grind (sym (hi1 r s) ∙ f1, ar.2, ar.3) in
+                  let le2 : new_size ≤ 0x7fffffffe000 = grind (sym (hi2 r s) ∙ f2, ar.3) in
+                  let r11_le : Bits.toNat (r (11 # 5)) ≤ 0x7fffffffe000 = grind (le2, ar.3) in
+                  let m = m_le r s r11_le in
+                  let le3 : pointer.address + new_size + 8192 ≤ 2 ^ 47 =
+                      grind (sym (hi3 r s) ∙ f3, m, ar.1, ar.3, le2) in
+                  inr ((size_pos, le1), inl le3,
+                    λ readable writable _ _.
+                      let rights = plain readable writable in
+                      let b = lift image rights start [] in
+                      knows_image λ hi0.
+                      pre_svc readable writable start ar.0 al nz f1 f2 f3 λ last st1 u1.
+                      let f = svc_regs rights start last st1 in
+                      knows_image λ hi1.
+                      has_run (
+                        (λ n _. kept_bytes image rights start last b (gam b (rSvc r s)) (λ _. refl) st1
+                          (mem_of b (rSvc r s) (at_remap_svc r s).7) hi0.0 hi0.1 hi1.0 hi1.1 u1 n),
+                        (asks last.registers
+                          ∙ mremap_req image last.registers (rw f.0 svc_code) f.2
+                              (grind (f.4, ar.2, size_pos)) (grind (f.4, f.5, ar.2, ar.3, le1))
+                              (grind (f.5, ar.3, le2)) f.6
+                          ∙ rw (f.3, ar.1, f.4, ar.2, f.5, ar.3) refl,
+                         ((λ error. back args start last rights st1 al (ptr null) (negsuc error)
+                             (λ w h later lp. rw (fb_neg (Bits.toNat w) error (BitVec.toNat_lt w) h)
+                               (holds_of_represents build.source.program.declarations is_arm (((arm64 room).cache build.source.program image).Describes later.tables) later.memory 0 (ptr null) (grind_qf, refl, tt)))),
+                          (λ address block lo hi. back args start last rights st1 al (ptr (pointer_into block address))
+                             (pos address)
+                             (λ w h later lp.
+                               let q = fb_pos (Bits.toNat w) address (BitVec.toNat_lt w) h in
+                               rw (q.1, q.0) (holds_of_represents build.source.program.declarations is_arm (((arm64 room).cache build.source.program image).Describes later.tables) later.memory address (ptr (pointer_into block address))
+                                 (grind (hi), refl, lp))))))))))))
