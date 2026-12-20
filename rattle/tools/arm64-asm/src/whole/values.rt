@@ -315,7 +315,7 @@ impl<'a> Context<'a> {
             frame.load(&mut self.code, *arg, 9 + index as u32)?;
         }
         match op {
-            Intrinsic::Addr => {}
+            Intrinsic::Addr | Intrinsic::ExposeProvenance | Intrinsic::WithExposedProvenance => {}
             Intrinsic::WithAddr => self.code.push_str("mov x9,x10\n"),
             Intrinsic::MapPages => self.code.push_str("bl __rt_map\n"),
             Intrinsic::RemapPages => self.code.push_str("bl __rt_remap\n"),
@@ -460,9 +460,116 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
+    /// A vector type's lane type, lane size and lane count.
+    fn lanes(&mut self, ty: layout::Concrete) -> Result<(Ty, u64, u64), String> {
+        let View::Simd(elem, n) = self.types.view(ty) else {
+            return Err("expected a vector".to_string());
+        };
+        let View::Scalar(t) = self.types.view(elem) else {
+            return Err("expected scalar lanes".to_string());
+        };
+        Ok((t, self.size(elem)?, n))
+    }
+
+    fn put_lane(&mut self, offset: u64, k: u64, stride: u64, reg: u32) -> Result<(), String> {
+        super::frame::address(&mut self.code, 12, offset + k * stride);
+        memory::access(&mut self.code, "str", reg, 12, stride)
+    }
+
+    fn shift(stride: u64) -> Result<u32, String> {
+        match stride {
+            1 | 2 | 4 | 8 => Ok(stride.trailing_zeros()),
+            _ => Err(format!("lanes of {stride} bytes")),
+        }
+    }
+
+    /// x12 is the address of lane x13 of the vector at this offset, which
+    /// has to be one of its `n` lanes.
+    fn pick(&mut self, offset: u64, stride: u64, n: u64) -> Result<(), String> {
+        let shift = Self::shift(stride)?;
+        abi::immediate(&mut self.code, 12, n);
+        self.code.push_str("cmp x13,x12\nb.lo 1f\nudf #0\n1:\n");
+        super::frame::address(&mut self.code, 12, offset);
+        self.code.push_str(&format!("add x12,x12,x13,lsl #{shift}\n"));
+        Ok(())
+    }
+
+    /// Copies the lanes of `a` and then of `b` to the frame's scratch room,
+    /// so that the destination may be either. Returns how many lanes there are.
+    fn stage(&mut self, frame: &Frame, a: Operand, b: Operand, stride: u64) -> Result<u64, String> {
+        let mut total = 0;
+        for v in [a, b] {
+            let (_, s, n) = self.lanes(frame.arg(v)?.ty)?;
+            if s != stride {
+                return Err("lanes of two sizes".to_string());
+            }
+            for k in 0..n {
+                self.lane(frame, v, k, 9)?;
+                self.put_lane(frame.scratch, total + k, stride, 9)?;
+            }
+            total += n;
+        }
+        Ok(total)
+    }
+
+    /// x14 is the address of lane k: one pointer per lane, or one pointer for all.
+    fn lane_address(&mut self, frame: &Frame, pointer: Operand, k: u64, stride: u64, each: bool) -> Result<(), String> {
+        if each {
+            self.lane(frame, pointer, k, 14)
+        } else {
+            frame.load(&mut self.code, pointer, 14)?;
+            abi::immediate(&mut self.code, 13, k * stride);
+            self.code.push_str("add x14,x14,x13\n");
+            Ok(())
+        }
+    }
+
+    /// Loads what a mask needs for every lane into x17.
+    fn prepare(&mut self, frame: &Frame, m: Mask) -> Result<(), String> {
+        if let Mask::SetBits(s) | Mask::FirstLanes(s) = m {
+            frame.load(&mut self.code, s, 17)?;
+        }
+        Ok(())
+    }
+
+    /// Sets the flags from whether lane k of the mask is set, and returns the condition that holds if it is.
+    fn active(&mut self, frame: &Frame, m: Mask, k: u64) -> Result<&'static str, String> {
+        match m {
+            Mask::TopBits(s) => {
+                let (_, size, _) = self.lanes(frame.arg(s)?.ty)?;
+                self.lane(frame, s, k, 13)?;
+                self.code.push_str(&format!("tst x13,#{}\n", 1u64 << (size * 8 - 1)));
+                Ok("ne")
+            }
+            Mask::TrueLanes(s) => {
+                self.lane(frame, s, k, 13)?;
+                self.code.push_str("cmp x13,#0\n");
+                Ok("ne")
+            }
+            Mask::SetBits(_) if k < 64 => {
+                self.code.push_str(&format!("tst x17,#{}\n", 1u64 << k));
+                Ok("ne")
+            }
+            Mask::SetBits(_) => Err("mask wider than 64 bits".to_string()),
+            Mask::FirstLanes(_) => {
+                abi::immediate(&mut self.code, 13, k);
+                self.code.push_str("cmp x17,x13\n");
+                Ok("hi")
+            }
+        }
+    }
+
+    fn inverse(cond: &str) -> &'static str {
+        match cond {
+            "ne" => "eq",
+            _ => "ls",
+        }
+    }
+
     pub(crate) fn vector(&mut self, frame: &Frame, i: u32, op: VectorOp<'_>) -> Result<(), String> {
         let dest = frame.local(i);
         let mask = matches!(&op, VectorOp::AllOnesIf(_));
+        let each = matches!(&op, VectorOp::Gather(..) | VectorOp::Scatter(..));
         match op {
             VectorOp::FromArray(a) | VectorOp::ToArray(a) | VectorOp::Reinterpret(a) => {
                 dest.address(&mut self.code, 12);
@@ -508,22 +615,130 @@ impl<'a> Context<'a> {
                     memory::access(&mut self.code, "str", 9, 12, stride)?;
                 }
             }
-            VectorOp::Select(Mask::TopBits(m), a, b) => {
-                let View::Simd(elem, n) = self.types.view(dest.ty) else {
-                    return Err("expected vector destination".to_string());
-                };
-                let stride = self.size(elem)?;
-                let View::Simd(mask, _) = self.types.view(frame.arg(m)?.ty) else {
-                    return Err("expected mask vector".to_string());
-                };
-                let top = self.size(mask)? * 8 - 1;
+            VectorOp::Select(m, a, b) => {
+                let (_, stride, n) = self.lanes(dest.ty)?;
+                self.prepare(frame, m)?;
                 for k in 0..n {
                     self.lane(frame, a, k, 9)?;
                     self.lane(frame, b, k, 10)?;
-                    self.lane(frame, m, k, 13)?;
-                    self.code.push_str(&format!("tst x13,#{}\ncsel x9,x9,x10,ne\n",1u64 << top));
-                    super::frame::address(&mut self.code, 12, dest.offset + k * stride);
-                    memory::access(&mut self.code, "str", 9, 12, stride)?;
+                    let cond = self.active(frame, m, k)?;
+                    self.code.push_str(&format!("csel x9,x9,x10,{cond}\n"));
+                    self.put_lane(dest.offset, k, stride, 9)?;
+                }
+            }
+            VectorOp::ToBools(m) => {
+                let (_, stride, n) = self.lanes(dest.ty)?;
+                self.prepare(frame, m)?;
+                for k in 0..n {
+                    let cond = self.active(frame, m, k)?;
+                    self.code.push_str(&format!("cset x9,{cond}\n"));
+                    self.put_lane(dest.offset, k, stride, 9)?;
+                }
+            }
+            VectorOp::LaneIndices => {
+                let (_, stride, n) = self.lanes(dest.ty)?;
+                for k in 0..n {
+                    abi::immediate(&mut self.code, 9, k);
+                    self.put_lane(dest.offset, k, stride, 9)?;
+                }
+            }
+            VectorOp::Fold(op, start, v) => {
+                let (t, _, n) = self.lanes(frame.arg(v)?.ty)?;
+                frame.load(&mut self.code, start, 9)?;
+                for k in 0..n {
+                    self.lane(frame, v, k, 10)?;
+                    arithmetic::binary(&mut self.code, op, t)?;
+                }
+                dest.save(&mut self.code, 0, 9);
+            }
+            VectorOp::GetLane(v, index) => {
+                let (t, stride, n) = self.lanes(frame.arg(v)?.ty)?;
+                frame.load(&mut self.code, index, 13)?;
+                let base = frame.arg(v)?.offset;
+                self.pick(base, stride, n)?;
+                memory::access(&mut self.code, "ldr", 9, 12, stride)?;
+                abi::extend(&mut self.code, 9, t)?;
+                dest.save(&mut self.code, 0, 9);
+            }
+            VectorOp::SetLane(v, index, new) => {
+                let (_, stride, n) = self.lanes(dest.ty)?;
+                for k in 0..n {
+                    self.lane(frame, v, k, 9)?;
+                    self.put_lane(dest.offset, k, stride, 9)?;
+                }
+                frame.load(&mut self.code, index, 13)?;
+                frame.load(&mut self.code, new, 9)?;
+                self.pick(dest.offset, stride, n)?;
+                memory::access(&mut self.code, "str", 9, 12, stride)?;
+            }
+            VectorOp::Shuffle(a, b, indices) => {
+                let (_, stride, _) = self.lanes(dest.ty)?;
+                let total = self.stage(frame, a, b, stride)?;
+                for (k, j) in indices.enumerate() {
+                    if j as u64 >= total {
+                        return Err(format!("shuffle index {j} of {total} lanes"));
+                    }
+                    super::frame::address(&mut self.code, 12, frame.scratch + j as u64 * stride);
+                    memory::access(&mut self.code, "ldr", 9, 12, stride)?;
+                    self.put_lane(dest.offset, k as u64, stride, 9)?;
+                }
+            }
+            VectorOp::ShuffleBy(a, b, indices) => {
+                let (_, stride, n) = self.lanes(dest.ty)?;
+                let total = self.stage(frame, a, b, stride)?;
+                for k in 0..n {
+                    self.lane(frame, indices, k, 13)?;
+                    self.pick(frame.scratch, stride, total)?;
+                    memory::access(&mut self.code, "ldr", 9, 12, stride)?;
+                    self.put_lane(dest.offset, k, stride, 9)?;
+                }
+            }
+            VectorOp::Swizzle(block, table, indices) => {
+                let (_, stride, n) = self.lanes(dest.ty)?;
+                let lanes = self.stage(frame, table, table, stride)? / 2;
+                let shift = Self::shift(stride)?;
+                for k in 0..n {
+                    let (start, size) = match block {
+                        Some(size) if size != 0 && n % size as u64 == 0 && lanes == n => {
+                            (k - k % size as u64, size as u64)
+                        }
+                        Some(_) => return Err("swizzle blocks".to_string()),
+                        None => (0, lanes),
+                    };
+                    self.lane(frame, indices, k, 13)?;
+                    self.code.push_str("mov x9,xzr\n");
+                    abi::immediate(&mut self.code, 14, size);
+                    self.code.push_str("cmp x13,x14\nb.hs 1f\n");
+                    super::frame::address(&mut self.code, 12, frame.scratch + start * stride);
+                    self.code.push_str(&format!("add x12,x12,x13,lsl #{shift}\n"));
+                    memory::access(&mut self.code, "ldr", 9, 12, stride)?;
+                    self.code.push_str("1:\n");
+                    self.put_lane(dest.offset, k, stride, 9)?;
+                }
+            }
+            VectorOp::MaskedLoad(m, pointer, fallback) | VectorOp::Gather(m, pointer, fallback) => {
+                let (_, stride, n) = self.lanes(dest.ty)?;
+                self.prepare(frame, m)?;
+                for k in 0..n {
+                    self.lane(frame, fallback, k, 9)?;
+                    let cond = self.active(frame, m, k)?;
+                    self.code.push_str(&format!("b.{} 1f\n", Self::inverse(cond)));
+                    self.lane_address(frame, pointer, k, stride, each)?;
+                    memory::access(&mut self.code, "ldr", 9, 14, stride)?;
+                    self.code.push_str("1:\n");
+                    self.put_lane(dest.offset, k, stride, 9)?;
+                }
+            }
+            VectorOp::MaskedStore(m, pointer, v) | VectorOp::Scatter(m, pointer, v) => {
+                let (_, stride, n) = self.lanes(frame.arg(v)?.ty)?;
+                self.prepare(frame, m)?;
+                for k in 0..n {
+                    let cond = self.active(frame, m, k)?;
+                    self.code.push_str(&format!("b.{} 1f\n", Self::inverse(cond)));
+                    self.lane(frame, v, k, 9)?;
+                    self.lane_address(frame, pointer, k, stride, each)?;
+                    memory::access(&mut self.code, "str", 9, 14, stride)?;
+                    self.code.push_str("1:\n");
                 }
             }
             VectorOp::ToBitmask(a) => {
@@ -596,6 +811,7 @@ fn instead(name: &[u8]) -> Option<&'static str> {
         b"dup2" => "cmp x0,x1\nb.ne 1f\nmov x2,x1\nmov x1,#1\nmov x8,#25\nsvc #0\n\
                      tbnz x0,#63,2f\nmov x0,x2\nb 2f\n1:\nmov x2,xzr\nmov x8,#24\nsvc #0\n2:\n",
         b"poll" => "bl __rt_poll\n", // ppoll
+        b"select" => "bl __rt_select\n", // pselect6
         _ => return None,
     })
 }

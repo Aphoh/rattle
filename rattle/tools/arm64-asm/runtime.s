@@ -341,7 +341,7 @@ function __rt_main_tls
 1:  brk #0
 end __rt_main_tls
 
-// Gives in x10 RLIMIT_STACK, or 8 MiB if it is above 4 GiB or unknown.
+// Gives in x10 RLIMIT_STACK, or the linked stack size if it is above 4 GiB or unknown.
 function __rt_stack_default
     sub sp,sp,#16
     .cfi_adjust_cfa_offset 16
@@ -358,7 +358,7 @@ function __rt_stack_default
     mov x0,#0x100000000
     cmp x10,x0
     b.ls 2f
-1:  mov x10,#0x800000
+1:  ldr x10,=__rt_stack_bytes
 2:  ret
 end __rt_stack_default
 
@@ -402,6 +402,32 @@ function __rt_poll
     .cfi_adjust_cfa_offset -16
     ret
 end __rt_poll
+
+// select, as pselect6 with no signal mask: x4 is a struct timeval, which it
+// turns into a struct timespec and back, as select leaves the time not slept.
+function __rt_select
+    sub sp,sp,#32
+    .cfi_adjust_cfa_offset 32
+    str x4,[sp,#16]
+    cbz x4,1f
+    ldp x9,x10,[x4]
+    mov x11,#1000
+    mul x10,x10,x11
+    stp x9,x10,[sp]
+    mov x4,sp
+1:  mov x5,xzr
+    mov x8,#72
+    svc #0
+    ldr x4,[sp,#16]
+    cbz x4,2f
+    ldp x9,x10,[sp]
+    mov x11,#1000
+    udiv x10,x10,x11
+    stp x9,x10,[x4]
+2:  add sp,sp,#32
+    .cfi_adjust_cfa_offset -32
+    ret
+end __rt_select
 
 // Writing to a closed pipe then gives an error, where it would have killed the
 // process, as on x86-64.
@@ -469,7 +495,7 @@ function __rt_main_limit
     mov x8,#261
     svc #0
     ldr x10,[sp,#16]
-    mov x12,#0x800000
+    ldr x12,=__rt_stack_bytes
     cmp x0,#0
     csel x10,x10,x12,eq
     // sysinfo counts in bytes on 64-bit Linux.
