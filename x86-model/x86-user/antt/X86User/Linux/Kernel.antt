@@ -5,11 +5,11 @@
 -- `failIfFaults` and `marshalFault`. A fault on an access that is `unspecified` is undefined too,
 -- unless `pageFault` serves it.
 use X86.Base.Bits
-use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
 use X86.Base.Table
 use X86.Init.{
-  Bool, Nat, [], addNat, eqBits, eqList, eqNat, max, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌,
-  ◌+◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+  Bool, Nat, [], eqBits, eqList, eqNat, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌,
+  ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
 }
 use X86.State.Control.{Flags-ofBits, SystemFlags-toBits}
 use X86.State.Interrupt.{DebugCause, ErrorCode-toBits, ErrorIndex, Exception, Exception-vector}
@@ -18,7 +18,7 @@ use X86.State.Interrupt.Exception.{
   x87Error, xfd,
 }
 use X86.State.Regs.{UserRegs, eqGpr}
-use X86.State.Regs.Gpr.{r10, rax, rdi, rsi, rsp}
+use X86.State.Regs.Gpr.{rsp}
 use X86.State.Translation.{Access, AccessKind, eqAccessKind}
 use X86.State.Translation.AccessKind.{execute, read, write}
 use X86.Std.List
@@ -30,9 +30,9 @@ use X86User.Abi.Signal.{
   BUS_ADRALN, FPE_INTDIV, ILL_ILLOPN, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, SI_KERNEL,
   TRAP_TRACE,
 }
-use X86User.Abi.Sysno
-use X86User.Abi.Sysno.{Sysno, X32_SYSCALL_BIT}
+use X86User.Abi.Sysno.{Sysno}
 use X86User.Abi.Sysno.Sysno.{arch_prctl, futex, mmap, restart_syscall, rseq, rt_sigreturn}
+use X86User.Linux.Arch.{Arch, x86Arch}
 use X86User.Linux.Execve.Call.{Loads, execve, execveat}
 use X86User.Linux.External.Marshal.{validTimespec}
 use X86User.Linux.Fork.{retFromFork}
@@ -50,7 +50,7 @@ use X86User.Linux.Mm.Pages.{
 use X86User.Linux.Mm.Stack.{MmState-mustGrowTo, MmState-stackAhead, extendStack}
 use X86User.Linux.Mm.Touch.{askToGrow, faultIn, residentSpace, touchingBuffers}
 use X86User.Linux.Monad.{
-  M, boundedChance, callNumber, chance, demand, modifyMm, negErrno, pinRead, syscallArgs, toWord,
+  M, boundedChance, chance, demand, modifyMm, negErrno, pinRead, toWord,
   u64At, unmodelled, when,
 }
 use X86User.Linux.Prctl.{archPrctl}
@@ -79,51 +79,89 @@ use X86User.Machine.Kernel.Unpromised.{emulated, faults, unspecified}
 use X86User.Machine.KernelOps.{get, getModifyState, request}
 use X86User.Machine.KernelProg.{KernelReq, ◌>>=◌, ◌>>◌}
 
--- Numbers of no call. Besides `Sysno.unimplemented`, Linux skips 337 to 423 and has none from
--- `calls` up. Left out are those of x32, which adds `X32_SYSCALL_BIT` and has calls of its own up
--- to 547.
+-- Numbers of no call on x86-64.
 unfoldable pub unassigned : (calls number : Nat) → Bool
-unassigned calls number =
-    List.contains Sysno.unimplemented number
-    || (337 ≤ᵇ number && number <ᵇ 424)
-    || (calls ≤ᵇ number && (number <ᵇ X32_SYSCALL_BIT || X32_SYSCALL_BIT + max calls 548 ≤ᵇ number))
+unassigned calls number = x86Arch.unassigned calls number
+
+-- Architecture-parameterized syscall dispatch, restart, and entry.
+abbrev pub dispatchFor :
+    (arch : Arch)
+    (onSigreturn : Nat → arch.Regs → M arch.Regs)
+    (onArchPrctl : Nat → arch.Regs → M arch.Regs)
+    (onExecve : Nat → arch.Regs → M arch.Regs)
+    (onExecveat : Nat → arch.Regs → M arch.Regs)
+    (onSyscall : Nat → arch.Regs → Sysno → M U64)
+    (onRseqReturn : Nat → arch.Regs → U64 → M arch.Regs)
+    (onReturn : Nat → arch.Regs → U64 → M arch.Regs)
+    (i : Nat) (u : arch.Regs)
+    → M arch.Regs
+dispatchFor arch onSigreturn onArchPrctl onExecve onExecveat onSyscall onRseqReturn onReturn i u =
+    elim (arch.decodeSysno (arch.callNumber u)) [
+      | some rt_sigreturn ↦ onSigreturn i u
+      | some arch_prctl ↦ onArchPrctl i u
+      | some Sysno.execve ↦ onExecve i u
+      | some Sysno.execveat ↦ onExecveat i u
+      | some rseq ↦ do onRseqReturn i u (← toWord (onSyscall i u rseq))
+      | some call ↦ do onReturn i u (← toWord (onSyscall i u call))
+      | none ↦ do
+        demand (arch.unassigned (← get).boot.calls (arch.callNumber u))
+        onReturn i u (negErrno ENOSYS)
+    ]
 
 unfoldable pub dispatch : (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) → M UserRegs
-dispatch A scope i u = elim (Sysno.decode (callNumber u)) [
-  | some rt_sigreturn ↦ sigreturn i u
-  | some arch_prctl ↦ archPrctl i u (Bits.field (Table.get u.gpr rdi) 0 32) (Table.get u.gpr rsi)
-  | some Sysno.execve ↦ execve scope i u
-  | some Sysno.execveat ↦ execveat scope i u
-  | some rseq ↦ do rseqReturn i u (← toWord (doSyscall A scope i u rseq))
-  | some call ↦ do syscallReturn i u (← toWord (doSyscall A scope i u call))
-  | none ↦ do
-    demand (unassigned (← get).boot.calls (callNumber u))
-    syscallReturn i u (negErrno ENOSYS)
-]
+dispatch A scope i u =
+    dispatchFor x86Arch
+      sigreturn
+      (λ j v. archPrctl j v (Bits.field (x86Arch.arg v 0) 0 32) (x86Arch.arg v 1))
+      (execve scope)
+      (execveat scope)
+      (doSyscall A scope)
+      rseqReturn
+      syscallReturn
+      i u
 
 -- Runs the interrupted call again. The time of a futex wait must still be valid.
-unfoldable pub restartSyscall :
-    (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) → M UserRegs
-restartSyscall A scope i u = do
+abbrev pub restartSyscallFor :
+    (arch : Arch)
+    (onDispatch : Nat → arch.Regs → M arch.Regs)
+    (onReturn : Nat → arch.Regs → U64 → M arch.Regs)
+    (i : Nat) (u : arch.Regs)
+    → M arch.Regs
+restartSyscallFor arch onDispatch onReturn i u = do
   elim (State.task (← getModifyState (setRestart i unknown)) i).restartBlock [
     | unknown ↦ unmodelled
-    | interrupted ↦ syscallReturn i u (negErrno EINTR)
+    | interrupted ↦ onReturn i u (negErrno EINTR)
     | again number args ↦ do
-      demand (args == syscallArgs u)
-      when (Bits.field number 0 32 == Sysno.number futex)
-          do demand (validTimespec (← pinRead (Table.get u.gpr r10) 16))
-      dispatch A scope i (record u { gpr = Table.set u.gpr rax number })
+      demand (args == arch.syscallArgs u)
+      when (Bits.field number 0 32 == arch.encodeSysno futex)
+          do demand (validTimespec (← pinRead (arch.arg u 3) 16))
+      onDispatch i (arch.setCallNumber u number)
+  ]
+
+unfoldable pub restartSyscall :
+    (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) → M UserRegs
+restartSyscall A scope i u =
+    restartSyscallFor x86Arch (dispatch A scope) syscallReturn i u
+
+abbrev pub syscallFor :
+    (arch : Arch)
+    (onRefuse : Nat → arch.Regs → State.SeccompAction → M arch.Regs)
+    (onRestart : Nat → arch.Regs → M arch.Regs)
+    (onDispatch : Nat → arch.Regs → M arch.Regs)
+    (i : Nat) (u : arch.Regs)
+    → M arch.Regs
+syscallFor arch onRefuse onRestart onDispatch i u = do
+  elim ((State.task (← get) i).seccomp (arch.callNumber u) (arch.syscallArgs u)) [
+    | some action ↦ onRefuse i u action
+    | none ↦
+        if arch.callNumber u == arch.encodeSysno restart_syscall
+        then onRestart i u
+        else onDispatch i u
   ]
 
 unfoldable pub syscall : (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) → M UserRegs
-syscall A scope i u = do
-  elim ((State.task (← get) i).seccomp (callNumber u) (syscallArgs u)) [
-    | some action ↦ refuseSyscall i u action
-    | none ↦
-        if callNumber u == Sysno.number restart_syscall
-        then restartSyscall A scope i u
-        else dispatch A scope i u
-  ]
+syscall A scope i u =
+    syscallFor x86Arch refuseSyscall (restartSyscall A scope) (dispatch A scope) i u
 
 -- A fault may end with no signal and no change here, as when Linux gives up on it or maps a page
 -- past the end, but not for ever. The count is kept under `mmap`.
