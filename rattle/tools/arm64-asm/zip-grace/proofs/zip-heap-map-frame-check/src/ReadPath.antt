@@ -1,0 +1,162 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The admitted mapping is separate from the read stub's caller and saved pair.
+from AArch64.Linux.Abi use k64, sysinfo_size
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Free, LinuxState, LinuxSvc, inRange, isFree, neg, readBytes, x
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, ProcessState, procSteps_trans, singleProcWith, startProcess
+from AArch64.Memory use Mem-perm, Mem-readSized, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_add, add_zero, toNat_add
+from AArch64.Semantics use evalSvcRel
+from GraceZipElf.Fresh use image
+from GraceZipReturnSlotSyscalls.Memory use free_avoids_mapped
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceFirstHeapMap use MapHeadroom, frame_size, request_bytes
+from ZipGraceHeapMapAny.Placement use writable_was_used
+from ZipGraceHeapMapAny.Success use process_builds_input_vector_at
+from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap, process_launch_prepared_request
+from ZipGraceImage use executable_cells
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceProcessStartup use launch_mask
+from ZipGraceReadArgs.InputStart use InitialVector, vector_requests_first_read
+from ZipGraceReadArgs.Process use Returned, consumed_payload_survives, reading
+from ZipGraceReadArgs.ReadReply use CallerSnapshot, ReadBufferApart, process_resumes_input
+from ZipGraceReadCall use ReadTrap, read_reply_state
+
+buffer_avoids_used : (s : LinuxState) → (a b : Bits 64) → Free s a request_bytes → isFree s.mem b ≡ false →
+    Outside (a + 64 # 64) 524288 b
+unfolding inRange BitVec.toNat BitVec.ofNat
+buffer_avoids_used s a b free used =
+    let room : toNat a + request_bytes ≤ 2 ^ 64 = omega free.1 in
+    let miss = free_avoids_mapped s.mem a b request_bytes room free.2 used in
+    let payload : toNat (a + 64 # 64) ≡ toNat a + 64 = grind (room, toNat_add a (64 # 64)) in
+    by_cases (leb (toNat (a + 64 # 64)) (toNat b))
+      (λ hi. grind (hi, miss, room, payload, BitVec.toNat_lt b))
+      (λ lo. grind (lo, room, payload, BitVec.toNat_lt b))
+
+pub record WaitingInput (l : Launch) (trap : LinuxState) (base : Bits 64) : Type 0 where
+    pub call : LinuxState
+    pub read : ReadTrap call trap base (524288 # 64)
+    pub caller : CallerSnapshot l call (0 # 64)
+    pub separate : ReadBufferApart call base (524288 # 64)
+    pub writable : (i : ℕ) → i < 524288 → Mem-perm trap.mem (base + i # 64) ≡ some Perm-rw
+
+pub mapped_vector_requests_read :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) →
+    (a : Bits 64) → PreparedRequest l s → Free s a request_bytes →
+    (trap : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (reading mask trap) × WaitingInput l trap (a + 64 # 64)
+unfolding Mem-readSized BitVec.toNat BitVec.ofNat AArch64.Linux.Load.start isFree
+mapped_vector_requests_read l ok mask s a r free =
+    let v = process_builds_input_vector_at l ok mask s a r.mmap free r.text r.frame in
+    let q = v.0 in
+    let f = r.frame in
+    let b = a + 64 # 64 in
+    let main : toNat q.sp ≡ toNat s.sp + frame_size =
+        ap toNat v.3.sp ∙ grind (toNat_add s.sp (frame_size # 64), f.roof) in
+    let room : 0x438400 ≤ toNat q.sp = omega (main, f.above_text) in
+    let initial : InitialVector q b = record {
+        aligned = grind (main, f.aligned); high = omega room; roof = omega (main, f.roof);
+        stack = v.3.caller_permissions; read_stack = v.3.lower_pair_permissions;
+        descriptor = v.3.slot; pointer = v.3.address; reserved = v.3.length; capacity = v.3.capacity;
+    } in
+    let read = vector_requests_first_read mask l ok q v.3.pc v.3.running v.4 b initial in
+    let call = read.0 in
+    let caller_sp = read.5 ∙ v.3.sp in
+    let exact_address = λ (i : ℕ) (small : i < 1832).
+        BitVec.ext (call.sp + 0xfffffffffffffff0 # 64 + i # 64) (s.sp + (frame_size + i - 16) # 64)
+            (grind (ap toNat caller_sp, main, ap toNat read.5, f.roof, f.above_text, small,
+                toNat_add call.sp (0xfffffffffffffff0 # 64),
+                toNat_add (call.sp + 0xfffffffffffffff0 # 64) (i # 64),
+                toNat_add s.sp ((frame_size + i - 16) # 64))) in
+    let separate : ReadBufferApart call b (524288 # 64) = record {
+        text = λ x lo hi.
+            let loaded = r.text x lo hi ∙ executable_cells l (toNat x) ok lo (omega hi) in
+            buffer_avoids_used s a x free (rw loaded refl);
+        stack = λ i small.
+            let j = frame_size + i - 16 in
+            let used = writable_was_used s (s.sp + j # 64) (f.stack j (omega small)) in
+            subst (Outside b 524288) (sym (exact_address i small))
+                (buffer_avoids_used s a (s.sp + j # 64) free used);
+    } in
+    (read.1, _, procSteps_trans v.2 read.3,
+        record { call = call; read = read.4; caller = read.6 room; separate = separate;
+          writable = λ i small. read.7 (b + i # 64) ∙ v.3.payload_permissions i small })
+
+pub launch_requests_read_at :
+    (l : Launch) → launchOk k64 image l ≡ true → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → (a : Bits 64) × Free s a request_bytes) →
+    (out : ProcessState) × (events : List KernelEvent) × ProcSteps (startProcess k64 image l) events out ×
+        (((trap : LinuxState) × (a : Bits 64) × (out ≡ reading (launch_mask l) trap) × WaitingInput l trap (a + 64 # 64))
+        ⊎ ((s : LinuxState) × (out ≡ singleProcWith (launch_mask l) s) × StartupTrap s))
+launch_requests_read_at l ok bytes count headroom place =
+    let first = process_launch_prepared_request l ok bytes count headroom in
+    let mask = launch_mask l in
+    elim first.5 [
+      inl ready ↦
+        let chosen = place first.0 ready in
+        let input = mapped_vector_requests_read l ok mask first.0 chosen.0 ready chosen.1 in
+        (reading mask input.0, _, procSteps_trans first.2 input.2, inl (input.0, chosen.0, refl, input.3))
+    | inr trapped ↦ (singleProcWith mask first.0, first.1, first.2, inr (first.0, refl, trapped))
+    ]
+
+pub resume_first_read :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (trap reply : LinuxState) → (base : Bits 64) → WaitingInput l trap base → evalSvcRel LinuxSvc trap reply →
+    (out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (reading mask trap) events (singleProcWith mask out) × Returned trap reply out (0 # 64)
+resume_first_read l ok mask trap reply base waiting answer =
+    process_resumes_input mask l ok waiting.call trap reply base (524288 # 64) (0 # 64)
+        waiting.caller waiting.separate waiting.read answer
+
+disjoint_in_reverse : (base word : Bits 64) → (i : ℕ) → i < 524288 →
+    ((j : ℕ) → j < 8 → Outside base 524288 (word + j # 64)) →
+    Outside word 8 (base + i # 64)
+unfolding BitVec.toNat BitVec.ofNat
+disjoint_in_reverse base word i small apart =
+    let a = base + i # 64 in
+    let off = (toNat a + 2 ^ 64 - toNat word) % 2 ^ 64 in
+    by_cases (ltb off 8)
+      (λ inside.
+        let j : off < 8 = grind inside in
+        let at : word + off # 64 ≡ a = BitVec.ext _ _
+            (grind (toNat_add word (off # 64), BitVec.toNat_lt a, BitVec.toNat_lt word)) in
+        let miss = subst (Outside base 524288) at (apart off j) in
+        absurd (grind (miss, small, BitVec.toNat_lt base, toNat_add base (i # 64))))
+      (λ outside. grind outside)
+
+pub first_read_payload :
+    (l : Launch) → (trap reply out : LinuxState) → (base : Bits 64) → WaitingInput l trap base →
+    evalSvcRel LinuxSvc trap reply → Returned trap reply out (0 # 64) →
+    ((bytes : List (Bits 8)) × (x reply 0 ≡ length bytes # 64) × (readBytes out.mem base (length bytes) ≡ bytes))
+    ⊎ ((error : ℕ) × (0 < error) × (error < 4096) × (x reply 0 ≡ neg error))
+unfolding BitVec.toNat BitVec.ofNat
+first_read_payload l trap reply out base waiting answer returned =
+    let c = waiting.call in
+    let state = read_reply_state c trap reply base (524288 # 64) waiting.read answer in
+    let restored = ap (λ sp. sp + 16 # 64) (state.sp ∙ waiting.read.sp)
+        ∙ add_add c.sp 0xfffffffffffffff0 16 ∙ add_zero c.sp in
+    let slot = λ (k : ℕ). reply.sp + 16 # 64 + k # 64 in
+    let apart : (k i : ℕ) → k + 8 ≤ 1816 → i < 524288 → Outside (slot k) 8 (base + i # 64) =
+        λ k i within small. disjoint_in_reverse base (slot k) i small (λ j short.
+            let at : slot k + j # 64 ≡ c.sp + 0xfffffffffffffff0 # 64 + (16 + k + j) # 64 =
+                ap (λ sp. sp + k # 64 + j # 64) restored
+                    ∙ add_add c.sp k j
+                    ∙ ap (λ off. c.sp + off) (BitVec.ext _ _ (grind (within, short)))
+                    ∙ sym (add_add c.sp 0xfffffffffffffff0 (16 + k + j)) in
+            subst (Outside base 524288) (sym at) (waiting.separate.stack (16 + k + j) (omega (within, short)))) in
+    let exact = consumed_payload_survives trap reply out (0 # 64) returned (λ i small.
+        let fit : i < 524288 = rw waiting.read.length at small in
+        rw waiting.read.buffer (apart 96 i omega fit, apart 1400 i omega fit, apart 1464 i omega fit)) in
+    rw waiting.read.buffer at exact

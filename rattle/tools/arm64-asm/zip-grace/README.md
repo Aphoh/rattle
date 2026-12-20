@@ -125,6 +125,14 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   pointer for a symbolic aligned base and live provenance, given the
   preceding sizing locals. The paired launch proof uses the concrete
   address above.
+- `zip-heap-map-frame-check` derives the saved frame and intact text
+  at the first mapping request from the actual launch trace. Given
+  the startup stack headroom and any admitted free mapping, its
+  native process theorem reaches the first blocking read with the
+  full 512 KiB buffer writable. It proves the buffer disjoint from
+  both the caller frame and executable bytes, and follows any modeled
+  first reply through the caller's error, EOF, or used-length update
+  branch. The input bytes from a successful reply survive those steps.
 - `zip-deterministic-prefix-check` follows the executable Linux runner
   from launch through the first allocator iteration with its fixed
   `sysinfo` bytes, an admitted first probe, and stack headroom. Its
@@ -139,9 +147,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   cover blocking at the exact read site, handling the signed return
   value, and following the error, EOF, or positive-count continuation.
   The positive case checks the used-length store and loop backedge.
-  The reply theorem also identifies the bytes supplied by the kernel
-  and preserves them through the continuation when the input buffer is
-  disjoint from the caller's writes.
+  Its reusable reply theorem identifies the bytes supplied by the
+  kernel and preserves them through the continuation when the input
+  buffer is disjoint from the caller's writes.
   The EOF process theorem resumes the blocked read, checks the caller's
   descriptor through the continuation, constructs the input slice, and
   follows the actual decoder call. The descriptor contents in the reply

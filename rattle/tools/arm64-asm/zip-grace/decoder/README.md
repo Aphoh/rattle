@@ -61,5 +61,9 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   choice between the inline path and the helper when the run is at
   most 32 bytes or the distance is below 32. The preceding history
   guard pairs the native rejection of an invalid distance with the
-  captured MIR error branch. The continuation after a valid guard
-  takes the intervening table lookup's effects as a premise.
+  captured MIR error branch.
+- [Table lookup](projects/lookup/src/Lib.antt) supplies the guard's
+  valid native continuation by checking the intervening 21 instructions.
+  It pairs the shift, remaining count, and table index with the
+  captured MIR. The projected MIR load and its relationship to the
+  native table word remain open.

@@ -61,7 +61,7 @@ fi
 
 ANTT_CACHE_DIR="$work/cache"
 export ANTT_CACHE_DIR
-for project in ref zero effect history caller unit caller-full inline dispatch; do
+for project in ref zero effect history caller unit caller-full inline dispatch lookup; do
     (cd "$project" && antt check -j 4 src)
 done
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
@@ -79,4 +79,5 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show GraceZipInline.Bridge.inline \
     --show GraceZipDispatch.execute \
     --show GraceZipDispatch.guard \
+    --show GraceZipLookup.dispatch_match \
     "$ANTT_CACHE_DIR"

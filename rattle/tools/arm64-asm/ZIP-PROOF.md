@@ -81,6 +81,9 @@ byte-specific proofs and rerun the native tests on the new file.
    Separate checks cover the successful native return and vector setup
    for every admitted free mapping and the source header stores for a
    symbolic aligned base and live provenance.
+   The native launch proof now derives the saved frame and intact text
+   at that request from the actual startup path. From any admitted free
+   mapping it reaches the blocking read into a writable 512 KiB buffer.
    The executable runner theorem covers the first scan iteration.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
@@ -100,6 +103,9 @@ byte-specific proofs and rerun the native tests on the new file.
    positive byte count. It identifies the bytes written by the kernel
    and proves that they survive the caller's continuation when its
    writes are disjoint from the read buffer.
+   The first-read theorem derives that disjointness from the admitted
+   free mapping and the checked caller frame, and continues through
+   the error, EOF, and positive-count branches.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated
@@ -157,8 +163,10 @@ byte-specific proofs and rerun the native tests on the new file.
    The combined dispatch theorem checks both paths from the linked
    guard when the run is at most 32 bytes or the distance is below 32.
    The preceding history guard pairs the native invalid-distance branch
-   with the MIR error branch. Its valid continuation requires the
-   intervening lookup's effects and matching caller state.
+   with the MIR error branch. The next 21 linked instructions compute
+   the shift, remaining count, and table index from matching MIR
+   inputs. The projected MIR table load and its relation to the
+   native word remain open.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the
    first direct allocator call now has a native proof from an admitted
    first-growth launch, given stack-limit headroom. A checked MIR
@@ -210,7 +218,7 @@ byte-specific proofs and rerun the native tests on the new file.
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
 | Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
-| Optimized decoder's near-match dispatch | Checked invalid-distance rejection, inline copies, and helper calls through the join. The valid history-guard continuation uses explicit lookup and caller-state premises. |
+| Optimized decoder's near-match dispatch | Checked invalid-distance rejection, the exact native lookup, inline copies, and helper calls through the join. The shared table-load relation remains open. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

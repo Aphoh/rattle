@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The optimized main's emitted buffer and count preparation for stdin.
 pub mod AllocationAbort
+pub mod ReadReply
 pub mod Decode
 pub mod DecodeMir
 pub mod DecodeAlloc
@@ -171,6 +172,9 @@ pub record ReadArgsReady (l : Launch) (s t : LinuxState) (dest count : Bits 64) 
     pub sp : t.sp ≡ s.sp
     pub text : TextIntact l t
     pub perms : (a : Bits 64) → Mem-perm t.mem a ≡ Mem-perm s.mem a
+    pub descriptor : t.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub outside : (a : Bits 64) → Outside (s.sp + 1376 # 64) 8 a → Outside (s.sp + 1384 # 64) 8 a →
+        Outside (s.sp + 1392 # 64) 8 a → t.mem.cells a ≡ s.mem.cells a
     pub frame : CallerReadFrame t dest count
     pub os : t.os ≡ s.os
     pub tp : t.tpidrEl0 ≡ s.tpidrEl0
@@ -221,19 +225,23 @@ constructs_read_args_for {svc} l ok s text pc running end area =
     let writes = write_tail base capacity end z in
     let wproof : WordWrites fin.ws = rw writes (refl, (refl, (refl, tt))) in
     let perms = writes_keep_permissions s fin.ws wproof in
+    let outside = λ (a : Bits 64) (a1376 : Outside (s.sp + 1376 # 64) 8 a)
+        (a1384 : Outside (s.sp + 1384 # 64) 8 a) (a1392 : Outside (s.sp + 1392 # 64) 8 a).
+            writes_keep_cell s fin.ws wproof a (rw writes (a1392, (a1384, (a1376, tt)))) in
     let code = λ (a : Bits 64) (lo : 0x410000 ≤ toNat a) (hi : toNat a < 0x4383f0).
         let sep : (i : ℕ) → i ≤ 1392 → Outside (s.sp + i # 64) 8 a = λ i small.
             let addr : toNat (s.sp + i # 64) ≡ toNat s.sp + i =
                 grind (small, area.roof, toNat_add s.sp (i # 64)) in
             rw addr (omega (hi, area.high)) in
-        writes_keep_cell s fin.ws wproof a (rw writes (sep 1392 omega, (sep 1384 omega, (sep 1376 omega, tt))))
-          ∙ text a lo hi in
+        outside a (sep 1376 omega) (sep 1384 omega) (sep 1392 omega) ∙ text a lo hi in
     let dest_at = look_ok fit fin.ws X64 (rel (1392 # 64)) (lit dest) (rw writes refl) in
     let count_at = look_ok fit fin.ws X64 (rel (1384 # 64)) (lit count) (rw writes refl) in
     let pc_end : fin.pc ≡ 0x412814 # 64 = by_cases z (λ h. rw h refl) (λ h. rw h refl) in
     let sp_end : q.sp ≡ s.sp = by_cases z (λ h. rw h (add_zero s.sp)) (λ h. rw h (add_zero s.sp)) in
     let args : ReadArgsReady l s q dest count = record {
         pc = pc_end; running = refl; sp = sp_end; text = code; perms = perms; os = refl; tp = refl;
+        descriptor = by_cases z (λ yes. rw yes refl) (λ no. rw no refl);
+        outside = outside;
         frame = record {
             aligned = ap (λ sp. toNat sp % 16) sp_end ∙ area.aligned;
             high = rw sp_end (omega area.high); roof = rw sp_end area.roof;
@@ -255,19 +263,39 @@ pub constructs_read_args : (l : Launch) → launchOk k64 image l ≡ true → (s
     (t : LinuxState) × Steps LinuxSvc s t × ReadArgsReady l s t (selected_buffer (count == 0 # 64) base end) count
 constructs_read_args = constructs_read_args_for {svc = LinuxSvc}
 
+pub record ReadPreparation (l : Launch) (s t : LinuxState) : Type 0 where
+    pub sp : t.sp ≡ s.sp
+    pub text : TextIntact l t
+    pub perms : (a : Bits 64) → Mem-perm t.mem a ≡ Mem-perm s.mem a
+    pub descriptor : t.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub outside : (a : Bits 64) → Outside (s.sp + 1376 # 64) 8 a → Outside (s.sp + 1384 # 64) 8 a →
+        Outside (s.sp + 1392 # 64) 8 a → t.mem.cells a ≡ s.mem.cells a
+
+pub prep_after_unchanged_frame : (l : Launch) → (s t u : LinuxState) →
+    t.sp ≡ s.sp → t.mem ≡ s.mem → t.regs (19 # 5) ≡ s.regs (19 # 5) →
+    ReadPreparation l t u → ReadPreparation l s u
+prep_after_unchanged_frame l s t u sp mem descriptor r = record {
+    sp = r.sp ∙ sp; text = r.text;
+    descriptor = r.descriptor ∙ descriptor;
+    perms = λ a. r.perms a ∙ ap (λ m. Mem-perm m a) mem;
+    outside = λ a w1376 w1384 w1392. r.outside a (rw sp w1376) (rw sp w1384) (rw sp w1392)
+        ∙ ap (λ m. m.cells a) mem;
+}
+
 pub prepares_and_reaches_read_for : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
     TextIntact l s → s.pc ≡ 0x4127b0 # 64 → s.status ≡ Running →
     (end : Bits 64) → ReadArea s end →
     ((i : ℕ) → i < 16 → Mem-perm s.mem (BitVec.sub s.sp (16 # 64) + i # 64) ≡ some Perm-rw) →
     let count = count_of (s.regs (1 # 5)) end in
     (call t : LinuxState) × Steps svc s t ×
-        ReadTrap call t (selected_buffer (count == 0 # 64) (s.regs (0 # 5)) end) count
+        ReadTrap call t (selected_buffer (count == 0 # 64) (s.regs (0 # 5)) end) count × ReadPreparation l s call
 prepares_and_reaches_read_for {svc} l ok s text pc running end area below =
     let a = constructs_read_args_for {svc = svc} l ok s text pc running end area in
     let f = a.2 in
     let r = reaches_read_trap_for {svc = svc} l ok a.0 f.text f.pc f.running _ _ f.frame
         (λ i small. f.perms (BitVec.sub a.0.sp (16 # 64) + i # 64) ∙ rw f.sp (below i small)) in
-    (a.0, r.0, steps_app a.1 r.1, r.2)
+    (a.0, r.0, steps_app a.1 r.1, r.2,
+      record { sp = f.sp; text = f.text; perms = f.perms; outside = f.outside; descriptor = f.descriptor })
 
 pub prepares_and_reaches_read : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
     TextIntact l s → s.pc ≡ 0x4127b0 # 64 → s.status ≡ Running →
@@ -275,7 +303,7 @@ pub prepares_and_reaches_read : (l : Launch) → launchOk k64 image l ≡ true �
     ((i : ℕ) → i < 16 → Mem-perm s.mem (BitVec.sub s.sp (16 # 64) + i # 64) ≡ some Perm-rw) →
     let count = count_of (s.regs (1 # 5)) end in
     (call t : LinuxState) × Steps LinuxSvc s t ×
-        ReadTrap call t (selected_buffer (count == 0 # 64) (s.regs (0 # 5)) end) count
+        ReadTrap call t (selected_buffer (count == 0 # 64) (s.regs (0 # 5)) end) count × ReadPreparation l s call
 prepares_and_reaches_read = prepares_and_reaches_read_for {svc = LinuxSvc}
 
 -- x19 holds the vector descriptor in the 2400-byte main frame. The
@@ -333,6 +361,7 @@ pub loads_read_descriptor_for : {svc : LinuxState → LinuxState → Type 0} →
     (base capacity end : Bits 64) → VectorFrame s base capacity end →
     (t : LinuxState) × Steps svc s t × (t.pc ≡ 0x4127b0 # 64) × (t.status ≡ Running)
       × (t.regs (0 # 5) ≡ base) × (t.regs (1 # 5) ≡ capacity) × (t.sp ≡ s.sp) × (t.mem ≡ s.mem)
+      × (t.regs (19 # 5) ≡ s.regs (19 # 5))
 unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run descriptor_plan descriptor_seed tiny words_at raw_byte packed_at freshAt pinR get
     gam applyW flagsOf val AllKnown AllRo AllRw
 loads_read_descriptor_for {svc} l ok s text pc running base capacity end frame =
@@ -354,13 +383,14 @@ loads_read_descriptor_for {svc} l ok s text pc running base capacity end frame =
     let seed : gam s descriptor_seed ≡ s = rw (regs, add_zero s.sp, pc, running) refl in
     let t = gam s (descriptor_loaded base capacity) in
     (t, subst (λ q. Steps svc q t) seed
-        (descriptor_steps s base capacity fit), refl, refl, refl, refl, add_zero s.sp, refl)
+        (descriptor_steps s base capacity fit), refl, refl, refl, refl, add_zero s.sp, refl, sym frame.descriptor)
 
 pub loads_read_descriptor : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
     TextIntact l s → s.pc ≡ 0x41279c # 64 → s.status ≡ Running →
     (base capacity end : Bits 64) → VectorFrame s base capacity end →
     (t : LinuxState) × Steps LinuxSvc s t × (t.pc ≡ 0x4127b0 # 64) × (t.status ≡ Running)
       × (t.regs (0 # 5) ≡ base) × (t.regs (1 # 5) ≡ capacity) × (t.sp ≡ s.sp) × (t.mem ≡ s.mem)
+      × (t.regs (19 # 5) ≡ s.regs (19 # 5))
 loads_read_descriptor = loads_read_descriptor_for {svc = LinuxSvc}
 
 pub descriptor_to_read_for : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
@@ -369,6 +399,7 @@ pub descriptor_to_read_for : {svc : LinuxState → LinuxState → Type 0} → (l
     ((i : ℕ) → i < 16 → Mem-perm s.mem (BitVec.sub s.sp (16 # 64) + i # 64) ≡ some Perm-rw) →
     let count = count_of capacity end in
     (call t : LinuxState) × Steps svc s t × ReadTrap call t (selected_buffer (count == 0 # 64) base end) count
+        × ReadPreparation l s call
 descriptor_to_read_for {svc} l ok s text pc running base capacity end frame below =
     let d = loads_read_descriptor_for {svc = svc} l ok s text pc running base capacity end frame in
     let a = d.0 in
@@ -383,7 +414,8 @@ descriptor_to_read_for {svc} l ok s text pc running base capacity end frame belo
     (r.0, r.1, steps_app d.1 r.2,
         subst (λ cap. ReadTrap r.0 r.1 (selected_buffer (count_of cap end == 0 # 64) base end) (count_of cap end)) d.5
           (subst (λ ptr. ReadTrap r.0 r.1 (selected_buffer (count_of (a.regs (1 # 5)) end == 0 # 64) ptr end)
-            (count_of (a.regs (1 # 5)) end)) d.4 r.3))
+            (count_of (a.regs (1 # 5)) end)) d.4 r.3),
+        prep_after_unchanged_frame l s a r.0 d.6 d.7 d.8 r.4)
 
 pub descriptor_to_read : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
     TextIntact l s → s.pc ≡ 0x41279c # 64 → s.status ≡ Running →
@@ -391,6 +423,7 @@ pub descriptor_to_read : (l : Launch) → launchOk k64 image l ≡ true → (s :
     ((i : ℕ) → i < 16 → Mem-perm s.mem (BitVec.sub s.sp (16 # 64) + i # 64) ≡ some Perm-rw) →
     let count = count_of capacity end in
     (call t : LinuxState) × Steps LinuxSvc s t × ReadTrap call t (selected_buffer (count == 0 # 64) base end) count
+        × ReadPreparation l s call
 descriptor_to_read = descriptor_to_read_for {svc = LinuxSvc}
 
 -- For a valid vector range the machine count is the strict usize subtraction
