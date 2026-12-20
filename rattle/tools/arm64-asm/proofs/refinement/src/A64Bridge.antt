@@ -40,7 +40,8 @@ from RattleThreads.Kernel use waits
 from RattleThreads.Machine use Label, count_below, word_at
 from std.Bool use cond, not, ◌&&◌
 from AArch64.Linux.Threads use Wakes, waitersOn, waitingOn, wakes_nil, wakes_skip, wakes_wake
-from RattleThreads.Machine use sleeps_at
+from RattleThreads.Machine use sleeps_at, wakes_some, woken_up
+from RattleThreads.Kernel use IsEnough, wakes
 from Arm64Refinement.AtomicRmw use read32_bytes
 from AArch64.Memory use Mem, Mem-read32
 from AArch64.Proofs.Mem use toNat_add
@@ -795,11 +796,14 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
 -- ## Futex wakes
 
 -- Thread `j` waits on `a` in this list.
-abbrev pub waits_in : Bits 64 → List ThreadState → ℕ → Bool
-waits_in a ts j = elim (nthThread ts j) [
+abbrev pub waits_opt : Bits 64 → Option ThreadState → Bool
+waits_opt a x = elim x [
   | some t ↦ waitingOn a t.wait
   | none ↦ false
 ]
+
+abbrev pub waits_in : Bits 64 → List ThreadState → ℕ → Bool
+waits_in a ts j = waits_opt a (nthThread ts j)
 
 -- Linux woke thread `j`: it waited on `a` before and doesn't after.
 abbrev pub woke : Bits 64 → List ThreadState → List ThreadState → ℕ → Bool
@@ -997,3 +1001,139 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
         | none ↦ λ e. rw (mt.beyond o e) refl
         | some u ↦ λ e. sleeps_task a u.wait (regs_of u) (m.tasks o) (mt.tasks o u e)
       ] refl
+
+pub nth_lt : (ts : List ThreadState) (j : ℕ) {u : ThreadState} → nthThread ts j ≡ some u → ltb j (length ts) ≡ true
+unfolding nthThread
+nth_lt [] j {u} e = absurd (none-ne-some u e)
+nth_lt (t ∷ ts) zero e = grind
+nth_lt (t ∷ ts) (suc j) e = grind (nth_lt ts j e)
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  pub kept_task : (f : ℕ → Task (aarch64 abi)) (i : ℕ) (task : Task (aarch64 abi)) (o : ℕ)
+      → (i ≡ o → ⊥) → assigned f i task o ≡ f o
+  kept_task f i task o ne = by_test (eqb o i)
+      (λ y. let oi : o ≡ i = grind (y) in absurd (ne (sym oi)))
+      (λ n. rw (n) refl)
+
+  -- Linux's futex wake is the shared machine waking the same threads: each woken thread
+  -- returns 0, and the waker returns how many it woke.
+  pub wake_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {ts' : List ThreadState}
+      {count : Option ℕ} (i k : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → Wakes (tx t 0) (toNat (Bits.slice (tx t 2) 0 32)) (setThread p.threads i (retThread t (k # 64))) ts' k
+      → (k ≡ toNat (Bits.slice (tx t 2) 0 32)) ⊎ (waitersOn (tx t 0) ts' ≡ zero)
+      → host.kernel.service_at (regs_of t) ≡ some (wakes (toNat (tx t 0)) count)
+      → (k ≡ toNat (Bits.slice (tx t 2) 0 32) → IsEnough count (some k))
+      → host.kernel.Resumes (regs_of t) (from_bits i64 (toNat (k # 64))) (ret_regs (regs_of t) (k # 64))
+      → ((r : Registers) → toNat r.pc + 4 < 2 ^ 64 → host.kernel.Resumes r (pos 0) (ret_regs r (0 # 64)))
+      → (labels : List Label) × (last : Process (aarch64 abi))
+        × ProcessSteps host m labels last
+        × Matches host (record p { threads = ts' }) last
+  unfolding retThread waitingOn
+  wake_sim {p} {m} {t} {ts'} {count} i k mt st found wait w woke_enough svc enough resumed resumes_zero =
+      let a = tx t 0 in
+      let r = regs_of t in
+      let waker = retThread t (k # 64) in
+      let ts0 = setThread p.threads i waker in
+      let woken = woke a ts0 ts' in
+      let service = wakes (toNat a) count in
+      let result = from_bits i64 (toNat (k # 64)) in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ v. TaskIs host v r (m.tasks i)) wait (mt.tasks i t found) in
+      let at_i : nthThread ts0 i ≡ some waker = nth_set_same p.threads i waker found in
+      let not_i : (o : ℕ) → woken o ≡ true → i ≡ o → ⊥ = λ o y io.
+          let it = wakes_woken w o y in
+          let same : waker ≡ it.0 =
+              some-injective _ _ (sym at_i ∙ subst (λ j. nthThread ts0 j ≡ some it.0) (sym io) it.2) in
+          let bad : Ready ≡ FutexWait a it.1 = ap (λ v. v.wait) same ∙ it.3 in
+          absurd (grind_qf only bad) in
+      let asleep_at : (o : ℕ) (y : woken o ≡ true)
+          → TaskIs host (FutexWait a (wakes_woken w o y).1) (regs_of (wakes_woken w o y).0) (m.tasks o) = λ o y.
+          let it = wakes_woken w o y in
+          subst (λ v. TaskIs host v (regs_of it.0) (m.tasks o)) it.3
+            (mt.tasks o it.0 (sym (nth_set_other p.threads i o waker (not_i o y)) ∙ it.2)) in
+      let m1 = with_task m i (in_kernel r service entered) in
+      let mw = record m1 { tasks = λ o. cond (woken o) (woken_up (m1.tasks o)) (m1.tasks o) } in
+      let m2 = with_task mw i (in_kernel r service (answered result)) in
+      let m3 = with_task m2 i (ready (ret_regs r (k # 64))) in
+      let sleepers : (o : ℕ) → woken o ≡ true → sleeps_at (toNat a) (m1.tasks o) ≡ true = λ o y.
+          rw (kept_task m.tasks i (in_kernel r service entered) o (not_i o y), (asleep_at o y).3) grind in
+      let counted : count_below m.task_count woken ≡ k =
+          ap (λ n. count_below n woken) (mt.task_count ∙ sym (length_set p.threads i waker)) ∙ wakes_count w in
+      let enough_case = elim woke_enough as (λ _. IsEnough count (some (count_below m1.task_count woken))
+            ⊎ ((o : ℕ) → woken o ≡ sleeps_at (toNat a) (m1.tasks o))) [
+        | inl e ↦ inl (subst (λ c. IsEnough count (some c)) (sym counted) (enough e))
+        | inr z ↦ inr (λ o.
+            let lhs : woken o ≡ waits_in a ts0 o = rw (none_waiting a ts' z o) grind in
+            lhs ∙ by_test (eqb o i)
+              (λ y.
+                let oi : o ≡ i = grind (y) in
+                subst (λ j. waits_in a ts0 j ≡ sleeps_at (toNat a) (m1.tasks j)) (sym oi)
+                  (rw (at_i, assigned_own m.tasks i (in_kernel r service entered)) refl))
+              (λ n.
+                let ne : i ≡ o → ⊥ = λ e. grind (e, n) in
+                ap (waits_opt a) (nth_set_other p.threads i o waker ne) ∙ sym (sleeps_same host a mt o)
+                  ∙ ap (sleeps_at (toNat a)) (sym (kept_task m.tasks i (in_kernel r service entered) o ne))))
+      ] in
+      let s1 = by_user at (enters svc) in
+      let s2 = by_kernel (assigned_own m.tasks i _) (wakes_some woken result (λ _ _. mt.drained i) sleepers enough_case) in
+      let s3 = by_user (assigned_own mw.tasks i _) (resumes resumed) in
+      let wakened : (o : ℕ) → woken o ≡ true
+          → (r' : Registers) × (sv : Service) × (m3.tasks o ≡ in_kernel r' sv (answered (pos 0)))
+            × (toNat r'.pc + 4 < 2 ^ 64) = λ o y.
+          let it = wakes_woken w o y in
+          let ne = not_i o y in
+          let sl = asleep_at o y in
+          (regs_of it.0, waits (toNat a) sl.0 sl.1,
+            kept_task m2.tasks i (ready (ret_regs r (k # 64))) o ne ∙ kept_task mw.tasks i (in_kernel r service (answered result)) o ne
+              ∙ rw (y, kept_task m.tasks i (in_kernel r service entered) o ne, sl.3) refl,
+            sl.4) in
+      let loop = resume_loop host (length p.threads) m3 woken ended resumes_zero wakened in
+      let last = loop.1 in
+      let rest_task : (j : ℕ) → woken j ≡ false → (i ≡ j → ⊥) → last.tasks j ≡ m.tasks j = λ j no ne.
+          let c : (ltb j (length p.threads) && woken j) ≡ false = grind (no) in
+          loop.3 j ∙ rw (c) refl ∙ kept_task m2.tasks i (ready (ret_regs r (k # 64))) j ne ∙ kept_task mw.tasks i (in_kernel r service (answered result)) j ne
+            ∙ rw (no) refl ∙ kept_task m.tasks i (in_kernel r service entered) j ne in
+      let tids0 : (j : ℕ) (u : ThreadState) → nthThread ts0 j ≡ some u → u.tid ≡ suc j = λ j u e.
+          by_test (eqb j i)
+            (λ y.
+              let ji : j ≡ i = grind (y) in
+              let wu : waker ≡ u = some-injective _ _ (sym at_i ∙ subst (λ x. nthThread ts0 x ≡ some u) ji e) in
+              subst (λ v. v.tid ≡ suc j) wu (mt.tid_is i t found ∙ ap suc (sym ji)))
+            (λ n. mt.tid_is j u (sym (nth_set_other p.threads i j waker (λ e'. grind (e', n))) ∙ e)) in
+      ([ advancing i, other_step, other_step ] ++ loop.0, last,
+        steps_append host (then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3 stays))) loop.2,
+        threads_put host ts' mt st
+          (λ j u e. by_test (woken j)
+            (λ y.
+              let it = wakes_woken w j y in
+              let uq : retThread it.0 (0 # 64) ≡ u = some-injective _ _ (sym it.4 ∙ e) in
+              let lt : ltb j (length p.threads) ≡ true = sym (ap (ltb j) (length_set p.threads i waker)) ∙ nth_lt ts0 j it.2 in
+              subst (λ v. TaskIs host v.wait (regs_of v) (last.tasks j)) uq
+                (let c1 : cond (ltb j (length p.threads) && woken j) (finish host (m3.tasks j)) (m3.tasks j)
+                     ≡ finish host (m3.tasks j) = rw (lt, y) refl in
+                  loop.3 j ∙ c1 ∙ ap (finish host) (wakened j y).2))
+            (λ no.
+              let old : nthThread ts0 j ≡ some u = sym (wakes_same w j no) ∙ e in
+              by_test (eqb j i)
+                (λ y.
+                  let ji : j ≡ i = grind (y) in
+                  let wu : waker ≡ u = some-injective _ _ (sym at_i ∙ subst (λ x. nthThread ts0 x ≡ some u) ji old) in
+                  let c : (ltb j (length p.threads) && woken j) ≡ false = grind (no) in
+                  subst (λ v. TaskIs host v.wait (regs_of v) (last.tasks j)) wu
+                    (loop.3 j ∙ rw (c) refl ∙ subst (λ x. m3.tasks x ≡ ready (ret_regs r (k # 64))) (sym ji)
+                      (assigned_own m2.tasks i _)))
+                (λ n.
+                  let ne : i ≡ j → ⊥ = λ e'. grind (e', n) in
+                  subst (λ x. TaskIs host u.wait (regs_of u) x) (sym (rest_task j no ne))
+                    (mt.tasks j u (sym (nth_set_other p.threads i j waker ne) ∙ old)))))
+          (λ j e.
+            let n0 : nthThread ts0 j ≡ none = wakes_none w j e in
+            let ne : i ≡ j → ⊥ = λ ij. none-ne-some waker (sym n0 ∙ subst (λ x. nthThread ts0 x ≡ some waker) ij at_i) in
+            let no : woken j ≡ false = rw (n0) refl in
+            rest_task j no ne ∙ mt.beyond j (sym (nth_set_other p.threads i j waker ne) ∙ n0))
+          (wakes_tid w tids0)
+          (wakes_length w ∙ length_set p.threads i waker)
+          loop.4 loop.5 loop.6)
