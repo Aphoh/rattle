@@ -1,0 +1,348 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Second half of Option A (SC → x86-TSO `Buffered` with empty store buffers) plus the
+-- 3-way chain:
+--   1. `AArch64.MemoryModel.DrfSc.drf_sc_converse` (race-free + RCsc + `Consistent` ARMv8 → `ScExplainable`)
+--   2. `AArch64.MemoryModel.ScToArmv8.{procSteps_consistent, runSchedule_consistent}` (SC trace → `Consistent`)
+--   3. `procSteps_to_buffered` / `runSchedule_to_buffered` (every finite SC interleaving of
+--      `AArch64.Linux.Threads.ProcSteps` / `AArch64.Linux.MultiRun.runSchedule` is matched by a
+--      `RattleThreads.Buffers.Buffered` run that flushes each store immediately, keeping store
+--      buffers empty and preserving RAM, `seen_by`, thread states, status, and observable trace).
+--
+-- Adapter boundary: `BufferedStep` acts directly on `RattleThreads.Buffers.{Buffered, Store,
+-- Action, CanAct, after_action, patched, assigned, seen_by}` (matching `Machine.ProcessStep.flushes`),
+-- rather than lifting every `ProcStep` constructor into a full `RattleThreads.Machine.Process` /
+-- `Host` / `KernelStep` derivation. Likewise, `drf_armv8_to_buffered` combines `drf_sc_converse`
+-- (abstract `ScExplainable X`) with the concrete `ProcSteps → Consistent × BufferedMatch` bridge
+-- without replaying an arbitrary abstract `Execution E` back into `AArch64.Eval` register states.
+
+from AArch64.Linux.MultiRun use SchedAction, runSchedule, runSchedule_sound
+from AArch64.Linux.Threads use
+    KernelEvent, ProcStep, ProcSteps, ProcessState, ThreadState, p_exec, p_stay, p_step
+from AArch64.Memory use Mem, Mem-read8
+from AArch64.MemoryModel.DrfSc use
+    DataRaceFree, RcScAtomics, ScExplainable, WellFormed, drf_sc_converse
+from AArch64.MemoryModel.Model use Consistent, Execution
+from AArch64.MemoryModel.ScToArmv8 use
+    procSteps_consistent, runSchedule_consistent, scheduleExec, stepsExec
+from AArch64.State use ExecStatus as A64Status
+from Arm64Refinement.MultiLinux use event_of_kernel, events_of_kernel
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Platform use Event
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Patch, Store, after_action, assigned, patched, seen_by, stores
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use X86.Base.Bits
+use X86.Std.BitVec
+
+-- ---------------------------------------------------------------------------
+-- Part 1: Lifting `AArch64.Memory.Mem Proc` to `RattleThreads.Buffers.Buffered`
+-- ---------------------------------------------------------------------------
+
+-- Byte-addressed RAM view of an AArch64 process memory.
+abbrev pub ramOfMem : Mem (Unit {0}) → (ℕ → ℕ)
+ramOfMem m a = Bits.toNat (Mem-read8 m (Bits.ofNat 64 a))
+
+-- A `Buffered` memory with all per-thread store buffers empty.
+abbrev pub emptyBuf : (ℕ → ℕ) → Buffered
+emptyBuf r = record { ram = r; buffers = λ _. [] }
+
+abbrev pub AllEmpty : Buffered → Type 0
+AllEmpty b = (id : ThreadId) → b.buffers id ≡ []
+
+-- When all store buffers are empty, every thread sees `ram` directly.
+pub seen_by_empty : {b : Buffered} → AllEmpty b → (id : ThreadId) (a : ℕ) → seen_by b id a ≡ b.ram a
+seen_by_empty {b = b} hempty id a =
+  ap (λ xs. RattleThreads.Buffers.through xs b.ram a) (hempty id)
+
+-- Byte-diff `Patch` taking `ramOfMem m1` to `ramOfMem m2`.
+abbrev pub stepPatch : Mem (Unit {0}) → Mem (Unit {0}) → Patch
+stepPatch m1 m2 a =
+  let b1 = ramOfMem m1 a in
+  let b2 = ramOfMem m2 a in
+  cond (eqb b1 b2) none (some b2)
+
+abbrev pub stepStore : Mem (Unit {0}) → Mem (Unit {0}) → Store
+stepStore m1 m2 = record { patch = stepPatch m1 m2; is_unordered = false }
+
+-- Helper: `eqb x y ≡ true → x ≡ y` and `eqb x x ≡ true` via `grind`.
+eqb_true_eq : (x y : ℕ) → eqb x y ≡ true → x ≡ y
+eqb_true_eq x y h = grind h
+
+eqb_refl : (x : ℕ) → eqb x x ≡ true
+eqb_refl x = grind
+
+some_nat_inj : {a b : ℕ} → some a ≡ some b → a ≡ b
+some_nat_inj {a = a} e = subst (λ o. elim o [ | none ↦ ⊥ | some x ↦ a ≡ x ]) e refl
+
+none_ne_some_nat : {a : ℕ} → none ≡ some a → ⊥
+none_ne_some_nat e = subst (λ o. elim o [ | none ↦ Unit {0} | some _ ↦ ⊥ ]) e tt
+
+-- Applying `stepPatch m1 m2` to any RAM agreeing pointwise with `ramOfMem m1` yields `ramOfMem m2`.
+pub patched_stepPatch : (m1 m2 : Mem (Unit {0})) (r : ℕ → ℕ)
+    → ((a : ℕ) → r a ≡ ramOfMem m1 a)
+    → (a : ℕ) → patched (stepPatch m1 m2) r a ≡ ramOfMem m2 a
+patched_stepPatch m1 m2 r hr a = go (eqb (ramOfMem m1 a) (ramOfMem m2 a)) refl
+  where
+    go : (b : Bool) → eqb (ramOfMem m1 a) (ramOfMem m2 a) ≡ b
+        → patched (λ x. cond (eqb (ramOfMem m1 x) (ramOfMem m2 x)) none (some (ramOfMem m2 x))) r a
+          ≡ ramOfMem m2 a
+    go true  hb =
+      let e1 : cond (eqb (ramOfMem m1 a) (ramOfMem m2 a)) none (some (ramOfMem m2 a)) ≡ none =
+        ap (λ c. cond c none (some (ramOfMem m2 a))) hb in
+      let e2 : patched (stepPatch m1 m2) r a ≡ r a =
+        ap (λ o. elim o [ some n ↦ n | none ↦ r a ]) e1 in
+      e2 ∙ hr a ∙ eqb_true_eq (ramOfMem m1 a) (ramOfMem m2 a) hb
+    go false hb =
+      let e1 : cond (eqb (ramOfMem m1 a) (ramOfMem m2 a)) none (some (ramOfMem m2 a)) ≡ some (ramOfMem m2 a) =
+        ap (λ c. cond c none (some (ramOfMem m2 a))) hb in
+      ap (λ o. elim o [ some n ↦ n | none ↦ r a ]) e1
+
+-- Every byte written by `stepPatch m1 m2` is `< 256` (from `Bits.toNat` of `Bits 8`).
+pub stepPatch_lt_256 : (m1 m2 : Mem (Unit {0})) (a n : ℕ) → stepPatch m1 m2 a ≡ some n → n < 256
+stepPatch_lt_256 m1 m2 a n h = go (eqb (ramOfMem m1 a) (ramOfMem m2 a)) refl h
+  where
+    go : (b : Bool) → eqb (ramOfMem m1 a) (ramOfMem m2 a) ≡ b
+        → cond (eqb (ramOfMem m1 a) (ramOfMem m2 a)) none (some (ramOfMem m2 a)) ≡ some n
+        → n < 256
+    go true  hb heq =
+      let e1 : none ≡ some n =
+        sym (ap (λ c. cond c none (some (ramOfMem m2 a))) hb) ∙ heq in
+      absurd (none_ne_some_nat e1)
+    go false hb heq =
+      let e1 : some (ramOfMem m2 a) ≡ some n =
+        sym (ap (λ c. cond c none (some (ramOfMem m2 a))) hb) ∙ heq in
+      let en : ramOfMem m2 a ≡ n = some_nat_inj e1 in
+      let hlt : ramOfMem m2 a < 256 = BitVec.toNat_lt (Mem-read8 m2 (Bits.ofNat 64 a)) in
+      omega (en, hlt)
+
+-- `stepStore m1 m2` always satisfies `RattleThreads.Buffers.CanAct`.
+pub stepStore_canAct : (buf : Buffered) (id : ThreadId) (m1 m2 : Mem (Unit {0}))
+    → CanAct buf id (stores (stepStore m1 m2))
+stepStore_canAct _ _ m1 m2 = record {
+  finds        = λ _ _ h. absurd (none_ne_some_nat h);
+  writes_bytes = stepPatch_lt_256 m1 m2;
+  is_drained   = λ h. absurd h;
+}
+
+-- ---------------------------------------------------------------------------
+-- Part 2: `BufferedState` / `BufferedStep` (enqueue + FIFO flush) and SC simulation
+-- ---------------------------------------------------------------------------
+
+pub record BufferedState : Type 0 where
+  pub memory  : Buffered
+  pub threads : List ThreadState
+  pub status  : A64Status
+  pub trace   : List Event
+
+abbrev pub initBufState : ProcessState → BufferedState
+initBufState p = record {
+  memory  = emptyBuf (ramOfMem p.mem);
+  threads = p.threads;
+  status  = p.status;
+  trace   = [];
+}
+
+-- Smallest `Buffered` step relation over `RattleThreads.Buffers`:
+--   * `b_act`: valid `CanAct` action via `after_action` (e.g. enqueuing a store to `buffers id`)
+--   * `b_flush`: FIFO store-buffer flush (matching `RattleThreads.Machine.ProcessStep.flushes`).
+pub data BufferedStep : BufferedState → BufferedState → Type 0 where
+  b_act : (s : BufferedState) (id : ThreadId) (act : Action)
+      → CanAct s.memory id act
+      → (threads' : List ThreadState) (status' : A64Status) (ev : List Event)
+      → BufferedStep s (record {
+          memory  = after_action s.memory id act;
+          threads = threads';
+          status  = status';
+          trace   = s.trace ++ ev;
+        })
+  b_flush : (s : BufferedState) (id : ThreadId) (oldest : Store) (rest : List Store)
+      → s.memory.buffers id ≡ oldest ∷ rest
+      → BufferedStep s (record s {
+          memory = record {
+            ram     = patched oldest.patch s.memory.ram;
+            buffers = assigned s.memory.buffers id rest;
+          };
+        })
+
+pub data BufferedSteps : BufferedState → BufferedState → Type 0 where
+  bs_stay : (s : BufferedState) → BufferedSteps s s
+  bs_step : {s1 s2 s3 : BufferedState} → BufferedStep s1 s2 → BufferedSteps s2 s3 → BufferedSteps s1 s3
+
+pub bs_trans : {s1 s2 s3 : BufferedState} → BufferedSteps s1 s2 → BufferedSteps s2 s3 → BufferedSteps s1 s3
+bs_trans (bs_stay _)   q = q
+bs_trans (bs_step a p) q = bs_step a (bs_trans p q)
+
+-- Extracting the acting thread ID for a `ProcStep` (`t.tid` on user instruction steps, `0` otherwise).
+abbrev pub stepTid : {p q : ProcessState} {ke : KernelEvent} → ProcStep p ke q → ThreadId
+stepTid (p_exec _ {t = t} _ _ _ _ _) = t.tid
+stepTid _                            = 0
+
+list_app_nil_r : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+list_app_nil_r []       = refl
+list_app_nil_r (x ∷ xs) = ap (λ ys. x ∷ ys) (list_app_nil_r xs)
+
+list_app_assoc : {A : Type 0} (xs ys zs : List A) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+list_app_assoc []       _  _  = refl
+list_app_assoc (x ∷ xs) ys zs = ap (λ ws. x ∷ ws) (list_app_assoc xs ys zs)
+
+-- Helper: after enqueuing `[st]` to an empty buffer at `id` and flushing `id`, all buffers are empty.
+assigned_flush_empty : (bufs : ThreadId → List Store) (id : ThreadId) (st : Store)
+    → ((k : ThreadId) → bufs k ≡ [])
+    → (k : ThreadId) → assigned (assigned bufs id (bufs id ++ [ st ])) id [] k ≡ []
+assigned_flush_empty bufs id st hempty k = go (eqb k id) refl
+  where
+    go : (b : Bool) → eqb k id ≡ b
+        → cond (eqb k id) [] (cond (eqb k id) (bufs id ++ [ st ]) (bufs k)) ≡ []
+    go true  hb = ap (λ c. cond c [] (cond c (bufs id ++ [ st ]) (bufs k))) hb
+    go false hb =
+      ap (λ c. cond c [] (cond c (bufs id ++ [ st ]) (bufs k))) hb ∙ hempty k
+
+-- Helper: enqueuing `[st]` to an empty buffer at `id` puts `st ∷ []` at `id`.
+assigned_enqueue_head : (bufs : ThreadId → List Store) (id : ThreadId) (st : Store)
+    → bufs id ≡ []
+    → assigned bufs id (bufs id ++ [ st ]) id ≡ st ∷ []
+assigned_enqueue_head bufs id st hid =
+  ap (λ c. cond c (bufs id ++ [ st ]) (bufs id)) (eqb_refl id)
+  ∙ ap (λ xs. xs ++ [ st ]) hid
+
+-- Single-step SC → empty-buffer `Buffered` simulation (enqueue + immediate flush).
+pub procStep_to_buffered : {p q : ProcessState} {ke : KernelEvent}
+    → (s : ProcStep p ke q)
+    → (bs0 : BufferedState)
+    → AllEmpty bs0.memory
+    → ((a : ℕ) → bs0.memory.ram a ≡ ramOfMem p.mem a)
+    → (bs2 : BufferedState)
+      × BufferedSteps bs0 bs2
+      × AllEmpty bs2.memory
+      × ((a : ℕ) → bs2.memory.ram a ≡ ramOfMem q.mem a)
+      × (bs2.threads ≡ q.threads)
+      × (bs2.status ≡ q.status)
+      × (bs2.trace ≡ bs0.trace ++ event_of_kernel ke)
+procStep_to_buffered {p = p} {q = q} {ke = ke} s bs0 hempty hram =
+  let id : ThreadId = stepTid s in
+  let st : Store = stepStore p.mem q.mem in
+  let hcan : CanAct bs0.memory id (stores st) = stepStore_canAct bs0.memory id p.mem q.mem in
+  let ev : List Event = event_of_kernel ke in
+  let bs1 : BufferedState = record {
+        memory  = after_action bs0.memory id (stores st);
+        threads = q.threads;
+        status  = q.status;
+        trace   = bs0.trace ++ ev;
+      } in
+  let step1 : BufferedStep bs0 bs1 = b_act bs0 id (stores st) hcan q.threads q.status ev in
+  let hhead : bs1.memory.buffers id ≡ st ∷ [] =
+    assigned_enqueue_head bs0.memory.buffers id st (hempty id) in
+  let bs2 : BufferedState = record bs1 {
+        memory = record {
+          ram     = patched st.patch bs1.memory.ram;
+          buffers = assigned bs1.memory.buffers id [];
+        };
+      } in
+  let step2 : BufferedStep bs1 bs2 = b_flush bs1 id st [] hhead in
+  (bs2,
+   bs_step step1 (bs_step step2 (bs_stay bs2)),
+   assigned_flush_empty bs0.memory.buffers id st hempty,
+   patched_stepPatch p.mem q.mem bs0.memory.ram hram,
+   refl,
+   refl,
+   refl)
+
+-- Witness that a finite `ProcSteps p evs q` run is matched by an empty-buffer `BufferedSteps` run.
+pub record BufferedMatch (p : ProcessState) (evs : List KernelEvent) (q : ProcessState) : Type 0 where
+  pub final      : BufferedState
+  pub run        : BufferedSteps (initBufState p) final
+  pub empty_bufs : AllEmpty final.memory
+  pub same_ram   : (a : ℕ) → final.memory.ram a ≡ ramOfMem q.mem a
+  pub same_seen  : (id : ThreadId) (a : ℕ) → seen_by final.memory id a ≡ ramOfMem q.mem a
+  pub same_thrs  : final.threads ≡ q.threads
+  pub same_stat  : final.status ≡ q.status
+  pub same_trace : final.trace ≡ events_of_kernel evs
+
+-- Generalized induction from any starting `bs0` agreeing with `p`.
+procSteps_to_buffered_aux : {p q : ProcessState} {evs : List KernelEvent}
+    → ProcSteps p evs q
+    → (bs0 : BufferedState)
+    → AllEmpty bs0.memory
+    → ((a : ℕ) → bs0.memory.ram a ≡ ramOfMem p.mem a)
+    → bs0.threads ≡ p.threads
+    → bs0.status ≡ p.status
+    → (bs : BufferedState)
+      × BufferedSteps bs0 bs
+      × AllEmpty bs.memory
+      × ((a : ℕ) → bs.memory.ram a ≡ ramOfMem q.mem a)
+      × (bs.threads ≡ q.threads)
+      × (bs.status ≡ q.status)
+      × (bs.trace ≡ bs0.trace ++ events_of_kernel evs)
+procSteps_to_buffered_aux (p_stay _) bs0 hempty hram hthr hstat =
+  (bs0, bs_stay bs0, hempty, hram, hthr, hstat, sym (list_app_nil_r bs0.trace))
+procSteps_to_buffered_aux (p_step {ev = ke} {evs = evs'} s rest) bs0 hempty hram _ _ =
+  let (bs1, run1, hempty1, hram1, hthr1, hstat1, htr1) = procStep_to_buffered s bs0 hempty hram in
+  let (bs2, run2, hempty2, hram2, hthr2, hstat2, htr2) =
+    procSteps_to_buffered_aux rest bs1 hempty1 hram1 hthr1 hstat1 in
+  let htr : bs2.trace ≡ bs0.trace ++ (event_of_kernel ke ++ events_of_kernel evs') =
+    htr2
+    ∙ ap (λ xs. xs ++ events_of_kernel evs') htr1
+    ∙ list_app_assoc bs0.trace (event_of_kernel ke) (events_of_kernel evs') in
+  (bs2, bs_trans run1 run2, hempty2, hram2, hthr2, hstat2, htr)
+
+-- **Theorem (SC → empty-buffer `Buffered` for `ProcSteps`)**:
+-- Every finite SC interleaving `steps : ProcSteps p evs q` is matched by a `BufferedSteps`
+-- run that flushes every store immediately (buffers empty), with identical RAM, `seen_by`,
+-- thread states, process status, and observable trace `events_of_kernel evs`.
+pub procSteps_to_buffered : {p q : ProcessState} {evs : List KernelEvent}
+    → ProcSteps p evs q → BufferedMatch p evs q
+procSteps_to_buffered {p = p} steps =
+  let (bs, run, hempty, hram, hthr, hstat, htr) =
+    procSteps_to_buffered_aux steps (initBufState p) (λ _. refl) (λ _. refl) refl refl in
+  record {
+    final      = bs;
+    run        = run;
+    empty_bufs = hempty;
+    same_ram   = hram;
+    same_seen  = λ id a. seen_by_empty hempty id a ∙ hram a;
+    same_thrs  = hthr;
+    same_stat  = hstat;
+    same_trace = htr;
+  }
+
+-- **Corollary (SC → empty-buffer `Buffered` for `MultiRun.runSchedule`)**:
+pub runSchedule_to_buffered : (sched : List SchedAction) (p : ProcessState)
+    → BufferedMatch p (runSchedule_sound sched p).0 (runSchedule sched p)
+runSchedule_to_buffered sched p = procSteps_to_buffered (runSchedule_sound sched p).1
+
+-- ---------------------------------------------------------------------------
+-- Part 3: Chained Option-A Theorems (DRF-SC + ARMv8 Consistency + `Buffered`)
+-- ---------------------------------------------------------------------------
+
+-- **3-Way Chain (`drf_armv8_to_buffered`)**:
+-- Combines:
+--   1. `drf_sc_converse`: any well-formed, RCsc, race-free, `Consistent` ARMv8 execution `X`
+--      admits an SC explanation (`ScExplainable X`);
+--   2. `procSteps_consistent` (PR #19): any finite SC interleaving `steps : ProcSteps p evs q`
+--      yields a `Consistent` ARMv8 execution (`stepsExec steps`);
+--   3. `procSteps_to_buffered`: that SC interleaving is matched by an empty-buffer `Buffered`
+--      run with identical memory, thread states, status, and observable trace.
+pub drf_armv8_to_buffered :
+    {E : Type 0} {X : Execution E}
+    → WellFormed E X → RcScAtomics X → DataRaceFree X → Consistent X
+    → {p q : ProcessState} {evs : List KernelEvent}
+    → (steps : ProcSteps p evs q)
+    → ScExplainable X × Consistent (stepsExec steps) × BufferedMatch p evs q
+drf_armv8_to_buffered wf rcsc drf cons steps =
+  (drf_sc_converse _ wf rcsc drf cons,
+   procSteps_consistent steps,
+   procSteps_to_buffered steps)
+
+-- **Scheduled MultiRun Corollary (`schedule_armv8_to_buffered`)**:
+-- Every `MultiRun.runSchedule sched p` yields both a `Consistent` ARMv8 execution and a
+-- matching empty-buffer `Buffered` run with identical RAM, `seen_by`, threads, status, and trace.
+pub schedule_armv8_to_buffered : (sched : List SchedAction) (p : ProcessState)
+    → Consistent (scheduleExec sched p)
+      × BufferedMatch p (runSchedule_sound sched p).0 (runSchedule sched p)
+schedule_armv8_to_buffered sched p =
+  (runSchedule_consistent sched p, runSchedule_to_buffered sched p)
