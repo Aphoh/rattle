@@ -1,0 +1,697 @@
+-- Copyright 2026 Google LLC
+-- SPDX-License-Identifier: Apache-2.0
+-- Translated from Lean to AnTT, 2026.
+-- Mirrors `AsmCore/Pure/FloatFormat.lean`, `Arm64/Trusted/ISA/Float.lean`, and
+-- `fpCompareEQ`/`fpCompareGE`/`fpCompareGT` of `Arm64/Trusted/ISA/SimdFp.lean` of
+-- google-deepmind/code-verification at d0650dd: computable, bit-exact IEEE-754
+-- binary16/binary32/binary64 scalar floating-point semantics under default FPCR = 0.
+use AArch64.Ops.{PState}
+use AArch64.State.{fpsrDZC, fpsrIOC, fpsrIXC, fpsrOFC, fpsrUFC}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Init.{
+    Bool, DecidableEq, Int, Nat, Option, addInt, addNat, divNat, eqBits, eqBool, eqNat, false,
+    if◌then◌else◌, modNat, mulNat, none, ofDiscrete, some, subBits, subInt, subNat, suc, true, zero,
+    !◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^^^◌, ◌^◌, ◌|||◌, ◌||◌
+}
+use X86.Std.BitVec
+use X86.Std.Int
+use X86.Std.Nat
+
+-- Nat shift helpers matching Lean's `Nat.shiftLeft` / `Nat.shiftRight`.
+unfoldable pub natShl : Nat → Nat → Nat
+natShl n k = n * (2 ^ k)
+
+unfoldable pub natShr : Nat → Nat → Nat
+natShr n k = n / (2 ^ k)
+
+unfoldable pub intIsEven : Int → Bool
+intIsEven (Int.ofNat n) = n % 2 == 0
+intIsEven (Int.negSucc n) = n % 2 == 1
+
+unfoldable pub intHalf : Int → Int
+intHalf (Int.ofNat n) = Int.ofNat (n / 2)
+intHalf (Int.negSucc n) = Int.negOfNat (suc n / 2)
+
+-- IEEE-754 / ARMv8-A floating-point rounding modes (`FPRounding`).
+pub data FpRoundMode : Type 0 where
+  RNE RTP RTN RTZ RNA : FpRoundMode
+
+instance unfoldable pub eqFpRoundMode : DecidableEq FpRoundMode
+eqFpRoundMode = ofDiscrete hlevel
+
+unfoldable pub FpRoundMode-ofBits2 : Bits 2 → FpRoundMode
+FpRoundMode-ofBits2 rmode =
+  let k = Bits.toNat rmode in
+  if k == 0 then RNE
+  else if k == 1 then RTP
+  else if k == 2 then RTN
+  else RTZ
+
+-- Format parameters for an IEEE-754 binary floating-point format.
+pub record FpFormat : Type 0 where
+  pub expBits : Nat
+  pub fracBits : Nat
+
+abbrev pub fpFormat16 : FpFormat
+fpFormat16 = record { expBits = 5; fracBits = 10 }
+
+abbrev pub fpFormat32 : FpFormat
+fpFormat32 = record { expBits = 8; fracBits = 23 }
+
+abbrev pub fpFormat64 : FpFormat
+fpFormat64 = record { expBits = 11; fracBits = 52 }
+
+-- Architectural category of an unpacked IEEE-754 operand (`FZ = 0`).
+pub data UnpackedFp : Type 0 where
+  fpNan : (signaling : Bool) → UnpackedFp
+  fpInf : (sign : Bool) → UnpackedFp
+  fpZero : (sign : Bool) → UnpackedFp
+  fpFinite : (sign : Bool) (sig : Nat) (exp2 : Int) → UnpackedFp
+
+abbrev pub FpFormat-width : FpFormat → Nat
+FpFormat-width fmt = 1 + fmt.expBits + fmt.fracBits
+
+unfoldable pub FpFormat-maxExp : FpFormat → Nat
+FpFormat-maxExp fmt = natShl 1 fmt.expBits - 1
+
+unfoldable pub FpFormat-bias : FpFormat → Int
+FpFormat-bias fmt = Int.ofNat (natShl 1 (fmt.expBits - 1) - 1)
+
+unfoldable pub FpFormat-minExp2 : FpFormat → Int
+FpFormat-minExp2 fmt = Int.ofNat 1 - FpFormat-bias fmt - Int.ofNat fmt.fracBits
+
+unfoldable pub FpFormat-maxExp2 : FpFormat → Int
+FpFormat-maxExp2 fmt = Int.ofNat (FpFormat-maxExp fmt - 1) - FpFormat-bias fmt - Int.ofNat fmt.fracBits
+
+unfoldable pub FpFormat-packNat : FpFormat → (sign : Bool) (biasedExp frac : Nat) → Nat
+FpFormat-packNat fmt sign biasedExp frac =
+  let s = if sign then natShl 1 (fmt.expBits + fmt.fracBits) else 0 in
+  let e = natShl (biasedExp % natShl 1 fmt.expBits) fmt.fracBits in
+  let m = frac % natShl 1 fmt.fracBits in
+  Nat.lor (Nat.lor s e) m
+
+unfoldable pub FpFormat-packZero : FpFormat → Bool → Nat
+FpFormat-packZero fmt sign = FpFormat-packNat fmt sign 0 0
+
+unfoldable pub FpFormat-packInf : FpFormat → Bool → Nat
+FpFormat-packInf fmt sign = FpFormat-packNat fmt sign (FpFormat-maxExp fmt) 0
+
+unfoldable pub FpFormat-packMaxFinite : FpFormat → Bool → Nat
+FpFormat-packMaxFinite fmt sign =
+  FpFormat-packNat fmt sign (FpFormat-maxExp fmt - 1) (natShl 1 fmt.fracBits - 1)
+
+unfoldable pub FpFormat-canonicalQNaN : FpFormat → Bool → Nat
+FpFormat-canonicalQNaN fmt sign =
+  FpFormat-packNat fmt sign (FpFormat-maxExp fmt) (natShl 1 (fmt.fracBits - 1))
+
+unfoldable pub FpFormat-unpackRaw : FpFormat → Nat → Bool × Nat × Nat
+FpFormat-unpackRaw fmt raw =
+  let sign = Nat.land (natShr raw (fmt.expBits + fmt.fracBits)) 1 != 0 in
+  let exp = Nat.land (natShr raw fmt.fracBits) (natShl 1 fmt.expBits - 1) in
+  let frac = Nat.land raw (natShl 1 fmt.fracBits - 1) in
+  (sign, exp, frac)
+
+unfoldable pub FpFormat-unpackFinite : FpFormat → Nat → Bool × Nat × Int
+FpFormat-unpackFinite fmt raw =
+  let u = FpFormat-unpackRaw fmt raw in
+  let sign = u.0 in
+  let exp = u.1 in
+  let frac = u.2 in
+  if exp == 0 then
+    (sign, frac, FpFormat-minExp2 fmt)
+  else
+    (sign, Nat.lor (natShl 1 fmt.fracBits) frac, Int.ofNat exp - FpFormat-bias fmt - Int.ofNat fmt.fracBits)
+
+unfoldable pub FpFormat-unpackFp : (fmt : FpFormat) → Bits (FpFormat-width fmt) → UnpackedFp
+FpFormat-unpackFp fmt x =
+  let raw = Bits.toNat x in
+  let u = FpFormat-unpackRaw fmt raw in
+  let sign = u.0 in
+  let exp = u.1 in
+  let frac = u.2 in
+  if exp == FpFormat-maxExp fmt then
+    if frac == 0 then fpInf sign
+    else fpNan (Nat.land (natShr frac (fmt.fracBits - 1)) 1 == 0)
+  else if exp == 0 && frac == 0 then
+    fpZero sign
+  else
+    let f = FpFormat-unpackFinite fmt raw in
+    fpFinite f.0 f.1 f.2
+
+unfoldable pub defaultNaN : FpFormat → Nat
+defaultNaN fmt = FpFormat-canonicalQNaN fmt false
+
+unfoldable pub processNaNs2 :
+    (fmt : FpFormat) (a b : Bits (FpFormat-width fmt)) → Option (Bits (FpFormat-width fmt) × Bits 32)
+processNaNs2 fmt a b =
+  let quietBit = BitVec.ofNat (FpFormat-width fmt) (natShl 1 (fmt.fracBits - 1)) in
+  elim (FpFormat-unpackFp fmt a) [
+    fpNan true ↦ some (a ||| quietBit, fpsrIOC)
+  | fpNan false ↦
+      elim (FpFormat-unpackFp fmt b) [
+        fpNan true ↦ some (b ||| quietBit, fpsrIOC)
+      | _ ↦ some (a, 0 # 32) ]
+  | _ ↦
+      elim (FpFormat-unpackFp fmt b) [
+        fpNan true ↦ some (b ||| quietBit, fpsrIOC)
+      | fpNan false ↦ some (b, 0 # 32)
+      | _ ↦ none ] ]
+
+unfoldable pub fpRoundIncrement : (sign : Bool) (rm : FpRoundMode) (isOdd roundBit stickyBit : Bool) → Bool
+fpRoundIncrement sign RNE isOdd roundBit stickyBit = roundBit && (stickyBit || isOdd)
+fpRoundIncrement sign RNA isOdd roundBit stickyBit = roundBit
+fpRoundIncrement sign RTP isOdd roundBit stickyBit = ! sign && (roundBit || stickyBit)
+fpRoundIncrement sign RTN isOdd roundBit stickyBit = sign && (roundBit || stickyBit)
+fpRoundIncrement sign RTZ isOdd roundBit stickyBit = false
+
+unfoldable pub rshiftWithRoundSticky :
+    (maxShift sig rshift : Nat) (stickyIn : Bool) → Nat × Bool × Bool
+rshiftWithRoundSticky maxShift sig rshift stickyIn =
+  if maxShift <ᵇ rshift then
+    (0, false, (sig != 0) || stickyIn)
+  else
+    let q = natShr sig rshift in
+    let rBit = Nat.land (natShr sig (rshift - 1)) 1 != 0 in
+    let sMask = natShl 1 (rshift - 1) - 1 in
+    let sBit = (Nat.land sig sMask != 0) || stickyIn in
+    (q, rBit, sBit)
+
+unfoldable pub roundOverflowVal : FpFormat → FpRoundMode → Bool → Nat
+roundOverflowVal fmt RNE sign = FpFormat-packInf fmt sign
+roundOverflowVal fmt RNA sign = FpFormat-packInf fmt sign
+roundOverflowVal fmt RTZ sign = FpFormat-packMaxFinite fmt sign
+roundOverflowVal fmt RTP sign = if sign then FpFormat-packMaxFinite fmt true else FpFormat-packInf fmt false
+roundOverflowVal fmt RTN sign = if sign then FpFormat-packInf fmt true else FpFormat-packMaxFinite fmt false
+
+unfoldable pub roundDyadic :
+    (fmt : FpFormat) (rm : FpRoundMode) (sign : Bool) (sig : Nat) (exp2 : Int) (stickyIn : Bool) →
+    Nat × Bits 32
+roundDyadic fmt rm sign sig exp2 stickyIn =
+  if sig == 0 && ! stickyIn then
+    (FpFormat-packZero fmt sign, 0 # 32)
+  else
+    let bits = if sig == 0 then 0 else Nat.log2 sig + 1 in
+    let targetBits = fmt.fracBits + 1 in
+    let exp2Norm = exp2 + Int.ofNat bits - Int.ofNat targetBits in
+    let isTiny = Int.blt exp2Norm (FpFormat-minExp2 fmt) in
+    let ulpExp2 = if isTiny then FpFormat-minExp2 fmt else exp2Norm in
+    let shift = exp2 - ulpExp2 in
+    let rs : Nat × Bool × Bool =
+      if Int.ble (Int.ofNat 0) shift then
+        (natShl sig (Int.toNat shift), false, stickyIn)
+      else
+        rshiftWithRoundSticky (bits + 1) sig (Int.toNat (Int.neg shift)) stickyIn in
+    let quot = rs.0 in
+    let roundBit = rs.1 in
+    let stickyBit = rs.2 in
+    let inexact = roundBit || stickyBit in
+    let inc = fpRoundIncrement sign rm (Nat.land quot 1 != 0) roundBit stickyBit in
+    let qRounded = if inc then quot + 1 else quot in
+    let qf : Nat × Int =
+      if natShl 1 (fmt.fracBits + 1) ≤ᵇ qRounded then
+        (natShr qRounded 1, ulpExp2 + Int.ofNat 1)
+      else
+        (qRounded, ulpExp2) in
+    let qFinal = qf.0 in
+    let ulpExp2Final = qf.1 in
+    if Int.blt (FpFormat-maxExp2 fmt) ulpExp2Final then
+      (roundOverflowVal fmt rm sign, fpsrOFC ||| fpsrIXC)
+    else
+      let flags : Bits 32 =
+        (if isTiny && inexact then fpsrUFC else 0 # 32) |||
+        (if inexact then fpsrIXC else 0 # 32) in
+      if qFinal <ᵇ natShl 1 fmt.fracBits then
+        (FpFormat-packNat fmt sign 0 qFinal, flags)
+      else
+        let biasedExp = Int.toNat (ulpExp2Final - FpFormat-minExp2 fmt + Int.ofNat 1) in
+        let frac = qFinal - natShl 1 fmt.fracBits in
+        (FpFormat-packNat fmt sign biasedExp frac, flags)
+
+unfoldable pub addFiniteDyadic :
+    (fmt : FpFormat) (rm : FpRoundMode)
+    (signA : Bool) (sigA : Nat) (expA : Int)
+    (signB : Bool) (sigB : Nat) (expB : Int) → Nat × Bits 32
+addFiniteDyadic fmt rm signA sigA expA signB sigB expB =
+  let swap = Int.blt expA expB in
+  let s1 = if swap then signB else signA in
+  let m1 = if swap then sigB else sigA in
+  let e1 = if swap then expB else expA in
+  let s2 = if swap then signA else signB in
+  let m2 = if swap then sigA else sigB in
+  let e2 = if swap then expA else expB in
+  let diff = Int.toNat (e1 - e2) in
+  let maxShift = 2 * fmt.fracBits + 6 in
+  let aligned : Nat × Nat × Int × Bool =
+    if diff ≤ᵇ maxShift then
+      (natShl m1 diff, m2, e2, false)
+    else
+      let rshift = diff - maxShift in
+      let m2Shifted = if 256 <ᵇ rshift then 0 else natShr m2 rshift in
+      let st = if 256 <ᵇ rshift then m2 != 0 else Nat.land m2 (natShl 1 rshift - 1) != 0 in
+      (natShl m1 maxShift, m2Shifted, e1 - Int.ofNat maxShift, st) in
+  let m1Aligned = aligned.0 in
+  let m2Aligned = aligned.1 in
+  let expAligned = aligned.2 in
+  let sticky = aligned.3 in
+  if s1 == s2 then
+    roundDyadic fmt rm s1 (m1Aligned + m2Aligned) expAligned sticky
+  else if ! sticky then
+    if m1Aligned == m2Aligned then
+      (FpFormat-packZero fmt (rm == RTN), 0 # 32)
+    else if m2Aligned <ᵇ m1Aligned then
+      roundDyadic fmt rm s1 (m1Aligned - m2Aligned) expAligned false
+    else
+      roundDyadic fmt rm s2 (m2Aligned - m1Aligned) expAligned false
+  else
+    roundDyadic fmt rm s1 (m1Aligned - m2Aligned - 1) expAligned true
+
+unfoldable pub natSqrtBits : (n : Nat) → Nat → Nat → Nat
+natSqrtBits n zero acc = acc
+natSqrtBits n (suc k) acc =
+  let cand = acc + natShl 1 k in
+  if cand * cand ≤ᵇ n then natSqrtBits n k cand else natSqrtBits n k acc
+
+unfoldable pub natSqrt : Nat → Nat
+natSqrt n = if n == 0 then 0 else natSqrtBits n (Nat.log2 n / 2 + 1) 0
+
+-- Format-generic operations.
+
+unfoldable pub fpAbs : (fmt : FpFormat) → Bits (FpFormat-width fmt) → Bits (FpFormat-width fmt)
+fpAbs fmt x = x &&& BitVec.ofNat (FpFormat-width fmt) (natShl 1 (fmt.expBits + fmt.fracBits) - 1)
+
+unfoldable pub fpNeg : (fmt : FpFormat) → Bits (FpFormat-width fmt) → Bits (FpFormat-width fmt)
+fpNeg fmt x = x ^^^ BitVec.ofNat (FpFormat-width fmt) (natShl 1 (fmt.expBits + fmt.fracBits))
+
+unfoldable pub fpIsNaN : (fmt : FpFormat) → Bits (FpFormat-width fmt) → Bool
+fpIsNaN fmt x =
+  Bits.ult (BitVec.ofNat (FpFormat-width fmt) (natShl (FpFormat-maxExp fmt) fmt.fracBits)) (fpAbs fmt x)
+
+unfoldable pub fpIsSignalingNaN : (fmt : FpFormat) → Bits (FpFormat-width fmt) → Bool
+fpIsSignalingNaN fmt x =
+  fpIsNaN fmt x &&
+  (x &&& BitVec.ofNat (FpFormat-width fmt) (natShl 1 (fmt.fracBits - 1))) == 0 # (FpFormat-width fmt)
+
+unfoldable pub fpIsInf : (fmt : FpFormat) → Bits (FpFormat-width fmt) → Bool
+fpIsInf fmt x =
+  fpAbs fmt x == BitVec.ofNat (FpFormat-width fmt) (natShl (FpFormat-maxExp fmt) fmt.fracBits)
+
+unfoldable pub fpIsZero : (fmt : FpFormat) → Bits (FpFormat-width fmt) → Bool
+fpIsZero fmt x = fpAbs fmt x == 0 # (FpFormat-width fmt)
+
+unfoldable pub fpEq : (fmt : FpFormat) → Bits (FpFormat-width fmt) → Bits (FpFormat-width fmt) → Bool
+fpEq fmt a b = ! fpIsNaN fmt a && ! fpIsNaN fmt b && ((fpIsZero fmt a && fpIsZero fmt b) || a == b)
+
+unfoldable pub fpLt : (fmt : FpFormat) → Bits (FpFormat-width fmt) → Bits (FpFormat-width fmt) → Bool
+fpLt fmt a b =
+  ! fpIsNaN fmt a && ! fpIsNaN fmt b && ! (fpIsZero fmt a && fpIsZero fmt b) &&
+  (if Bits.msb a != Bits.msb b then Bits.msb a
+   else if Bits.msb a then Bits.ult (fpAbs fmt b) (fpAbs fmt a)
+   else Bits.ult (fpAbs fmt a) (fpAbs fmt b))
+
+unfoldable pub fpAddUnpacked :
+    (fmt : FpFormat) (rm : FpRoundMode) (a b : Bits (FpFormat-width fmt))
+    (ua ub : UnpackedFp) → Bits (FpFormat-width fmt) × Bits 32
+fpAddUnpacked fmt rm a b (fpInf sA) (fpInf sB) =
+  if sA == sB then (a, 0 # 32) else (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC)
+fpAddUnpacked fmt rm a b (fpInf _) _ = (a, 0 # 32)
+fpAddUnpacked fmt rm a b _ (fpInf _) = (b, 0 # 32)
+fpAddUnpacked fmt rm a b (fpZero sA) (fpZero sB) =
+  let sOut = if sA == sB then sA else rm == RTN in
+  (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packZero fmt sOut), 0 # 32)
+fpAddUnpacked fmt rm a b _ (fpZero _) = (a, 0 # 32)
+fpAddUnpacked fmt rm a b (fpZero _) _ = (b, 0 # 32)
+fpAddUnpacked fmt rm a b (fpFinite sA sigA expA) (fpFinite sB sigB expB) =
+  let r = addFiniteDyadic fmt rm sA sigA expA sB sigB expB in
+  (BitVec.ofNat (FpFormat-width fmt) r.0, r.1)
+fpAddUnpacked fmt rm a b _ _ = (0 # (FpFormat-width fmt), 0 # 32)
+
+unfoldable pub fpAdd :
+    (fmt : FpFormat) (rm : FpRoundMode) (a b : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fpAdd fmt rm a b =
+  elim (processNaNs2 fmt a b) [
+    some res ↦ res
+  | none ↦ fpAddUnpacked fmt rm a b (FpFormat-unpackFp fmt a) (FpFormat-unpackFp fmt b) ]
+
+unfoldable pub fpSub :
+    (fmt : FpFormat) (rm : FpRoundMode) (a b : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fpSub fmt rm a b =
+  elim (processNaNs2 fmt a b) [
+    some res ↦ res
+  | none ↦ fpAdd fmt rm a (fpNeg fmt b) ]
+
+unfoldable pub fpMulUnpacked :
+    (fmt : FpFormat) (rm : FpRoundMode) (signOut : Bool)
+    (ua ub : UnpackedFp) → Bits (FpFormat-width fmt) × Bits 32
+fpMulUnpacked fmt rm signOut (fpInf _) (fpZero _) =
+  (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC)
+fpMulUnpacked fmt rm signOut (fpZero _) (fpInf _) =
+  (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC)
+fpMulUnpacked fmt rm signOut (fpInf _) _ =
+  (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packInf fmt signOut), 0 # 32)
+fpMulUnpacked fmt rm signOut _ (fpInf _) =
+  (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packInf fmt signOut), 0 # 32)
+fpMulUnpacked fmt rm signOut (fpZero _) _ =
+  (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packZero fmt signOut), 0 # 32)
+fpMulUnpacked fmt rm signOut _ (fpZero _) =
+  (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packZero fmt signOut), 0 # 32)
+fpMulUnpacked fmt rm signOut (fpFinite _ sigA expA) (fpFinite _ sigB expB) =
+  let r = roundDyadic fmt rm signOut (sigA * sigB) (expA + expB) false in
+  (BitVec.ofNat (FpFormat-width fmt) r.0, r.1)
+fpMulUnpacked fmt rm signOut _ _ = (0 # (FpFormat-width fmt), 0 # 32)
+
+unfoldable pub fpMul :
+    (fmt : FpFormat) (rm : FpRoundMode) (a b : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fpMul fmt rm a b =
+  elim (processNaNs2 fmt a b) [
+    some res ↦ res
+  | none ↦ fpMulUnpacked fmt rm (Bits.msb a != Bits.msb b) (FpFormat-unpackFp fmt a) (FpFormat-unpackFp fmt b) ]
+
+unfoldable pub fpNMul :
+    (fmt : FpFormat) (rm : FpRoundMode) (a b : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fpNMul fmt rm a b =
+  let res = fpMul fmt rm a b in
+  (fpNeg fmt res.0, res.1)
+
+unfoldable pub fpDivUnpacked :
+    (fmt : FpFormat) (rm : FpRoundMode) (signOut : Bool)
+    (ua ub : UnpackedFp) → Bits (FpFormat-width fmt) × Bits 32
+fpDivUnpacked fmt rm signOut (fpInf _) (fpInf _) =
+  (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC)
+fpDivUnpacked fmt rm signOut (fpZero _) (fpZero _) =
+  (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC)
+fpDivUnpacked fmt rm signOut (fpInf _) _ =
+  (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packInf fmt signOut), 0 # 32)
+fpDivUnpacked fmt rm signOut _ (fpZero _) =
+  (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packInf fmt signOut), fpsrDZC)
+fpDivUnpacked fmt rm signOut (fpZero _) _ =
+  (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packZero fmt signOut), 0 # 32)
+fpDivUnpacked fmt rm signOut _ (fpInf _) =
+  (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packZero fmt signOut), 0 # 32)
+fpDivUnpacked fmt rm signOut (fpFinite _ sigA expA) (fpFinite _ sigB expB) =
+  let shift = 2 * fmt.fracBits + 4 in
+  let num = natShl sigA shift in
+  let r = roundDyadic fmt rm signOut (num / sigB) (expA - expB - Int.ofNat shift) (num % sigB != 0) in
+  (BitVec.ofNat (FpFormat-width fmt) r.0, r.1)
+fpDivUnpacked fmt rm signOut _ _ = (0 # (FpFormat-width fmt), 0 # 32)
+
+unfoldable pub fpDiv :
+    (fmt : FpFormat) (rm : FpRoundMode) (a b : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fpDiv fmt rm a b =
+  elim (processNaNs2 fmt a b) [
+    some res ↦ res
+  | none ↦ fpDivUnpacked fmt rm (Bits.msb a != Bits.msb b) (FpFormat-unpackFp fmt a) (FpFormat-unpackFp fmt b) ]
+
+unfoldable pub fpSqrt :
+    (fmt : FpFormat) (rm : FpRoundMode) (a : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fpSqrt fmt rm a =
+  elim (FpFormat-unpackFp fmt a) [
+    fpNan true ↦ (a ||| BitVec.ofNat (FpFormat-width fmt) (natShl 1 (fmt.fracBits - 1)), fpsrIOC)
+  | fpNan false ↦ (a, 0 # 32)
+  | fpZero _ ↦ (a, 0 # 32)
+  | fpInf false ↦ (a, 0 # 32)
+  | fpInf true ↦ (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC)
+  | fpFinite true _ _ ↦ (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC)
+  | fpFinite false sig exp2 ↦
+      let bits = Nat.log2 sig + 1 in
+      let minRadBits = 2 * (fmt.fracBits + 3) + 2 in
+      let baseShift = if bits <ᵇ minRadBits then minRadBits - bits else 0 in
+      let shift = if intIsEven (exp2 - Int.ofNat baseShift) then baseShift else baseShift + 1 in
+      let radicand = natShl sig shift in
+      let expEven = exp2 - Int.ofNat shift in
+      let q = natSqrt radicand in
+      let r = roundDyadic fmt rm false q (intHalf expEven) (radicand - q * q != 0) in
+      (BitVec.ofNat (FpFormat-width fmt) r.0, r.1) ]
+
+unfoldable pub fpRintVal :
+    (fmt : FpFormat) (rm : FpRoundMode) (a : Bits (FpFormat-width fmt)) → Bits (FpFormat-width fmt)
+fpRintVal fmt rm a =
+  elim (FpFormat-unpackFp fmt a) [
+    fpNan true ↦ a ||| BitVec.ofNat (FpFormat-width fmt) (natShl 1 (fmt.fracBits - 1))
+  | fpNan false ↦ a
+  | fpZero _ ↦ a
+  | fpInf _ ↦ a
+  | fpFinite sign sig exp2 ↦
+      if Int.ble (Int.ofNat 0) exp2 then a
+      else
+        let rs = rshiftWithRoundSticky (fmt.fracBits + 2) sig (Int.toNat (Int.neg exp2)) false in
+        let quot = rs.0 in
+        let roundBit = rs.1 in
+        let stickyBit = rs.2 in
+        let inc = fpRoundIncrement sign rm (Nat.land quot 1 != 0) roundBit stickyBit in
+        let intMag = if inc then quot + 1 else quot in
+        let raw = if intMag == 0 then FpFormat-packZero fmt sign else (roundDyadic fmt RNE sign intMag (Int.ofNat 0) false).0 in
+        BitVec.ofNat (FpFormat-width fmt) raw ]
+
+unfoldable pub fpRintFlags :
+    (fmt : FpFormat) (exact : Bool) (a : Bits (FpFormat-width fmt)) → Bits 32
+fpRintFlags fmt exact a =
+  elim (FpFormat-unpackFp fmt a) [
+    fpNan true ↦ fpsrIOC
+  | fpNan false ↦ 0 # 32
+  | fpZero _ ↦ 0 # 32
+  | fpInf _ ↦ 0 # 32
+  | fpFinite _ sig exp2 ↦
+      if ! exact || Int.ble (Int.ofNat 0) exp2 then 0 # 32
+      else
+        let rs = rshiftWithRoundSticky (fmt.fracBits + 2) sig (Int.toNat (Int.neg exp2)) false in
+        if rs.1 || rs.2 then fpsrIXC else 0 # 32 ]
+
+unfoldable pub fpRint :
+    (fmt : FpFormat) (rm : FpRoundMode) (exact : Bool) (a : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fpRint fmt rm exact a = (fpRintVal fmt rm a, fpRintFlags fmt exact a)
+
+unfoldable pub fpMinMaxVal :
+    (fmt : FpFormat) (isMax isNum : Bool) (a b : Bits (FpFormat-width fmt)) → Bits (FpFormat-width fmt)
+fpMinMaxVal fmt isMax isNum a b =
+  let pair : Bits (FpFormat-width fmt) × Bits (FpFormat-width fmt) =
+    if isNum && ! fpIsSignalingNaN fmt a && ! fpIsSignalingNaN fmt b then
+      if fpIsNaN fmt a && ! fpIsNaN fmt b then (b, b)
+      else if fpIsNaN fmt b && ! fpIsNaN fmt a then (a, a)
+      else (a, b)
+    else (a, b) in
+  let a' = pair.0 in
+  let b' = pair.1 in
+  elim (processNaNs2 fmt a' b') [
+    some r ↦ r.0
+  | none ↦
+      if fpIsZero fmt a' && fpIsZero fmt b' then
+        (let sOut = if isMax then Bits.msb a' && Bits.msb b' else Bits.msb a' || Bits.msb b' in
+         BitVec.ofNat (FpFormat-width fmt) (FpFormat-packZero fmt sOut))
+      else if isMax then
+        if fpLt fmt b' a' then a' else b'
+      else
+        if fpLt fmt a' b' then a' else b' ]
+
+unfoldable pub fpMinMax :
+    (fmt : FpFormat) (isMax isNum : Bool) (a b : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fpMinMax fmt isMax isNum a b =
+  (fpMinMaxVal fmt isMax isNum a b,
+   if fpIsSignalingNaN fmt a || fpIsSignalingNaN fmt b then fpsrIOC else 0 # 32)
+
+unfoldable pub fpFma :
+    (fmt : FpFormat) (rm : FpRoundMode) (addend x y : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fpFma fmt rm addend x y =
+  let quietBit = BitVec.ofNat (FpFormat-width fmt) (natShl 1 (fmt.fracBits - 1)) in
+  let infZeroInvalid = (fpIsInf fmt x && fpIsZero fmt y) || (fpIsZero fmt x && fpIsInf fmt y) in
+  if fpIsSignalingNaN fmt addend then
+    (addend ||| quietBit, fpsrIOC)
+  else if fpIsSignalingNaN fmt x then
+    (x ||| quietBit, fpsrIOC)
+  else if fpIsSignalingNaN fmt y then
+    (y ||| quietBit, fpsrIOC)
+  else if fpIsNaN fmt addend then
+    if infZeroInvalid then (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC) else (addend, 0 # 32)
+  else if fpIsNaN fmt x then
+    (x, 0 # 32)
+  else if fpIsNaN fmt y then
+    (y, 0 # 32)
+  else if infZeroInvalid then
+    (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC)
+  else
+    let signP = Bits.msb x != Bits.msb y in
+    if fpIsInf fmt x || fpIsInf fmt y then
+      if fpIsInf fmt addend then
+        if Bits.msb addend == signP then (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packInf fmt signP), 0 # 32)
+        else (BitVec.ofNat (FpFormat-width fmt) (defaultNaN fmt), fpsrIOC)
+      else
+        (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packInf fmt signP), 0 # 32)
+    else if fpIsInf fmt addend then
+      (addend, 0 # 32)
+    else if fpIsZero fmt x || fpIsZero fmt y then
+      if fpIsZero fmt addend then
+        (let sOut = if Bits.msb addend == signP then Bits.msb addend else rm == RTN in
+         (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packZero fmt sOut), 0 # 32))
+      else
+        (addend, 0 # 32)
+    else if fpIsZero fmt addend then
+      fpMul fmt rm x y
+    else
+      let f1 = FpFormat-unpackFinite fmt (Bits.toNat x) in
+      let f2 = FpFormat-unpackFinite fmt (Bits.toNat y) in
+      let fA = FpFormat-unpackFinite fmt (Bits.toNat addend) in
+      let r = addFiniteDyadic fmt rm (Bits.msb addend) fA.1 fA.2 signP (f1.1 * f2.1) (f1.2 + f2.2) in
+      (BitVec.ofNat (FpFormat-width fmt) r.0, r.1)
+
+unfoldable pub fpConvert :
+    (src dst : FpFormat) (rm : FpRoundMode) (x : Bits (FpFormat-width src)) →
+    Bits (FpFormat-width dst) × Bits 32
+fpConvert src dst rm x =
+  let u = FpFormat-unpackRaw src (Bits.toNat x) in
+  let sign = u.0 in
+  let frac = u.2 in
+  elim (FpFormat-unpackFp src x) [
+    fpNan signaling ↦
+      let qfrac =
+        if src.fracBits ≤ᵇ dst.fracBits then
+          natShl (Nat.lor frac (natShl 1 (src.fracBits - 1))) (dst.fracBits - src.fracBits)
+        else
+          Nat.lor (natShr frac (src.fracBits - dst.fracBits)) (natShl 1 (dst.fracBits - 1)) in
+      (BitVec.ofNat (FpFormat-width dst) (FpFormat-packNat dst sign (FpFormat-maxExp dst) qfrac),
+       if signaling then fpsrIOC else 0 # 32)
+  | fpInf _ ↦ (BitVec.ofNat (FpFormat-width dst) (FpFormat-packInf dst sign), 0 # 32)
+  | fpZero _ ↦ (BitVec.ofNat (FpFormat-width dst) (FpFormat-packZero dst sign), 0 # 32)
+  | fpFinite _ sig exp2 ↦
+      let r = roundDyadic dst rm sign sig exp2 false in
+      (BitVec.ofNat (FpFormat-width dst) r.0, r.1) ]
+
+unfoldable pub fpToInt :
+    (fmt : FpFormat) (intWidth : Nat) (unsigned : Bool) (rm : FpRoundMode) (fbits : Nat)
+    (x : Bits (FpFormat-width fmt)) → Bits intWidth × Bits 32
+fpToInt fmt intWidth unsigned rm fbits x =
+  let minInt = if unsigned then Int.ofNat 0 else Int.neg (Int.ofNat (natShl 1 (intWidth - 1))) in
+  let maxInt =
+    if unsigned then Int.ofNat (natShl 1 intWidth - 1)
+    else Int.ofNat (natShl 1 (intWidth - 1) - 1) in
+  let clampToBv : Int → Bits intWidth = λ v.
+    let clamped = if Int.blt v minInt then minInt else if Int.blt maxInt v then maxInt else v in
+    if unsigned then BitVec.ofNat intWidth (Int.toNat clamped) else BitVec.ofInt intWidth clamped in
+  elim (FpFormat-unpackFp fmt x) [
+    fpNan _ ↦ (0 # intWidth, fpsrIOC)
+  | fpInf sign ↦ (clampToBv (if sign then minInt else maxInt), fpsrIOC)
+  | fpZero _ ↦ (0 # intWidth, 0 # 32)
+  | fpFinite sign sig exp2 ↦
+      let e = exp2 + Int.ofNat fbits in
+      if Int.ble (Int.ofNat 0) e then
+        if Int.blt (Int.ofNat 70) e then
+          (clampToBv (if sign then minInt else maxInt), fpsrIOC)
+        else
+          (let mag = natShl sig (Int.toNat e) in
+           let val = if sign then Int.neg (Int.ofNat mag) else Int.ofNat mag in
+           (clampToBv val, if Int.blt val minInt || Int.blt maxInt val then fpsrIOC else 0 # 32))
+      else
+        let rs = rshiftWithRoundSticky 120 sig (Int.toNat (Int.neg e)) false in
+        let quot = rs.0 in
+        let roundBit = rs.1 in
+        let stickyBit = rs.2 in
+        let inc = fpRoundIncrement sign rm (Nat.land quot 1 != 0) roundBit stickyBit in
+        let mag = if inc then quot + 1 else quot in
+        let val = if sign then Int.neg (Int.ofNat mag) else Int.ofNat mag in
+        let flags =
+          if Int.blt val minInt || Int.blt maxInt val then fpsrIOC
+          else if roundBit || stickyBit then fpsrIXC
+          else 0 # 32 in
+        (clampToBv val, flags) ]
+
+unfoldable pub fixedToFp :
+    (fmt : FpFormat) {intWidth : Nat} (unsigned : Bool) (rm : FpRoundMode) (fbits : Nat)
+    (x : Bits intWidth) → Bits (FpFormat-width fmt) × Bits 32
+fixedToFp fmt {intWidth} unsigned rm fbits x =
+  if x == 0 # intWidth then
+    (BitVec.ofNat (FpFormat-width fmt) (FpFormat-packZero fmt false), 0 # 32)
+  else
+    let sign = if unsigned then false else Bits.msb x in
+    let mag = if ! unsigned && Bits.msb x then Bits.toNat ((0 # intWidth) - x) else Bits.toNat x in
+    let r = roundDyadic fmt rm sign mag (Int.neg (Int.ofNat fbits)) false in
+    (BitVec.ofNat (FpFormat-width fmt) r.0, r.1)
+
+unfoldable pub fpCmp :
+    (fmt : FpFormat) (signalNaN : Bool) (a b : Bits (FpFormat-width fmt)) → PState × Bits 32
+fpCmp fmt signalNaN a b =
+  let pstate : PState =
+    if fpIsNaN fmt a || fpIsNaN fmt b then
+      record { n = false; z = false; c = true; v = true }
+    else if fpEq fmt a b then
+      record { n = false; z = true; c = true; v = false }
+    else if fpLt fmt a b then
+      record { n = true; z = false; c = false; v = false }
+    else
+      record { n = false; z = false; c = true; v = false } in
+  let flags : Bits 32 =
+    if signalNaN then
+      if fpIsNaN fmt a || fpIsNaN fmt b then fpsrIOC else 0 # 32
+    else
+      if fpIsSignalingNaN fmt a || fpIsSignalingNaN fmt b then fpsrIOC else 0 # 32 in
+  (pstate, flags)
+
+-- AdvSIMD FP comparisons (from `Arm64/Trusted/ISA/SimdFp.lean`).
+unfoldable pub fpCompareEQ :
+    (fmt : FpFormat) (a b : Bits (FpFormat-width fmt)) → Bool × Bits 32
+fpCompareEQ fmt a b =
+  if fpIsNaN fmt a || fpIsNaN fmt b then
+    (false, if fpIsSignalingNaN fmt a || fpIsSignalingNaN fmt b then fpsrIOC else 0 # 32)
+  else (fpEq fmt a b, 0 # 32)
+
+unfoldable pub fpCompareGE :
+    (fmt : FpFormat) (a b : Bits (FpFormat-width fmt)) → Bool × Bits 32
+fpCompareGE fmt a b =
+  if fpIsNaN fmt a || fpIsNaN fmt b then (false, fpsrIOC)
+  else (fpEq fmt a b || fpLt fmt b a, 0 # 32)
+
+unfoldable pub fpCompareGT :
+    (fmt : FpFormat) (a b : Bits (FpFormat-width fmt)) → Bool × Bits 32
+fpCompareGT fmt a b =
+  if fpIsNaN fmt a || fpIsNaN fmt b then (false, fpsrIOC)
+  else (fpLt fmt b a, 0 # 32)
+
+unfoldable pub fp1Op :
+    (fmt : FpFormat) (opcode : Bits 6) (x : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fp1Op fmt opcode x =
+  let k = Bits.toNat opcode in
+  if k == 0x00 then (x, 0 # 32)
+  else if k == 0x01 then (fpAbs fmt x, 0 # 32)
+  else if k == 0x02 then (fpNeg fmt x, 0 # 32)
+  else if k == 0x03 then fpSqrt fmt RNE x
+  else if k == 0x08 then fpRint fmt RNE false x
+  else if k == 0x09 then fpRint fmt RTP false x
+  else if k == 0x0a then fpRint fmt RTN false x
+  else if k == 0x0b then fpRint fmt RTZ false x
+  else if k == 0x0c then fpRint fmt RNA false x
+  else if k == 0x0e then fpRint fmt RNE true x
+  else if k == 0x0f then fpRint fmt RNE false x
+  else (x, 0 # 32)
+
+unfoldable pub fp2Op :
+    (fmt : FpFormat) (opcode : Bits 4) (a b : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fp2Op fmt opcode a b =
+  let k = Bits.toNat opcode in
+  if k == 0x0 then fpMul fmt RNE a b
+  else if k == 0x1 then fpDiv fmt RNE a b
+  else if k == 0x2 then fpAdd fmt RNE a b
+  else if k == 0x3 then fpSub fmt RNE a b
+  else if k == 0x4 then fpMinMax fmt true false a b
+  else if k == 0x5 then fpMinMax fmt false false a b
+  else if k == 0x6 then fpMinMax fmt true true a b
+  else if k == 0x7 then fpMinMax fmt false true a b
+  else if k == 0x8 then fpNMul fmt RNE a b
+  else (0 # (FpFormat-width fmt), 0 # 32)
+
+unfoldable pub fp3Op :
+    (fmt : FpFormat) (o1 o0 : Bool) (vn vm va : Bits (FpFormat-width fmt)) →
+    Bits (FpFormat-width fmt) × Bits 32
+fp3Op fmt o1 o0 vn vm va =
+  let addend = if o1 then fpNeg fmt va else va in
+  let op1 = if o1 != o0 then fpNeg fmt vn else vn in
+  fpFma fmt RNE addend op1 vm

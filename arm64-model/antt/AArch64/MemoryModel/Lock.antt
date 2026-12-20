@@ -1,0 +1,526 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- ARMv8 axiomatic correctness proofs for Rattle's runtime lock protocol as emitted in `arith`'s
+-- `__rt_main`:
+--   * `casal` acquire → `stlr` release on the stdout lock word
+--   * `swpal` atomic swap on the thread-count word
+--
+-- General theorems (quantified over any event type `E` and any ARMv8-consistent execution `X`):
+--   1. `casal_mutual_exclusion`         : two concurrent `casal` RMWs reading the same unlocked
+--                                         write cannot both succeed (`co`-ordered writes contradict
+--                                         the ARMv8 `Atomic` axiom).
+--   2. `lock_critical_section_ordered`  : any event before `stlr` release is `ob`-ordered before
+--                                         any event after a `casal` acquire that reads from it.
+--   3. `lock_release_acquire_mp`        : message passing across `stlr` → `casal` — a critical-
+--                                         section read after `casal` cannot observe a write stale
+--                                         relative to a write before `stlr` (`fre` closes an `ob`
+--                                         cycle).
+--   4. `swpal_no_lost_update`           : two concurrent `swpal` RMWs on the thread-count word
+--                                         cannot both read from the same prior write.
+--   5. `swpal_handoff_ob`               : `swpal` (acquire + release) orders pre-swap events
+--                                         before post-swap events across `rfe`.
+--
+-- Concrete witness (non-vacuity):
+--   6. `lock_handoff_allowed`           : a complete 2-thread `casal → payload → stlr → casal →
+--                                         payload → stlr` execution is ARMv8-consistent.
+use AArch64.MemoryModel.Model.{
+    Acq, Consistent, Event, Execution, IsAcq, IsRel, PlainR, PlainW, Rd, RelW, Wr, atomic_absurd,
+    extRel, fr, frI, internalRel, ob, obBase, ob_acq_po, ob_fre, ob_po_rel, ob_rfe, ob_step,
+    ob_trans, rfe
+}
+use AArch64.MemoryModel.Rel.{Empty, Rel, acyclic_of_rank, cycle4_absurd}
+use X86.Init.{Nat, false, inl, inr, none, some, true, ◌<◌, ◌⊎◌}
+use std.Path.{ap}
+
+-- ==========================================================================
+-- General theorems over any ARMv8-consistent candidate execution
+-- ==========================================================================
+module _ {E : Type 0} (X : Execution E) where
+
+  -- 1. Mutual exclusion of `casal` lock acquisition:
+  -- Two `casal` RMWs (`r1 --rmw--> w1` and `r2 --rmw--> w2`) on distinct threads reading from the
+  -- same unlocked write `w0` cannot both succeed with `co`-ordered writes.
+  pub casal_mutual_exclusion :
+      Consistent X
+      → {w0 r1 w1 r2 w2 : E}
+      → X.rf w0 r1 → X.rf w0 r2
+      → X.rmw r1 w1 → X.rmw r2 w2
+      → X.co w0 w1 → X.co w0 w2
+      → extRel X r1 w2 → extRel X r2 w1
+      → extRel X w1 w2 → extRel X w2 w1
+      → (X.co w1 w2 ⊎ X.co w2 w1)
+      → ⊥
+  casal_mutual_exclusion (_, _, atomicAx) {w0} {r1} {w1} {r2} {w2}
+      rf1 rf2 rm1 rm2 c01 c02 er1w2 er2w1 ew1w2 ew2w1 (inl c12) =
+    atomic_absurd X atomicAx {r = r2} {w = w2} {w' = w1}
+      rm2 (frI X {w = w0} {r = r2} {w' = w1} rf2 c01, er2w1) (c12, ew1w2)
+  casal_mutual_exclusion (_, _, atomicAx) {w0} {r1} {w1} {r2} {w2}
+      rf1 rf2 rm1 rm2 c01 c02 er1w2 er2w1 ew1w2 ew2w1 (inr c21) =
+    atomic_absurd X atomicAx {r = r1} {w = w1} {w' = w2}
+      rm1 (frI X {w = w0} {r = r1} {w' = w2} rf1 c02, er1w2) (c21, ew2w1)
+
+  -- 2. Critical-section ordering across `stlr` release → `casal` acquire:
+  -- Any event `e1` program-ordered before `stlr` (`rel1`) is `ob`-ordered before any event `e2`
+  -- program-ordered after `casal`'s acquire read (`acqR2`) whenever `rfe rel1 acqR2`.
+  pub lock_critical_section_ordered :
+      {e1 rel1 acqR2 e2 : E}
+      → X.po e1 rel1 → IsRel (X.ev rel1)
+      → rfe X rel1 acqR2
+      → IsAcq (X.ev acqR2) → X.po acqR2 e2
+      → ob X e1 e2
+  lock_critical_section_ordered {e1} {rel1} {acqR2} {e2} p1 rl rf12 aq p2 =
+    ob_trans X
+      (ob_step X (ob_po_rel X {x = e1} {y = rel1} p1 rl))
+      (ob_trans X
+        (ob_step X (ob_rfe X {x = rel1} {y = acqR2} rf12))
+        (ob_step X (ob_acq_po X {x = acqR2} {y = e2} (inl aq) p2)))
+
+  -- 3. Release→Acquire message passing for the lock protocol (`stlr` → `casal`):
+  -- If T1 writes payload `p1` before `stlr` (`rel1`), and T2 acquires the lock via `casal`
+  -- (`acqR2`) reading from `rel1` and then reads payload `p2`, T2 cannot observe a stale payload
+  -- write `p0` ordered `co p0 p1`.
+  pub lock_release_acquire_mp :
+      Consistent X
+      → {p0 p1 rel1 acqR2 p2 : E}
+      → X.po p1 rel1 → IsRel (X.ev rel1)
+      → rfe X rel1 acqR2
+      → IsAcq (X.ev acqR2) → X.po acqR2 p2
+      → X.rf p0 p2 → X.co p0 p1 → extRel X p2 p1
+      → ⊥
+  lock_release_acquire_mp (_, extAx, _) {p0} {p1} {rel1} {acqR2} {p2}
+      po1 rl rf12 aq po2 rfp cp ep =
+    cycle4_absurd extAx
+      (ob_po_rel X {x = p1} {y = rel1} po1 rl)
+      (ob_rfe X {x = rel1} {y = acqR2} rf12)
+      (ob_acq_po X {x = acqR2} {y = p2} (inl aq) po2)
+      (ob_fre X {x = p2} {y = p1} (frI X {w = p0} {r = p2} {w' = p1} rfp cp, ep))
+
+  -- 4. No lost updates for `swpal` on the thread-count word:
+  -- Two concurrent `swpal` RMWs on distinct threads cannot both read from the same prior write
+  -- `w0` when their writes are `co`-ordered (direct consequence of `Atomic`).
+  pub swpal_no_lost_update :
+      Consistent X
+      → {w0 r1 w1 r2 w2 : E}
+      → X.rf w0 r1 → X.rf w0 r2
+      → X.rmw r1 w1 → X.rmw r2 w2
+      → X.co w0 w1 → X.co w0 w2
+      → extRel X r1 w2 → extRel X r2 w1
+      → extRel X w1 w2 → extRel X w2 w1
+      → (X.co w1 w2 ⊎ X.co w2 w1)
+      → ⊥
+  swpal_no_lost_update = casal_mutual_exclusion
+
+  -- 5. `swpal` acquire-release handoff:
+  -- Any event before T1's `swpal` write (`w1`, which has `RelW`) is `ob`-ordered before any event
+  -- after T2's `swpal` read (`r2`, which has `Acq`) when `rfe w1 r2`.
+  pub swpal_handoff_ob :
+      {e1 w1 r2 e2 : E}
+      → X.po e1 w1 → IsRel (X.ev w1)
+      → rfe X w1 r2
+      → IsAcq (X.ev r2) → X.po r2 e2
+      → ob X e1 e2
+  swpal_handoff_ob = lock_critical_section_ordered
+
+-- ==========================================================================
+-- Concrete witness: valid 2-thread `casal → payload → stlr` lock handoff
+-- ==========================================================================
+-- Locations: lock = 0, payload = 1.
+-- Init: Il (lock=0), Ip (payload=0).
+-- T0: R0 (casal Rd Acq lock=0) --rmw--> W0 (casal Wr RelW lock=1)
+--     -> Wp1 (Wr payload=42) -> Stlr0 (Wr RelW lock=0)
+-- T1: R1 (casal Rd Acq lock=0, rf from Stlr0) --rmw--> W1 (casal Wr RelW lock=1)
+--     -> Rp1 (Rd payload=42, rf from Wp1) -> Stlr1 (Wr RelW lock=0)
+pub data LockHandoffE : Type 0 where
+  lh_Il lh_Ip lh_R0 lh_W0 lh_Wp1 lh_Stlr0 lh_R1 lh_W1 lh_Rp1 lh_Stlr1 : LockHandoffE
+
+abbrev lhEv : LockHandoffE → Event
+lhEv lh_Il    = record { tid = none;   loc = some 0; kind = Wr PlainW false; val = 0  }
+lhEv lh_Ip    = record { tid = none;   loc = some 1; kind = Wr PlainW false; val = 0  }
+lhEv lh_R0    = record { tid = some 0; loc = some 0; kind = Rd Acq    true;  val = 0  }
+lhEv lh_W0    = record { tid = some 0; loc = some 0; kind = Wr RelW   true;  val = 1  }
+lhEv lh_Wp1   = record { tid = some 0; loc = some 1; kind = Wr PlainW false; val = 42 }
+lhEv lh_Stlr0 = record { tid = some 0; loc = some 0; kind = Wr RelW   false; val = 0  }
+lhEv lh_R1    = record { tid = some 1; loc = some 0; kind = Rd Acq    true;  val = 0  }
+lhEv lh_W1    = record { tid = some 1; loc = some 0; kind = Wr RelW   true;  val = 1  }
+lhEv lh_Rp1   = record { tid = some 1; loc = some 1; kind = Rd PlainR false; val = 42 }
+lhEv lh_Stlr1 = record { tid = some 1; loc = some 0; kind = Wr RelW   false; val = 0  }
+
+abbrev lhRank : LockHandoffE → Nat
+lhRank lh_Il    = 0
+lhRank lh_Ip    = 1
+lhRank lh_R0    = 2
+lhRank lh_W0    = 3
+lhRank lh_Wp1   = 4
+lhRank lh_Stlr0 = 5
+lhRank lh_R1    = 6
+lhRank lh_W1    = 7
+lhRank lh_Rp1   = 8
+lhRank lh_Stlr1 = 9
+
+abbrev lhPo : Rel LockHandoffE
+lhPo lh_R0  lh_W0    = Unit {0}
+lhPo lh_R0  lh_Wp1   = Unit {0}
+lhPo lh_R0  lh_Stlr0 = Unit {0}
+lhPo lh_W0  lh_Wp1   = Unit {0}
+lhPo lh_W0  lh_Stlr0 = Unit {0}
+lhPo lh_Wp1 lh_Stlr0 = Unit {0}
+lhPo lh_R1  lh_W1    = Unit {0}
+lhPo lh_R1  lh_Rp1   = Unit {0}
+lhPo lh_R1  lh_Stlr1 = Unit {0}
+lhPo lh_W1  lh_Rp1   = Unit {0}
+lhPo lh_W1  lh_Stlr1 = Unit {0}
+lhPo lh_Rp1 lh_Stlr1 = Unit {0}
+lhPo _      _        = ⊥
+
+abbrev lhRf : Rel LockHandoffE
+lhRf lh_Il    lh_R0  = Unit {0}
+lhRf lh_Stlr0 lh_R1  = Unit {0}
+lhRf lh_Wp1   lh_Rp1 = Unit {0}
+lhRf _        _      = ⊥
+
+abbrev lhCo : Rel LockHandoffE
+-- Lock coherence: Il -> W0 -> Stlr0 -> W1 -> Stlr1
+lhCo lh_Il    lh_W0    = Unit {0}
+lhCo lh_Il    lh_Stlr0 = Unit {0}
+lhCo lh_Il    lh_W1    = Unit {0}
+lhCo lh_Il    lh_Stlr1 = Unit {0}
+lhCo lh_W0    lh_Stlr0 = Unit {0}
+lhCo lh_W0    lh_W1    = Unit {0}
+lhCo lh_W0    lh_Stlr1 = Unit {0}
+lhCo lh_Stlr0 lh_W1    = Unit {0}
+lhCo lh_Stlr0 lh_Stlr1 = Unit {0}
+lhCo lh_W1    lh_Stlr1 = Unit {0}
+-- Payload coherence: Ip -> Wp1
+lhCo lh_Ip    lh_Wp1   = Unit {0}
+lhCo _        _        = ⊥
+
+abbrev lhRmw : Rel LockHandoffE
+lhRmw lh_R0 lh_W0 = Unit {0}
+lhRmw lh_R1 lh_W1 = Unit {0}
+lhRmw _     _     = ⊥
+
+abbrev pub lockHandoffExec : Execution LockHandoffE
+lockHandoffExec = record {
+  ev = lhEv; po = lhPo; rf = lhRf; co = lhCo;
+  addr = Empty; dataDep = Empty; ctrl = Empty; rmw = lhRmw }
+
+lh_po_lt : (x y : LockHandoffE) → lhPo x y → lhRank x < lhRank y
+lh_po_lt lh_R0  lh_W0    _ = omega
+lh_po_lt lh_R0  lh_Wp1   _ = omega
+lh_po_lt lh_R0  lh_Stlr0 _ = omega
+lh_po_lt lh_W0  lh_Wp1   _ = omega
+lh_po_lt lh_W0  lh_Stlr0 _ = omega
+lh_po_lt lh_Wp1 lh_Stlr0 _ = omega
+lh_po_lt lh_R1  lh_W1    _ = omega
+lh_po_lt lh_R1  lh_Rp1   _ = omega
+lh_po_lt lh_R1  lh_Stlr1 _ = omega
+lh_po_lt lh_W1  lh_Rp1   _ = omega
+lh_po_lt lh_W1  lh_Stlr1 _ = omega
+lh_po_lt lh_Rp1 lh_Stlr1 _ = omega
+lh_po_lt lh_Il    _        h = absurd h
+lh_po_lt lh_Ip    _        h = absurd h
+lh_po_lt lh_R0    lh_Il    h = absurd h
+lh_po_lt lh_R0    lh_Ip    h = absurd h
+lh_po_lt lh_R0    lh_R0    h = absurd h
+lh_po_lt lh_R0    lh_R1    h = absurd h
+lh_po_lt lh_R0    lh_W1    h = absurd h
+lh_po_lt lh_R0    lh_Rp1   h = absurd h
+lh_po_lt lh_R0    lh_Stlr1 h = absurd h
+lh_po_lt lh_W0    lh_Il    h = absurd h
+lh_po_lt lh_W0    lh_Ip    h = absurd h
+lh_po_lt lh_W0    lh_R0    h = absurd h
+lh_po_lt lh_W0    lh_W0    h = absurd h
+lh_po_lt lh_W0    lh_R1    h = absurd h
+lh_po_lt lh_W0    lh_W1    h = absurd h
+lh_po_lt lh_W0    lh_Rp1   h = absurd h
+lh_po_lt lh_W0    lh_Stlr1 h = absurd h
+lh_po_lt lh_Wp1   lh_Il    h = absurd h
+lh_po_lt lh_Wp1   lh_Ip    h = absurd h
+lh_po_lt lh_Wp1   lh_R0    h = absurd h
+lh_po_lt lh_Wp1   lh_W0    h = absurd h
+lh_po_lt lh_Wp1   lh_Wp1   h = absurd h
+lh_po_lt lh_Wp1   lh_R1    h = absurd h
+lh_po_lt lh_Wp1   lh_W1    h = absurd h
+lh_po_lt lh_Wp1   lh_Rp1   h = absurd h
+lh_po_lt lh_Wp1   lh_Stlr1 h = absurd h
+lh_po_lt lh_Stlr0 _        h = absurd h
+lh_po_lt lh_R1    lh_Il    h = absurd h
+lh_po_lt lh_R1    lh_Ip    h = absurd h
+lh_po_lt lh_R1    lh_R0    h = absurd h
+lh_po_lt lh_R1    lh_W0    h = absurd h
+lh_po_lt lh_R1    lh_Wp1   h = absurd h
+lh_po_lt lh_R1    lh_Stlr0 h = absurd h
+lh_po_lt lh_R1    lh_R1    h = absurd h
+lh_po_lt lh_W1    lh_Il    h = absurd h
+lh_po_lt lh_W1    lh_Ip    h = absurd h
+lh_po_lt lh_W1    lh_R0    h = absurd h
+lh_po_lt lh_W1    lh_W0    h = absurd h
+lh_po_lt lh_W1    lh_Wp1   h = absurd h
+lh_po_lt lh_W1    lh_Stlr0 h = absurd h
+lh_po_lt lh_W1    lh_R1    h = absurd h
+lh_po_lt lh_W1    lh_W1    h = absurd h
+lh_po_lt lh_Rp1   lh_Il    h = absurd h
+lh_po_lt lh_Rp1   lh_Ip    h = absurd h
+lh_po_lt lh_Rp1   lh_R0    h = absurd h
+lh_po_lt lh_Rp1   lh_W0    h = absurd h
+lh_po_lt lh_Rp1   lh_Wp1   h = absurd h
+lh_po_lt lh_Rp1   lh_Stlr0 h = absurd h
+lh_po_lt lh_Rp1   lh_R1    h = absurd h
+lh_po_lt lh_Rp1   lh_W1    h = absurd h
+lh_po_lt lh_Rp1   lh_Rp1   h = absurd h
+lh_po_lt lh_Stlr1 _        h = absurd h
+
+lh_rf_lt : (x y : LockHandoffE) → lhRf x y → lhRank x < lhRank y
+lh_rf_lt lh_Il    lh_R0  _ = omega
+lh_rf_lt lh_Stlr0 lh_R1  _ = omega
+lh_rf_lt lh_Wp1   lh_Rp1 _ = omega
+lh_rf_lt lh_Il    lh_Il    h = absurd h
+lh_rf_lt lh_Il    lh_Ip    h = absurd h
+lh_rf_lt lh_Il    lh_W0    h = absurd h
+lh_rf_lt lh_Il    lh_Wp1   h = absurd h
+lh_rf_lt lh_Il    lh_Stlr0 h = absurd h
+lh_rf_lt lh_Il    lh_R1    h = absurd h
+lh_rf_lt lh_Il    lh_W1    h = absurd h
+lh_rf_lt lh_Il    lh_Rp1   h = absurd h
+lh_rf_lt lh_Il    lh_Stlr1 h = absurd h
+lh_rf_lt lh_Ip    _        h = absurd h
+lh_rf_lt lh_R0    _        h = absurd h
+lh_rf_lt lh_W0    _        h = absurd h
+lh_rf_lt lh_Wp1   lh_Il    h = absurd h
+lh_rf_lt lh_Wp1   lh_Ip    h = absurd h
+lh_rf_lt lh_Wp1   lh_R0    h = absurd h
+lh_rf_lt lh_Wp1   lh_W0    h = absurd h
+lh_rf_lt lh_Wp1   lh_Wp1   h = absurd h
+lh_rf_lt lh_Wp1   lh_Stlr0 h = absurd h
+lh_rf_lt lh_Wp1   lh_R1    h = absurd h
+lh_rf_lt lh_Wp1   lh_W1    h = absurd h
+lh_rf_lt lh_Wp1   lh_Stlr1 h = absurd h
+lh_rf_lt lh_Stlr0 lh_Il    h = absurd h
+lh_rf_lt lh_Stlr0 lh_Ip    h = absurd h
+lh_rf_lt lh_Stlr0 lh_R0    h = absurd h
+lh_rf_lt lh_Stlr0 lh_W0    h = absurd h
+lh_rf_lt lh_Stlr0 lh_Wp1   h = absurd h
+lh_rf_lt lh_Stlr0 lh_Stlr0 h = absurd h
+lh_rf_lt lh_Stlr0 lh_W1    h = absurd h
+lh_rf_lt lh_Stlr0 lh_Rp1   h = absurd h
+lh_rf_lt lh_Stlr0 lh_Stlr1 h = absurd h
+lh_rf_lt lh_R1    _        h = absurd h
+lh_rf_lt lh_W1    _        h = absurd h
+lh_rf_lt lh_Rp1   _        h = absurd h
+lh_rf_lt lh_Stlr1 _        h = absurd h
+
+lh_co_lt : (x y : LockHandoffE) → lhCo x y → lhRank x < lhRank y
+lh_co_lt lh_Il    lh_W0    _ = omega
+lh_co_lt lh_Il    lh_Stlr0 _ = omega
+lh_co_lt lh_Il    lh_W1    _ = omega
+lh_co_lt lh_Il    lh_Stlr1 _ = omega
+lh_co_lt lh_W0    lh_Stlr0 _ = omega
+lh_co_lt lh_W0    lh_W1    _ = omega
+lh_co_lt lh_W0    lh_Stlr1 _ = omega
+lh_co_lt lh_Stlr0 lh_W1    _ = omega
+lh_co_lt lh_Stlr0 lh_Stlr1 _ = omega
+lh_co_lt lh_W1    lh_Stlr1 _ = omega
+lh_co_lt lh_Ip    lh_Wp1   _ = omega
+lh_co_lt lh_Il    lh_Il    h = absurd h
+lh_co_lt lh_Il    lh_Ip    h = absurd h
+lh_co_lt lh_Il    lh_R0    h = absurd h
+lh_co_lt lh_Il    lh_Wp1   h = absurd h
+lh_co_lt lh_Il    lh_R1    h = absurd h
+lh_co_lt lh_Il    lh_Rp1   h = absurd h
+lh_co_lt lh_Ip    lh_Il    h = absurd h
+lh_co_lt lh_Ip    lh_Ip    h = absurd h
+lh_co_lt lh_Ip    lh_R0    h = absurd h
+lh_co_lt lh_Ip    lh_W0    h = absurd h
+lh_co_lt lh_Ip    lh_Stlr0 h = absurd h
+lh_co_lt lh_Ip    lh_R1    h = absurd h
+lh_co_lt lh_Ip    lh_W1    h = absurd h
+lh_co_lt lh_Ip    lh_Rp1   h = absurd h
+lh_co_lt lh_Ip    lh_Stlr1 h = absurd h
+lh_co_lt lh_R0    _        h = absurd h
+lh_co_lt lh_W0    lh_Il    h = absurd h
+lh_co_lt lh_W0    lh_Ip    h = absurd h
+lh_co_lt lh_W0    lh_R0    h = absurd h
+lh_co_lt lh_W0    lh_W0    h = absurd h
+lh_co_lt lh_W0    lh_Wp1   h = absurd h
+lh_co_lt lh_W0    lh_R1    h = absurd h
+lh_co_lt lh_W0    lh_Rp1   h = absurd h
+lh_co_lt lh_Wp1   _        h = absurd h
+lh_co_lt lh_Stlr0 lh_Il    h = absurd h
+lh_co_lt lh_Stlr0 lh_Ip    h = absurd h
+lh_co_lt lh_Stlr0 lh_R0    h = absurd h
+lh_co_lt lh_Stlr0 lh_W0    h = absurd h
+lh_co_lt lh_Stlr0 lh_Wp1   h = absurd h
+lh_co_lt lh_Stlr0 lh_Stlr0 h = absurd h
+lh_co_lt lh_Stlr0 lh_R1    h = absurd h
+lh_co_lt lh_Stlr0 lh_Rp1   h = absurd h
+lh_co_lt lh_R1    _        h = absurd h
+lh_co_lt lh_W1    lh_Il    h = absurd h
+lh_co_lt lh_W1    lh_Ip    h = absurd h
+lh_co_lt lh_W1    lh_R0    h = absurd h
+lh_co_lt lh_W1    lh_W0    h = absurd h
+lh_co_lt lh_W1    lh_Wp1   h = absurd h
+lh_co_lt lh_W1    lh_Stlr0 h = absurd h
+lh_co_lt lh_W1    lh_R1    h = absurd h
+lh_co_lt lh_W1    lh_W1    h = absurd h
+lh_co_lt lh_W1    lh_Rp1   h = absurd h
+lh_co_lt lh_Rp1   _        h = absurd h
+lh_co_lt lh_Stlr1 _        h = absurd h
+
+lh_fr_step : (w x y : LockHandoffE) → lhRf w x → lhCo w y → lhRank x < lhRank y
+lh_fr_step lh_Il lh_R0 lh_W0    _ _ = omega
+lh_fr_step lh_Il lh_R0 lh_Stlr0 _ _ = omega
+lh_fr_step lh_Il lh_R0 lh_W1    _ _ = omega
+lh_fr_step lh_Il lh_R0 lh_Stlr1 _ _ = omega
+lh_fr_step lh_Il lh_R0 lh_Il    _ c = absurd c
+lh_fr_step lh_Il lh_R0 lh_Ip    _ c = absurd c
+lh_fr_step lh_Il lh_R0 lh_R0    _ c = absurd c
+lh_fr_step lh_Il lh_R0 lh_Wp1   _ c = absurd c
+lh_fr_step lh_Il lh_R0 lh_R1    _ c = absurd c
+lh_fr_step lh_Il lh_R0 lh_Rp1   _ c = absurd c
+lh_fr_step lh_Il lh_Il    _ r _ = absurd r
+lh_fr_step lh_Il lh_Ip    _ r _ = absurd r
+lh_fr_step lh_Il lh_W0    _ r _ = absurd r
+lh_fr_step lh_Il lh_Wp1   _ r _ = absurd r
+lh_fr_step lh_Il lh_Stlr0 _ r _ = absurd r
+lh_fr_step lh_Il lh_R1    _ r _ = absurd r
+lh_fr_step lh_Il lh_W1    _ r _ = absurd r
+lh_fr_step lh_Il lh_Rp1   _ r _ = absurd r
+lh_fr_step lh_Il lh_Stlr1 _ r _ = absurd r
+lh_fr_step lh_Stlr0 lh_R1 lh_W1    _ _ = omega
+lh_fr_step lh_Stlr0 lh_R1 lh_Stlr1 _ _ = omega
+lh_fr_step lh_Stlr0 lh_R1 lh_Il    _ c = absurd c
+lh_fr_step lh_Stlr0 lh_R1 lh_Ip    _ c = absurd c
+lh_fr_step lh_Stlr0 lh_R1 lh_R0    _ c = absurd c
+lh_fr_step lh_Stlr0 lh_R1 lh_W0    _ c = absurd c
+lh_fr_step lh_Stlr0 lh_R1 lh_Wp1   _ c = absurd c
+lh_fr_step lh_Stlr0 lh_R1 lh_Stlr0 _ c = absurd c
+lh_fr_step lh_Stlr0 lh_R1 lh_R1    _ c = absurd c
+lh_fr_step lh_Stlr0 lh_R1 lh_Rp1   _ c = absurd c
+lh_fr_step lh_Stlr0 lh_Il    _ r _ = absurd r
+lh_fr_step lh_Stlr0 lh_Ip    _ r _ = absurd r
+lh_fr_step lh_Stlr0 lh_R0    _ r _ = absurd r
+lh_fr_step lh_Stlr0 lh_W0    _ r _ = absurd r
+lh_fr_step lh_Stlr0 lh_Wp1   _ r _ = absurd r
+lh_fr_step lh_Stlr0 lh_Stlr0 _ r _ = absurd r
+lh_fr_step lh_Stlr0 lh_W1    _ r _ = absurd r
+lh_fr_step lh_Stlr0 lh_Rp1   _ r _ = absurd r
+lh_fr_step lh_Stlr0 lh_Stlr1 _ r _ = absurd r
+lh_fr_step lh_Ip    _ _ r _ = absurd r
+lh_fr_step lh_R0    _ _ r _ = absurd r
+lh_fr_step lh_W0    _ _ r _ = absurd r
+lh_fr_step lh_Wp1   _ _ _ c = absurd c
+lh_fr_step lh_R1    _ _ r _ = absurd r
+lh_fr_step lh_W1    _ _ r _ = absurd r
+lh_fr_step lh_Rp1   _ _ r _ = absurd r
+lh_fr_step lh_Stlr1 _ _ r _ = absurd r
+
+lh_fr_lt : (x y : LockHandoffE) → fr lockHandoffExec x y → lhRank x < lhRank y
+lh_fr_lt x y (w, r, c) = lh_fr_step w x y r c
+
+lh_rmw_lt : (x y : LockHandoffE) → lhRmw x y → lhRank x < lhRank y
+lh_rmw_lt lh_R0 lh_W0 _ = omega
+lh_rmw_lt lh_R1 lh_W1 _ = omega
+lh_rmw_lt lh_Il    _        h = absurd h
+lh_rmw_lt lh_Ip    _        h = absurd h
+lh_rmw_lt lh_R0    lh_Il    h = absurd h
+lh_rmw_lt lh_R0    lh_Ip    h = absurd h
+lh_rmw_lt lh_R0    lh_R0    h = absurd h
+lh_rmw_lt lh_R0    lh_Wp1   h = absurd h
+lh_rmw_lt lh_R0    lh_Stlr0 h = absurd h
+lh_rmw_lt lh_R0    lh_R1    h = absurd h
+lh_rmw_lt lh_R0    lh_W1    h = absurd h
+lh_rmw_lt lh_R0    lh_Rp1   h = absurd h
+lh_rmw_lt lh_R0    lh_Stlr1 h = absurd h
+lh_rmw_lt lh_W0    _        h = absurd h
+lh_rmw_lt lh_Wp1   _        h = absurd h
+lh_rmw_lt lh_Stlr0 _        h = absurd h
+lh_rmw_lt lh_R1    lh_Il    h = absurd h
+lh_rmw_lt lh_R1    lh_Ip    h = absurd h
+lh_rmw_lt lh_R1    lh_R0    h = absurd h
+lh_rmw_lt lh_R1    lh_W0    h = absurd h
+lh_rmw_lt lh_R1    lh_Wp1   h = absurd h
+lh_rmw_lt lh_R1    lh_Stlr0 h = absurd h
+lh_rmw_lt lh_R1    lh_R1    h = absurd h
+lh_rmw_lt lh_R1    lh_Rp1   h = absurd h
+lh_rmw_lt lh_R1    lh_Stlr1 h = absurd h
+lh_rmw_lt lh_W1    _        h = absurd h
+lh_rmw_lt lh_Rp1   _        h = absurd h
+lh_rmw_lt lh_Stlr1 _        h = absurd h
+
+lh_int_lt : (x y : LockHandoffE) → internalRel lockHandoffExec x y → lhRank x < lhRank y
+lh_int_lt x y (inl (p, _))          = lh_po_lt x y p
+lh_int_lt x y (inr (inl (inl h)))   = lh_fr_lt x y h
+lh_int_lt x y (inr (inl (inr h)))   = lh_co_lt x y h
+lh_int_lt x y (inr (inr h))         = lh_rf_lt x y h
+
+lh_ob_lt : (x y : LockHandoffE) → obBase lockHandoffExec x y → lhRank x < lhRank y
+-- obs
+lh_ob_lt x y (inl (inl (r, _)))       = lh_rf_lt x y r
+lh_ob_lt x y (inl (inr (inl (f, _)))) = lh_fr_lt x y f
+lh_ob_lt x y (inl (inr (inr (c, _)))) = lh_co_lt x y c
+-- dob: addr, dataDep, ctrl are Empty
+lh_ob_lt x y (inr (inl (inl (inl h)))) = absurd h
+lh_ob_lt x y (inr (inl (inl (inr h)))) = absurd h
+lh_ob_lt x y (inr (inl (inr (inl (_, h, _))))) = absurd h
+lh_ob_lt x y (inr (inl (inr (inr (inl (_, inl h, _)))))) = absurd h
+lh_ob_lt x y (inr (inl (inr (inr (inl (_, inr (_, h, _), _)))))) = absurd h
+lh_ob_lt x y (inr (inl (inr (inr (inr (inl (_, h, _))))))) = absurd h
+lh_ob_lt x y (inr (inl (inr (inr (inr (inr (_, inl h, _))))))) = absurd h
+lh_ob_lt x y (inr (inl (inr (inr (inr (inr (_, inr h, _))))))) = absurd h
+-- aob
+lh_ob_lt x y (inr (inr (inl (inl h)))) = lh_rmw_lt x y h
+lh_ob_lt x y (inr (inr (inl (inr (z, (e1, _), (w, (r, _), (e2, _))))))) =
+  omega (lh_rf_lt z w r, ap lhRank e1, ap lhRank e2)
+-- bob: every clause is a chain of `po` and/or `coi`, all strictly increasing in `lhRank`!
+lh_ob_lt x y (inr (inr (inr (inl (f, p1, (f', (e, _), p2)))))) =
+  omega (lh_po_lt x f p1, ap lhRank e, lh_po_lt f' y p2)
+lh_ob_lt x y (inr (inr (inr (inr (inl (a, (e1, _), (b, p, (e2, _)))))))) =
+  omega (ap lhRank e1, lh_po_lt a b p, ap lhRank e2)
+lh_ob_lt x y (inr (inr (inr (inr (inr (inl (a, (e1, _), (f, p1, (f', (e2, _), p2))))))))) =
+  omega (ap lhRank e1, lh_po_lt a f p1, ap lhRank e2, lh_po_lt f' y p2)
+lh_ob_lt x y (inr (inr (inr (inr (inr (inr (inl (a, (e, _), p)))))))) =
+  omega (ap lhRank e, lh_po_lt a y p)
+lh_ob_lt x y (inr (inr (inr (inr (inr (inr (inr (inl (a, (e1, _), (f, p1, (f', (e2, _), (b, p2, (e3, _))))))))))))) =
+  omega (ap lhRank e1, lh_po_lt a f p1, ap lhRank e2, lh_po_lt f' b p2, ap lhRank e3)
+lh_ob_lt x y (inr (inr (inr (inr (inr (inr (inr (inr (inl (b, p, (e, _))))))))))) =
+  omega (lh_po_lt x b p, ap lhRank e)
+lh_ob_lt x y (inr (inr (inr (inr (inr (inr (inr (inr (inr (b, p, (b', (e, _), (c, _)))))))))))) =
+  omega (lh_po_lt x b p, ap lhRank e, lh_co_lt b' y c)
+
+-- Atomicity holds: for both RMW pairs (R0, W0) and (R1, W1), `lhRank r + 1 = lhRank w`, so no
+-- intermediate event `w'` can satisfy `lhRank r < lhRank w' < lhRank w`!
+lh_atomic_step : (r w w' : LockHandoffE) → lhRmw r w → lhRank r < lhRank w' → lhRank w' < lhRank w → ⊥
+lh_atomic_step lh_R0 lh_W0 _ _ h1 h2 = omega (h1, h2)
+lh_atomic_step lh_R1 lh_W1 _ _ h1 h2 = omega (h1, h2)
+lh_atomic_step lh_Il    _        _ rm _ _ = rm
+lh_atomic_step lh_Ip    _        _ rm _ _ = rm
+lh_atomic_step lh_R0    lh_Il    _ rm _ _ = rm
+lh_atomic_step lh_R0    lh_Ip    _ rm _ _ = rm
+lh_atomic_step lh_R0    lh_R0    _ rm _ _ = rm
+lh_atomic_step lh_R0    lh_Wp1   _ rm _ _ = rm
+lh_atomic_step lh_R0    lh_Stlr0 _ rm _ _ = rm
+lh_atomic_step lh_R0    lh_R1    _ rm _ _ = rm
+lh_atomic_step lh_R0    lh_W1    _ rm _ _ = rm
+lh_atomic_step lh_R0    lh_Rp1   _ rm _ _ = rm
+lh_atomic_step lh_R0    lh_Stlr1 _ rm _ _ = rm
+lh_atomic_step lh_W0    _        _ rm _ _ = rm
+lh_atomic_step lh_Wp1   _        _ rm _ _ = rm
+lh_atomic_step lh_Stlr0 _        _ rm _ _ = rm
+lh_atomic_step lh_R1    lh_Il    _ rm _ _ = rm
+lh_atomic_step lh_R1    lh_Ip    _ rm _ _ = rm
+lh_atomic_step lh_R1    lh_R0    _ rm _ _ = rm
+lh_atomic_step lh_R1    lh_W0    _ rm _ _ = rm
+lh_atomic_step lh_R1    lh_Wp1   _ rm _ _ = rm
+lh_atomic_step lh_R1    lh_Stlr0 _ rm _ _ = rm
+lh_atomic_step lh_R1    lh_R1    _ rm _ _ = rm
+lh_atomic_step lh_R1    lh_Rp1   _ rm _ _ = rm
+lh_atomic_step lh_R1    lh_Stlr1 _ rm _ _ = rm
+lh_atomic_step lh_W1    _        _ rm _ _ = rm
+lh_atomic_step lh_Rp1   _        _ rm _ _ = rm
+lh_atomic_step lh_Stlr1 _        _ rm _ _ = rm
+
+pub lock_handoff_allowed : Consistent lockHandoffExec
+lock_handoff_allowed =
+  (acyclic_of_rank lhRank lh_int_lt,
+   acyclic_of_rank lhRank lh_ob_lt,
+   λ r w (rm, (w', (fr1, _), (co1, _))).
+     lh_atomic_step r w w' rm (lh_fr_lt r w' fr1) (lh_co_lt w' w co1))

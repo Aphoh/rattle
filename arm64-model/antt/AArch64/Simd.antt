@@ -1,0 +1,253 @@
+-- Copyright 2026 Google LLC
+-- SPDX-License-Identifier: Apache-2.0
+-- Translated from Lean to AnTT, 2026.
+-- Pure 128-bit AdvSIMD lane helpers and vector-FP per-lane evaluators.
+-- Integer lane helpers mirror `AsmCore/Pure/SimdOps.lean` of google-deepmind/code-verification at
+-- d0650dd; vector-FP three-same ops evaluate each 32-bit or 64-bit lane with `AArch64.Float`.
+use AArch64.Float.{
+    RNE, fpAdd, fpCompareEQ, fpCompareGE, fpCompareGT, fpDiv, fpFormat32, fpFormat64, fpMinMax,
+    fpMul, fpSub
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Init.{
+    Bool, Int, Nat, Option, addBits, addNat, divNat, eqBits, eqBool, eqNat, false, if◌then◌else◌,
+    mulNat, none, some, subBits, subNat, suc, true, zero, !◌, ~~~◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌,
+    ◌+++◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌||◌
+}
+use X86.Std.BitVec
+use X86.Std.Int
+
+unfoldable pub getSimdLane : (v : Bits 128) (esize idx : Nat) → Bits 128
+getSimdLane v esize idx = (v >>> (idx * esize)) &&& (((1 # 128) <<< esize) - 1 # 128)
+
+unfoldable pub mapSimdLanesGo :
+    (i rem esize : Nat) (mask v : Bits 128) (f : Bits 128 → Bits 128) (acc : Bits 128) → Bits 128
+mapSimdLanesGo i zero esize mask v f acc = acc
+mapSimdLanesGo i (suc rem) esize mask v f acc =
+  let lane = (v >>> (i * esize)) &&& mask in
+  let outLane = f lane &&& mask in
+  mapSimdLanesGo (suc i) rem esize mask v f (acc ||| (outLane <<< (i * esize)))
+
+unfoldable pub mapSimdLanes : (q : Bool) (esize : Nat) (v : Bits 128) (f : Bits 128 → Bits 128) → Bits 128
+mapSimdLanes q esize v f =
+  let numLanes = (if q then 128 else 64) / esize in
+  let mask = ((1 # 128) <<< esize) - 1 # 128 in
+  mapSimdLanesGo 0 numLanes esize mask v f (0 # 128)
+
+unfoldable pub zipSimdLanesGo :
+    (i rem esize : Nat) (mask vn vm : Bits 128) (f : Bits 128 → Bits 128 → Bits 128) (acc : Bits 128) → Bits 128
+zipSimdLanesGo i zero esize mask vn vm f acc = acc
+zipSimdLanesGo i (suc rem) esize mask vn vm f acc =
+  let a = (vn >>> (i * esize)) &&& mask in
+  let b = (vm >>> (i * esize)) &&& mask in
+  let outLane = f a b &&& mask in
+  zipSimdLanesGo (suc i) rem esize mask vn vm f (acc ||| (outLane <<< (i * esize)))
+
+unfoldable pub zipSimdLanes :
+    (q : Bool) (esize : Nat) (vn vm : Bits 128) (f : Bits 128 → Bits 128 → Bits 128) → Bits 128
+zipSimdLanes q esize vn vm f =
+  let numLanes = (if q then 128 else 64) / esize in
+  let mask = ((1 # 128) <<< esize) - 1 # 128 in
+  zipSimdLanesGo 0 numLanes esize mask vn vm f (0 # 128)
+
+unfoldable pub vfpExpandImm32 : Bits 8 → Bits 32
+vfpExpandImm32 imm8 =
+  let sign : Bits 1 = Bits.slice imm8 7 1 in
+  let notB6 : Bits 1 = ~~~ (Bits.slice imm8 6 1) in
+  let repB6 : Bits 5 = if Bits.bit imm8 6 then 0b11111 # 5 else 0b00000 # 5 in
+  let rest : Bits 6 = Bits.slice imm8 0 6 in
+  sign +++ notB6 +++ repB6 +++ rest +++ (0 # 19)
+
+unfoldable pub vfpExpandImm64 : Bits 8 → Bits 64
+vfpExpandImm64 imm8 =
+  let sign : Bits 1 = Bits.slice imm8 7 1 in
+  let notB6 : Bits 1 = ~~~ (Bits.slice imm8 6 1) in
+  let repB6 : Bits 8 = if Bits.bit imm8 6 then 0xff # 8 else 0x00 # 8 in
+  let rest : Bits 6 = Bits.slice imm8 0 6 in
+  sign +++ notB6 +++ repB6 +++ rest +++ (0 # 48)
+
+unfoldable pub expandImm8ByteMask : Bits 8 → Bits 64
+expandImm8ByteMask imm8 =
+  let b : Nat → Bits 8 = λ i. if Bits.bit imm8 i then 0xff # 8 else 0x00 # 8 in
+  b 7 +++ b 6 +++ b 5 +++ b 4 +++ b 3 +++ b 2 +++ b 1 +++ b 0
+
+unfoldable pub evalSimdModImm :
+    (q op : Bool) (immb : Bits 3) (opc : Bits 5) (rn : Bits 5) (vd : Bits 128) → Option (Bits 128)
+evalSimdModImm q op immb opc rn vd =
+  let imm8 : Bits 8 = immb +++ rn in
+  let cmode : Bits 4 = Bits.slice opc 1 4 in
+  let o2 = Bits.bit opc 0 in
+  let pack64 : Bits 64 → Bits 128 = λ d64. if q then d64 +++ d64 else Bits.zext 128 d64 in
+  if o2 then none
+  else if ! op && cmode == 0b1110 # 4 then
+    some (pack64 (imm8 +++ imm8 +++ imm8 +++ imm8 +++ imm8 +++ imm8 +++ imm8 +++ imm8))
+  else if op && cmode == 0b1110 # 4 then
+    some (pack64 (expandImm8ByteMask imm8))
+  else if (cmode &&& 0b1001 # 4) == 0b0000 # 4 then
+    (let sh = Bits.toNat (Bits.slice cmode 1 2) * 8 in
+     let w32 = Bits.zext 32 imm8 <<< sh in
+     let w = if op then ~~~ w32 else w32 in
+     some (pack64 (w +++ w)))
+  else if (cmode &&& 0b1101 # 4) == 0b1000 # 4 then
+    (let sh = Bits.toNat (Bits.slice cmode 1 1) * 8 in
+     let h16 = Bits.zext 16 imm8 <<< sh in
+     let h = if op then ~~~ h16 else h16 in
+     some (pack64 (h +++ h +++ h +++ h)))
+  else if (cmode &&& 0b1001 # 4) == 0b0001 # 4 then
+    (let sh = Bits.toNat (Bits.slice cmode 1 2) * 8 in
+     let w32 = Bits.zext 32 imm8 <<< sh in
+     let mask = pack64 (w32 +++ w32) in
+     let base = if q then vd else Bits.zext 128 (Bits.zext 64 vd) in
+     some (if op then base &&& ~~~ mask else base ||| mask))
+  else if (cmode &&& 0b1101 # 4) == 0b1001 # 4 then
+    (let sh = Bits.toNat (Bits.slice cmode 1 1) * 8 in
+     let h16 = Bits.zext 16 imm8 <<< sh in
+     let mask = pack64 (h16 +++ h16 +++ h16 +++ h16) in
+     let base = if q then vd else Bits.zext 128 (Bits.zext 64 vd) in
+     some (if op then base &&& ~~~ mask else base ||| mask))
+  else if (cmode &&& 0b1110 # 4) == 0b1100 # 4 then
+    (let sh = if Bits.bit cmode 0 then 16 else 8 in
+     let ones = ((1 # 32) <<< sh) - 1 # 32 in
+     let w32 = (Bits.zext 32 imm8 <<< sh) ||| ones in
+     let w = if op then ~~~ w32 else w32 in
+     some (pack64 (w +++ w)))
+  else if ! op && cmode == 0b1111 # 4 then
+    (let w32 = vfpExpandImm32 imm8 in
+     some (pack64 (w32 +++ w32)))
+  else if op && cmode == 0b1111 # 4 && q then
+    (let d64 = vfpExpandImm64 imm8 in
+     some (d64 +++ d64))
+  else none
+
+unfoldable pub evalUshllGo :
+    (i rem esize dstEsize shiftAmt : Nat) (srcMask half : Bits 64) (acc : Bits 128) → Bits 128
+evalUshllGo i zero esize dstEsize shiftAmt srcMask half acc = acc
+evalUshllGo i (suc rem) esize dstEsize shiftAmt srcMask half acc =
+  let lane64 = (half >>> (i * esize)) &&& srcMask in
+  let wide128 = Bits.zext 128 lane64 <<< shiftAmt in
+  evalUshllGo (suc i) rem esize dstEsize shiftAmt srcMask half (acc ||| (wide128 <<< (i * dstEsize)))
+
+unfoldable pub simdShiftLane : (u : Bool) (esize : Nat) (laneMask a b : Bits 128) → Bits 128
+simdShiftLane u esize laneMask a b =
+  let shByte : Bits 8 = Bits.zext 8 b in
+  let shInt : Int = BitVec.toInt shByte in
+  if Int.ble (Int.ofNat 0) shInt then
+    (let amt = Int.toNat shInt in
+     if esize ≤ᵇ amt then 0 # 128 else (a <<< amt) &&& laneMask)
+  else
+    let amt = Int.toNat (Int.neg shInt) in
+    if u || ! Bits.bit a (esize - 1) then
+      if esize ≤ᵇ amt then 0 # 128 else a >>> amt
+    else if esize ≤ᵇ amt then laneMask
+    else ((a >>> amt) ||| (laneMask <<< (esize - amt))) &&& laneMask
+
+unfoldable pub simdAddpGo :
+    (i rem half esize : Nat) (laneMask vn vm acc : Bits 128) → Bits 128
+simdAddpGo i zero half esize laneMask vn vm acc = acc
+simdAddpGo i (suc rem) half esize laneMask vn vm acc =
+  let src = if i <ᵇ half then vn else vm in
+  let j = if i <ᵇ half then i else i - half in
+  let p = (getSimdLane src esize (2 * j) + getSimdLane src esize (2 * j + 1)) &&& laneMask in
+  simdAddpGo (suc i) rem half esize laneMask vn vm (acc ||| (p <<< (i * esize)))
+
+unfoldable pub simdRev64Go : (i rem subLanes esize : Nat) (m64 d acc : Bits 64) → Bits 64
+simdRev64Go i zero subLanes esize m64 d acc = acc
+simdRev64Go i (suc rem) subLanes esize m64 d acc =
+  let elem = (d >>> (i * esize)) &&& m64 in
+  simdRev64Go (suc i) rem subLanes esize m64 d (acc ||| (elem <<< ((subLanes - 1 - i) * esize)))
+
+unfoldable pub simdRev32Go : (i rem subLanes esize : Nat) (m32 w acc : Bits 32) → Bits 32
+simdRev32Go i zero subLanes esize m32 w acc = acc
+simdRev32Go i (suc rem) subLanes esize m32 w acc =
+  let elem = (w >>> (i * esize)) &&& m32 in
+  simdRev32Go (suc i) rem subLanes esize m32 w (acc ||| (elem <<< ((subLanes - 1 - i) * esize)))
+
+unfoldable pub simdNegLane : (esize : Nat) (laneMask a : Bits 128) → Bits 128
+simdNegLane esize laneMask a = ((0 # 128) - a) &&& laneMask
+
+unfoldable pub simdAbsLane : (esize : Nat) (laneMask a : Bits 128) → Bits 128
+simdAbsLane esize laneMask a =
+  if Bits.bit a (esize - 1) then ((0 # 128) - a) &&& laneMask else a
+
+-- Vector floating-point three-same operations (per-lane scalar IEEE-754 under FPCR = 0).
+
+unfoldable pub zipFp32Lanes :
+    (q : Bool) (vn vm : Bits 128) (f : Bits 32 → Bits 32 → Bits 32 × Bits 32) → Bits 128 × Bits 32
+zipFp32Lanes q vn vm f =
+  let r0 = f (Bits.slice vn 0 32) (Bits.slice vm 0 32) in
+  let r1 = f (Bits.slice vn 32 32) (Bits.slice vm 32 32) in
+  if q then
+    (let r2 = f (Bits.slice vn 64 32) (Bits.slice vm 64 32) in
+     let r3 = f (Bits.slice vn 96 32) (Bits.slice vm 96 32) in
+     (r3.0 +++ r2.0 +++ r1.0 +++ r0.0, r0.1 ||| r1.1 ||| r2.1 ||| r3.1))
+  else
+    (Bits.zext 128 (r1.0 +++ r0.0), r0.1 ||| r1.1)
+
+unfoldable pub zipFp64Lanes :
+    (vn vm : Bits 128) (f : Bits 64 → Bits 64 → Bits 64 × Bits 32) → Bits 128 × Bits 32
+zipFp64Lanes vn vm f =
+  let r0 = f (Bits.slice vn 0 64) (Bits.slice vm 0 64) in
+  let r1 = f (Bits.slice vn 64 64) (Bits.slice vm 64 64) in
+  (r1.0 +++ r0.0, r0.1 ||| r1.1)
+
+unfoldable pub fpCmpMask32 : (Bits 32 → Bits 32 → Bool × Bits 32) → Bits 32 → Bits 32 → Bits 32 × Bits 32
+fpCmpMask32 cmp a b =
+  let r = cmp a b in
+  (if r.0 then 0xffffffff # 32 else 0 # 32, r.1)
+
+unfoldable pub fpCmpMask64 : (Bits 64 → Bits 64 → Bool × Bits 32) → Bits 64 → Bits 64 → Bits 64 × Bits 32
+fpCmpMask64 cmp a b =
+  let r = cmp a b in
+  (if r.0 then 0xffffffffffffffff # 64 else 0 # 64, r.1)
+
+unfoldable pub evalSimdThreeSameFp32 :
+    (q u s1 : Bool) (opcode : Bits 5) (vn vm : Bits 128) → Option (Bits 128 × Bits 32)
+evalSimdThreeSameFp32 q u s1 opcode vn vm =
+  let k = Bits.toNat opcode in
+  if ! u && k == 0b11010 then
+    some (zipFp32Lanes q vn vm (if s1 then fpSub fpFormat32 RNE else fpAdd fpFormat32 RNE))
+  else if u && ! s1 && k == 0b11011 then
+    some (zipFp32Lanes q vn vm (fpMul fpFormat32 RNE))
+  else if u && ! s1 && k == 0b11111 then
+    some (zipFp32Lanes q vn vm (fpDiv fpFormat32 RNE))
+  else if ! u && ! s1 && k == 0b11100 then
+    some (zipFp32Lanes q vn vm (fpCmpMask32 (fpCompareEQ fpFormat32)))
+  else if u && k == 0b11100 then
+    some (zipFp32Lanes q vn vm (fpCmpMask32 (if s1 then fpCompareGT fpFormat32 else fpCompareGE fpFormat32)))
+  else if ! u && k == 0b11110 then
+    some (zipFp32Lanes q vn vm (fpMinMax fpFormat32 (! s1) false))
+  else if ! u && k == 0b11000 then
+    some (zipFp32Lanes q vn vm (fpMinMax fpFormat32 (! s1) true))
+  else none
+
+unfoldable pub evalSimdThreeSameFp64 :
+    (u s1 : Bool) (opcode : Bits 5) (vn vm : Bits 128) → Option (Bits 128 × Bits 32)
+evalSimdThreeSameFp64 u s1 opcode vn vm =
+  let k = Bits.toNat opcode in
+  if ! u && k == 0b11010 then
+    some (zipFp64Lanes vn vm (if s1 then fpSub fpFormat64 RNE else fpAdd fpFormat64 RNE))
+  else if u && ! s1 && k == 0b11011 then
+    some (zipFp64Lanes vn vm (fpMul fpFormat64 RNE))
+  else if u && ! s1 && k == 0b11111 then
+    some (zipFp64Lanes vn vm (fpDiv fpFormat64 RNE))
+  else if ! u && ! s1 && k == 0b11100 then
+    some (zipFp64Lanes vn vm (fpCmpMask64 (fpCompareEQ fpFormat64)))
+  else if u && k == 0b11100 then
+    some (zipFp64Lanes vn vm (fpCmpMask64 (if s1 then fpCompareGT fpFormat64 else fpCompareGE fpFormat64)))
+  else if ! u && k == 0b11110 then
+    some (zipFp64Lanes vn vm (fpMinMax fpFormat64 (! s1) false))
+  else if ! u && k == 0b11000 then
+    some (zipFp64Lanes vn vm (fpMinMax fpFormat64 (! s1) true))
+  else none
+
+unfoldable pub evalSimdThreeSameFp :
+    (q u : Bool) (size : Bits 2) (opcode : Bits 5) (vn vm : Bits 128) → Option (Bits 128 × Bits 32)
+evalSimdThreeSameFp q u size opcode vn vm =
+  let s1 = Bits.bit size 1 in
+  let sz = Bits.bit size 0 in
+  if sz then
+    if q then evalSimdThreeSameFp64 u s1 opcode vn vm else none
+  else
+    evalSimdThreeSameFp32 q u s1 opcode vn vm

@@ -33,7 +33,12 @@ cd "$verify/../proofs"
 antt check -j 4 src
 antt-core --kernel both -j 4 --allow-native-ext nat \
     --show AArch64.Proofs.Add.add_returns --show Arm64.AddStart.add_exits --show Arm64.AddProcess.add_process \
-    --show Arm64.RuntimeProcess.hello_process --show Arm64.RuntimeProcess.arith_process "$ANTT_CACHE_DIR"
+    --show Arm64.RuntimeProcess.hello_process --show Arm64.RuntimeProcess.arith_process \
+    --show Arm64.TwoThreadProcess.two_thread_process --show Arm64.TwoThreadProcess.two_thread_sigpipe_ignored \
+    --show Arm64.TwoThreadProcess.two_thread_interleaved --show Arm64.TwoThreadProcess.two_thread_sigkill \
+    --show Arm64.RtRun.wake_steps --show Arm64.RtRun.timed_steps --show Arm64.RtRun.yield_steps \
+    --show Arm64.RtReturn.wake_runs --show Arm64.RtReturn.wake_end --show Arm64.RtReturn.timed_runs \
+    --show Arm64.RtReturn.wait_end --show Arm64.RtReturn.yield_runs --show Arm64.RtReturn.yield_end "$ANTT_CACHE_DIR"
 
 cd mir
 ANTT_CACHE_DIR="$cache/mir"
@@ -53,4 +58,7 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show Arm64Refinement.HelloExecutable.hello_compiled --show Arm64Refinement.ArithExecutable.arith_compiled --show Arm64Refinement.ArithMir.has_main \
     --show Arm64Refinement.ArithMir.has_signature --show Arm64Refinement.HelloGrounded.hello_grounded \
     --show Arm64Refinement.HelloGrounded.hello_mir_compiled --show Arm64Refinement.RtWake.wake_call \
-    --show Arm64Refinement.RtWake.wait_call --show Arm64Refinement.RtWake.wakes_all "$ANTT_CACHE_DIR"
+    --show Arm64Refinement.RtWake.wait_call --show Arm64Refinement.RtWake.wakes_all \
+    --show Arm64Refinement.MultiLinux.exited_is_final --show Arm64Refinement.RtReturned.wake_returned \
+    --show Arm64Refinement.RtReturned.wait_returned --show Arm64Refinement.RtReturned.yield_returned \
+    --show Arm64Refinement.RtKept.kept_return "$ANTT_CACHE_DIR"
