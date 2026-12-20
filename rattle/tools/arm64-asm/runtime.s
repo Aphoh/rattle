@@ -649,9 +649,11 @@ function __rt_spawn
     cbnz x11,1f
     bl __rt_stack_default
     mov x11,x10
-    // Linux refuses a stack of 64 TiB or more, which no address space holds.
-1:  lsr x12,x11,#46
-    cbnz x12,.Lspawn_failed
+    // A stack over 2^47 bytes, which no address space holds, asks for
+    // 2^47, as on x86-64, and Linux refuses it.
+1:  mov x12,#1<<47
+    cmp x11,x12
+    csel x11,x12,x11,hi
     // Whole pages, as on x86-64, where the region's rounding is stack too.
     add x11,x11,#0xfff
     and x11,x11,#-4096
@@ -715,6 +717,7 @@ function __rt_spawn
     mov x1,x14
     mov x8,#215
     svc #0
+    bl __rt_make_room
 .Lspawn_failed:
     mov x9,xzr
     ldp x29,x30,[sp],#48
@@ -1069,8 +1072,25 @@ function __rt_map
     b.lt 1f
     mov x9,x0
     ret
-    // On a refusal it first unmaps any regions in the slots, slot 0 then 1.
-1:  stp x29,x30,[sp,#-32]!
+    // On a refusal it first unmaps any regions in the slots.
+1:  stp x29,x30,[sp,#-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset 29,-16
+    .cfi_offset 30,-8
+    mov x29,sp
+    bl __rt_make_room
+    mov x9,xzr
+    ldp x29,x30,[sp],#16
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+end __rt_map
+
+// Empties the slots, slot 0 then 1, unmapping the default-sized region of a
+// nonzero one, as make_room in slots.rt does.
+function __rt_make_room
+    stp x29,x30,[sp,#-32]!
     .cfi_def_cfa_offset 32
     .cfi_offset 29,-32
     .cfi_offset 30,-24
@@ -1100,14 +1120,13 @@ function __rt_map
     ldr x1,[sp,#16]
     mov x8,#215
     svc #0
-3:  mov x9,xzr
-    ldp x29,x30,[sp],#32
+3:  ldp x29,x30,[sp],#32
     .cfi_restore 29
     .cfi_restore 30
     .cfi_def_cfa_offset 0
     ret
     .ltorg
-end __rt_map
+end __rt_make_room
 
 // Gives null without asking Linux unless 0 < x10 <= x11 <= USABLE_BYTES and
 // x9 <= min(USABLE_BYTES - x11, sp).
