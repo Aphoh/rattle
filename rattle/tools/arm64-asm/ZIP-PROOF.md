@@ -129,12 +129,12 @@ byte-specific proofs and rerun the native tests on the new file.
    returns its payload to the actual main continuation on success,
    preserving the caller descriptor and the initialized input.
    One trace follows allocation through the linked 512 KiB prefix
-   copy. Another follows the copy through the old-buffer call into
-   the linked cache routine. The source machine checks the release,
+   copy. Another follows the copy through cache slot 16 and the second
+   blocking read with the initialized prefix intact. The source machine checks the release,
    cache store, descriptor installation and next read in one trace
-   for arbitrary bytes at two fixed source addresses. The native cache
-   return and the relation between the source and native allocations
-   still need to be checked across the full growth path.
+   for arbitrary bytes at two fixed source addresses. The full growth
+   theorem still needs to join the allocation to this continuation and
+   relate the source and native allocations.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated

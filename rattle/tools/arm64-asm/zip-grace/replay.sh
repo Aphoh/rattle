@@ -86,7 +86,7 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-heap-map-frame-check zip-map-live-gate-check zip-deterministic-prefix-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check \
     zip-write-call-check zip-heap-map-refusal-scan-check zip-main-read-mir-check \
-    zip-growth-alloc-check zip-growth-map-body-check zip-growth-prefix-copy-check; do
+    zip-growth-alloc-check zip-growth-map-body-check zip-nonnull-keep-check zip-growth-prefix-copy-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
@@ -115,6 +115,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceGrowthPrefixCopy.copies_initialized_prefix \
     --show ZipGraceGrowthPrefixCopy.copies_prefix_and_calls_cache \
     --show ZipGraceGrowthPrefixCopy.process_allocates_and_copies_prefix \
+    --show ZipGraceNonnullKeep.Outer.process_returns_through_give_back \
+    --show ZipGraceGrowthPrefixCopy.CacheRead.copies_releases_and_requests_second_read \
     --show ZipGraceReadArgs.GrowthRelease.releases_old_prefix_buffer \
     --show ZipGraceReadArgs.GrowthGiveBack.give_back_calls_keep \
     --show ZipGraceMainReadMir.Growth.Main.after_exact_full_reply \

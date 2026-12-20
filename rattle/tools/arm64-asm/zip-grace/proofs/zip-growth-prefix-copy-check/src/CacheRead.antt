@@ -1,0 +1,211 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The cached old allocation and grown input vector survive into the next read.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree, read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, readBytes
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-perm, Mem-read64, Mem-canWrite, Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, allPerm_of
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use not, true, ◌&&◌
+from std.List use List
+from std.Logic use inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceGrowthPrefixCopy use PrefixAdmission, copies_prefix_and_calls_cache, read_equal
+from ZipGraceMainEntry use TextIntact
+from ZipGraceNonnullKeep use KeepMemory, SlotOutside, StackOutside, end_of_old, header, slot16
+from ZipGraceNullKeep use KeepStack, first_control, second_control
+from ZipGraceNonnullKeep.Outer use OuterFrame, process_returns_through_give_back
+from ZipGraceReadArgs.Growth use initial_capacity, grown_capacity
+from ZipGraceReadArgs.GrowthGiveBack use GiveBackFrame, KeepCall
+from ZipGraceReadArgs.GrowthInstall use ReplacementFrame, replacement_vector_requests_read
+from ZipGraceReadArgs.Process use reading
+from ZipGraceReadArgs.ReadReply use ReadLoopFrame
+from ZipGraceReadCall use ReadTrap
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+
+abbrev main_sp : LinuxState → Bits 64
+main_sp cache = cache.sp + 128 # 64
+
+pub record SavedGrowth (cache : LinuxState) (new : Bits 64) : Type 0 where
+    pub room : 0x490000 ≤ toNat cache.sp
+    pub roof : toNat cache.sp + 1944 < 2 ^ 64
+    pub stack : (i : ℕ) → i < 1816 → Mem-perm cache.mem (main_sp cache + i # 64) ≡ some Perm-rw
+    pub pointer : Mem-read64 cache.mem (main_sp cache + 704 # 64) ≡ new
+    pub capacity_word : Mem-read64 cache.mem (main_sp cache + 120 # 64) ≡ grown_capacity
+    pub used : Mem-read64 cache.mem (main_sp cache + 96 # 64) ≡ initial_capacity
+
+pub returns_and_requests_second_read :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (caller cache : LinuxState) → (old new : Bits 64) →
+    KeepCall caller cache old → TextIntact l cache → KeepStack cache → KeepMemory cache old →
+    OuterFrame cache (main_sp cache + 1792 # 64) (caller.regs (29 # 5)) → SavedGrowth cache new →
+    (restored call trap : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask cache) events (reading mask trap) ×
+        ReadTrap call trap (new + initial_capacity) (268435456 # 64) ×
+        (Mem-read64 restored.mem slot16 ≡ old) ×
+        ((a : Bits 64) → StackOutside cache a → SlotOutside a →
+            Outside (main_sp cache - 16 # 64) 1832 a → trap.mem.cells a ≡ cache.mem.cells a)
+unfolding AArch64.Memory.Mem-readSized BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+returns_and_requests_second_read l ok mask caller cache old new keep text stack input outer saved =
+    let desc = main_sp cache + 1792 # 64 in
+    let r = process_returns_through_give_back l ok mask cache old desc (caller.regs (29 # 5))
+        keep.pc keep.running keep.pointer keep.size keep.link text stack input outer in
+    let restored = r.0 in let result = r.3 in
+    let word = λ (i : ℕ) (h : i + 8 ≤ 1816).
+        ap (λ a. Mem-read64 restored.mem (a + i # 64)) result.sp ∙
+        read64_agree restored.mem cache.mem (main_sp cache + i # 64) (λ j small.
+            result.cells _ (inr (grind only (saved.roof, h, small)))
+                (inr (grind only (saved.room, saved.roof, h, small)))) in
+    let next : ReplacementFrame restored new = record {
+        aligned = grind only (ap toNat result.sp, outer.aligned, saved.roof);
+        high = grind only (ap toNat result.sp, saved.room, saved.roof);
+        roof = grind only (ap toNat result.sp, saved.roof);
+        stack = λ i small. rw result.sp
+            (result.permissions (main_sp cache + i # 64) ∙ saved.stack i small);
+        below = λ i small.
+            let a : restored.sp - 16 # 64 + i # 64 ≡ cache.sp + (112 + i) # 64 =
+                BitVec.ext _ _ (grind only (ap toNat result.sp, saved.room, saved.roof, small)) in
+            rw a (result.permissions _ ∙ outer.stack (112 + i) (omega small));
+        vector = result.descriptor ∙ ap (λ a. a + 1792 # 64) (sym result.sp);
+        pointer = word 704 omega ∙ saved.pointer;
+        requested = word 120 omega ∙ saved.capacity_word;
+        used = word 96 omega ∙ saved.used;
+    } in
+    let read = replacement_vector_requests_read mask l ok restored r.4 result.pc result.running new next in
+    (restored, read.0, read.1, _, procSteps_trans r.2 read.3, read.4, result.cached,
+      λ a stack_away slot_away caller_away.
+          read.5 a (rw result.sp caller_away) ∙ result.cells a stack_away slot_away)
+
+pub record WatchedWord (s : LinuxState) (new address value : Bits 64) : Type 0 where
+    pub word : Mem-read64 s.mem address ≡ value
+    pub rw_bytes : (i : ℕ) → i < 8 → Mem-perm s.mem (address + i # 64) ≡ some Perm-rw
+    pub apart : (i : ℕ) → i < 8 →
+        Outside new 524288 (address + i # 64) × Outside (s.sp - 128 # 64) 1944 (address + i # 64)
+
+pub record GrowthReadFrame (s : LinuxState) (old new : Bits 64) : Type 0 where
+    pub room : 0x490000 + 384 ≤ toNat s.sp
+    pub guard : toNat (s.regs (28 # 5)) ≤ toNat (s.sp - 384 # 64)
+    pub below : (i : ℕ) → i < 384 → Mem-perm s.mem (s.sp - 384 # 64 + i # 64) ≡ some Perm-rw
+    pub old_positive : 16 ≤ toNat old
+    pub old_aligned : toNat old % 16 ≡ 0
+    pub old_roof : toNat old + 1048512 < 2 ^ 64
+    pub old_header : WatchedWord s new (header old) (end_of_old old)
+    pub old_header_apart : (i : ℕ) → i < 8 →
+        (toNat (header old + i # 64) < toNat s.sp - 384) ⊎
+            (toNat s.sp - 128 ≤ toNat (header old + i # 64))
+    pub first : WatchedWord s new first_control (0 # 64)
+    pub second : WatchedWord s new second_control (0 # 64)
+    pub slot : WatchedWord s new slot16 (0 # 64)
+    pub stack_apart : (i : ℕ) → i < 1816 → Outside new 524288 (s.sp + i # 64)
+    pub new_apart : (i : ℕ) → i < 524288 → Outside (s.sp - 384 # 64) 2200 (new + i # 64)
+    pub new_slot : (i : ℕ) → i < 524288 → SlotOutside (new + i # 64)
+
+pub copies_releases_and_requests_second_read :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) →
+    s.pc ≡ 0x411cb8 # 64 → s.status ≡ Running → (old new : Bits 64) →
+    s.regs (0 # 5) ≡ 0 # 64 → s.regs (1 # 5) ≡ new →
+    ReadLoopFrame l s old initial_capacity initial_capacity initial_capacity →
+    Mem-read64 s.mem (s.sp + 112 # 64) ≡ initial_capacity →
+    Mem-read64 s.mem (s.sp + 120 # 64) ≡ grown_capacity →
+    PrefixAdmission s old new → GrowthReadFrame s old new →
+    (restored call trap : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (reading mask trap) ×
+        ReadTrap call trap (new + initial_capacity) (268435456 # 64) ×
+        (Mem-read64 restored.mem slot16 ≡ old) ×
+        (readBytes trap.mem new 524288 ≡ readBytes s.mem old 524288)
+unfolding AArch64.Memory.Mem-readSized Mem-canWrite Option-r Option-w Option-x Perm-rw BitVec.toNat BitVec.ofNat BitVec.sub BitVec.add
+copies_releases_and_requests_second_read l ok mask s pc running old new tag pointer frame cap size admit f =
+    let roof = frame.vector.roof in
+    let back : (i : ℕ) → i < 128 → s.sp - 128 # 64 + i # 64 ≡ s.sp - 384 # 64 + (256 + i) # 64 =
+        λ i small. BitVec.ext _ _ (grind only (f.room, roof, small)) in
+    let outer : GiveBackFrame s = record {
+        aligned = frame.vector.aligned; room = omega f.room;
+        limit = grind only (f.room, roof, f.guard);
+        stack = λ i small. rw (back i small) (f.below (256 + i) (omega small));
+    } in
+    let away : (i : ℕ) → i < 524288 → Outside (s.sp - 128 # 64) 1944 (new + i # 64) = λ i small.
+        let separate = f.new_apart i small in
+        grind only (separate, f.room, roof, BitVec.toNat_lt (new + i # 64)) in
+    let (entry, out, caller, cache, paths, prefix, release, keep, bytes, new_word, capacity_word, used_word) =
+        copies_prefix_and_calls_cache {svc = NoSvc} l ok s pc running old new tag pointer frame cap size
+            admit f.stack_apart away outer in
+    let state_sp = release.sp ∙ prefix.sp in
+    let cache_sp : cache.sp ≡ s.sp - 128 # 64 = keep.sp ∙ ap (λ a. a - 128 # 64) state_sp in
+    let main_saved : main_sp cache ≡ s.sp =
+        BitVec.ext _ _ (grind only (ap toNat cache_sp, f.room, roof)) in
+    let cache_low : 0x490000 + 256 ≤ toNat cache.sp = grind only (ap toNat cache_sp, f.room, roof) in
+    let cache_top : toNat cache.sp + 1944 < 2 ^ 64 = grind only (ap toNat cache_sp, f.room, roof) in
+    let limit = keep.stack_limit ∙ release.stack_limit ∙ prefix.stack_limit in
+    let perms = λ (a : Bits 64). keep.perms a ∙ release.perms a ∙ prefix.perms a in
+    let unchanged = λ (a : Bits 64) (new_away : Outside new 524288 a) (stack_away : Outside (s.sp - 128 # 64) 1944 a).
+        let below : Outside (caller.sp - 128 # 64) 128 a =
+            grind only (stack_away, ap toNat state_sp, f.room, roof, BitVec.toNat_lt a) in
+        let above : Outside s.sp 1816 a = grind only (stack_away, f.room, roof, BitVec.toNat_lt a) in
+        keep.outside a below ∙ release.outside a (rw prefix.sp above) ∙ prefix.outside a new_away above in
+    let txt : TextIntact l cache = λ a lo hi.
+        keep.outside a (grind only (hi, lo, ap toNat state_sp, f.room, roof)) ∙
+        release.outside a (grind only (hi, lo, ap toNat prefix.sp, f.room, roof)) ∙ prefix.text a lo hi in
+    let words = λ (a value : Bits 64) (w : WatchedWord s new a value).
+        read64_agree cache.mem s.mem a (λ i h. unchanged _ (w.apart i h).0 (w.apart i h).1) ∙ w.word in
+    let readable = λ (a value : Bits 64) (w : WatchedWord s new a value).
+        allPerm_of cache.mem Option-r a 8 (λ i h. rw (perms (a + i # 64), w.rw_bytes i h) refl) in
+    let writable = λ (a value : Bits 64) (w : WatchedWord s new a value).
+        allPerm_of cache.mem (λ p. Option-w p && not (Option-x p)) a 8
+            (λ i h. rw (perms (a + i # 64), w.rw_bytes i h) refl) in
+    let stack : KeepStack cache = record {
+        aligned = grind only (ap toNat cache_sp, f.room, roof, frame.vector.aligned);
+        room = cache_low; guard = grind only (ap toNat cache_sp, ap toNat limit, f.guard, f.room, roof);
+        writable = λ i small.
+            let addr : cache.sp - 256 # 64 + i # 64 ≡ s.sp - 384 # 64 + i # 64 =
+                BitVec.ext _ _ (grind only (ap toNat cache_sp, f.room, roof, small)) in
+            perms _ ∙ (rw addr (f.below i (omega small)));
+    } in
+    let input : KeepMemory cache old = record {
+        positive = f.old_positive; aligned = f.old_aligned; roof = f.old_roof;
+        end_read = readable _ _ f.old_header; end_word = words _ _ f.old_header;
+        end_away = λ i h.
+            let bottom : toNat (cache.sp - 256 # 64) ≡ toNat s.sp - 384 =
+                grind only (ap toNat cache_sp, f.room, roof) in
+            let top : toNat cache.sp ≡ toNat s.sp - 128 = grind only (ap toNat cache_sp, f.room, roof) in
+            rw (bottom, top) (f.old_header_apart i h);
+        first_write = writable _ _ f.first; first_read = readable _ _ f.first; first_zero = words _ _ f.first;
+        second_write = writable _ _ f.second; second_read = readable _ _ f.second; second_zero = words _ _ f.second;
+        slot_read = readable _ _ f.slot; slot_write = writable _ _ f.slot; slot_zero = words _ _ f.slot;
+    } in
+    let saved : OuterFrame cache (main_sp cache + 1792 # 64) (caller.regs (29 # 5)) = record {
+        aligned = stack.aligned; room = omega cache_low; roof = omega cache_top;
+        stack = λ i small. perms _ ∙ (rw cache_sp (outer.stack i small));
+        frame_pointer = keep.frame_pointer; saved_fp_word = keep.saved_fp; saved_link = keep.saved_link ∙ release.link;
+        saved_descriptor = keep.saved_descriptor ∙ release.descriptor ∙
+            ap (λ a. a + 1792 # 64) (prefix.sp ∙ sym main_saved);
+    } in
+    let locals = λ (i : ℕ) (h : i + 8 ≤ 1816).
+        ap (λ at. Mem-read64 cache.mem (at + i # 64)) (main_saved ∙ sym state_sp) ∙
+        read64_agree cache.mem caller.mem (caller.sp + i # 64) (λ j small.
+            keep.outside _ (grind only (ap toNat state_sp, f.room, roof, h, small))) in
+    let replacement : SavedGrowth cache new = record {
+        room = omega cache_low; roof = cache_top;
+        stack = λ i small. perms _ ∙ (subst (λ at. Mem-perm s.mem (at + i # 64) ≡ some Perm-rw) (sym main_saved) (frame.vector.stack i small));
+        pointer = locals 704 omega ∙ new_word;
+        capacity_word = locals 120 omega ∙ capacity_word;
+        used = locals 96 omega ∙ used_word;
+    } in
+    let next = returns_and_requests_second_read l ok mask caller cache old new keep txt stack input saved replacement in
+    let payload = read_equal next.2.mem cache.mem new new 524288 (λ i small.
+        let a = new + i # 64 in
+        let apart = f.new_apart i small in
+        let rights : StackOutside cache a =
+            grind only (apart, ap toNat cache_sp, f.room, roof, BitVec.toNat_lt a) in
+        let main_away : Outside (main_sp cache - 16 # 64) 1832 a =
+            grind only (apart, ap toNat main_saved, f.room, roof, BitVec.toNat_lt a) in
+        read8_agree next.2.mem cache.mem a (next.7 a rights (f.new_slot i small) main_away)) ∙ bytes in
+    (next.0, next.1, next.2, _, procSteps_trans (lift_pure_running mask paths keep.running).1 next.4,
+        next.5, next.6, payload)

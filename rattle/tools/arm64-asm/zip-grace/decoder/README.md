@@ -78,3 +78,12 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   matching the native output and five result fields at the join.
   Establishing the entry assumptions and verifying the remaining
   decoder continuation are open.
+- [Distance prefix](projects/distance/src/Lib.antt) checks the packed
+  distance symbol, linked base table, reserved-symbol rejection, and
+  history guard. The [far-match composition](projects/far-link/src/Lib.antt)
+  connects this prefix to the checked far-copy loop and its MIR results.
+- [Length prefix](projects/length/src/Lib.antt) starts at native
+  `0x421298` and MIR local 116. Given the two packed hits and live
+  window and table facts, it derives the run length from the linked
+  tables and follows the far match to the shared and native join at
+  `0x421714`. It proves the length bound of 3 through 258.

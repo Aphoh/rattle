@@ -155,14 +155,15 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   of its payload to main after success. The allocation preserves the
   caller descriptor, checks the new mapping headers and zeroed bytes,
   and continues into the linked copy of the initialized 512 KiB prefix.
-  A separate trace from the allocation return follows the copy into the
-  cache routine and preserves the copied bytes and main's stack locals.
-  After the release returns, the checked descriptor installation leads
-  to a blocking read at the new payload pointer plus 524,288 bytes.
+  A trace from the allocation return follows the copy, caches the old
+  pointer in slot 16, and installs the grown vector. It reaches a
+  blocking read at the new payload pointer plus 524,288 bytes and
+  preserves the copied bytes at the syscall. This trace assumes empty
+  cache controls, initialized headers, and disjoint buffers and frames.
   A source trace follows the copy, old-buffer release, cache store and
-  new read for arbitrary input bytes at fixed source addresses. The
-  native cache return and the native-to-source address relation are
-  still open.
+  new read for arbitrary input bytes at fixed source addresses. Joining
+  the allocation and the native continuation and relating the native
+  and source address choices remain open.
 - `zip-write-call-check` checks the linked stdout request, the bytes
   offered to Linux, and the return from a modeled reply with SIGPIPE
   ignored. It records the bytes written on success and preserves the
