@@ -6,13 +6,13 @@
 -- other processes, untimed waits that block, and handlers that Linux would run.
 use AArch64.Linux.Abi.{
     EAGAIN, EBADF, EDQUOT, EFAULT, EFBIG, EINTR, EINVAL, EIO, ENOMEM, ENOSPC, EPIPE, ETIMEDOUT, FUTEX_WAIT,
-    FUTEX_WAIT_PRIVATE, FUTEX_WAKE, FUTEX_WAKE_PRIVATE, MREMAP_MAYMOVE, PageSize, RLIMIT_STACK, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL,
+    FUTEX_WAIT_PRIVATE, FUTEX_WAKE, FUTEX_WAKE_PRIVATE, MREMAP_MAYMOVE, PageSize, RLIMIT_STACK, SIGKILL, SIGPIPE, SIGSTOP,
     SIG_IGN, map_private_anon, pageBytes, pollfd_size, prot_rw, rlimits, sigaction_size, sys_exit, sys_exit_group,
     sys_futex, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_ppoll, sys_prlimit64, sys_rt_sigaction,
     sys_rt_sigprocmask, sys_sched_yield, sys_sysinfo, sys_write, sysinfo_size, timespec_size
 }
 use AArch64.Memory.{Mem, Mem-canRead, Mem-canWrite, Mem-read32, Mem-read64, Mem-read8, Mem-write8, Perm, Perm-ro, Perm-rw, Perm-rx, vmMetaUnit}
-use AArch64.State.{CpuState, Exited, Signaled, setMem, setStatus}
+use AArch64.State.{CpuState, Exited, setMem, setStatus}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Init.{
@@ -29,6 +29,8 @@ pub record Proc : Type 0 where
   pub hint : Nat
   -- Each signal's `sa_handler`.
   pub handlers : Nat → Bits 64
+  -- Inherited open file descriptors (`true` iff descriptor `n` is open).
+  pub fds : Nat → Bool
   -- What the process has written, in order: the descriptor and the bytes.
   pub out : List (Bits 64 × List (Bits 8))
   -- The lowest address of the main thread's stack, which grows down when Linux reads below it.
@@ -57,6 +59,10 @@ x s i = s.regs (i # 5)
 
 unfoldable pub setOs : LinuxState → Proc → LinuxState
 setOs s o = record s { os = o }
+
+-- Whether descriptor `fd` (signed 32-bit `int` on Linux) is open in `o.fds`.
+unfoldable pub fdOpenAt : Proc → Bits 64 → Bool
+fdOpenAt o fd = ltb (Bits.toNat fd) (2 ^ 31) && o.fds (Bits.toNat fd)
 
 -- `n` rounded up to whole pages.
 unfoldable pub pages : PageSize → Nat → Nat
@@ -237,17 +243,21 @@ pub data LinuxSvc : LinuxState → LinuxState → Type 0 where
           (ret (setMem s (remap s.mem (x s 0) (pages s.os.page (Bits.toNat (x s 1))) b (pages s.os.page (Bits.toNat (x s 2))))) b)
   mremap_refused : {s : LinuxState} → x s 8 ≡ sys_mremap → x s 3 ≡ MREMAP_MAYMOVE
       → LinuxSvc s (ret s (neg ENOMEM))
-  -- `write` takes some of the bytes, at least one unless there are none, or fails.
-  write : {s : LinuxState} (k : Nat) → x s 8 ≡ sys_write → k ≤ Bits.toNat (x s 2)
-      → (0 < k) ⊎ (Bits.toNat (x s 2) ≡ 0) → Mem-canRead s.mem (x s 1) k ≡ true
+  -- `write` takes some of the bytes from an open descriptor, at least one unless there are none,
+  -- or fails; a closed or negative descriptor always returns EBADF.
+  write : {s : LinuxState} (k : Nat) → x s 8 ≡ sys_write → fdOpenAt s.os (x s 0) ≡ true
+      → k ≤ Bits.toNat (x s 2) → (0 < k) ⊎ (Bits.toNat (x s 2) ≡ 0) → Mem-canRead s.mem (x s 1) k ≡ true
       → LinuxSvc s (written s k)
-  write_failed : {s : LinuxState} (e : Nat) → x s 8 ≡ sys_write → writeError e ≡ true
+  write_failed : {s : LinuxState} (e : Nat) → x s 8 ≡ sys_write → fdOpenAt s.os (x s 0) ≡ true
+      → writeError e ≡ true
       → LinuxSvc s (ret s (neg e))
-  -- To a closed pipe: SIGPIPE ends the process, unless the process ignores it.
-  write_broken : {s : LinuxState} → x s 8 ≡ sys_write → s.os.handlers SIGPIPE ≡ SIG_IGN
+  write_ebadf : {s : LinuxState} → x s 8 ≡ sys_write → fdOpenAt s.os (x s 0) ≡ false
+      → LinuxSvc s (ret s (neg EBADF))
+  -- To a closed pipe when the process ignores SIGPIPE: returns EPIPE. (Per-thread blocked SIGPIPE
+  -- and default-action SIGPIPE delivery are in `Threads.ProcStep`, which carries `t.blocked`.)
+  write_broken : {s : LinuxState} → x s 8 ≡ sys_write → fdOpenAt s.os (x s 0) ≡ true
+      → s.os.handlers SIGPIPE ≡ SIG_IGN
       → LinuxSvc s (ret s (neg EPIPE))
-  write_killed : {s : LinuxState} → x s 8 ≡ sys_write → s.os.handlers SIGPIPE ≡ SIG_DFL
-      → LinuxSvc s (setStatus s (Signaled (SIGPIPE # 7)))
   -- `rt_sigaction(sig, act, NULL, 8)` records the new handler; with no `act` it changes nothing.
   sigaction : {s : LinuxState} → x s 8 ≡ sys_rt_sigaction → x s 3 ≡ 8 # 64 → x s 2 ≡ 0 # 64
       → canCatch (Bits.toNat (x s 0)) ≡ true → (x s 1 == 0 # 64) ≡ false → Mem-canRead s.mem (x s 1) sigaction_size ≡ true
