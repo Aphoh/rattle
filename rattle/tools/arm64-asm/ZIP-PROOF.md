@@ -29,11 +29,11 @@ byte-specific proofs and rerun the native tests on the new file.
    conditions. The local proof covers these checks in the model.
 3. **Prove runtime startup at 64 KiB.** Adapt the existing `hello` proof.
    Use the actual stack bounds, TLS, and input pointers for this executable.
-   The local proof reaches the first `prlimit64` reply from every launch
-   accepted by the 64 KiB model. A common page policy now drives the
-   shared transition guards, mapping effects, and syscall accounting.
-   The ownership proof, AArch64 state relation, and remaining startup
-   stages still need to use that policy.
+   From each launch accepted by the 64 KiB model, both kernels checked a
+   path through `prlimit64`, the stack-default store, and the return to
+   `_start`. A common page policy now drives the shared transition guards,
+   mapping effects, and syscall accounting. The ownership proof, AArch64
+   state relation, and remaining startup stages still need to use it.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
    short reads, EOF, errors, and calls that wait. Reuse the existing
@@ -45,9 +45,10 @@ byte-specific proofs and rerun the native tests on the new file.
    checks through branches, calls, loops, and the runtime. Two strict
    additions in the real ELF have local proofs. One linked leaf routine,
    `Drop::drops_nothing`, has an `Implements` proof with explicit MIR
-   lookup, placement, and stack premises. The linked `__rt_fill` and the
-   distance-one `__rt_repeat` path have memory-effect proofs backed by
-   the MIR fill operation.
+   lookup, placement, and stack premises. The linked `__rt_fill`,
+   `__rt_copy`, and `__rt_repeat` helpers have memory-effect proofs. The
+   three call sites in `rt_f26` are checked from the call instructions
+   through the helper returns, given the required arguments and memory.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -61,6 +62,14 @@ byte-specific proofs and rerun the native tests on the new file.
 7. **Compose and replay.** Connect the existing codec contract to the
    ELF theorem. Replay both AnTT kernels from a fresh cache. Run the same
    ELF on Grace and record the assumptions and results.
+
+## Coverage for this ELF
+
+| Obligation | Checked |
+|---|---|
+| Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
+| Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
+| End-to-end decompression theorem | Open |
 
 ## Reproduce the native run
 
@@ -77,7 +86,9 @@ sha256sum build/arm64-test/zlib/lean-zip/decompress
 
 Run those exact bytes on Grace. The recorded 64 KiB runs covered valid,
 corrupt, and boundary inputs, a seven-byte pipe read followed by more
-input and EOF, and errors on both stdin and stdout.
+input and EOF, and errors on both stdin and stdout. A traced run with a
+32 MiB soft stack limit stored 32 MiB. A run with an 8 GiB soft limit
+stored the 8 MiB fallback. Both decoded the same valid input correctly.
 
 ## Proof artifacts
 
