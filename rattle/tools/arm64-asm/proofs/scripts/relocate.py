@@ -30,14 +30,40 @@ def text(elf):
         rows.append((a, ins))
     return rows
 
-def mapping(old, new):
+def symbols(elf):
+    out = subprocess.run(["nm", "-n", elf], capture_output=True, text=True, check=True).stdout
+    starts = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] in "Tt" and not parts[2].startswith("$"):
+            starts.setdefault(int(parts[0], 16), parts[2])
+    return starts
+
+def owner(starts, a):
+    best = None
+    for s in starts:
+        if s <= a and (best is None or s > best):
+            best = s
+    return starts.get(best)
+
+def mapping(old, new, old_syms, new_syms):
+    """Instructions match only inside functions of the same name, and a function's entry only
+    another's entry."""
     sm = difflib.SequenceMatcher(None, [i for _, i in old], [i for _, i in new], autojunk=False)
     at = {}
+    def keep(a, b):
+        if owner(old_syms, a) != owner(new_syms, b):
+            return False
+        return (a in old_syms) == (b in new_syms)
     for i, j, n in sm.get_matching_blocks():
         for k in range(n):
-            at[old[i + k][0]] = new[j + k][0]
+            a, b = old[i + k][0], new[j + k][0]
+            if keep(a, b):
+                at[a] = b
         if n:
-            at.setdefault(old[i + n - 1][0] + 4, new[j + n - 1][0] + 4)
+            a, b = old[i + n - 1][0], new[j + n - 1][0]
+            if keep(a, b) and owner(old_syms, a + 4) == owner(old_syms, a):
+                at.setdefault(a + 4, b + 4)
     return at
 
 def main():
@@ -51,7 +77,7 @@ def main():
         del args[i:i + 2]
     old, new = text(args[0]), text(args[1])
     lo, hi = old[0][0], old[-1][0] + 4
-    at = mapping(old, new)
+    at = mapping(old, new, symbols(args[0]), symbols(args[1]))
     bad = 0
     for path in args[2:]:
         src = open(path).read()
