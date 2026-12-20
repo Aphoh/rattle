@@ -24,14 +24,14 @@ from AArch64.Syntax use dataProc2, dataProc3, UDIV, MSUB
 from AArch64.Eval use execDataProc2, execDataProc3, dataProc2Result, dataProc3Result
 use X86.Init.{
     Bool, List, Nat, Option, [], addBits, addNat, eqBits, false, subNat, if◌then◌else◌, modNat, none, refl, some, subBits, suc, true, zero,
-    eqBool, eqNat, ◌!=◌, ◌&&&◌, ◌<<<◌, ◌%◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌, ◌&&◌, ◌||◌, ◌#◌, ◌+◌, ◌==◌, ◌∷◌,
+    eqBool, eqNat, ◌+++◌, ◌!=◌, ◌&&&◌, ◌<<<◌, ◌%◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌, ◌&&◌, ◌||◌, ◌#◌, ◌+◌, ◌==◌, ◌∷◌,
     divBits, mulBits, ◌*◌, ◌/◌, ◌≡◌, ◌⊎◌
 }
 use std.Logic.{inl, inr}
 use X86.Proofs.Basics.{by_cases, eq_of_beq}
 use AArch64.Proofs.Mem.{
     Apart, Outside, add_beq, add_zero, toNat_add, allPerm_of, canRead_unit, ne_of_outside, outside_shift, perm_write8, read64_write64,
-    read8_write64_outside, read8_write8
+    read8_write64_outside, read8_write8, read64_write32, read32_hi
 }
 use AArch64.Decode.{decode}
 use AArch64.Semantics.{Step, Steps, SvcRel, exec, fetchMem, isSvc0, stay, step}
@@ -723,21 +723,47 @@ unfoldable pub findK : List (Val × MemWidth × Bits 64) → MemWidth → Val �
 findK [] w a = none
 findK (k ∷ ks) w a = if sameV k.0 a && k.1 == w then some k.2 else findK ks w a
 
+unfoldable pub clear : Plan → List Wr → Val → Nat → Bool
+clear P [] a n = true
+clear P (x ∷ ws) a n = apartV P x.a (MemWidth-bytes x.w) a n && clear P ws a n
+
+unfoldable pub litOf : Val → Option (Bits 64)
+litOf (lit v) = some v
+litOf (rel c) = none
+litOf (tls c) = none
+litOf (arg i) = none
+
+unfoldable pub orV : Option Val → Option Val → Option Val
+orV (some u) o = some u
+orV none o = o
+
+pub orV_cases : (p o : Option Val) (u : Val) → orV p o ≡ some u → (p ≡ some u) ⊎ (o ≡ some u)
+unfolding orV
+orV_cases (some x) o u e = inl e
+orV_cases none o u e = inr e
+
+-- A 64-bit load right after a 32-bit store of a constant there: the low half is the constant, the
+-- high half what the plan knows of the entry memory, if no store since has touched it.
+unfoldable pub wide : Plan → List Wr → MemWidth → MemWidth → Val → Val → Option Val
+wide P ws wx w v a =
+    if wx == M32 && w == X64 then
+      bind (litOf v) (λ xv. bind (addV a (4 # 64)) (λ a4.
+        if clear P ws a4 4 then
+          bind (findK P.known X64 a) (λ c. some (lit (Bits.slice c 32 32 +++ Bits.zext 32 xv)))
+        else none))
+    else none
+
 -- What a load of `w` at `a` reads: the last store there, past stores apart from it, or a known value.
 unfoldable pub look : Plan → List Wr → MemWidth → Val → Option Val
 look P [] w a = bind (findK P.known w a) (λ v. some (lit v))
 look P (x ∷ ws) w a =
-    if sameV x.a a then hit x.w w x.v
+    if sameV x.a a then orV (hit x.w w x.v) (wide P ws x.w w x.v a)
     else if apartV P x.a (MemWidth-bytes x.w) a (MemWidth-bytes w) then look P ws w a
     else none
 
 unfoldable pub codeAt : Bits 64 → List (Option (Bits 32)) → Bits 64 → Option (Bits 32)
 codeAt a [] pc = none
 codeAt a (w ∷ ws) pc = if pc == a then w else codeAt (a + 4 # 64) ws pc
-
-unfoldable pub clear : Plan → List Wr → Val → Nat → Bool
-clear P [] a n = true
-clear P (x ∷ ws) a n = apartV P x.a (MemWidth-bytes x.w) a n && clear P ws a n
 
 unfoldable pub fetchV : Plan → List Wr → Bits 64 → Option Instr
 fetchV P ws pc =
@@ -806,6 +832,36 @@ module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
         (λ q. findK_ok ks h.1 w a v (rw q at e))
 
 module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P b) where
+  pub read32_clearV : (ws : List Wr) (a : Val) → clear P ws a 4 ≡ true
+      → Mem-read32 (applyW b ws) (val b a) ≡ Mem-read32 b.mem (val b a)
+  unfolding clear applyW
+  read32_clearV [] a e = refl
+  read32_clearV (x ∷ ws) a e =
+      let h = and_true _ _ e in
+      read32_ws (applyW b ws) x.w (val b x.a) (val b x.v) (val b a) (apart_ok f x.a a _ 4 h.0) ∙ read32_clearV ws a h.1
+
+  pub wide_ok : (ws : List Wr) (wx w : MemWidth) (v a u : Val) → wide P ws wx w v a ≡ some u
+      → Mem-readSized (Mem-writeSized (applyW b ws) wx (val b a) (val b v)) w false (val b a) ≡ val b u
+  unfolding wide litOf bind eqMemWidth Mem-readSized Mem-writeSized val
+  wide_ok ws M32 X64 (lit xv) a u e =
+      let q = bind_some (addV a (4 # 64)) _ u e in
+      let r = if_some (clear P ws q.0 4) _ u q.2 in
+      let s = bind_some (findK P.known X64 a) _ u r.1 in
+      let a4 : val b q.0 ≡ val b a + 4 # 64 = add_ok b a (4 # 64) q.0 q.1 in
+      let hi : Mem-read32 (applyW b ws) (val b a + 4 # 64) ≡ Bits.slice s.0 32 32 =
+          ap (Mem-read32 (applyW b ws)) (sym a4) ∙ read32_clearV ws q.0 r.0 ∙ ap (Mem-read32 b.mem) a4
+          ∙ read32_hi b.mem (val b a) ∙ ap (λ z. Bits.slice z 32 32) (findK_ok b P.known f.known X64 a s.0 s.1) in
+      read64_write32 (applyW b ws) (val b a) (Bits.zext 32 xv) ∙ ap (λ z. z +++ Bits.zext 32 xv) hi ∙ ap (val b) (inj s.2)
+  wide_ok ws M32 X64 (rel c) a u e = absurd cc
+  wide_ok ws M32 X64 (tls c) a u e = absurd cc
+  wide_ok ws M32 X64 (arg i) a u e = absurd cc
+  wide_ok ws M32 B8 v a u e = absurd cc
+  wide_ok ws M32 H16 v a u e = absurd cc
+  wide_ok ws M32 M32 v a u e = absurd cc
+  wide_ok ws B8 w v a u e = absurd cc
+  wide_ok ws H16 w v a u e = absurd cc
+  wide_ok ws X64 w v a u e = absurd cc
+
   pub look_ok : (ws : List Wr) (w : MemWidth) (a u : Val) → look P ws w a ≡ some u
       → Mem-readSized (applyW b ws) w false (val b a) ≡ val b u
   unfolding look applyW bind_some val
@@ -815,8 +871,15 @@ module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P
   look_ok (x ∷ ws) w a u e =
       by_cases (sameV x.a a)
         (λ q.
-          subst (λ z. Mem-readSized (Mem-writeSized (applyW b ws) x.w (val b x.a) (val b x.v)) w false z ≡ val b u)
-            (sameV_ok b x.a a q) (hit_ok b (applyW b ws) x.w w (val b x.a) x.v u (rw q at e)))
+          let same = sameV_ok b x.a a q in
+          elim (orV_cases (hit x.w w x.v) (wide P ws x.w w x.v a) u (rw q at e)) [
+            | inl h ↦
+                subst (λ z. Mem-readSized (Mem-writeSized (applyW b ws) x.w (val b x.a) (val b x.v)) w false z ≡ val b u)
+                  same (hit_ok b (applyW b ws) x.w w (val b x.a) x.v u h)
+            | inr h ↦
+                subst (λ z. Mem-readSized (Mem-writeSized (applyW b ws) x.w z (val b x.v)) w false (val b a) ≡ val b u)
+                  (sym same) (wide_ok ws x.w w x.v a u h)
+          ])
         (λ q.
           by_cases (apartV P x.a (MemWidth-bytes x.w) a (MemWidth-bytes w))
             (λ r.
@@ -846,12 +909,6 @@ module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P
 
 abbrev pub bI : Bits 64 → Instr
 bI off = b off
-
-unfoldable pub litOf : Val → Option (Bits 64)
-litOf (lit v) = some v
-litOf (rel c) = none
-litOf (tls c) = none
-litOf (arg i) = none
 
 unfoldable pub alignedV : Val → Bool
 alignedV (lit v) = (v &&& 15 # 64) == 0 # 64
@@ -1752,6 +1809,8 @@ unfolding
   AArch64.Proofs.Sym.rdv
   AArch64.Proofs.Sym.wrv
   AArch64.Proofs.Sym.addV
+  AArch64.Proofs.Sym.orV
+  AArch64.Proofs.Sym.wide
   AArch64.Proofs.Sym.inFrame
   AArch64.Proofs.Sym.outB
   AArch64.Proofs.Sym.apartV
