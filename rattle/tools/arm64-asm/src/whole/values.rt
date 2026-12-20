@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Context, Frame, Slot, arithmetic, floats, memory, resolve};
+use super::{Callee, Context, Frame, Slot, arithmetic, floats, memory, resolve};
 use crate::{abi, ops};
 use layout::View;
-use mir::{Intrinsic, Mask, Operand, Rvalue, Ty, VectorOp, WideOp};
+use mir::{GenericArg, Intrinsic, Mask, Operand, Rvalue, Ty, VectorOp, WideOp};
 
 impl<'a> Context<'a> {
     fn transfer(&mut self, frame: &Frame, dest: Slot, arg: Operand) -> Result<(), String> {
@@ -41,6 +41,9 @@ impl<'a> Context<'a> {
     ) -> Result<(), String> {
         let dest = frame.local(i);
         let saturate = matches!(&value, Rvalue::SaturatingCast(..));
+        if self.wide(frame, dest, &value)? {
+            return Ok(());
+        }
         match value {
             Rvalue::Operand(arg) | Rvalue::BitCast(_, _, arg) | Rvalue::ChooseBits(_, arg) => {
                 return self.transfer(frame, dest, arg);
@@ -106,10 +109,22 @@ impl<'a> Context<'a> {
                 self.code
                     .push_str(&format!("adrp x9,{name}\nadd x9,x9,:lo12:{name}\n"));
             }
-            Rvalue::FunctionPointer(target) => {
-                let f = self.callee(&frame.env, target)?;
-                self.code
-                    .push_str(&format!("adrp x9,rt_f{f}\nadd x9,x9,:lo12:rt_f{f}\n"));
+            Rvalue::FunctionPointer(target) => match self.callee(&frame.env, target)? {
+                Callee::Static(f) => self
+                    .code
+                    .push_str(&format!("adrp x9,rt_f{f}\nadd x9,x9,:lo12:rt_f{f}\n")),
+                Callee::Dynamic(table, offset) => {
+                    frame.load(&mut self.code, table, 9)?;
+                    self.code.push_str(&format!("ldr x9,[x9,#{offset}]\n"));
+                }
+            },
+            Rvalue::TablePointer(index) => self.table_of(frame, GenericArg::Known(index), 9)?,
+            Rvalue::SizeFrom(a) => self.layout_from(frame, a, true)?,
+            Rvalue::AlignFrom(a) => self.layout_from(frame, a, false)?,
+            Rvalue::IsSame(a, b) => {
+                self.table_of(frame, a, 9)?;
+                self.table_of(frame, b, 10)?;
+                self.code.push_str("cmp x9,x10\ncset x9,eq\n");
             }
             Rvalue::AddressOf(place) => {
                 self.address(frame, place)?;
@@ -168,6 +183,16 @@ impl<'a> Context<'a> {
         op: Intrinsic<'_>,
         args: &[Operand],
     ) -> Result<(), String> {
+        if let (Intrinsic::Select(_), 3) = (&op, args.len()) {
+            let (other, end) = (self.label(), self.label());
+            frame.load(&mut self.code, args[0], 13)?;
+            self.code.push_str(&format!("cbz w13,.L{other}\n"));
+            self.transfer(frame, dest, args[1])?;
+            self.code.push_str(&format!("b .L{end}\n.L{other}:\n"));
+            self.transfer(frame, dest, args[2])?;
+            self.code.push_str(&format!(".L{end}:\n"));
+            return Ok(());
+        }
         if args.len() == 1 {
             match &op {
                 Intrinsic::Transmute(_, _) | Intrinsic::BlackBox(_) => {

@@ -10,7 +10,9 @@ mod memory;
 mod neon;
 mod registers;
 mod statics;
+mod tables;
 mod values;
+mod wide;
 
 use base::ItemId;
 use crate::abi;
@@ -66,21 +68,66 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
         head: String::from(".arch armv8.1-a+lse\n.section .note.GNU-stack,\"\",%progbits\n"),
         code: String::new(),
         next_label: 0,
+        tables: HashMap::new(),
+        table_list: Vec::new(),
+        rows: Vec::new(),
+        entries: HashMap::new(),
+        entry_list: Vec::new(),
+        speculative: HashSet::new(),
+        speculating: false,
+        instance_list: Vec::new(),
+        bodies: Vec::new(),
+        opened: HashMap::new(),
+        opening: Vec::new(),
     };
     cx.intern(entry, Vec::new());
-    while let Some((id, args, number)) = cx.queue.pop() {
-        let def = functions
-            .get(&id)
-            .ok_or_else(|| format!("missing function {id:?}"))?;
-        let name = def.name().as_str();
-        let f = def.item().get();
-        let env = cx
-            .types
-            .instantiate(&f.generics, &args)
-            .map_err(|e| format!("{name}: {e:?}"))?;
-        cx.function(number, id, f, env)
-            .map_err(|e| format!("{name}: {e}"))?;
+    loop {
+        while let Some((id, args, number)) = cx.queue.pop() {
+            let def = functions
+                .get(&id)
+                .ok_or_else(|| format!("missing function {id:?}"))?;
+            let name = def.name().as_str();
+            let f = def.item().get();
+            let mark = cx.code.len();
+            let seen = cx.table_list.len();
+            cx.opening = Vec::new();
+            cx.speculating = cx.speculative.contains(&number);
+            let done = match cx.types.instantiate(&f.generics, &args) {
+                Ok(env) => cx.function(number, id, f, env),
+                Err(e) => Err(format!("{e:?}")),
+            };
+            match done {
+                Ok(()) => {}
+                // Only a table asked for this instance, which may not apply.
+                Err(_) if cx.speculating => {
+                    cx.code.truncate(mark);
+                    cx.code.push_str(&format!("\n.balign 4\nrt_f{number}:\nbrk #0\n"));
+                }
+                Err(e) => return Err(format!("{name}: {e}")),
+            }
+            cx.speculating = false;
+            let traits = std::mem::replace(&mut cx.opening, Vec::new());
+            if traits.is_empty() {
+                cx.opened.remove(&number);
+            } else {
+                cx.opened.insert(number, (seen, traits));
+            }
+            let text = cx.code.split_off(mark);
+            while cx.bodies.len() <= number {
+                cx.bodies.push(String::new());
+            }
+            cx.bodies[number] = text;
+        }
+        let filled = cx.fill_tables();
+        let reopened = cx.reopen();
+        if !filled && !reopened {
+            break;
+        }
     }
+    for text in std::mem::replace(&mut cx.bodies, Vec::new()) {
+        cx.code.push_str(&text);
+    }
+    cx.emit_tables();
     cx.head
         .push_str(".text\n.global __rt_main\n.set __rt_main,rt_f0\n");
     cx.head.push_str(&cx.code);
@@ -130,6 +177,26 @@ struct Context<'a> {
     head: String,
     code: String,
     next_label: u32,
+    tables: HashMap<Concrete, usize>,
+    table_list: Vec<Concrete>,
+    rows: Vec<Vec<String>>,
+    entries: HashMap<tables::Entry, usize>,
+    entry_list: Vec<tables::Entry>,
+    speculative: HashSet<usize>,
+    speculating: bool,
+    instance_list: Vec<(ItemId, Vec<Concrete>)>,
+    /// Each instance's code, which is replaced when it is compiled again.
+    bodies: Vec<String>,
+    /// The instances that open witnesses, with how many tables there were
+    /// when each was compiled and the traits that it opens.
+    opened: HashMap<usize, (usize, Vec<ItemId>)>,
+    opening: Vec<ItemId>,
+}
+
+pub(crate) enum Callee {
+    Static(usize),
+    /// A table pointer, and the offset of the function in it.
+    Dynamic(mir::Operand, u64),
 }
 
 fn argument(env: &Environment, arg: GenericArg) -> Result<Concrete, String> {
@@ -144,15 +211,33 @@ impl<'a> Context<'a> {
     fn intern(&mut self, id: ItemId, args: Vec<Concrete>) -> usize {
         let key = (id, args);
         if let Some(n) = self.instances.get(&key) {
+            if !self.speculating {
+                self.speculative.remove(n);
+            }
             return *n;
         }
         let n = self.instances.len();
+        self.instance_list.push(key.clone());
+        if self.speculating {
+            self.speculative.insert(n);
+        }
         self.queue.push((id, key.1.clone(), n));
         self.instances.insert(key, n);
         n
     }
 
-    fn callee(&mut self, env: &Environment, target: FunctionRef<'_>) -> Result<usize, String> {
+    fn speculate(&mut self, id: ItemId, args: Vec<Concrete>) -> usize {
+        let was = self.speculating;
+        self.speculating = true;
+        let n = self.intern(id, args);
+        self.speculating = was;
+        n
+    }
+
+    fn callee(&mut self, env: &Environment, target: FunctionRef<'_>) -> Result<Callee, String> {
+        if let Some((op, offset)) = self.dynamic(env, &target)? {
+            return Ok(Callee::Dynamic(op, offset));
+        }
         let (id, mut params, args) = match target {
             FunctionRef::Function(id, args) => (id, Vec::new(), args),
             FunctionRef::Method(w, trait_id, slot, args) => {
@@ -168,7 +253,7 @@ impl<'a> Context<'a> {
         for arg in args {
             params.push(argument(env, arg)?);
         }
-        Ok(self.intern(id, params))
+        Ok(Callee::Static(self.intern(id, params)))
     }
 
     fn label(&mut self) -> u32 {
@@ -203,17 +288,9 @@ impl<'a> Context<'a> {
                 &format!("stp x{a},x{b},[sp,#-16]!\n.cfi_offset {a},-{depth}\n.cfi_offset {b},-{}\n",depth-8),
             );
         }
-        if frame.size != 0 {
-            if frame.size < 4096 {
-                self.code.push_str(&format!("sub sp,sp,#{}\n",frame.size));
-            } else {
-                abi::immediate(&mut self.code, 15, frame.size);
-                self.code.push_str("sub sp,sp,x15\n");
-            }
-        }
-        if frame.align > 16 {
-            self.code.push_str(&format!("mov x15,sp\nand x15,x15,#-{}\nmov sp,x15\n",frame.align));
-        }
+        // Opening a witness can add locals, so the frame's size is known
+        // only after the body.
+        let at = self.code.len();
         if frame.result.size > 16 {
             abi::memory(&mut self.code, "str", 8, "sp", frame.result.offset);
         }
@@ -237,6 +314,20 @@ impl<'a> Context<'a> {
             }
         }
         self.body(&mut frame, f.body)?;
+        frame.finish();
+        let rest = self.code.split_off(at);
+        if frame.size != 0 {
+            if frame.size < 4096 {
+                self.code.push_str(&format!("sub sp,sp,#{}\n",frame.size));
+            } else {
+                abi::immediate(&mut self.code, 15, frame.size);
+                self.code.push_str("sub sp,sp,x15\n");
+            }
+        }
+        if frame.align > 16 {
+            self.code.push_str(&format!("mov x15,sp\nand x15,x15,#-{}\nmov sp,x15\n",frame.align));
+        }
+        self.code.push_str(&rest);
         self.code.push_str(&format!("brk #0\n.L{}:\n",frame.end));
         let mut pair = frame.pairs;
         while pair > 0 {
@@ -296,6 +387,9 @@ impl<'a> Context<'a> {
                             }
                         }
                     }
+                    if next > 8 && 8 * (next as u64 - 8) > frame.outgoing {
+                        return Err("stack arguments in a body that opens a witness".to_string());
+                    }
                     let dest = frame.local(i);
                     if dest.size > 16 {
                         dest.address(&mut self.code, 8);
@@ -307,10 +401,13 @@ impl<'a> Context<'a> {
                             frame.load(&mut self.code, ptr, 16)?;
                             self.code.push_str("blr x16\n");
                         }
-                        named => {
-                            let callee = self.callee(&frame.env, named)?;
-                            self.code.push_str(&format!("bl rt_f{callee}\n"));
-                        }
+                        named => match self.callee(&frame.env, named)? {
+                            Callee::Static(n) => self.code.push_str(&format!("bl rt_f{n}\n")),
+                            Callee::Dynamic(table, offset) => {
+                                frame.load(&mut self.code, table, 16)?;
+                                self.code.push_str(&format!("ldr x16,[x16,#{offset}]\nblr x16\n"));
+                            }
+                        },
                     }
                     if dest.size <= 16 {
                         for w in 0..dest.words() {
@@ -319,9 +416,14 @@ impl<'a> Context<'a> {
                     }
                 }
                 Statement::WithStorage(i, ty, inner) => {
-                    frame::address(&mut self.code, 9, frame.storage(i, ty));
+                    let s = self.slot(resolve(&frame.env, ty)?)?;
+                    let offset = frame.storage(i, s.ty, s.size, s.align)?;
+                    frame::address(&mut self.code, 9, offset);
                     frame.local(i).save(&mut self.code, 0, 9);
                     self.body(frame, inner)?;
+                }
+                Statement::WithWitness(table, trait_id, terms, variables, inner) => {
+                    self.with_witness(frame, table, trait_id, terms, variables, inner)?;
                 }
                 Statement::Block(inner) => {
                     let end = self.label();
