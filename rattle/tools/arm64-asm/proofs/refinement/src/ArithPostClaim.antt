@@ -1,0 +1,353 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Discharges `PostClaim`, `post`, and `main_reg` for `arith` (`b38068504` runtime):
+-- 1. `arith_main_region l x15`: concrete main-thread `Region` (`stack = [x15, spAt)`,
+--    `locals = first_local = 0x443000`, `tpidr_el0 = 0x442ff0`).
+-- 2. `arith_placement` / `arith_statics`: concrete `Placement` placing `arith`'s single
+--    stdout-lock static at `0x43ffe8` (`initial_memory ... ≡ done arith_statics`).
+-- 3. `ArithPostClaim`: exact register/memory facts at `0x41063c` after `rt_sigprocmask`
+--    returns `-EINVAL` on the claim-loop success path.
+-- 4. `arith_post_claim`: runs `PostClaim.post_claim_to_sigaction` (`0x41063c` → `0x4104ec`),
+--    closes `rt_sigaction` via `ArithPrepares.prepares_sigaction`, proves `IsLoaded`, and
+--    finishes `IsPreparedIn` via `ArithPrepares.arith_is_prepared_after_sigaction`.
+
+use AArch64.Memory.{Mem-perm, Mem-read8, Mem-readSized, Perm-rw}
+use AArch64.Ops.{X64}
+use AArch64.Proofs.Sym.{AllCode}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    addBits, addNat, eqBits, false, modNat, none, some, subBits, subNat, true, ◌#◌, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌∷◌
+}
+use X86.Proofs.Basics.{by_cases, eq_of_beq}
+from AArch64.Linux.Abi use k4
+from AArch64.Linux.Load use Launch, launchOk, spAt, rndAt, strAt, stackGap
+from Arm64.ArithImage use image as elf_image
+from Arm64Refinement.A64Kernel use has_code, has_settings
+from Arm64Refinement.ArithBounds use arith_config, arith_config_no_inputs, arith_elf_stack_room, arith_runtime_default
+from Arm64Refinement.ArithFollows use is_prepared_wc
+from Arm64Refinement.ArithLaunchFacts use arith_stack_above_elf, launch_stack
+from Arm64Refinement.ArithLinked use
+    all_code_of_match, arith_build, arith_host_base, arith_image_at, arith_layouts, arith_source
+from Arm64Refinement.ArithMir use arith_program
+from Arm64Refinement.ArithPreLimit use toNat_lit
+from Arm64Refinement.ArithPrepares use arith_is_prepared_after_sigaction, prepares_sigaction
+from Arm64Refinement.Convention use sp_of
+from Arm64Refinement.MirRun use memory_of
+from Arm64Refinement.PostClaim use
+    pipeAndSetWords, postClaimWords, post_claim_to_sigaction, startPipeWords
+from Arm64Refinement.Processor use Registers, grants_write, lift
+from Arm64Refinement.Run use Fixed
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleFunction.Agreement use Agree
+from RattleFunction.Processor use Cpu, in_cache
+from RattleFunctionTests.Toy use no_cache
+from RattleInstances.Behavior use as_loaded
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Program use initial_memory
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleMachine.Statics use Placement
+from RattleMachine.Statics use initial_memory as machine_initial_memory
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleThreads.Build use IsRegion, Region
+from RattleThreads.Kernel use sets_up
+from RattleThreads.Loaded use IsLoaded
+from RattleThreads.Start use IsPreparedIn, Prepares, rights_with
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use cond, false≢true, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Concrete `main_reg` and static `Placement` at `0x43ffe8`
+-- ---------------------------------------------------------------------------
+
+-- Main-thread region: stack `[x15, spAt)`, TLS locals `[0x443000, 0x444000)` (`tpidr_el0 = 0x442ff0`).
+abbrev pub arith_main_region : Launch → ℕ → Region
+arith_main_region l x15 = record {
+  stack = range x15 (spAt k4 elf_image l - x15);
+  locals = 0x443000;
+  first_local = 0x443000;
+}
+
+-- Static placement putting `arith`'s single stdout-lock static at its ELF address `0x43ffe8`.
+abbrev pub arith_placement : Placement arith_program.declarations.target
+arith_placement = record {
+  of_static = λ _. 0x43ffe8;
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, native.Nat.zero-lt-suc _);
+  of_table = λ _ _. (0, native.Nat.zero-lt-suc _);
+}
+
+abbrev pub arith_statics : Memory
+arith_statics = memory_of (machine_initial_memory arith_program arith_placement)
+
+pub arith_initial_memory_at_elf : (config : RuntimeConfig) → config.inputs ≡ none
+    → initial_memory (as_loaded (plain_source (arith_source config)).config
+          (plain_source (arith_source config)).program) arith_placement ≡ done arith_statics
+arith_initial_memory_at_elf config no_inputs =
+    subst⁻¹ (λ i. initial_memory (as_loaded (record config { inputs = i })
+          (plain_source (arith_source config)).program) arith_placement ≡ done arith_statics)
+      no_inputs refl
+
+-- ---------------------------------------------------------------------------
+-- 2. Exact post-claim state record at `0x41063c`
+-- ---------------------------------------------------------------------------
+
+-- Everything the claim loop's success path establishes at `0x41063c` (`bl __rt_set_stack`),
+-- parameterized by `pages` and `x15` (so `main_reg = arith_main_region l x15`).
+pub record ArithPostClaim (l : Launch) (pages : Range) (x15 : ℕ) (ps : Range) (cpu : Cpu Registers) : Type 0 where
+  pub ps_eq : ps ≡ pages
+  pub ps_above_code : 0x412000 ≤ ps.start
+  pub at_pc : cpu.registers.pc ≡ 0x41063c # 64
+  pub at_tp : cpu.registers.tpidr ≡ 0x442ff0 # 64
+  pub at_sp : cpu.registers.sp ≡ (spAt k4 elf_image l - 128) # 64
+  pub at_x12 : Bits.toNat (cpu.registers.regs (12 # 5)) ≡ x15 + 0x30000
+  pub x15_above_elf : 0x445000 ≤ x15
+  pub x15_room : x15 + 0x30000 + 16 ≤ spAt k4 elf_image l
+  pub stack_writable : (a : ℕ) → in_range (arith_main_region l x15).stack a ≡ true
+      → (arith_host_base (arith_runtime_default l) (Bits.toNat l.stackSoft) (launch_stack l)
+          (arith_elf_stack_room l)).is_loaded_writable a || in_range pages a ≡ true
+  pub saved_lr : Mem-readSized
+      (lift (arith_image_at (arith_runtime_default l))
+        (rights_with (arith_host_base (arith_runtime_default l) (Bits.toNat l.stackSoft)
+          (launch_stack l) (arith_elf_stack_room l)) (some ps)) cpu []).mem
+      X64 false (cpu.registers.sp + 8 # 64) ≡ 0x41002c # 64
+  pub bytes_lt : (a : ℕ) → cpu.bytes a < 256
+  pub holds_image : (a v : ℕ) → (arith_image_at (arith_runtime_default l)).bytes a ≡ some v → cpu.bytes a ≡ v
+  pub statics_agree : Agree ((no_cache (arith_image_at (arith_runtime_default l))).Describes tt) arith_statics cpu.bytes
+  pub slots_zero : (a : ℕ) → in_range (range 0x440488 16) a ≡ true → cpu.bytes a ≡ 0
+  pub locals_zero : (a : ℕ) → in_range (range 0x443000 4096) a ≡ true → cpu.bytes a ≡ 0
+
+-- ---------------------------------------------------------------------------
+-- 3. Small helpers for `arith`'s ELF/launch geometry
+-- ---------------------------------------------------------------------------
+
+sig_svc_ok : (default : ℕ) → has_code (arith_image_at default) 0x4104ec [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding X86.Std.BitVec.toNat elf_image AArch64.Linux.Load.runsByte Arm64.ArithImage.runs X86.Std.BitVec.ofNat
+sig_svc_ok _ = refl
+
+sp_bounds_post : (l : Launch) → launchOk k4 elf_image l ≡ true
+    → (spAt k4 elf_image l % 16 ≡ 0)
+      × (0x445000 + 128 ≤ spAt k4 elf_image l)
+      × (spAt k4 elf_image l < l.top)
+      × (l.top ≤ 2 ^ 48)
+      × (l.top - l.size + 128 ≤ spAt k4 elf_image l)
+unfolding launchOk spAt rndAt strAt stackGap
+sp_bounds_post l ok =
+    let above = arith_stack_above_elf l ok in
+    (grind_qf only ok, grind_qf only (ok, above), grind_qf only ok, grind_qf only ok, grind_qf only ok)
+
+perm_rw_of : (image : RattleFunction.Processor.Image) (R : RattleFunction.Processor.Rights)
+    (cpu : Cpu Registers) (a : Bits 64)
+    → Arm64Refinement.Processor.is_code image (Bits.toNat a) ≡ false
+    → RattleThreads.Buffers.lets_write R (Bits.toNat a) ≡ true
+    → Mem-perm (lift image R cpu []).mem a ≡ some Perm-rw
+unfolding lift Mem-perm Arm64Refinement.Processor.perm AArch64.Memory.cellPerm Perm-rw
+perm_rw_of _ _ _ _ hnc hw = rw (hnc, hw) refl
+
+post_words_match_ok : Arm64Refinement.ArithLinked.words_match 0x41063c postClaimWords ≡ true
+unfolding Arm64Refinement.ArithLinked.words_match postClaimWords elf_image
+    AArch64.Linux.Load.runsByte Arm64.ArithImage.runs Arm64.Launched.word X86.Std.BitVec.append X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+post_words_match_ok = refl
+
+pipe_words_match_ok : Arm64Refinement.ArithLinked.words_match 0x4104d4 pipeAndSetWords ≡ true
+unfolding Arm64Refinement.ArithLinked.words_match pipeAndSetWords elf_image
+    AArch64.Linux.Load.runsByte Arm64.ArithImage.runs Arm64.Launched.word X86.Std.BitVec.append X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+pipe_words_match_ok = refl
+
+start_pipe_words_match_ok : Arm64Refinement.ArithLinked.words_match 0x41002c startPipeWords ≡ true
+unfolding Arm64Refinement.ArithLinked.words_match startPipeWords elf_image
+    AArch64.Linux.Load.runsByte Arm64.ArithImage.runs Arm64.Launched.word X86.Std.BitVec.append X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+start_pipe_words_match_ok = refl
+
+-- Extract `sig_cpu.bytes n ≡ cpu.bytes n` from `Mem-read8` equality + `Unwritten` for any `n < 2^64`.
+kept_nat_byte : (default stack_limit : ℕ) (init_stack stack_room ps : Range) (cpu sig_cpu : Cpu Registers)
+    → 0x412000 ≤ init_stack.start
+    → 0x412000 ≤ ps.start
+    → let host = arith_host_base default stack_limit init_stack stack_room in
+      let R = rights_with host (some ps) in
+      ((a : Bits 64) → (Bits.toNat a < 0x442fb0) ⊎ (0x442ff0 ≤ Bits.toNat a)
+        → Mem-read8 (lift host.image R sig_cpu []).mem a ≡ Mem-read8 (lift host.image R cpu []).mem a)
+      → ((k : ℕ) → (grants_write R k && ltb k (2 ^ 64)) ≡ false → sig_cpu.bytes k ≡ cpu.bytes k)
+      → ((k : ℕ) → cpu.bytes k < 256)
+      → ((k : ℕ) → sig_cpu.bytes k < 256)
+      → (n : ℕ) → (n < 0x442fb0) ⊎ (0x442ff0 ≤ n) → n < 2 ^ 64
+      → sig_cpu.bytes n ≡ cpu.bytes n
+unfolding lift Mem-read8 Arm64Refinement.Processor.byte
+    X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+kept_nat_byte default stack_limit init_stack stack_room ps cpu sig_cpu hist hps hmem hunw hlt0 hlt1 n hout hn =
+    let host = arith_host_base default stack_limit init_stack stack_room in
+    let R = rights_with host (some ps) in
+    by_cases (grants_write R n && ltb n (2 ^ 64))
+      (λ hw.
+        let n_mod : n % 2 ^ 64 ≡ n = grind_qf only hn in
+        let not_code : in_range (range 0x410000 0x2000) n ≡ false = grind_qf only (hw, hist, hps) in
+        let b_eq = hmem (n # 64) (elim hout [ inl lo ↦ inl (grind_qf only (lo, hn)) | inr hi ↦ inr (grind_qf only (hi, hn)) ]) in
+        let nat_eq : Bits.toNat (Mem-read8 (lift host.image R sig_cpu []).mem (n # 64))
+            ≡ Bits.toNat (Mem-read8 (lift host.image R cpu []).mem (n # 64)) = ap Bits.toNat b_eq in
+        let e1 : Bits.toNat (Mem-read8 (lift host.image R sig_cpu []).mem (n # 64)) ≡ sig_cpu.bytes n =
+            rw (n_mod, not_code) (grind_qf only (hlt1 n)) in
+        let e0 : Bits.toNat (Mem-read8 (lift host.image R cpu []).mem (n # 64)) ≡ cpu.bytes n =
+            rw (n_mod, not_code) (grind_qf only (hlt0 n)) in
+        sym e1 ∙ nat_eq ∙ e0)
+      (λ hnw. hunw n hnw)
+
+-- ---------------------------------------------------------------------------
+-- 4. Main theorem: `ArithPostClaim` → `Prepares host Then (some ps) cpu`
+-- ---------------------------------------------------------------------------
+
+pub arith_post_claim : (l : Launch) (ok : launchOk k4 elf_image l ≡ true) (pages : Range) (x15 : ℕ)
+    → let default = arith_runtime_default l in
+      let stack_limit = Bits.toNat l.stackSoft in
+      let room = arith_elf_stack_room l in
+      let host = arith_host_base default stack_limit (launch_stack l) room in
+      let main_reg = arith_main_region l x15 in
+      let layouts = arith_layouts arith_config default stack_limit (launch_stack l) room pages main_reg in
+      let Then = IsPreparedIn host layouts in
+      has_settings host.image (sets_up (range 0x420000 32)) ≡ true
+      → (ps : Range) (cpu : Cpu Registers)
+      → ArithPostClaim l pages x15 ps cpu
+      → Prepares host Then (some ps) cpu
+unfolding postClaimWords pipeAndSetWords startPipeWords
+    X86.Std.BitVec.add X86.Std.BitVec.sub X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+arith_post_claim l ok pages x15 hset ps cpu pc =
+    let default = arith_runtime_default l in
+    let stack_limit = Bits.toNat l.stackSoft in
+    let room = arith_elf_stack_room l in
+    let host = arith_host_base default stack_limit (launch_stack l) room in
+    let R = rights_with host (some ps) in
+    let main_reg = arith_main_region l x15 in
+    let layouts = arith_layouts arith_config default stack_limit (launch_stack l) room pages main_reg in
+    let sp0 = spAt k4 elf_image l in
+    let sb = sp_bounds_post l ok in
+    let fp = Mem-readSized (lift host.image R cpu []).mem X64 false cpu.registers.sp in
+    let sp_nat : Bits.toNat cpu.registers.sp ≡ sp0 - 128 =
+        ap Bits.toNat pc.at_sp ∙ toNat_lit (sp0 - 128) (omega (sb.2, sb.3)) in
+    let ac_post : AllCode (lift host.image R cpu []).mem (0x41063c # 64) postClaimWords =
+        all_code_of_match default R cpu [] 0x41063c postClaimWords omega post_words_match_ok in
+    let ac_pipe : AllCode (lift host.image R cpu []).mem (0x4104d4 # 64) pipeAndSetWords =
+        all_code_of_match default R cpu [] 0x4104d4 pipeAndSetWords omega pipe_words_match_ok in
+    let ac_start : AllCode (lift host.image R cpu []).mem (0x41002c # 64) startPipeWords =
+        all_code_of_match default R cpu [] 0x41002c startPipeWords omega start_pipe_words_match_ok in
+    let hfr : (i : ℕ) → i < 16 → Mem-perm (lift host.image R cpu []).mem (cpu.registers.sp + i # 64) ≡ some Perm-rw =
+        λ i hi.
+          perm_rw_of host.image R cpu (cpu.registers.sp + i # 64)
+            (grind_qf only (sp_nat, sb.1, sb.2, sb.3, hi))
+            (grind_qf only (sp_nat, sb.1, sb.2, sb.3, sb.4, hi)) in
+    let hfix_fr : (a : ℕ) → Bits.toNat cpu.registers.sp ≤ a → a < Bits.toNat cpu.registers.sp + 16 → Fixed host.image R a ≡ false =
+        λ a h1 h2. grind_qf only (sp_nat, sb.1, sb.2, sb.3, sb.4, h1, h2) in
+    let htls : (i : ℕ) → i < 64 → Mem-perm (lift host.image R cpu []).mem (0x442ff0 # 64 - 64 # 64 + i # 64) ≡ some Perm-rw =
+        λ i hi.
+          perm_rw_of host.image R cpu (0x442ff0 # 64 - 64 # 64 + i # 64)
+            (grind_qf only hi) (grind_qf only hi) in
+    let hfix_tls : (a : ℕ) → 0x442fb0 ≤ a → a < 0x442ff0 → Fixed host.image R a ≡ false =
+        λ a h1 h2. grind_qf only (h1, h2) in
+    post_claim_to_sigaction host (some ps) fp cpu ac_post ac_pipe ac_start
+      pc.at_pc pc.at_tp
+      (grind_qf only (sp_nat, sb.0, sb.1))
+      (grind_qf only (sp_nat, sb.1))
+      (grind_qf only (sp_nat, sb.2, sb.3))
+      hfr hfix_fr htls hfix_tls refl pc.saved_lr
+      (λ sig_cpu hpc hx0 hx1 hx2 hx3 hx8 hx28 hx30 hsp htp hkeep hunw hlt_fn.
+        let sig_lt : (k : ℕ) → sig_cpu.bytes k < 256 = hlt_fn pc.bytes_lt in
+        let sig_kept : (n : ℕ) → (n < 0x442fb0) ⊎ (0x442ff0 ≤ n) → n < 2 ^ 64 → sig_cpu.bytes n ≡ cpu.bytes n =
+            kept_nat_byte default stack_limit (launch_stack l) room ps cpu sig_cpu
+              (omega (arith_stack_above_elf l ok)) pc.ps_above_code hkeep hunw pc.bytes_lt sig_lt in
+        prepares_sigaction arith_config default stack_limit (launch_stack l) room
+          (plain_source (arith_source arith_config)) layouts 0x420000
+          (λ a ha. grind_qf only ha)
+          (subst⁻¹ (λ p. has_code host.image p [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true) (ap Bits.toNat hpc) (sig_svc_ok default))
+          (rw hpc refl)
+          (ap Bits.toNat hx8) (ap Bits.toNat hx0) (ap Bits.toNat hx1) omega (ap Bits.toNat hx2) (ap Bits.toNat hx3)
+          hset
+          (λ after res.
+            let after_cpu : Cpu Registers = record sig_cpu { registers = after } in
+            let build = arith_build arith_config default stack_limit (launch_stack l) pages in
+            let after_pc : after.pc ≡ 0x4104f0 # 64 =
+                eq_of_beq after.pc (0x4104f0 # 64) (grind_qf only (res.is_next, ap Bits.toNat hpc)) in
+            let after_x30 : after.regs (30 # 5) ≡ 0x410030 # 64 = res.keeps_others 29 omega ∙ hx30 in
+            let after_x28 : after.regs (28 # 5) ≡ cpu.registers.regs (12 # 5) = res.keeps_others 27 omega ∙ hx28 in
+            let after_sp : after.sp ≡ sp0 # 64 =
+                eq_of_beq after.sp (sp0 # 64) (grind_qf only (ap Bits.toNat (res.keeps_sp ∙ hsp), sp_nat, sb.1, sb.2, sb.3)) in
+            let after_tp : after.tpidr ≡ 0x442ff0 # 64 = res.keeps_thread_pointer ∙ htp in
+            let sp_eq : sp_of after_cpu ≡ sp0 = ap Bits.toNat after_sp ∙ toNat_lit sp0 (omega (sb.2, sb.3)) in
+            let is_reg : IsRegion build main_reg = record {
+              has_stack = (omega pc.x15_above_elf, grind_qf only (pc.x15_room, sb.2, sb.3));
+              has_room = grind_qf only pc.x15_room;
+              has_locals = (refl, omega, omega);
+              has_first_local = (refl, omega, omega);
+              are_apart = inr (omega pc.x15_above_elf);
+            } in
+            let loaded : IsLoaded build main_reg arith_statics tt after_cpu.bytes = record {
+              has_bytes = sig_lt;
+              has_image = λ a v hv.
+                let a_lo : a < 0x440488 = grind_qf only hv in
+                sig_kept a (inl (omega a_lo)) (omega a_lo) ∙ pc.holds_image a v hv;
+              has_cache = λ a ha. absurd (false≢true (grind_qf only ha));
+              has_statics = λ id blk item hid hs. elim id as (λ n. get_elem? arith_statics n ≡ some blk → _) [
+                | zero ↦ λ e.
+                  let b_eq = some-injective _ _ e in
+                  subst (λ b. (RattleFunction.Agreement.is_real b ≡ true) × (b.addresses.start ≡ 0x43ffe8)) b_eq (refl, refl)
+                | suc _ ↦ λ e. absurd (none-ne-some blk e)
+              ] hid;
+              statics_agree = λ id blk a hid ha. elim id as (λ n. get_elem? arith_statics n ≡ some blk → _) [
+                | zero ↦ λ e.
+                  let b_eq = some-injective _ _ e in
+                  let ha' : in_range (range 0x43ffe8 0x480) a ≡ true =
+                      grind_qf only (subst (λ b. RattleFunction.Agreement.has_byte a b ≡ true) (sym b_eq) ha) in
+                  subst (λ v. RattleFunction.Agreement.Encodes ((no_cache (arith_image_at default)).Describes tt) arith_statics (blk.contents a) v)
+                    (sym (sig_kept a (inl (grind_qf only ha')) (grind_qf only ha')))
+                    (pc.statics_agree 0 blk a e ha)
+                | suc _ ↦ λ e. absurd (none-ne-some blk e)
+              ] hid;
+              statics_are_loaded = λ id blk a hid ha. elim id as (λ n. get_elem? arith_statics n ≡ some blk → _) [
+                | zero ↦ λ e.
+                  let b_eq = some-injective _ _ e in
+                  let ha' : in_range (range 0x43ffe8 0x480) a ≡ true =
+                      grind_qf only (subst (λ b. RattleFunction.Agreement.has_byte a b ≡ true) (sym b_eq) ha) in
+                  subst (λ b. (in_cache build.host.image a ≡ false)
+                    × (cond b.writable (build.host.is_loaded_writable a && std.Bool.not (is_some (build.host.image.bytes a)))
+                        (build.host.is_loaded a) ≡ true)) b_eq
+                    (grind_qf only, grind_qf only ha')
+                | suc _ ↦ λ e. absurd (none-ne-some blk e)
+              ] hid;
+              is_region = is_reg;
+              main_has_region = λ a ha.
+                by_cases (in_range main_reg.stack a)
+                  (λ hstk.
+                    (pc.stack_writable a hstk, grind_qf only (hstk, pc.x15_above_elf, pc.x15_room)))
+                  (λ hnstk.
+                    by_cases (native.Bool.eqb a sp0)
+                      (λ hsp0.
+                        (grind_qf only (hsp0, sb.1, sb.2, sb.3, sb.4),
+                         grind_qf only (hsp0, sb.1, pc.x15_above_elf)))
+                      (λ hnsp0.
+                        let hloc : in_range (range 0x443000 4096) a ≡ true = grind_qf only (ha, hnstk, hnsp0, pc.x15_room) in
+                        (grind_qf only hloc, grind_qf only (hloc, pc.x15_above_elf))));
+              slots_are_empty = λ a ha.
+                let ha' : in_range (range 0x440488 16) a ≡ true = grind_qf only ha in
+                (sig_kept a (inl (grind_qf only ha')) (grind_qf only ha') ∙ pc.slots_zero a ha',
+                 grind_qf only (ha', pc.x15_above_elf));
+              main_locals_are_zero = λ a ha.
+                sig_kept a (inr (grind_qf only ha)) (grind_qf only ha) ∙ pc.locals_zero a ha;
+            } in
+            let prep = arith_is_prepared_after_sigaction arith_config default stack_limit (launch_stack l) room
+                (plain_source (arith_source arith_config)) layouts
+                pages main_reg arith_statics after_cpu
+                (tt, RattleFunction.Cache.no_updates, loaded)
+                after_pc after_x30
+                (rw sp_eq sb.0)
+                (rw sp_eq (omega pc.x15_room))
+                (rw sp_eq (omega pc.x15_room))
+                (ap Bits.toNat after_tp ∙ refl)
+                (ap Bits.toNat after_x28 ∙ pc.at_x12)
+                (rw sp_eq (rw (ap Bits.toNat after_x28 ∙ pc.at_x12) (omega pc.x15_room))) in
+            (tt, sym pc.ps_eq, arith_placement, arith_statics,
+             arith_initial_memory_at_elf arith_config arith_config_no_inputs,
+             is_prepared_wc build prep)))
