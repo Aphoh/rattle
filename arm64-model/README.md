@@ -78,6 +78,24 @@ pages (`Abi.PageSize`):
   a `write`, limits of 8 MiB and none, a machine with 4 GiB, a mapping just below the last one) and
   stops at the rest, and `runLinux_sound`: every run is a `Steps` trace of `LinuxSvc`.
 
+## Memory Model
+
+`antt/AArch64/MemoryModel` is a separate, axiom-free AnTT mirror of the ARMv8 "other-multi-copy-atomic"
+axiomatic memory model (herd's `aarch64.cat`; Pulte et al., POPL 2018), defined as a relation over
+candidate executions rather than modifying the sequential `AArch64.Semantics`:
+
+- `Rel`: binary relation algebra (`Union`, `Inter`, `Seq`, `Inv`, `Dom`, `Plus`, `Acyclic`,
+  `EmptyRel`, rank-based acyclicity `acyclic_of_rank`, and short-cycle refutation helpers).
+- `Model`: `Event`, `Execution E`, derived relations (`sameLoc`, `intRel`/`extRel`, `poLoc`, `fr`,
+  `ca`, `rfi`/`rfe`, `coi`/`coExt`, `fri`/`fre`, `obs`, `dob`, `aob`, `bob`, `ob`), and the three
+  consistency axioms (`Internal`, `External`, `Atomic`, `Consistent`).
+- `Litmus`: kernel-checked litmus tests (`mp_dmb_forbidden`, `mp_plain_allowed`,
+  `mp_stlr_ldar_forbidden`, `sb_dmb_forbidden`, `lb_plain_allowed`, `casal_excl_forbidden`).
+- `Lock`: general axiomatic correctness theorems for Rattle's runtime lock protocol as emitted in
+  `arith`'s `__rt_main` (`casal_mutual_exclusion`, `lock_critical_section_ordered`,
+  `lock_release_acquire_mp`, `swpal_no_lost_update`, `swpal_handoff_ob`), plus a concrete
+  non-vacuity witness (`lock_handoff_allowed`).
+
 Not modelled yet: signal delivery and faults as signals, the vDSO, threads (`clone`), files and the
 other calls, and the random placement of the stack within its mapping. `rattle/tools/arm64-asm/proofs`
 proves that the whole linked wrapping-add fixture exits with 42 as such a process
