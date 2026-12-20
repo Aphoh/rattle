@@ -254,4 +254,11 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MainOutputGuard.guards_main_output \
     --show ZipGraceChecksumBlock.MainStdoutRequest.requests_returned_bytes \
     --show ZipGraceChecksumBlock.DecoderStdout.process_requests_decoded_stdout \
+    --show ZipGraceChecksumBlock.MainWriteResult.handles_write_result \
+    --show ZipGraceChecksumBlock.MainWriteResume.applies_stdout_reply \
+    --show ZipGraceChecksumBlock.MainStdoutProgress.nonempty_reply_progress \
+    --show ZipGraceChecksumBlock.MainStdoutIteration.prepares_output_iteration \
+    --show ZipGraceChecksumBlock.MainStdoutIteration.skips_empty_output \
+    --show ZipGraceChecksumBlock.MainStdoutStep.completes_output_iteration \
+    --show ZipGraceChecksumBlock.MainStdoutLoop.drains_stdout \
     "$ANTT_CACHE_DIR"

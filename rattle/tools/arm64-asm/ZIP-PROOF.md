@@ -233,9 +233,20 @@ byte-specific proofs and rerun the native tests on the new file.
    Linux stdout write request and identifies the entire offered byte
    list with the supplied decoded slice. It also checks the error tag's
    path to the allocator release request or the zero-capacity bypass.
-   Linux write replies, process exit, the complete error return, and the
-   link from the remaining native decoder paths to the final cursors
-   remain open.
+   The native stdout loop also has a process proof from its loop head
+   through all partial writes to the cleanup entry. For any supplied
+   sequence of modeled Linux replies, successful writes consume the
+   exact positive prefix reported by Linux and establish the loop
+   invariant for the remainder. At successful cleanup, the concatenated
+   stdout chunks equal the supplied output slice. A Linux write failure
+   keeps the already written prefix and sets the cleanup status to 1.
+   The proof assumes the caller frame, a disjoint output slice shorter
+   than 2^63 bytes, ignored SIGPIPE, and a host that supplies a modeled
+   reply for each request. The startup proof establishes ignored SIGPIPE
+   at main entry. Composing the decoder return with the loop head,
+   executing cleanup through process exit, completing the decoder
+   error return, and establishing the final cursors from the remaining
+   native decoder paths remain open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
    linked instructions against MIR one operation at a time. Compose the
    checks through branches, calls, loops, and the runtime. Two strict

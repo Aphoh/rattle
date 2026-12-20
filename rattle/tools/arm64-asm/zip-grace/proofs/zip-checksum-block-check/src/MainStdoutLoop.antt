@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Follow the loop for any choice of modeled Linux replies.
+from AArch64.Linux.Abi use SIGPIPE, SIG_IGN, k64
+from AArch64.Linux.Facts use app_assoc
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, LinuxSvc, readBytes
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-read64, vmMetaUnit
+from AArch64.Semantics use evalSvcRel
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, zero, suc, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, eqBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.MainStdoutIteration use LoopFrame, prepares_output_iteration, skips_empty_output
+from ZipGraceChecksumBlock.MainStdoutStep use completes_output_iteration
+from ZipGraceMainEntry use TextIntact
+from ZipGraceWriteCall use WriteTrap
+
+-- The host supplies a modeled reply when the program requests stdout.
+abbrev pub StdoutHost : Type 0
+StdoutHost = (call trap : LinuxState) → (base count : Bits 64) → WriteTrap call trap base count →
+    trap.os.handlers SIGPIPE ≡ SIG_IGN → (reply : LinuxState) × evalSvcRel LinuxSvc trap reply
+
+pub payload : List (List (Bits 8)) → List (Bits 8)
+payload [] = []
+payload (chunk ∷ chunks) = chunk ++ payload chunks
+
+abbrev pub AtCleanup : LinuxState → List (Bits 8) → Type 0
+AtCleanup q remaining =
+    ((q.pc ≡ 0x412c84 # 64) × (remaining ≡ []))
+    ⊎ ((q.pc ≡ 0x412c8c # 64) × (Mem-read64 q.mem (q.sp + 1688 # 64) ≡ 1 # 64))
+
+pub record DrainResult (s q : LinuxState) (bytes : List (Bits 8)) : Type 0 where
+    pub chunks : List (List (Bits 8))
+    pub remaining : List (Bits 8)
+    pub running : q.status ≡ Running
+    pub output : q.os.out ≡ s.os.out ++ map (λ chunk. (1 # 64, chunk)) chunks
+    pub exact : bytes ≡ payload chunks ++ remaining
+    pub cleanup : AtCleanup q remaining
+
+append_empty : {A : Type 0} → (xs : List A) → xs ++ [] ≡ xs
+append_empty [] = refl
+append_empty (x ∷ xs) = ap (λ ys. x ∷ ys) (append_empty xs)
+
+empty_result :
+    (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → s.pc ≡ 0x412b74 # 64 → s.status ≡ Running →
+    (base count : Bits 64) → (count == 0 # 64) ≡ true → LoopFrame s base count →
+    (q : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
+    DrainResult s q (readBytes s.mem base (toNat count))
+unfolding std.List.◌++◌ std.List.map payload readBytes BitVec.toNat BitVec.ofNat
+empty_result mask l ok s text pc running base count empty frame =
+    let (q, events, path, stop, ready) = skips_empty_output mask l ok s text pc running base count empty frame in
+    let zero_length : toNat count ≡ 0 = grind only (empty, BitVec.toNat_lt count) in
+    (q, events, path, record {
+        chunks = []; remaining = []; running = ready.running;
+        output = ap (λ env. env.out) ready.os ∙ sym (append_empty s.os.out);
+        exact = rw zero_length refl; cleanup = inl (stop, refl);
+    })
+
+pub drains_stdout :
+    (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → StdoutHost → (fuel : ℕ) →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x412b74 # 64 → s.status ≡ Running →
+    (base count : Bits 64) → LoopFrame s base count → toNat count ≤ fuel → toNat count < 2 ^ 63 →
+    (q : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
+    DrainResult s q (readBytes s.mem base (toNat count))
+unfolding std.List.◌++◌ std.List.map payload BitVec.toNat BitVec.ofNat
+drains_stdout mask l ok host zero s text pc running base count frame fitted small =
+    empty_result mask l ok s text pc running base count
+        (grind only (fitted, BitVec.toNat_lt count)) frame
+drains_stdout mask l ok host (suc fuel) s text pc running base count frame fitted small =
+    by_cases (count == 0 # 64)
+        (λ empty. empty_result mask l ok s text pc running base count empty frame)
+        (λ nonempty.
+            let positive : 0 < toNat count = grind only (nonempty, BitVec.toNat_lt count) in
+            let (call, trap, pending) = prepares_output_iteration mask l ok s text pc running base count nonempty frame in
+            let (reply, selected) = host call trap base count pending.trap_info pending.ignored in
+            let (q, events, path, live, terminal) =
+                completes_output_iteration mask l ok s call trap reply base count frame pending positive small selected in
+            elim terminal [
+              inr failed ↦ (q, events, path, record {
+                  chunks = []; remaining = readBytes s.mem base (toNat count); running = live;
+                  output = failed.1 ∙ sym (append_empty s.os.out);
+                  exact = refl; cleanup = inr (failed.0, failed.2);
+              })
+            | inl written ↦
+                let n = written.0 in
+                let step = written.1 in
+                let rest = toNat count - n in
+                let rest_bits : toNat (rest # 64) ≡ rest = grind only (small) in
+                let (out, tail, after, result) =
+                    drains_stdout mask l ok host fuel q step.text step.pc live (base + n # 64) (rest # 64) step.frame
+                        (omega (fitted, step.progress, rest_bits)) (omega (small, rest_bits)) in
+                let emitted = readBytes s.mem base n in
+                let untouched = readBytes q.mem (base + n # 64) in
+                let output = result.output ∙ ap (λ previous. previous ++ map (λ chunk. (1 # 64, chunk)) result.chunks) step.output
+                    ∙ app_assoc s.os.out [ (1 # 64, emitted) ] (map (λ chunk. (1 # 64, chunk)) result.chunks) in
+                let all_bytes = step.remaining ∙
+                    ap (λ bytes. emitted ++ bytes) (ap untouched (sym rest_bits) ∙ result.exact) ∙
+                    sym (app_assoc emitted (payload result.chunks) result.remaining) in
+                (out, events ++ tail, procSteps_trans path after, record {
+                    chunks = emitted ∷ result.chunks; remaining = result.remaining; running = result.running;
+                    output = output; exact = all_bytes; cleanup = result.cleanup;
+                })
+            ])
