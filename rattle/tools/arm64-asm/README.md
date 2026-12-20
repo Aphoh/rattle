@@ -50,7 +50,7 @@ aarch64-linux-gnu-as -o "$out/runtime.o" tools/arm64-asm/runtime.s
 resolves generic arguments and methods, then walks the reachable concrete
 instances. It uses the compiler's layout engine for field projections,
 arrays, statics and enum tags, including niche encodings. It emits integer
-operations, branches, calls through function pointers, memory operations,
+and [float](src/whole/floats.rt) operations, branches, calls through function pointers, memory operations,
 a subset of atomics and [NEON operations](src/whole/neon.rt). Some vector
 operations expand into scalar lanes.
 
