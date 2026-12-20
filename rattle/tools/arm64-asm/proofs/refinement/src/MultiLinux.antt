@@ -1,0 +1,157 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Multi-threaded Linux on AArch64 as a platform of `RattleBehavior.Executable.IsCompiledFor`,
+-- mirroring x86-64's `RunsAs` with kernel events (`KernelEvent`), ledger accounting for refused
+-- thread spawns and mappings, and external fatal-signal filtering (`was_killed_by_signal`).
+-- Threads are interleaved at instruction granularity under sequential consistency.
+
+from AArch64.Linux.Abi use PageSize
+from AArch64.Linux.Load use Image, Launch, launchOk
+from AArch64.Linux.Process use Proc
+from AArch64.Linux.Threads use
+    KernelEvent, ProcStep, ProcSteps, ProcessState, ThreadState, ev_mmap_refused, ev_signal,
+    ev_spawn_refused, ev_write, p_clone, p_clone_invalid, p_clone_refused, p_exec, p_exit_group,
+    p_exit_thread, p_futex_again, p_futex_eintr, p_futex_fault, p_futex_invalid, p_futex_timeout,
+    p_futex_wait, p_futex_wake, p_halt_unmapped, p_sigprocmask, p_signal_fatal, p_signal_ignore,
+    p_signal_kill, p_svc_plain, startProcess
+from AArch64.Memory use vmMetaUnit
+from AArch64.Semantics use fetchMem
+from AArch64.State use Exception, Exited, Halted, Running, udfFault
+from AArch64.Syntax use Instr, system
+from Arm64Refinement.Convention use aarch64_linux
+from Prim.Native.Nat use suc, ℕ
+from RattleBehavior.Behavior use
+    Allows, HangingCalls, IsSafe, Ledger, Snapshot, Source, Status, crashed, exited, overflowed,
+    panicked, running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Executable use IsCompiledFor, MayShow, Platform
+from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use FunctionId, i64
+from RattleLanguage.Value use from_bits
+from RattleLinux.SystemCalls use linux_calls
+from X86.Base.Bits use Bits, toNat
+from X86.Init use eqBits, ◌#◌, ◌==◌
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_brk0 : Option Instr → Bool
+is_brk0 (some (system true imm)) = imm == 0 # 16
+is_brk0 _ = false
+
+abbrev pub any_at_brk0 : ProcessState → List ThreadState → Bool
+any_at_brk0 _ [] = false
+any_at_brk0 p (t ∷ ts) =
+    is_brk0 (fetchMem {OsExt = Proc} p.mem t.pc) || any_at_brk0 p ts
+
+abbrev pub status_at_proc : ProcessState → Status
+status_at_proc p = elim p.status [
+  | Running ↦ running
+  | Exited code ↦ exited (toNat code)
+  | Halted ↦ cond (any_at_brk0 p p.threads) overflowed crashed
+  | Exception udfFault ↦ panicked
+  | _ ↦ crashed
+]
+
+-- Observable MIR I/O events derived from kernel events.
+abbrev pub write_request : Bits 64 → List (Bits 8) → SystemRequest
+write_request fd bytes = record {
+  name = "write";
+  arguments = [ toNat fd, length bytes ];
+  sent = [ map toNat bytes ];
+}
+
+abbrev pub event_of_kernel : KernelEvent → List Event
+event_of_kernel (ev_write tid fd bytes result) =
+    let req = write_request fd bytes in
+    [
+      requested tid req,
+      replied tid (record { request = req; received = []; result = from_bits i64 (toNat result) }),
+    ]
+event_of_kernel _ = []
+
+abbrev pub events_of_kernel : List KernelEvent → List Event
+events_of_kernel [] = []
+events_of_kernel (ev ∷ rest) = event_of_kernel ev ++ events_of_kernel rest
+
+-- Ledger accounting for refused thread spawns and refused mappings.
+abbrev pub count_refused_threads : List KernelEvent → ℕ
+count_refused_threads [] = 0
+count_refused_threads (ev_spawn_refused _ ∷ rest) = suc (count_refused_threads rest)
+count_refused_threads (_ ∷ rest) = count_refused_threads rest
+
+abbrev pub count_refused_maps : List KernelEvent → ℕ
+count_refused_maps [] = 0
+count_refused_maps (ev_mmap_refused _ ∷ rest) = suc (count_refused_maps rest)
+count_refused_maps (_ ∷ rest) = count_refused_maps rest
+
+abbrev pub ledger_of_kernel : List KernelEvent → Ledger
+ledger_of_kernel evs = record {
+  asked = λ _. 0;
+  refused_maps = λ _. count_refused_maps evs;
+  refused_threads = count_refused_threads evs;
+}
+
+-- Whether a fatal signal arrived during the run (mirroring x86's `was_killed` / `IsNeverKilled`).
+abbrev pub was_killed_by_signal : List KernelEvent → Bool
+was_killed_by_signal [] = false
+was_killed_by_signal (ev_signal _ true ∷ _) = true
+was_killed_by_signal (_ ∷ rest) = was_killed_by_signal rest
+
+abbrev pub multi_snapshot : ProcessState → List KernelEvent → Snapshot
+multi_snapshot now evs = record {
+  status = status_at_proc now;
+  trace = events_of_kernel evs;
+  ledger = ledger_of_kernel evs;
+}
+
+-- No thread or signal step goes on from `p`.
+abbrev pub IsMultiFinal : ProcessState → Type 0
+IsMultiFinal p = (ev : KernelEvent) (q : ProcessState) → ProcStep p ev q → ⊥
+
+pub exited_is_final : {p : ProcessState} {c : Bits 64} → p.status ≡ Exited c → IsMultiFinal p
+exited_is_final d _ _ (p_exec _ r _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_halt_unmapped _ r _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_svc_plain _ r _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_exit_group _ r _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_exit_thread _ r _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_clone _ r _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_clone_refused _ _ r _ _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_clone_invalid _ r _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_futex_wait _ r _ _ _ _ _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_futex_again _ r _ _ _ _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_futex_fault _ r _ _ _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_futex_invalid _ r _ _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_futex_wake _ _ r _ _ _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_futex_timeout _ r _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_futex_eintr _ r _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_sigprocmask _ _ r _ _ _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_signal_kill r) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_signal_ignore _ r _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_signal_fatal _ r _ _ _ _) = absurd (cc (sym d ∙ r))
+
+pub record MultiRunsAs (source : Source) (first : ProcessState) : Type 0 where
+  -- Each finite interleaved run so far looks like a run of MIR at some time.
+  pub is_explained : (now : ProcessState) (evs : List KernelEvent)
+      → ProcSteps first evs now → MayShow source (multi_snapshot now evs)
+  -- Every final state that was not killed by an external fatal signal is allowed by MIR.
+  pub is_allowed : (now : ProcessState) (evs : List KernelEvent)
+      → ProcSteps first evs now → IsMultiFinal now → was_killed_by_signal evs ≡ false
+      → (may_hang : HangingCalls) → Allows source may_hang (λ _. multi_snapshot now evs)
+
+pub record IsMultiExecutableOf (source : Source) (image : Image) : Type 0 where
+  pub runs : (page : PageSize) (launch : Launch) → launchOk page image launch ≡ true
+      → IsSafe source → MultiRunsAs source (startProcess page image launch)
+
+abbrev pub aarch64_linux_multi_platform : Platform
+aarch64_linux_multi_platform = record {
+  target = aarch64_linux;
+  system_calls = linux_calls;
+  Executable = Image;
+  IsExecutableOf = IsMultiExecutableOf;
+}
+
+abbrev pub IsMultiCompiledFrom : RuntimeConfig → Program → FunctionId → Image → Type 0
+IsMultiCompiledFrom = IsCompiledFor aarch64_linux_multi_platform

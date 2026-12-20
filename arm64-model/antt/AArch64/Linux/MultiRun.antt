@@ -1,0 +1,687 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Executable scheduled runner for the multi-threaded Linux/AArch64 process model (`Threads`),
+-- with a soundness proof that every run produces a valid `ProcSteps` derivation.
+use AArch64.Eval.{execInstPure}
+use AArch64.Linux.Abi.{
+    EAGAIN, EINVAL, ETIMEDOUT, SIGKILL, SIG_DFL, SIG_IGN, sys_clone, sys_exit,
+    sys_exit_group, sys_futex, timespec_size
+}
+use AArch64.Linux.Process.{
+    LinuxState, LinuxSvc, Proc, canCatch, futexHolds, isWait, isWake, neg
+}
+use AArch64.Linux.Run.{answerLinux, answers}
+use AArch64.Linux.Threads.{
+    Dead, FutexWait, KernelEvent, ProcStep, ProcSteps, ProcessState, Ready, ThreadState, WaitState,
+    Wakes, anyAlive, anyUnblocked, applyCpu, ev_exit_group, ev_futex_timeout, ev_futex_wait,
+    ev_futex_wake, ev_none, ev_signal, ev_spawn, ev_thread_exit, isFatalDefault, isPlainSvc,
+    isThreadClone, p_clone, p_clone_invalid, p_exec, p_exit_group, p_exit_thread, p_futex_again,
+    p_futex_timeout, p_futex_wait, p_futex_wake, p_halt_unmapped,
+    p_signal_fatal, p_signal_ignore, p_signal_kill, p_stay, p_step, p_svc_plain, procSteps_trans,
+    retThread, setThread, spawnedChild, svcEvent, threadAt, threadCpu, tx, updateThread, waitersOn,
+    wakes_nil, wakes_skip, wakes_wake
+}
+use AArch64.Memory.{Mem-canRead, vmMetaUnit}
+use AArch64.Proofs.Run.{svc_inst}
+use AArch64.Semantics.{fetchMem, isSvc0, wrapSvcState}
+use AArch64.State.{ExecStatus, Exception, Exited, Halted, OutOfMemory, Panicked, Running, Signaled}
+use AArch64.Syntax.{Instr, system}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, List, Nat, Option, [], eqBits, false, if◌then◌else◌, modNat, none, refl, some, suc, true,
+    zero, !◌, ◌#◌, ◌%◌, ◌&&&◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌, ◌⊎◌
+}
+use X86.Proofs.Basics.{eq_of_beq}
+from native.Bool use eqb
+use std.Logic.{inl, inr}
+use std.Path.{ap, subst, ◌∙◌}
+
+-- ## Option combinators
+
+unfoldable pub pcheck : Bool → Option (KernelEvent × ProcessState) → Option (KernelEvent × ProcessState)
+pcheck true o = o
+pcheck false _ = none
+
+pcheck_true : (b : Bool) (o : Option (KernelEvent × ProcessState)) (r : KernelEvent × ProcessState)
+    → pcheck b o ≡ some r → b ≡ true
+unfolding pcheck
+pcheck_true true o r e = refl
+pcheck_true false o r e = absurd cc
+
+pcheck_rest : (b : Bool) (o : Option (KernelEvent × ProcessState)) (r : KernelEvent × ProcessState)
+    → pcheck b o ≡ some r → o ≡ some r
+unfolding pcheck
+pcheck_rest true o r e = e
+pcheck_rest false o r e = absurd cc
+
+unfoldable pub porElse : Option (KernelEvent × ProcessState) → Option (KernelEvent × ProcessState)
+    → Option (KernelEvent × ProcessState)
+porElse (some x) _ = some x
+porElse none o = o
+
+porElse_sound : (p : ProcessState) (o1 o2 : Option (KernelEvent × ProcessState)) (r : KernelEvent × ProcessState)
+    → ((x : KernelEvent × ProcessState) → o1 ≡ some x → ProcStep p x.0 x.1)
+    → ((x : KernelEvent × ProcessState) → o2 ≡ some x → ProcStep p x.0 x.1)
+    → porElse o1 o2 ≡ some r → ProcStep p r.0 r.1
+unfolding porElse
+porElse_sound _ (some _) _ r k1 _ e = k1 r e
+porElse_sound _ none _ r _ k2 e = k2 r e
+
+pdone : (p : ProcessState) (ev : KernelEvent) (q : ProcessState) (r : KernelEvent × ProcessState)
+    → ProcStep p ev q → some (ev, q) ≡ some r → ProcStep p r.0 r.1
+pdone p ev q r h e =
+    let eq : (ev, q) ≡ r = cc in
+    subst (λ (x : KernelEvent × ProcessState). ProcStep p x.0 x.1) eq h
+
+not_true : (b : Bool) → (! b) ≡ true → b ≡ false
+not_true _ e = grind
+
+-- ## FIFO futex waking
+
+unfoldable pub wakeFifo : Bits 64 → Nat → List ThreadState → List ThreadState
+wakeFifo _ zero ts = ts
+wakeFifo _ (suc _) [] = []
+wakeFifo a (suc n) (t ∷ ts) =
+    elim t.wait [
+      | FutexWait u _ ↦
+          if u == a then retThread t (0 # 64) ∷ wakeFifo a n ts
+          else t ∷ wakeFifo a (suc n) ts
+      | _ ↦ t ∷ wakeFifo a (suc n) ts
+    ]
+
+unfoldable pub wakeCount : Bits 64 → Nat → List ThreadState → Nat
+wakeCount _ zero _ = zero
+wakeCount _ (suc _) [] = zero
+wakeCount a (suc n) (t ∷ ts) =
+    elim t.wait [
+      | FutexWait u _ ↦
+          if u == a then suc (wakeCount a n ts)
+          else wakeCount a (suc n) ts
+      | _ ↦ wakeCount a (suc n) ts
+    ]
+
+pub wakeFifo_wakes : (a : Bits 64) (n : Nat) (ts : List ThreadState)
+    → Wakes a n ts (wakeFifo a n ts) (wakeCount a n ts)
+    × ((wakeCount a n ts ≡ n) ⊎ (waitersOn a (wakeFifo a n ts) ≡ zero))
+unfolding wakeFifo wakeCount waitersOn AArch64.Linux.Threads.waitingOn
+wakeFifo_wakes a zero [] = (wakes_nil, inl refl)
+wakeFifo_wakes a (suc n) [] = (wakes_nil, inr refl)
+wakeFifo_wakes a zero (t ∷ ts) =
+    let ih = wakeFifo_wakes a zero ts in
+    (wakes_skip ih.0, inl refl)
+wakeFifo_wakes a (suc n) (t ∷ ts) =
+    go t.wait refl (wakeFifo_wakes a n ts) (wakeFifo_wakes a (suc n) ts)
+  where
+    go : (w : WaitState) → t.wait ≡ w
+        → Wakes a n ts (wakeFifo a n ts) (wakeCount a n ts)
+          × ((wakeCount a n ts ≡ n) ⊎ (waitersOn a (wakeFifo a n ts) ≡ zero))
+        → Wakes a (suc n) ts (wakeFifo a (suc n) ts) (wakeCount a (suc n) ts)
+          × ((wakeCount a (suc n) ts ≡ suc n) ⊎ (waitersOn a (wakeFifo a (suc n) ts) ≡ zero))
+        → Wakes a (suc n) (t ∷ ts)
+            (elim t.wait [
+              | FutexWait u _ ↦ if u == a then retThread t (0 # 64) ∷ wakeFifo a n ts else t ∷ wakeFifo a (suc n) ts
+              | _ ↦ t ∷ wakeFifo a (suc n) ts
+            ])
+            (elim t.wait [
+              | FutexWait u _ ↦ if u == a then suc (wakeCount a n ts) else wakeCount a (suc n) ts
+              | _ ↦ wakeCount a (suc n) ts
+            ])
+          × ((elim t.wait [
+                | FutexWait u _ ↦ if u == a then suc (wakeCount a n ts) else wakeCount a (suc n) ts
+                | _ ↦ wakeCount a (suc n) ts
+              ] ≡ suc n)
+            ⊎ (waitersOn a
+                (elim t.wait [
+                  | FutexWait u _ ↦ if u == a then retThread t (0 # 64) ∷ wakeFifo a n ts else t ∷ wakeFifo a (suc n) ts
+                  | _ ↦ t ∷ wakeFifo a (suc n) ts
+                ]) ≡ zero))
+    go Ready ew _ ihS =
+        (simp ew (wakes_skip ihS.0),
+          simp ew (elim ihS.1 [ | inl eq ↦ inl eq | inr z ↦ inr z ]))
+    go Dead ew _ ihS =
+        (simp ew (wakes_skip ihS.0),
+          simp ew (elim ihS.1 [ | inl eq ↦ inl eq | inr z ↦ inr z ]))
+    go (FutexWait u timed) ew ihN ihS =
+        goEq (u == a) refl
+      where
+        goEq : (b : Bool) → (u == a) ≡ b
+            → Wakes a (suc n) (t ∷ ts)
+                (elim t.wait [
+                  | FutexWait u' _ ↦ if u' == a then retThread t (0 # 64) ∷ wakeFifo a n ts else t ∷ wakeFifo a (suc n) ts
+                  | _ ↦ t ∷ wakeFifo a (suc n) ts
+                ])
+                (elim t.wait [
+                  | FutexWait u' _ ↦ if u' == a then suc (wakeCount a n ts) else wakeCount a (suc n) ts
+                  | _ ↦ wakeCount a (suc n) ts
+                ])
+              × ((elim t.wait [
+                    | FutexWait u' _ ↦ if u' == a then suc (wakeCount a n ts) else wakeCount a (suc n) ts
+                    | _ ↦ wakeCount a (suc n) ts
+                  ] ≡ suc n)
+                ⊎ (waitersOn a
+                    (elim t.wait [
+                      | FutexWait u' _ ↦ if u' == a then retThread t (0 # 64) ∷ wakeFifo a n ts else t ∷ wakeFifo a (suc n) ts
+                      | _ ↦ t ∷ wakeFifo a (suc n) ts
+                    ]) ≡ zero))
+        goEq true eq =
+            let tw : t.wait ≡ FutexWait a timed = ew ∙ ap (λ x. FutexWait x timed) (eq_of_beq u a eq) in
+            (simp (ew, eq) (wakes_wake tw ihN.0),
+              simp (ew, eq) (elim ihN.1 [ | inl eq' ↦ inl (ap suc eq') | inr z ↦ inr (unfold retThread in z) ]))
+        goEq false neq =
+            (simp (ew, neq) (wakes_skip ihS.0),
+              simp (ew, neq) (elim ihS.1 [ | inl eq' ↦ inl eq' | inr z ↦ inr z ]))
+
+wakeCount_set_ready : (a : Bits 64) (n i : Nat) (ts : List ThreadState) (t1 t2 : ThreadState)
+    → t1.wait ≡ Ready → t2.wait ≡ Ready
+    → wakeCount a n (setThread ts i t1) ≡ wakeCount a n (setThread ts i t2)
+unfolding wakeCount setThread
+wakeCount_set_ready a zero _ _ _ _ _ _ = refl
+wakeCount_set_ready a (suc _) _ [] _ _ _ _ = refl
+wakeCount_set_ready a (suc n) zero (_ ∷ ts) t1 t2 e1 e2 = rw (e1, e2) refl
+wakeCount_set_ready a (suc n) (suc i) (t ∷ ts) t1 t2 e1 e2 =
+    go t.wait refl (wakeCount_set_ready a n i ts t1 t2 e1 e2) (wakeCount_set_ready a (suc n) i ts t1 t2 e1 e2)
+  where
+    go : (w : WaitState) → t.wait ≡ w
+        → wakeCount a n (setThread ts i t1) ≡ wakeCount a n (setThread ts i t2)
+        → wakeCount a (suc n) (setThread ts i t1) ≡ wakeCount a (suc n) (setThread ts i t2)
+        → elim t.wait [
+            | FutexWait u _ ↦ if u == a then suc (wakeCount a n (setThread ts i t1)) else wakeCount a (suc n) (setThread ts i t1)
+            | _ ↦ wakeCount a (suc n) (setThread ts i t1)
+          ]
+          ≡ elim t.wait [
+            | FutexWait u _ ↦ if u == a then suc (wakeCount a n (setThread ts i t2)) else wakeCount a (suc n) (setThread ts i t2)
+            | _ ↦ wakeCount a (suc n) (setThread ts i t2)
+          ]
+    go Ready ew _ ihS = rw ew ihS
+    go Dead ew _ ihS = rw ew ihS
+    go (FutexWait u _) ew ihN ihS =
+        rw ew (goEq (u == a) refl)
+      where
+        goEq : (b : Bool) → (u == a) ≡ b
+            → (if u == a then suc (wakeCount a n (setThread ts i t1)) else wakeCount a (suc n) (setThread ts i t1))
+              ≡ (if u == a then suc (wakeCount a n (setThread ts i t2)) else wakeCount a (suc n) (setThread ts i t2))
+        goEq true eq = rw eq (ap suc ihN)
+        goEq false neq = rw neq ihS
+
+-- ## Per-syscall handlers for `stepSvc`
+
+unfoldable pub hExitGroup : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+hExitGroup p i t =
+    pcheck (tx t 8 == sys_exit_group)
+      (some (ev_exit_group t.tid (tx t 0 &&& 0xff # 64),
+        record p { status = Exited (tx t 0 &&& 0xff # 64) }))
+
+hExitGroup_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → hExitGroup p i t ≡ some r → ProcStep p r.0 r.1
+unfolding hExitGroup
+hExitGroup_sound p i t r st at w f e =
+    pdone p _ _ r (p_exit_group i st at w f (eq_of_beq _ _ (pcheck_true _ _ r e))) (pcheck_rest _ _ r e)
+
+unfoldable pub hExitThread : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+hExitThread p i t =
+    pcheck (tx t 8 == sys_exit)
+      (let ts' = setThread p.threads i (record t { wait = Dead }) in
+       some (ev_thread_exit t.tid (tx t 0 &&& 0xff # 64),
+         record p {
+           threads = ts';
+           status = if anyAlive ts' then Running else Exited (tx t 0 &&& 0xff # 64);
+         }))
+
+hExitThread_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → hExitThread p i t ≡ some r → ProcStep p r.0 r.1
+unfolding hExitThread
+hExitThread_sound p i t r st at w f e =
+    pdone p _ _ r (p_exit_thread i st at w f (eq_of_beq _ _ (pcheck_true _ _ r e))) (pcheck_rest _ _ r e)
+
+unfoldable pub hClone : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+hClone p i t =
+    pcheck (tx t 8 == sys_clone) (pcheck (isThreadClone (tx t 0))
+      (some (ev_spawn t.tid p.nextTid,
+        record p {
+          threads = setThread p.threads i (retThread t (p.nextTid # 64)) ++ [ spawnedChild t p.nextTid ];
+          nextTid = suc p.nextTid;
+        })))
+
+hClone_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → hClone p i t ≡ some r → ProcStep p r.0 r.1
+unfolding hClone
+hClone_sound p i t r st at w f e =
+    let e1 = pcheck_rest _ _ r e in
+    pdone p _ _ r (p_clone i st at w f (eq_of_beq _ _ (pcheck_true _ _ r e)) (pcheck_true _ _ r e1))
+      (pcheck_rest _ _ r e1)
+
+unfoldable pub hCloneInvalid : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+hCloneInvalid p i t =
+    pcheck (tx t 8 == sys_clone) (pcheck (! isThreadClone (tx t 0))
+      (some (ev_none, updateThread p i (retThread t (neg EINVAL)))))
+
+hCloneInvalid_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → hCloneInvalid p i t ≡ some r → ProcStep p r.0 r.1
+unfolding hCloneInvalid
+hCloneInvalid_sound p i t r st at w f e =
+    let e1 = pcheck_rest _ _ r e in
+    pdone p _ _ r (p_clone_invalid i st at w f (eq_of_beq _ _ (pcheck_true _ _ r e)) (not_true _ (pcheck_true _ _ r e1)))
+      (pcheck_rest _ _ r e1)
+
+unfoldable pub hFutexWake : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+hFutexWake p i t =
+    pcheck (tx t 8 == sys_futex) (pcheck (isWake (tx t 1))
+      (let n = Bits.toNat (Bits.slice (tx t 2) 0 32) in
+       let k = wakeCount (tx t 0) n (setThread p.threads i (retThread t (0 # 64))) in
+       let ts' = wakeFifo (tx t 0) n (setThread p.threads i (retThread t (k # 64))) in
+       some (ev_futex_wake t.tid (tx t 0) k, record p { threads = ts' })))
+
+hFutexWake_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → hFutexWake p i t ≡ some r → ProcStep p r.0 r.1
+unfolding hFutexWake
+hFutexWake_sound p i t r st at w f e =
+    let e1 = pcheck_rest _ _ r e in
+    let n = Bits.toNat (Bits.slice (tx t 2) 0 32) in
+    let k = wakeCount (tx t 0) n (setThread p.threads i (retThread t (0 # 64))) in
+    let ts_w = setThread p.threads i (retThread t (k # 64)) in
+    let eq_k : wakeCount (tx t 0) n ts_w ≡ k =
+        wakeCount_set_ready (tx t 0) n i p.threads (retThread t (k # 64)) (retThread t (0 # 64))
+          (unfold retThread in refl) (unfold retThread in refl) in
+    let wf = wakeFifo_wakes (tx t 0) n ts_w in
+    let h_wakes : Wakes (tx t 0) n ts_w (wakeFifo (tx t 0) n ts_w) k =
+        subst (λ c. Wakes (tx t 0) n ts_w (wakeFifo (tx t 0) n ts_w) c) eq_k wf.0 in
+    let h_max : (k ≡ n) ⊎ (waitersOn (tx t 0) (wakeFifo (tx t 0) n ts_w) ≡ zero) =
+        subst (λ c. (c ≡ n) ⊎ (waitersOn (tx t 0) (wakeFifo (tx t 0) n ts_w) ≡ zero)) eq_k wf.1 in
+    pdone p _ _ r
+      (p_futex_wake i k st at w f (eq_of_beq _ _ (pcheck_true _ _ r e)) (pcheck_true _ _ r e1) h_wakes h_max)
+      (pcheck_rest _ _ r e1)
+
+unfoldable pub hFutexWaitUntimed : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+hFutexWaitUntimed p i t =
+    pcheck (tx t 8 == sys_futex) (pcheck (isWait (tx t 1)) (pcheck (eqb (Bits.toNat (tx t 0) % 4) 0)
+      (pcheck (Mem-canRead p.mem (tx t 0) 4) (pcheck (futexHolds (threadCpu p t)) (pcheck (tx t 3 == 0 # 64)
+        (some (ev_futex_wait t.tid (tx t 0) false,
+          updateThread p i (record t { wait = FutexWait (tx t 0) false }))))))))
+
+hFutexWaitUntimed_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → hFutexWaitUntimed p i t ≡ some r → ProcStep p r.0 r.1
+unfolding hFutexWaitUntimed
+hFutexWaitUntimed_sound p i t r st at w f e =
+    let e1 = pcheck_rest _ _ r e in
+    let e2 = pcheck_rest _ _ r e1 in
+    let e3 = pcheck_rest _ _ r e2 in
+    let e4 = pcheck_rest _ _ r e3 in
+    let e5 = pcheck_rest _ _ r e4 in
+    let ztm : (tx t 3 == 0 # 64) ≡ true = pcheck_true _ _ r e5 in
+    let h = p_futex_wait i st at w f (eq_of_beq _ _ (pcheck_true _ _ r e)) (pcheck_true _ _ r e1)
+        (grind (pcheck_true _ _ r e2)) (pcheck_true _ _ r e3) (pcheck_true _ _ r e4) (inl ztm) in
+    pdone p _ _ r (rw ztm at h) (pcheck_rest _ _ r e5)
+
+unfoldable pub hFutexWaitTimed : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+hFutexWaitTimed p i t =
+    pcheck (tx t 8 == sys_futex) (pcheck (isWait (tx t 1)) (pcheck (eqb (Bits.toNat (tx t 0) % 4) 0)
+      (pcheck (Mem-canRead p.mem (tx t 0) 4) (pcheck (futexHolds (threadCpu p t))
+        (pcheck (! (tx t 3 == 0 # 64)) (pcheck (Mem-canRead p.mem (tx t 3) timespec_size)
+          (some (ev_futex_wait t.tid (tx t 0) true,
+            updateThread p i (record t { wait = FutexWait (tx t 0) true })))))))))
+
+hFutexWaitTimed_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → hFutexWaitTimed p i t ≡ some r → ProcStep p r.0 r.1
+unfolding hFutexWaitTimed
+hFutexWaitTimed_sound p i t r st at w f e =
+    let e1 = pcheck_rest _ _ r e in
+    let e2 = pcheck_rest _ _ r e1 in
+    let e3 = pcheck_rest _ _ r e2 in
+    let e4 = pcheck_rest _ _ r e3 in
+    let e5 = pcheck_rest _ _ r e4 in
+    let e6 = pcheck_rest _ _ r e5 in
+    let nztm : (tx t 3 == 0 # 64) ≡ false = not_true _ (pcheck_true _ _ r e5) in
+    let h = p_futex_wait i st at w f (eq_of_beq _ _ (pcheck_true _ _ r e)) (pcheck_true _ _ r e1)
+        (grind (pcheck_true _ _ r e2)) (pcheck_true _ _ r e3) (pcheck_true _ _ r e4) (inr (pcheck_true _ _ r e6)) in
+    pdone p _ _ r (rw nztm at h) (pcheck_rest _ _ r e6)
+
+unfoldable pub hFutexAgain : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+hFutexAgain p i t =
+    pcheck (tx t 8 == sys_futex) (pcheck (isWait (tx t 1)) (pcheck (eqb (Bits.toNat (tx t 0) % 4) 0)
+      (pcheck (Mem-canRead p.mem (tx t 0) 4) (pcheck (! futexHolds (threadCpu p t))
+        (some (ev_none, updateThread p i (retThread t (neg EAGAIN))))))))
+
+hFutexAgain_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → hFutexAgain p i t ≡ some r → ProcStep p r.0 r.1
+unfolding hFutexAgain
+hFutexAgain_sound p i t r st at w f e =
+    let e1 = pcheck_rest _ _ r e in
+    let e2 = pcheck_rest _ _ r e1 in
+    let e3 = pcheck_rest _ _ r e2 in
+    let e4 = pcheck_rest _ _ r e3 in
+    pdone p _ _ r
+      (p_futex_again i st at w f (eq_of_beq _ _ (pcheck_true _ _ r e)) (pcheck_true _ _ r e1)
+        (grind (pcheck_true _ _ r e2)) (pcheck_true _ _ r e3) (not_true _ (pcheck_true _ _ r e4)))
+      (pcheck_rest _ _ r e4)
+
+unfoldable pub hPlainSvc : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+hPlainSvc p i t =
+    pcheck (isPlainSvc (tx t 8))
+      (let s = threadCpu p t in
+       elim (answerLinux s) [
+         | none ↦ none
+         | some sRaw ↦
+             let s' = wrapSvcState s sRaw in
+             some (svcEvent t.tid s s', applyCpu p i t s')
+       ])
+
+hPlainSvc_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → hPlainSvc p i t ≡ some r → ProcStep p r.0 r.1
+unfolding hPlainSvc
+hPlainSvc_sound p i t r st at w f e =
+    go (pcheck_true _ _ r e) (answerLinux (threadCpu p t)) refl (pcheck_rest _ _ r e)
+  where
+    go : isPlainSvc (tx t 8) ≡ true → (o : Option LinuxState) → answerLinux (threadCpu p t) ≡ o
+        → elim (answerLinux (threadCpu p t)) [
+            | none ↦ none
+            | some sRaw ↦
+                let s = threadCpu p t in
+                let s' = wrapSvcState s sRaw in
+                some (svcEvent t.tid s s', applyCpu p i t s')
+          ] ≡ some r
+        → ProcStep p r.0 r.1
+    go _ none ea e2 = absurd (cc (rw ea at e2))
+    go pl (some sRaw) ea e2 =
+        let h_svc : LinuxSvc (threadCpu p t) sRaw = answers (threadCpu p t) sRaw ea in
+        pdone p _ _ r (p_svc_plain i st at w f pl (sRaw, h_svc, refl)) (rw ea at e2)
+
+unfoldable pub stepSvc : ProcessState → Nat → ThreadState → Option (KernelEvent × ProcessState)
+stepSvc p i t =
+    porElse (hExitGroup p i t)
+      (porElse (hExitThread p i t)
+        (porElse (hClone p i t)
+          (porElse (hCloneInvalid p i t)
+            (porElse (hFutexWake p i t)
+              (porElse (hFutexWaitUntimed p i t)
+                (porElse (hFutexWaitTimed p i t)
+                  (porElse (hFutexAgain p i t)
+                    (hPlainSvc p i t))))))))
+
+stepSvc_sound : (p : ProcessState) (i : Nat) (t : ThreadState) (r : KernelEvent × ProcessState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+    → stepSvc p i t ≡ some r → ProcStep p r.0 r.1
+unfolding stepSvc
+stepSvc_sound p i t r st at w f e =
+    porElse_sound p _ _ r (λ x. hExitGroup_sound p i t x st at w f)
+      (λ x. porElse_sound p _ _ x (λ y. hExitThread_sound p i t y st at w f)
+        (λ y. porElse_sound p _ _ y (λ z. hClone_sound p i t z st at w f)
+          (λ z. porElse_sound p _ _ z (λ u. hCloneInvalid_sound p i t u st at w f)
+            (λ u. porElse_sound p _ _ u (λ v. hFutexWake_sound p i t v st at w f)
+              (λ v. porElse_sound p _ _ v (λ a. hFutexWaitUntimed_sound p i t a st at w f)
+                (λ a. porElse_sound p _ _ a (λ b. hFutexWaitTimed_sound p i t b st at w f)
+                  (λ b. porElse_sound p _ _ b (λ c. hFutexAgain_sound p i t c st at w f)
+                    (λ c. hPlainSvc_sound p i t c st at w f))))))))
+      e
+
+-- ## One-step thread dispatcher
+
+unfoldable pub stepThread : Nat → ProcessState → Option (KernelEvent × ProcessState)
+stepThread i p =
+    elim p.status [
+      | Running ↦
+          elim (threadAt p i) [
+            | none ↦ none
+            | some t ↦
+                elim t.wait [
+                  | Ready ↦
+                      elim (fetchMem {OsExt = Proc} p.mem t.pc) [
+                        | none ↦ some (ev_none, record p { status = Halted })
+                        | some inst ↦
+                            if isSvc0 inst then stepSvc p i t
+                            else some (ev_none, applyCpu p i t (execInstPure inst (threadCpu p t)))
+                      ]
+                  | _ ↦ none
+                ]
+          ]
+      | _ ↦ none
+    ]
+
+pub stepThread_sound : (i : Nat) (p : ProcessState) (r : KernelEvent × ProcessState)
+    → stepThread i p ≡ some r → ProcStep p r.0 r.1
+unfolding stepThread
+stepThread_sound i p r e = go_st p.status refl e
+  where
+    go_st : (st : ExecStatus) → p.status ≡ st → stepThread i p ≡ some r → ProcStep p r.0 r.1
+    go_st Running est e1 = go_th (threadAt p i) refl (simp est at e1)
+      where
+        go_th : (o : Option ThreadState) → threadAt p i ≡ o
+            → elim (threadAt p i) [
+                | none ↦ none
+                | some t ↦
+                    elim t.wait [
+                      | Ready ↦
+                          elim (fetchMem {OsExt = Proc} p.mem t.pc) [
+                            | none ↦ some (ev_none, record p { status = Halted })
+                            | some inst ↦
+                                if isSvc0 inst then stepSvc p i t
+                                else some (ev_none, applyCpu p i t (execInstPure inst (threadCpu p t)))
+                          ]
+                      | _ ↦ none
+                    ]
+              ] ≡ some r
+            → ProcStep p r.0 r.1
+        go_th none eat e2 = absurd (cc (simp eat at e2))
+        go_th (some t) eat e2 = go_w t.wait refl (simp eat at e2)
+          where
+            go_w : (w : WaitState) → t.wait ≡ w
+                → elim t.wait [
+                    | Ready ↦
+                        elim (fetchMem {OsExt = Proc} p.mem t.pc) [
+                          | none ↦ some (ev_none, record p { status = Halted })
+                          | some inst ↦
+                              if isSvc0 inst then stepSvc p i t
+                              else some (ev_none, applyCpu p i t (execInstPure inst (threadCpu p t)))
+                        ]
+                    | _ ↦ none
+                  ] ≡ some r
+                → ProcStep p r.0 r.1
+            go_w Ready ew e3 = go_f (fetchMem {OsExt = Proc} p.mem t.pc) refl (simp ew at e3)
+              where
+                go_f : (fo : Option Instr) → fetchMem {OsExt = Proc} p.mem t.pc ≡ fo
+                    → elim (fetchMem {OsExt = Proc} p.mem t.pc) [
+                        | none ↦ some (ev_none, record p { status = Halted })
+                        | some inst ↦
+                            if isSvc0 inst then stepSvc p i t
+                            else some (ev_none, applyCpu p i t (execInstPure inst (threadCpu p t)))
+                      ] ≡ some r
+                    → ProcStep p r.0 r.1
+                go_f none ef e4 = pdone p _ _ r (p_halt_unmapped i est eat ew ef) (simp ef at e4)
+                go_f (some inst) ef e4 = go_s (isSvc0 inst) refl (simp ef at e4)
+                  where
+                    go_s : (b : Bool) → isSvc0 inst ≡ b
+                        → (if isSvc0 inst then stepSvc p i t
+                          else some (ev_none, applyCpu p i t (execInstPure inst (threadCpu p t)))) ≡ some r
+                        → ProcStep p r.0 r.1
+                    go_s true es e5 =
+                        let ef' : fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16)) =
+                            ef ∙ ap some (svc_inst inst es) in
+                        stepSvc_sound p i t r est eat ew ef' (simp es at e5)
+                    go_s false nes e5 =
+                        pdone p _ _ r (p_exec i est eat ew ef nes) (simp nes at e5)
+            go_w (FutexWait _ _) ew e3 = absurd (cc (simp ew at e3))
+            go_w Dead ew e3 = absurd (cc (simp ew at e3))
+    go_st Halted est e1 = absurd (cc (simp est at e1))
+    go_st Panicked est e1 = absurd (cc (simp est at e1))
+    go_st OutOfMemory est e1 = absurd (cc (simp est at e1))
+    go_st (Exited _) est e1 = absurd (cc (simp est at e1))
+    go_st (Signaled _) est e1 = absurd (cc (simp est at e1))
+    go_st (Exception _) est e1 = absurd (cc (simp est at e1))
+
+-- ## Scheduled multi-threaded execution
+
+pub data SchedAction : Type 0 where
+  run : (slot : Nat) (steps : Nat) → SchedAction
+  timeout : (slot : Nat) → SchedAction
+  signal : (sig : Nat) → SchedAction
+
+unfoldable pub runSlot : Nat → Nat → ProcessState → ProcessState
+runSlot _ zero p = p
+runSlot i (suc n) p =
+    elim (stepThread i p) [
+      | none ↦ p
+      | some step ↦ runSlot i n step.1
+    ]
+
+pub runSlot_sound : (i n : Nat) (p : ProcessState)
+    → (evs : List KernelEvent) × ProcSteps p evs (runSlot i n p)
+unfolding runSlot
+runSlot_sound i zero p = ([], p_stay p)
+runSlot_sound i (suc n) p = go (stepThread i p) refl (λ q. runSlot_sound i n q)
+  where
+    go : (o : Option (KernelEvent × ProcessState)) → stepThread i p ≡ o
+        → ((q : ProcessState) → (evs : List KernelEvent) × ProcSteps q evs (runSlot i n q))
+        → (evs : List KernelEvent) × ProcSteps p evs (elim (stepThread i p) [ | none ↦ p | some step ↦ runSlot i n step.1 ])
+    go none e _ = rw e ([], p_stay p)
+    go (some step) e ih =
+        let h = stepThread_sound i p step e in
+        let r = ih step.1 in
+        rw e (step.0 ∷ r.0, p_step h r.1)
+
+unfoldable pub stepTimeout : Nat → ProcessState → Option (KernelEvent × ProcessState)
+stepTimeout i p =
+    elim p.status [
+      | Running ↦
+          elim (threadAt p i) [
+            | none ↦ none
+            | some t ↦
+                elim t.wait [
+                  | FutexWait a true ↦ some (ev_futex_timeout t.tid a, updateThread p i (retThread t (neg ETIMEDOUT)))
+                  | _ ↦ none
+                ]
+          ]
+      | _ ↦ none
+    ]
+
+stepTimeout_sound : (i : Nat) (p : ProcessState) (r : KernelEvent × ProcessState)
+    → stepTimeout i p ≡ some r → ProcStep p r.0 r.1
+unfolding stepTimeout
+stepTimeout_sound i p r e = go_st p.status refl e
+  where
+    go_st : (st : ExecStatus) → p.status ≡ st → stepTimeout i p ≡ some r → ProcStep p r.0 r.1
+    go_st Running est e1 = go_th (threadAt p i) refl (simp est at e1)
+      where
+        go_th : (o : Option ThreadState) → threadAt p i ≡ o
+            → elim (threadAt p i) [
+                | none ↦ none
+                | some t ↦
+                    elim t.wait [
+                      | FutexWait a true ↦ some (ev_futex_timeout t.tid a, updateThread p i (retThread t (neg ETIMEDOUT)))
+                      | _ ↦ none
+                    ]
+              ] ≡ some r
+            → ProcStep p r.0 r.1
+        go_th none eat e2 = absurd (cc (simp eat at e2))
+        go_th (some t) eat e2 = go_w t.wait refl (simp eat at e2)
+          where
+            go_w : (w : WaitState) → t.wait ≡ w
+                → elim t.wait [
+                    | FutexWait a true ↦ some (ev_futex_timeout t.tid a, updateThread p i (retThread t (neg ETIMEDOUT)))
+                    | _ ↦ none
+                  ] ≡ some r
+                → ProcStep p r.0 r.1
+            go_w (FutexWait a true) ew e3 = pdone p _ _ r (p_futex_timeout i est eat ew) (simp ew at e3)
+            go_w (FutexWait _ false) ew e3 = absurd (cc (simp ew at e3))
+            go_w Ready ew e3 = absurd (cc (simp ew at e3))
+            go_w Dead ew e3 = absurd (cc (simp ew at e3))
+    go_st Halted est e1 = absurd (cc (simp est at e1))
+    go_st Panicked est e1 = absurd (cc (simp est at e1))
+    go_st OutOfMemory est e1 = absurd (cc (simp est at e1))
+    go_st (Exited _) est e1 = absurd (cc (simp est at e1))
+    go_st (Signaled _) est e1 = absurd (cc (simp est at e1))
+    go_st (Exception _) est e1 = absurd (cc (simp est at e1))
+
+unfoldable pub stepSignal : Nat → ProcessState → Option (KernelEvent × ProcessState)
+stepSignal g p =
+    elim p.status [
+      | Running ↦
+          porElse (pcheck (eqb g SIGKILL) (some (ev_signal SIGKILL true, record p { status = Signaled (SIGKILL # 7) })))
+            (porElse (pcheck (canCatch g) (pcheck (p.os.handlers g == SIG_IGN) (some (ev_signal g false, p))))
+              (pcheck (canCatch g) (pcheck (isFatalDefault g) (pcheck (p.os.handlers g == SIG_DFL)
+                (pcheck (anyUnblocked p.threads g) (some (ev_signal g true, record p { status = Signaled (g # 7) })))))))
+      | _ ↦ none
+    ]
+
+stepSignal_sound : (g : Nat) (p : ProcessState) (r : KernelEvent × ProcessState)
+    → stepSignal g p ≡ some r → ProcStep p r.0 r.1
+unfolding stepSignal
+stepSignal_sound g p r e = go_st p.status refl e
+  where
+    go_st : (st : ExecStatus) → p.status ≡ st → stepSignal g p ≡ some r → ProcStep p r.0 r.1
+    go_st Running est e1 =
+        porElse_sound p _ _ r
+          (λ x ex. pdone p _ _ x (p_signal_kill est) (pcheck_rest _ _ x ex))
+          (λ x ex. porElse_sound p _ _ x
+            (λ y ey.
+              let ey1 = pcheck_rest _ _ y ey in
+              pdone p _ _ y (p_signal_ignore g est (pcheck_true _ _ y ey) (eq_of_beq _ _ (pcheck_true _ _ y ey1)))
+                (pcheck_rest _ _ y ey1))
+            (λ y ey.
+              let ey1 = pcheck_rest _ _ y ey in
+              let ey2 = pcheck_rest _ _ y ey1 in
+              let ey3 = pcheck_rest _ _ y ey2 in
+              pdone p _ _ y
+                (p_signal_fatal g est (pcheck_true _ _ y ey) (pcheck_true _ _ y ey1)
+                  (eq_of_beq _ _ (pcheck_true _ _ y ey2)) (pcheck_true _ _ y ey3))
+                (pcheck_rest _ _ y ey3))
+            ex)
+          (simp est at e1)
+    go_st Halted est e1 = absurd (cc (simp est at e1))
+    go_st Panicked est e1 = absurd (cc (simp est at e1))
+    go_st OutOfMemory est e1 = absurd (cc (simp est at e1))
+    go_st (Exited _) est e1 = absurd (cc (simp est at e1))
+    go_st (Signaled _) est e1 = absurd (cc (simp est at e1))
+    go_st (Exception _) est e1 = absurd (cc (simp est at e1))
+
+unfoldable pub runAction : SchedAction → ProcessState → ProcessState
+runAction (run i n) p = runSlot i n p
+runAction (timeout i) p = elim (stepTimeout i p) [ | none ↦ p | some step ↦ step.1 ]
+runAction (signal g) p = elim (stepSignal g p) [ | none ↦ p | some step ↦ step.1 ]
+
+pub runAction_sound : (a : SchedAction) (p : ProcessState)
+    → (evs : List KernelEvent) × ProcSteps p evs (runAction a p)
+unfolding runAction
+runAction_sound (run i n) p = runSlot_sound i n p
+runAction_sound (timeout i) p = go (stepTimeout i p) refl
+  where
+    go : (o : Option (KernelEvent × ProcessState)) → stepTimeout i p ≡ o
+        → (evs : List KernelEvent) × ProcSteps p evs (elim (stepTimeout i p) [ | none ↦ p | some step ↦ step.1 ])
+    go none e = rw e ([], p_stay p)
+    go (some step) e = rw e ([ step.0 ], p_step (stepTimeout_sound i p step e) (p_stay step.1))
+runAction_sound (signal g) p = go (stepSignal g p) refl
+  where
+    go : (o : Option (KernelEvent × ProcessState)) → stepSignal g p ≡ o
+        → (evs : List KernelEvent) × ProcSteps p evs (elim (stepSignal g p) [ | none ↦ p | some step ↦ step.1 ])
+    go none e = rw e ([], p_stay p)
+    go (some step) e = rw e ([ step.0 ], p_step (stepSignal_sound g p step e) (p_stay step.1))
+
+unfoldable pub runSchedule : List SchedAction → ProcessState → ProcessState
+runSchedule [] p = p
+runSchedule (a ∷ rest) p = runSchedule rest (runAction a p)
+
+pub runSchedule_sound : (sched : List SchedAction) (p : ProcessState)
+    → (evs : List KernelEvent) × ProcSteps p evs (runSchedule sched p)
+unfolding runSchedule
+runSchedule_sound [] p = ([], p_stay p)
+runSchedule_sound (a ∷ rest) p =
+    let r1 = runAction_sound a p in
+    let r2 = runSchedule_sound rest (runAction a p) in
+    (r1.0 ++ r2.0, procSteps_trans r1.1 r2.1)
