@@ -56,7 +56,8 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
     zip-null-keep-check zip-keep-bridge-check zip-map-success-bridge-check zip-map-full-mir-check \
     zip-heap-map-frame-check zip-map-live-gate-check zip-deterministic-prefix-check \
-    zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check; do
+    zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check \
+    zip-write-call-check zip-heap-map-refusal-scan-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
@@ -72,6 +73,11 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceHeapMapFrame.ReadPath.launch_with_first_read_reply \
     --show ZipGraceHeapMapFrame.ReadPath.launch_first_eof_enters_decoder \
     --show ZipGraceHeapMapFrame.ReadPath.short_first_reply_requests_again \
+    --show ZipGraceHeapMapFrame.ReadPath.short_read_then_eof_enters_decoder \
+    --show ZipGraceReadArgs.Process.appends_read_reply \
+    --show ZipGraceWriteCall.Process.process_requests_stdout \
+    --show ZipGraceWriteCall.Process.process_resumes_stdout \
+    --show ZipGraceHeapMapRefusalScan.LaunchRetry.launch_two_refusals_or_startup_traps \
     --show ZipGraceRunnerPrefix.launch_runner_first_iteration_without_retry \
     --show ZipGraceExit.exits_from_main \
     --show GraceZipWholeSvc.Single.single_from_launch \

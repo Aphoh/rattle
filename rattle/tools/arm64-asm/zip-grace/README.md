@@ -141,6 +141,19 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   An immediate EOF reaches the linked decoder with a zero-length slice.
   A first read of 1 through 262,144 bytes reaches a second blocking
   read at the advanced buffer pointer and with the remaining capacity.
+  EOF on that read enters the decoder with the accumulated length.
+  The read-prefix lemma proves that successful replies append bytes
+  under the stated address-range and frame disjointness premises.
+- `zip-write-call-check` checks the linked stdout request, the bytes
+  offered to Linux, and the return from a modeled reply with SIGPIPE
+  ignored. It records the bytes written on success and preserves the
+  saved stack frame. The decoder-to-output handoff and write loop
+  remain open.
+- `zip-heap-map-refusal-scan-check` follows the first 1 MiB `ENOMEM`
+  through an empty 85-slot cache sweep, cleanup, the second mapping
+  request, and its modeled refusal. It uses explicit stack, cache,
+  and TLS premises. The second wrapper's cleanup remains to be
+  connected to the out-of-memory trap proof.
 - `zip-deterministic-prefix-check` follows the executable Linux runner
   from launch through the first allocator iteration with its fixed
   `sysinfo` bytes, an admitted first probe, and stack headroom. Its

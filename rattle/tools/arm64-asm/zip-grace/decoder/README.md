@@ -70,3 +70,8 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   decoded entry to the native word, and resumes the MIR dispatch.
   It assumes the enclosing declaration layouts and a live initialized
   table whose bytes agree with the native mapping.
+- [All match paths](projects/all/src/Lib.antt) includes the far-copy
+  loop and proves the final native length and copied bytes for all
+  admitted matches. The shared path resolves the table load and enters
+  the selected MIR branch. The far MIR loop body and the remaining
+  decoder continuation are open.

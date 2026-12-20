@@ -5,7 +5,7 @@ from AArch64.Linux.Abi use k64
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use LinuxState, LinuxSvc, neg, readBytes, x
 from AArch64.Ops use X64
-from AArch64.Proofs.Mem use Apart, Outside, add_add, add_zero, outside_shift, toNat_add
+from AArch64.Proofs.Mem use Apart, Outside, add_add, add_one_add, add_zero, outside_shift, toNat_add
 from AArch64.Linux.Threads use KernelEvent, InCall, ProcStep, ProcSteps, ProcessState,
     applyCpu, fromCpu, mainThreadWith, p_stay, p_step, p_svc_return,
     procSteps_trans, returnEvent, setThread, singleProcWith, threadAt, threadCpu, updateThread
@@ -20,7 +20,7 @@ from X86.Init use addBits, addNat, eqBits, modNat, ◌#◌, ◌+◌, ◌==◌
 use X86.Std.BitVec
 use X86.Std.List
 from std.Bool use false, true
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
@@ -33,7 +33,7 @@ from ZipGraceReadArgs.Eof use EofFrame, eof_calls_decoder
 from ZipGraceReadArgs.Loop use can_read, checks_remaining_capacity, decision
 from ZipGraceReadArgs.Result use ResultFrame, decides_read_result, outcome_pc, read_result_negative, reply_classifies
 from ZipGraceReadArgs.Success use SuccessFrame, next_used, success_pc, succeeds_to_eof_or_loop
-from ZipGraceReadCall use ReadTrap, ReadReturnFrame, requests_stdin, returns_from_read_reply_for
+from ZipGraceReadCall use ReadTrap, ReadReturnFrame, read_reply_memory, requests_stdin, returns_from_read_reply_for
 
 abbrev pub reading : Bits 64 → LinuxState → ProcessState
 reading mask s = updateThread (singleProcWith mask s) 0 (record (mainThreadWith mask s) { wait = InCall [] })
@@ -371,3 +371,58 @@ consumed_payload_survives trap reply out used r avoids = elim r.branch [
         inl (payload.0, payload.1, exact ∙ payload.5)
   | inr failure ↦ inr (failure.0, failure.1, failure.2, failure.3)
 ]
+
+pub read_bytes_split : (mem : Mem (Unit {0})) → (base : Bits 64) → (used count : ℕ) →
+    readBytes mem base (used + count) ≡
+        readBytes mem base used ++ readBytes mem (base + used # 64) count
+unfolding readBytes std.List.◌++◌
+read_bytes_split mem base zero count =
+    let count_only : 0 + count ≡ count = omega in
+    rw (count_only, add_zero base) refl
+read_bytes_split mem base (suc used) count =
+    let next : suc used + count ≡ suc (used + count) = omega in
+    rw next (ap (λ bytes. AArch64.Memory.Mem-read8 mem base ∷ bytes)
+        (read_bytes_split mem (base + 1 # 64) used count
+            ∙ ap (λ at. readBytes mem (base + 1 # 64) used ++ readBytes mem at count) (add_one_add base used)))
+
+pub appends_read_reply :
+    (call trap reply out : LinuxState) → (base count : Bits 64) → (used : ℕ) →
+    let dest = base + used # 64 in
+    ReadTrap call trap dest count → evalSvcRel LinuxSvc trap reply → Returned trap reply out (used # 64) →
+    (prefix : List (Bits 8)) → readBytes trap.mem base used ≡ prefix →
+    toNat base + used + toNat count ≤ 2 ^ 64 →
+    ((i : ℕ) → i < used + toNat count → let a = base + i # 64 in
+        Outside (reply.sp + 16 # 64 + 96 # 64) 8 a ×
+        Outside (reply.sp + 16 # 64 + 1400 # 64) 8 a ×
+        Outside (reply.sp + 16 # 64 + 1464 # 64) 8 a) →
+    (((bytes : List (Bits 8)) × (x reply 0 ≡ List.length bytes # 64) ×
+        (readBytes out.mem base (used + List.length bytes) ≡ prefix ++ bytes))
+    ⊎ ((error : ℕ) × (0 < error) × (error < 4096) × (x reply 0 ≡ neg error)))
+unfolding BitVec.toNat BitVec.ofNat
+appends_read_reply call trap reply out base count used ready answer returned prefix contents roof safe =
+    let dest = base + used # 64 in
+    let memory = read_reply_memory trap reply ready.number answer in
+    let kept = read_span_agrees out.mem trap.mem base used (λ i small.
+        let at = base + i # 64 in
+        let protected = safe i (omega small) in
+        let outside : Outside dest (toNat count) at =
+            grind (small, roof, BitVec.toNat_lt base, toNat_add base (used # 64), toNat_add base (i # 64)) in
+        returned.outside at protected.0 protected.1 protected.2 ∙
+            memory.1 at (rw (ready.buffer, ready.length) outside)) ∙ contents in
+    elim returned.branch [
+      inl wrote ↦
+        let n = List.length wrote.0 in
+        let bound : n ≤ toNat count = rw ready.length at wrote.2 in
+        let new = read_span_agrees out.mem reply.mem dest n (λ i small.
+            let a = dest + i # 64 in
+            let equivalent : a ≡ base + (used + i) # 64 = add_add base used i in
+            let avoids = safe (used + i) (omega (small, bound)) in
+            returned.outside a
+                (subst (Outside (reply.sp + 16 # 64 + 96 # 64) 8) (sym equivalent) avoids.0)
+                (subst (Outside (reply.sp + 16 # 64 + 1400 # 64) 8) (sym equivalent) avoids.1)
+                (subst (Outside (reply.sp + 16 # 64 + 1464 # 64) 8) (sym equivalent) avoids.2)) in
+        let bytes = new ∙ ap (λ p. readBytes reply.mem p n) (sym ready.buffer) ∙ wrote.5 in
+        let append = ap (λ x. x ++ readBytes out.mem dest n) kept ∙ ap (λ y. prefix ++ y) bytes in
+        inl (wrote.0, wrote.1, read_bytes_split out.mem base used n ∙ append)
+    | inr failure ↦ inr (failure.0, failure.1, failure.2, failure.3)
+    ]

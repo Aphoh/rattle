@@ -1,0 +1,139 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use EPIPE, SIGPIPE, SIG_IGN, k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, LinuxSvc, neg, readBytes, ret, setOs, writeError, written, x
+from AArch64.Memory use Mem-perm, Mem-readSized, Perm-rw, vmMetaUnit
+from AArch64.Ops use X64
+from AArch64.Proofs.Mem use Outside, add_add, add_zero, toNat_add
+from AArch64.Proofs.Sym use AllCode, AllKnown, AllRo, AllRw, Fits, gam, jump, val
+from AArch64.Semantics use Steps, evalSvcRel, wrapSvcState
+from AArch64.State use Running
+from Arm64.Answers use wrap_ret, write_answers
+from Arm64.Args use get
+from Arm64.RtSys use backAt, sysRetP
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌-◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, modNat, ◌#◌, ◌+◌
+use X86.Std.BitVec
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceLimitMain use loaded_code_in, sub_zero
+from ZipGraceMainEntry use TextIntact
+from ZipGraceWriteCall use CallerWriteFrame, WriteTrap, stub_words
+from ZipGraceWriteCall.Stub use before_ret, entry, reply_plan, steps_from_write
+
+pub record ReplyFrame (trap reply : LinuxState) : Type 0 where
+    pub pc : reply.pc ≡ 0x4383e8 # 64
+    pub running : reply.status ≡ Running
+    pub sp : reply.sp ≡ trap.sp
+    pub mem : reply.mem ≡ trap.mem
+    pub ignored : reply.os.handlers SIGPIPE ≡ SIG_IGN
+
+pub record WriteReply (trap reply : LinuxState) (base count : Bits 64) : Type 0 where
+    pub frame : ReplyFrame trap reply
+    pub result :
+        ((n : ℕ) × (n ≤ toNat count) × ((0 < n) ⊎ (toNat count ≡ 0)) × (x reply 0 ≡ n # 64) ×
+            (reply.os.out ≡ trap.os.out ++ [ (1 # 64, readBytes trap.mem base n) ])) ⊎
+        ((e : ℕ) × (writeError e ≡ true) × (x reply 0 ≡ neg e) × (reply.os.out ≡ trap.os.out)) ⊎
+        ((x reply 0 ≡ neg EPIPE) × (reply.os.out ≡ trap.os.out))
+
+pub stdout_reply_no_memory_write :
+    (call trap reply : LinuxState) → (base count : Bits 64) → WriteTrap call trap base count →
+    trap.os.handlers SIGPIPE ≡ SIG_IGN → evalSvcRel LinuxSvc trap reply → WriteReply trap reply base count
+unfolding AArch64.Unfold.all wrapSvcState written ret setOs x
+stdout_reply_no_memory_write call trap reply base count ready ignore response =
+    let follow : (out : LinuxState) → reply ≡ out → out.pc ≡ trap.pc + 4 # 64 →
+        out.status ≡ trap.status → out.sp ≡ trap.sp → out.mem ≡ trap.mem →
+        out.os.handlers SIGPIPE ≡ trap.os.handlers SIGPIPE → ReplyFrame trap reply =
+        λ out same next live sp mem pipe. record {
+            pc = ap (λ s. s.pc) same ∙ next ∙ ap (λ pc. pc + 4 # 64) ready.pc;
+            running = ap (λ s. s.status) same ∙ live ∙ ready.running;
+            sp = ap (λ s. s.sp) same ∙ sp; mem = ap (λ s. s.mem) same ∙ mem;
+            ignored = ap (λ s. s.os.handlers SIGPIPE) same ∙ pipe ∙ ignore;
+        } in
+    elim (write_answers ready.number ignore response.1) [
+      inl wrote ↦
+        let n = wrote.0 in
+        let host = setOs trap (record trap.os { out = trap.os.out ++ [ (x trap 0, readBytes trap.mem (x trap 1) n) ] }) in
+        let actual = response.2 ∙ ap (wrapSvcState trap) wrote.4 ∙ wrap_ret host (n # 64) in
+        record {
+            frame = follow (ret host (n # 64)) actual refl refl refl refl refl;
+            result = inl (n, rw ready.length at wrote.1, rw ready.length at wrote.2,
+                ap (λ s. x s 0) actual,
+                ap (λ s. s.os.out) actual ∙ ap (λ fd. trap.os.out ++ [ (fd, readBytes trap.mem (x trap 1) n) ]) ready.fd
+                    ∙ ap (λ b. trap.os.out ++ [ (1 # 64, readBytes trap.mem b n) ]) ready.buffer);
+        }
+    | inr failure ↦ elim failure [
+        inl err ↦
+          let actual = response.2 ∙ ap (wrapSvcState trap) err.2 ∙ wrap_ret trap (neg err.0) in
+          record {
+              frame = follow (ret trap (neg err.0)) actual refl refl refl refl refl;
+              result = inr (inl (err.0, err.1, ap (λ s. x s 0) actual, ap (λ s. s.os.out) actual));
+          }
+      | inr broken ↦
+          let actual = response.2 ∙ ap (wrapSvcState trap) broken ∙ wrap_ret trap (neg EPIPE) in
+          record {
+              frame = follow (ret trap (neg EPIPE)) actual refl refl refl refl refl;
+              result = inr (inr (ap (λ s. x s 0) actual, ap (λ s. s.os.out) actual));
+          }
+      ]
+    ]
+
+pub returns_from_stdout :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (call trap reply : LinuxState) →
+    TextIntact l call → (base count : Bits 64) → CallerWriteFrame call base count →
+    ((i : ℕ) → i < 16 → Mem-perm call.mem (BitVec.sub call.sp (16 # 64) + i # 64) ≡ some Perm-rw) →
+    WriteTrap call trap base count → trap.os.handlers SIGPIPE ≡ SIG_IGN → evalSvcRel LinuxSvc trap reply →
+    (out : LinuxState) × Steps svc reply out × WriteReply trap reply base count ×
+        (out.pc ≡ 0x412c04 # 64) × (out.status ≡ Running) × (x out 0 ≡ x reply 0) ×
+        (out.sp ≡ call.sp) × (out.mem ≡ reply.mem) × (out.os ≡ reply.os)
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run reply_plan sysRetP backAt
+    gam jump x val AllKnown AllRo AllRw BitVec.ofNat BitVec.toNat BitVec.sub get
+returns_from_stdout {svc} l ok call trap reply text base count caller below ready ignore answer =
+    let result = stdout_reply_no_memory_write call trap reply base count ready ignore answer in
+    let r = result.frame in
+    let lr = 0x412c04 # 64 in
+    let fp = call.regs (29 # 5) in
+    let trap_nat : toNat trap.sp ≡ toNat call.sp - 16 =
+        ap toNat ready.sp ∙ grind (caller.high, BitVec.toNat_lt call.sp,
+            toNat_add call.sp (0xfffffffffffffff0 # 64)) in
+    let reply_nat = ap toNat r.sp ∙ trap_nat in
+    let readable : 0x4383f0 ≤ toNat trap.sp = grind (trap_nat, caller.high, caller.aligned) in
+    let restore : reply.sp + 16 # 64 ≡ call.sp =
+        ap (λ p. p + 16 # 64) (r.sp ∙ ready.sp) ∙ add_add call.sp 0xfffffffffffffff0 16 ∙ add_zero call.sp in
+    let intact : TextIntact l reply = λ a lo hi.
+        let saved : Outside trap.sp 8 a = grind (hi, lo, readable, trap_nat, caller.roof) in
+        let link : Outside (trap.sp + 8 # 64) 8 a =
+            grind (hi, lo, readable, trap_nat, caller.roof, toNat_add trap.sp (8 # 64)) in
+        ap (λ m. m.cells a) r.mem ∙ ready.outside a saved link ∙ text a lo hi in
+    let below_addr : reply.sp ≡ BitVec.sub call.sp (16 # 64) =
+        r.sp ∙ ready.sp ∙ BitVec.ext _ _ (grind (BitVec.toNat_lt call.sp,
+            toNat_add call.sp (0xfffffffffffffff0 # 64))) in
+    let fit : Fits (reply_plan fp lr) reply = record {
+        aligned = grind (reply_nat, caller.aligned, caller.high); base = omega; low_lt = omega;
+        room = inr (omega (readable, ap toNat r.sp)); roof = omega (reply_nat, caller.roof);
+        frame = λ i small.
+            let a = BitVec.sub reply.sp (0 # 64) + i # 64 in
+            ap (λ m. Mem-perm m a) r.mem ∙ ready.perms a ∙
+                ap (λ p. Mem-perm call.mem (p + i # 64)) (sub_zero reply.sp ∙ below_addr) ∙ below i small;
+        code = subst (λ ws. AllCode reply.mem (0x4383d8 # 64) ws) stub_words
+            (loaded_code_in l ok reply intact 0x4383d8 6 omega omega);
+        rws = tt; ros = tt;
+        known = (
+            ap (λ p. Mem-readSized reply.mem X64 false p) (add_zero reply.sp ∙ r.sp)
+                ∙ ap (λ m. Mem-readSized m X64 false trap.sp) r.mem ∙ ready.frame_word,
+            (ap (λ p. Mem-readSized reply.mem X64 false (p + 8 # 64)) r.sp
+                ∙ ap (λ m. Mem-readSized m X64 false (trap.sp + 8 # 64)) r.mem ∙ ready.link_word, tt));
+        tls_roof = grind (BitVec.toNat_lt reply.tpidrEl0);
+        tls_base = λ h. absurd (omega h); tls_rw = λ i h. absurd (omega h);
+        tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+    } in
+    let start : gam reply (backAt entry reply.regs) ≡ reply = rw (add_zero reply.sp, r.pc, r.running) refl in
+    let out = gam reply (jump (before_ret reply.regs fp lr) lr) in
+    (out, subst (λ s. Steps svc s out) start (steps_from_write svc reply fp lr fit),
+        result, refl, refl, refl, restore, refl, refl)

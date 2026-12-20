@@ -1,0 +1,150 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use ENOMEM, k64, sys_mmap
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use AnonMap, LinuxState, LinuxSvc, Proc, mmap_refused, neg, ret, x
+from AArch64.Linux.Threads use ProcStep, isPlainSvc, mayBlock, singleProcWith, svcEvent
+from AArch64.Memory use Mem-perm, Mem-read64, Mem-readSized, Perm-rw, vmMetaUnit
+from AArch64.Ops use X64
+from AArch64.Proofs.Loop use pinR
+from AArch64.Proofs.Mem use add_zero
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, Fits, Plan, Sym, gam, fetchV, fetch_ok,
+    lit, rel, run_ok, steps_app, symTo, val
+from AArch64.Semantics use Steps, fetchMem, wrapSvcState
+from AArch64.State use Running
+from AArch64.Syntax use system
+from Arm64.Args use get
+from Arm64Refinement.Claim use pinV
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Logic use inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceFirstHeapMap use frame_size, helper_return, map_helper, mmap_pc, request_bytes
+from ZipGraceHeapMapAny.Sizing use stack_plan
+from ZipGraceHeapMapRefusal use refusal_eval
+from ZipGraceMainEntry use TextIntact, fresh_cpu
+from ZipGraceMainLimit use loaded_code_in
+from ZipGraceProcessStartup use lift_svc_plain_with_mask
+from ZipGraceStart use words_at
+
+abbrev pub scavenge : Bits 64
+scavenge = 0x4380b4 # 64
+
+abbrev pub scavenge_return : Bits 64
+scavenge_return = 0x414a28 # 64
+
+abbrev pub after_cleanup : Bits 64
+after_cleanup = 0x414b1c # 64
+
+abbrev pub retry_return : Bits 64
+retry_return = 0x414c78 # 64
+
+unfoldable pub retry_plan : ℕ → ℕ → Plan
+retry_plan a n = record {
+    below = 0; above = frame_size; low = 0x490000; floor = 0x410000;
+    code = a # 64; words = words_at a n; known = (rel (8 # 64), X64, 524288 # 64) ∷
+        (rel (24 # 64), X64, 0 # 64) ∷ [];
+    rws = []; ros = []; fixed = []; tls_below = 0; tls_size = 0;
+}
+
+pub record CallerFrame (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 ≤ toNat s.sp
+    pub roof : toNat s.sp + frame_size < 2 ^ 64
+    pub writable : (i : ℕ) → i < frame_size → Mem-perm s.mem (s.sp + i # 64) ≡ some Perm-rw
+    pub size : Mem-read64 s.mem (s.sp + 8 # 64) ≡ 524288 # 64
+    pub extra : Mem-read64 s.mem (s.sp + 24 # 64) ≡ 0 # 64
+
+pub retry_fits : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → CallerFrame s → (a n : ℕ) → 0x410000 ≤ a → a + 4 * n ≤ 0x4383f0 → Fits (retry_plan a n) s
+unfolding retry_plan AllKnown AllRo AllRw val Mem-readSized BitVec.ofNat BitVec.toNat BitVec.sub
+retry_fits l ok s text f a n lo hi = record {
+    aligned = f.aligned; base = omega; low_lt = omega; room = inr f.room; roof = f.roof;
+    frame = λ i small. rw (BitVec.ext (s.sp - 0 # 64) s.sp (grind (BitVec.toNat_lt s.sp))) (f.writable i (omega small));
+    code = loaded_code_in l ok s text a n lo hi;
+    rws = tt; ros = tt; known = (f.size, (f.extra, tt));
+    tls_roof = grind (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+    tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+}
+
+abbrev failed_wrapper : Sym
+failed_wrapper = pinR (freshAt helper_return) (9 # 5) (lit (0 # 64))
+
+unfoldable pub entering_scavenge : Sym
+entering_scavenge = get (symTo (stack_plan 0x414898 100 []) 30 scavenge failed_wrapper)
+
+abbrev retry_entry : Sym
+retry_entry = pinR (freshAt after_cleanup) (21 # 5) (lit (64 # 64))
+
+unfoldable pub retrying_helper : Sym
+retrying_helper = get (symTo (retry_plan 0x414b1c 87) 110 map_helper retry_entry)
+
+unfoldable pub at_retry : Sym
+at_retry = get (symTo (retry_plan 0x410b30 9) 8 mmap_pc retrying_helper)
+
+unfoldable retry_eval : Unit {0}
+unfolding refusal_eval retry_plan stack_plan
+retry_eval = tt
+
+unfoldable pub scavenge_code : Unit {0}
+unfolding retry_eval entering_scavenge
+scavenge_code = tt
+
+pub calls_cache_scavenge : {svc : LinuxState → LinuxState → Type 0} →
+    (s : LinuxState) → s.pc ≡ helper_return → s.status ≡ Running → s.regs (9 # 5) ≡ 0 # 64 →
+    Fits (stack_plan 0x414898 100 []) s →
+    Steps svc s (gam s entering_scavenge)
+      × ((gam s entering_scavenge).pc ≡ scavenge) × ((gam s entering_scavenge).status ≡ Running)
+      × ((gam s entering_scavenge).regs (30 # 5) ≡ scavenge_return) × ((gam s entering_scavenge).sp ≡ s.sp)
+unfolding retry_eval entering_scavenge
+calls_cache_scavenge {svc} s pc running x9 fit =
+    let agrees = sym (pinV s (freshAt helper_return) (9 # 5) (lit (0 # 64)) x9)
+        ∙ ap (λ p. gam s (freshAt p)) (sym pc) ∙ fresh_cpu s running in
+    (subst (λ q. Steps svc q (gam s entering_scavenge)) agrees
+        (run_ok fit svc 30 scavenge failed_wrapper entering_scavenge refl),
+     refl, refl, refl, add_zero s.sp)
+
+pub record RetryReady (s : LinuxState) : Type 0 where
+    pub pc : s.pc ≡ mmap_pc
+    pub running : s.status ≡ Running
+    pub trap : fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
+    pub args : AnonMap s
+    pub length : x s 1 ≡ request_bytes # 64
+    pub link : s.regs (30 # 5) ≡ retry_return
+
+-- Every cleanup branch converges at 0x414b1c. The saved length and flags determine the new request.
+pub requests_second_mapping : {svc : LinuxState → LinuxState → Type 0} →
+    (s : LinuxState) → s.pc ≡ after_cleanup → s.status ≡ Running → s.regs (21 # 5) ≡ 64 # 64 →
+    Fits (retry_plan 0x414b1c 87) s → Fits (retry_plan 0x410b30 9) s →
+    Steps svc s (gam s at_retry) × RetryReady (gam s at_retry)
+unfolding retry_eval retrying_helper at_retry x AArch64.Linux.Process.AnonMap sys_mmap AArch64.Linux.Abi.prot_rw AArch64.Linux.Abi.map_private_anon
+requests_second_mapping {svc} s pc running scale layout wrapper =
+    let agrees = sym (pinV s (freshAt after_cleanup) (21 # 5) (lit (64 # 64)) scale)
+        ∙ ap (λ p. gam s (freshAt p)) (sym pc) ∙ fresh_cpu s running in
+    let request = subst (λ q. Steps svc q (gam s retrying_helper)) agrees
+        (run_ok layout svc 110 map_helper retry_entry retrying_helper refl) in
+    let enter = run_ok wrapper svc 8 mmap_pc retrying_helper at_retry refl in
+    (steps_app request enter, record {
+      pc = refl; running = refl; trap = fetch_ok wrapper at_retry.ws mmap_pc _ refl;
+      args = (refl, refl, refl, refl, refl, refl); length = refl; link = refl;
+    })
+
+pub refuses_second_mapping : (s : LinuxState) → RetryReady s → LinuxSvc s (ret s (neg ENOMEM))
+refuses_second_mapping s r = mmap_refused r.args
+
+pub process_refuses_second_mapping : (mask : Bits 64) → (s : LinuxState) → RetryReady s →
+    ProcStep (singleProcWith mask s) (svcEvent 1 s (wrapSvcState s (ret s (neg ENOMEM))))
+        (singleProcWith mask (wrapSvcState s (ret s (neg ENOMEM))))
+unfolding isPlainSvc mayBlock AArch64.Linux.Abi.sys_exit AArch64.Linux.Abi.sys_exit_group AArch64.Linux.Abi.sys_clone
+    AArch64.Linux.Abi.sys_futex AArch64.Linux.Abi.sys_rt_sigprocmask AArch64.Linux.Abi.sys_write
+    AArch64.Linux.Abi.sys_ppoll AArch64.Linux.Abi.sys_read sys_mmap BitVec.ofNat BitVec.toNat
+process_refuses_second_mapping mask s r =
+    lift_svc_plain_with_mask mask r.running r.trap (rw r.args.0 refl) (rw r.args.0 refl)
+        (ret s (neg ENOMEM), refuses_second_mapping s r, refl)

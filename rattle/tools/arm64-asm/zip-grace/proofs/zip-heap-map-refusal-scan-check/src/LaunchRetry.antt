@@ -1,0 +1,136 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use ENOMEM, k64, sysinfo_size
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, neg, ret
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, p_stay, p_step, procSteps_trans, singleProcWith, startProcess
+from AArch64.Memory use Mem-perm, vmMetaUnit
+from AArch64.Proofs.Sym use AllKnown, gam
+from AArch64.Semantics use wrapSvcState
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from native.List use length
+from std.Bool use true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌, ◌∙◌
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceFirstHeapMap use MapHeadroom
+from ZipGraceHeapMapAny.Sizing use BodyStack, stack_fits
+from ZipGraceHeapMapAny.StackEffects use scratch_preserves, scratch_slot, scratch_writes
+from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap, process_launch_prepared_request
+from ZipGraceHeapMapRefusal use RefusalFrame
+from ZipGraceHeapMapRefusal.LaunchFailure use RefusalAdmission
+from ZipGraceHeapMapRefusal.Retry use RetryReady, calls_cache_scavenge, entering_scavenge, scavenge, scavenge_code, scavenge_return, process_refuses_second_mapping
+from ZipGraceHeapMapRefusal.Room use first_refusal_returns_null
+from ZipGraceHeapMapRefusalScan.Continue use completes_cleanup_and_retries
+from ZipGraceHeapMapRefusalScan.Full use SweepFrame
+from ZipGraceHeapMapRefusalScan.RetryCleanup use CleanupFrame
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use NoSvc, launch_mask, lift_pure_running
+
+pub record SweepEntry (l : Launch) (original q : LinuxState) : Type 0 where
+    pub pc : q.pc ≡ scavenge
+    pub running : q.status ≡ Running
+    pub link : q.regs (30 # 5) ≡ scavenge_return
+    pub sp : q.sp ≡ original.sp
+    pub text : TextIntact l q
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm original.mem a
+    pub statics : (a : Bits 64) → toNat a < 0x490000 →
+        (toNat a < 0x460098) ⊎ (0x4600a8 ≤ toNat a) →
+        q.mem.cells a ≡ original.mem.cells a
+
+call_writes : scratch_writes entering_scavenge.ws ≡ true
+unfolding scavenge_code scratch_slot scratch_writes
+call_writes = refl
+
+pub refusal_enters_sweep :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) →
+    PreparedRequest l s → RefusalAdmission s →
+    (q : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask q)
+      × SweepEntry l s q
+unfolding AllKnown gam BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub
+refusal_enters_sweep l ok mask s ready admitted =
+    let f = admitted.scavenge_frame in
+    let frame : RefusalFrame s = record {
+        aligned = f.aligned; room = omega f.room;
+        writable = λ i small.
+          let equal : s.sp - 64 # 64 + i # 64 ≡ s.sp - 144 # 64 + (80 + i) # 64 =
+              BitVec.ext _ _ (grind (small, f.room, BitVec.toNat_lt s.sp)) in
+          rw equal (f.writable (80 + i) (omega small));
+    } in
+    let first = first_refusal_returns_null l ok mask s ready.mmap ready.text frame
+        admitted.cached admitted.nonzero_default admitted.words in
+    let r = first.0 in let ret = first.3 in
+    let text_r : TextIntact l r = λ a lo hi. ret.lower a (inl (omega hi)) ∙ ready.text a lo hi in
+    let caller : BodyStack r = record {
+        aligned = rw ret.sp ready.frame.aligned; above_text = rw ret.sp ready.frame.above_text;
+        roof = rw ret.sp (omega ready.frame.roof);
+        stack = λ i small. rw ret.sp (ret.permissions (s.sp + i # 64) ∙ ready.frame.stack i (omega small));
+    } in
+    let fit = stack_fits l ok r text_r caller 0x414898 100 omega omega [] tt in
+    let call = calls_cache_scavenge {svc = NoSvc} r ret.pc ret.running ret.null fit in
+    let original = λ (a : Bits 64) (lo : toNat a < 0x490000).
+        scratch_preserves r caller.roof entering_scavenge.ws call_writes a (inl (omega (lo, caller.above_text))) in
+    (gam r entering_scavenge, _, procSteps_trans first.2 (lift_pure_running mask call.0 call.2).1,
+        record { pc = call.1; running = call.2; link = call.3; sp = call.4 ∙ ret.sp;
+          text = λ a lo hi. original a (omega hi) ∙ text_r a lo hi;
+          permissions = λ a. permission_log r entering_scavenge.ws a ∙ ret.permissions a;
+          statics = λ a hi where_. original a hi ∙ ret.lower a
+            (elim where_ [ inl low ↦ inl low | inr low ↦ inr (inl (low, hi)) ]);
+        })
+
+abbrev pub SweepAdmission : LinuxState → Type 0
+SweepAdmission q = SweepFrame q × CleanupFrame q × (q.regs (21 # 5) ≡ 64 # 64) × (q.tpidrEl0 ≡ 0x47eff0 # 64)
+
+pub launch_first_refusal_issues_retry_or_startup_traps :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → RefusalAdmission s) →
+    ((s : LinuxState) → (ready : PreparedRequest l s) → (admitted : RefusalAdmission s) →
+      SweepAdmission (refusal_enters_sweep l ok (launch_mask l) s ready admitted).0) →
+    (q : LinuxState) × (events : List KernelEvent) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) q)
+      × (RetryReady q ⊎ StartupTrap q)
+launch_first_refusal_issues_retry_or_startup_traps l ok bytes size headroom admit_refusal admit_sweep =
+    let request = process_launch_prepared_request l ok bytes size headroom in
+    let mask = launch_mask l in
+    elim request.5 [
+      inl ready ↦
+        let refusal = admit_refusal request.0 ready in
+        let p = refusal_enters_sweep l ok mask request.0 ready refusal in
+        let th = p.3 in let admit = admit_sweep request.0 ready refusal in
+        let rest = completes_cleanup_and_retries {svc = NoSvc} l ok p.0 th.pc th.running th.link
+            admit.2 admit.3 th.text admit.0 admit.1 in
+        (rest.0, _, procSteps_trans (procSteps_trans request.2 p.2)
+            (lift_pure_running mask rest.1 rest.2.running).1, inl rest.2)
+    | inr trapped ↦ (request.0, request.1, request.2, inr trapped)
+    ]
+
+abbrev pub RetriedAndRefused : LinuxState → Type 0
+RetriedAndRefused q =
+    (request : LinuxState) × RetryReady request × (q ≡ wrapSvcState request (ret request (neg ENOMEM)))
+
+pub launch_two_refusals_or_startup_traps :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → RefusalAdmission s) →
+    ((s : LinuxState) → (ready : PreparedRequest l s) → (admitted : RefusalAdmission s) →
+      SweepAdmission (refusal_enters_sweep l ok (launch_mask l) s ready admitted).0) →
+    (q : LinuxState) × (events : List KernelEvent) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) q)
+      × (RetriedAndRefused q ⊎ StartupTrap q)
+launch_two_refusals_or_startup_traps l ok bytes size headroom first sweep =
+    let path = launch_first_refusal_issues_retry_or_startup_traps l ok bytes size headroom first sweep in
+    let mask = launch_mask l in
+    elim path.3 [
+      inl ready ↦
+        let s = path.0 in let q = wrapSvcState s (ret s (neg ENOMEM)) in
+        let refuse = p_step (process_refuses_second_mapping mask s ready) (p_stay (singleProcWith mask q)) in
+        (q, _, procSteps_trans path.2 refuse, inl (s, ready, refl))
+    | inr trapped ↦ (path.0, path.1, path.2, inr trapped)
+    ]

@@ -87,6 +87,10 @@ byte-specific proofs and rerun the native tests on the new file.
    The paired proof derives occupancy of the linked allocator data page
    and uses it to match every admitted mapping to the full successful
    MIR return, with the same pointer and a live 512 KiB source payload.
+   Under explicit empty-cache, stack, and TLS premises, a first
+   `ENOMEM` runs the cleanup and makes a second 1 MiB request. The
+   trace covers a second refusal. Its wrapper cleanup remains to be
+   connected to the out-of-memory trap.
    The executable runner theorem covers the first scan iteration.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
@@ -112,7 +116,11 @@ byte-specific proofs and rerun the native tests on the new file.
    It derives the descriptor for an immediate EOF and enters the
    decoder with an empty slice. A first reply of 1 through 262,144
    bytes preserves the descriptor and reaches a second blocking read
-   with the rebased pointer and remaining capacity.
+   with the rebased pointer and remaining capacity. EOF on that read
+   enters the decoder with the accumulated length. The native stdout
+   proof checks the linked syscall request, offered bytes, and return
+   with SIGPIPE ignored. The write loop and the decoder-to-output
+   handoff remain open.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated
@@ -174,7 +182,10 @@ byte-specific proofs and rerun the native tests on the new file.
    the shift, remaining count, and table index from matching MIR
    inputs. A shared proof resolves the projected MIR table load and
    matches the decoded entry to the native word, given the enclosing
-   layouts and initialized table memory.
+   layouts and initialized table memory. The native dispatch proof
+   includes the far-copy loop and its overlapping matches. The shared
+   proof reaches the initialized far MIR loop, whose body and later
+   decoder continuation remain open.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the
    first direct allocator call now has a native proof from an admitted
    first-growth launch, given stack-limit headroom. A checked MIR

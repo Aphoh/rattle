@@ -1,0 +1,126 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use SIGTRAP, k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, p_step, p_stay, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-allPerm, Mem-canWrite, Mem-perm, Mem-read64, Mem-readSized, Option-r, Perm-rw, vmMetaUnit
+from AArch64.Ops use CS, ConditionHolds, X64
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, Fits, Plan, Sym, extF, ext_ok, fetch_ok, gam, jump, lit,
+    look_ok, run_ok, step_by, steps_app, symTo, val
+from AArch64.Semantics use Steps, stay, step
+from AArch64.State use Running, Signaled, setPC
+from AArch64.Syntax use SUBS, gpr, sp
+from Arm64.Args use get
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceHeapMapRefusal use refusal_eval
+from ZipGraceHeapMapRefusal.Retry use scavenge
+from ZipGraceMainEntry use TextIntact, fresh_cpu
+from ZipGraceMainFirstCall use branch_stack, check_stack
+from ZipGraceMainLimit use loaded_code_in
+from ZipGraceProcessStartup use NoSvc, lift_brk_with_mask, lift_pure_running
+from ZipGraceStart use words_at
+
+abbrev pub first_slot : Bits 64
+first_slot = 0x47c7f0 # 64
+
+abbrev pub loop_pc : Bits 64
+loop_pc = 0x4380e4 # 64
+
+abbrev guard_pc : Bits 64
+guard_pc = 0x4380d4 # 64
+
+abbrev fail_pc : Bits 64
+fail_pc = 0x4380dc # 64
+
+abbrev pass_pc : Bits 64
+pass_pc = 0x4380e0 # 64
+
+pub record ScanFrame (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 + 144 ≤ toNat s.sp
+    pub writable : (i : ℕ) → i < 144 → Mem-perm s.mem (s.sp - 144 # 64 + i # 64) ≡ some Perm-rw
+    pub zero : Mem-read64 s.mem first_slot ≡ 0 # 64
+    pub read_slot : Mem-allPerm s.mem Option-r first_slot 8 ≡ true
+    pub write_slot : Mem-canWrite s.mem first_slot 8 ≡ true
+
+unfoldable pub scan_plan : ℕ → ℕ → Plan
+scan_plan a n = record {
+    below = 144; above = 0; low = 0x490000; floor = 0x410000;
+    code = a # 64; words = words_at a n; rws = (first_slot, 8) ∷ []; ros = [];
+    known = (lit first_slot, X64, 0 # 64) ∷ []; fixed = []; tls_below = 0; tls_size = 0;
+}
+
+pub scan_fits : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → ScanFrame s → (a n : ℕ) → 0x410000 ≤ a → a + 4 * n ≤ 0x4383f0 → Fits (scan_plan a n) s
+unfolding scan_plan AllKnown AllRo AllRw val Mem-readSized
+scan_fits l ok s text f a n lo hi = record {
+    aligned = f.aligned; base = omega f.room; low_lt = omega; room = inr f.room;
+    roof = grind (BitVec.toNat_lt s.sp); frame = λ i small. f.writable i (omega small);
+    code = loaded_code_in l ok s text a n lo hi;
+    rws = (f.write_slot, f.read_slot, tt); ros = tt; known = (f.zero, tt);
+    tls_roof = grind (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+    tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+}
+
+unfoldable before_scan_guard : Sym
+before_scan_guard = get (symTo (scan_plan 0x4380b4 12) 8 guard_pc (freshAt scavenge))
+
+abbrev compared : LinuxState → Sym
+compared s = extF s before_scan_guard SUBS sp (gpr (28 # 5))
+
+abbrev passed : LinuxState → Sym
+passed s = jump (compared s) pass_pc
+
+unfoldable first_round : LinuxState → Sym
+first_round s =
+    let start = get (symTo (scan_plan 0x4380e0 82) 20 (0x438140 # 64) (passed s)) in
+    get (symTo (scan_plan 0x4380e0 82) 44 loop_pc start)
+
+unfoldable scan_eval : Unit {0}
+unfolding refusal_eval scan_plan before_scan_guard first_round
+scan_eval = tt
+
+pub scans_first_cache_slot_or_traps : (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → s.pc ≡ scavenge → s.status ≡ Running → TextIntact l s → ScanFrame s →
+    (q : LinuxState) × (events : List KernelEvent) ×
+       ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
+       (((q.pc ≡ loop_pc) × (q.regs (19 # 5) ≡ 1 # 64) × (Mem-read64 q.mem first_slot ≡ 0 # 64))
+        ⊎ ((q.pc ≡ fail_pc) × (q.status ≡ Signaled (SIGTRAP # 7))))
+unfolding scan_eval setPC extF Mem-readSized
+scans_first_cache_slot_or_traps l ok mask s pc running text f =
+    let intro_fits = scan_fits l ok s text f 0x4380b4 12 omega omega in
+    let scan = scan_fits l ok s text f 0x4380e0 82 omega omega in
+    let agree = ap (λ p. gam s (freshAt p)) (sym pc) ∙ fresh_cpu s running in
+    let enters = subst (λ q. Steps NoSvc q (gam s before_scan_guard)) agree
+        (run_ok intro_fits NoSvc 8 guard_pc (freshAt scavenge) before_scan_guard refl) in
+    let cmp = step_by intro_fits NoSvc before_scan_guard (compared s) check_stack refl refl
+        (ext_ok s before_scan_guard SUBS sp (gpr (28 # 5))) in
+    let at = gam s (compared s) in
+    by_cases (ConditionHolds CS at.pstate)
+      (λ holds.
+        let branch = step_by intro_fits NoSvc (compared s) (passed s) branch_stack refl refl (rw holds refl) in
+        let middle = get (symTo (scan_plan 0x4380e0 82) 20 (0x438140 # 64) (passed s)) in
+        let to_slot = run_ok scan NoSvc 20 (0x438140 # 64) (passed s) middle refl in
+        let zero = run_ok scan NoSvc 44 loop_pc middle (first_round s) refl in
+        let path = steps_app enters (step cmp (step branch (steps_app to_slot zero))) in
+        let pure = lift_pure_running mask path refl in
+        let stays_zero = look_ok scan (first_round s).ws X64 (lit first_slot) (lit (0 # 64)) refl in
+        (gam s (first_round s), _, pure.1, inl (refl, refl, stays_zero)))
+      (λ fails.
+        let target = jump (compared s) fail_pc in
+        let branch = step_by intro_fits NoSvc (compared s) target branch_stack refl refl (rw fails refl) in
+        let pure = lift_pure_running mask (steps_app enters (step cmp (step branch (stay _)))) refl in
+        let brk = lift_brk_with_mask mask (gam s target) refl (fetch_ok intro_fits target.ws fail_pc _ refl) in
+        (_, _, procSteps_trans pure.1 (p_step brk (p_stay _)), inr (refl, refl)))

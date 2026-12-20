@@ -1,0 +1,86 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem, Mem-canWrite, Mem-perm, Mem-readSized, Option-r, Option-w, Option-x, vmMetaUnit
+from AArch64.Proofs.Area use allPerm_same
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, gam, steps_app, val
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, !◌
+use X86.Std.BitVec
+from std.Bool use true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ◌≡◌, ◌∙◌
+from ZipGraceFirstHeapMap use heap_gate, frame_size
+from ZipGraceHeapMapRefusal.Retry use RetryReady, scavenge, scavenge_return
+from ZipGraceHeapMapRefusalScan.Full use AwayFromSweep, SweepFrame, SweepReturned, finished,
+    result_of_sweep, scavenge_all_and_return
+from ZipGraceHeapMapRefusalScan.RetryCleanup use CleanupFrame, cleanup_issues_retry, cleanup_plan, retry_svc
+from ZipGraceMainEntry use TextIntact
+
+rw_agrees : (u v : Mem (Unit {0})) → ((b : Bits 64) → Mem-perm u b ≡ Mem-perm v b) →
+    (rs : List (Bits 64 × ℕ)) → AllRw v rs → AllRw u rs
+unfolding AllRw Mem-canWrite
+rw_agrees u v same [] h = tt
+rw_agrees u v same ((b,n) ∷ rs) h =
+    (allPerm_same u v (λ p. Option-w p && ! Option-x p) b n (λ i lt. ap (λ p. Option-w p && ! Option-x p) (same (b + i # 64))) ∙ h.0,
+     allPerm_same u v Option-r b n (λ i lt. ap Option-r (same (b + i # 64))) ∙ h.1,
+     rw_agrees u v same rs h.2)
+
+ro_agrees : (u v : Mem (Unit {0})) → ((b : Bits 64) → Mem-perm u b ≡ Mem-perm v b) →
+    (rs : List (Bits 64 × ℕ)) → AllRo v rs → AllRo u rs
+unfolding AllRo
+ro_agrees u v same [] h = tt
+ro_agrees u v same ((b,n) ∷ rs) h =
+    (allPerm_same u v Option-r b n (λ i lt. ap Option-r (same (b + i # 64))) ∙ h.0, ro_agrees u v same rs h.1)
+
+cleanup_follows_sweep : (s q : LinuxState) → SweepReturned s q → CleanupFrame s → CleanupFrame q
+unfolding cleanup_plan ZipGraceHeapMapAny.Sizing.stack_plan AllKnown Mem-readSized val BitVec.ofNat BitVec.toNat BitVec.add
+cleanup_follows_sweep s q after frame =
+    let word = λ (a : Bits 64) (apart : (i : ℕ) → i < 8 → AwayFromSweep s (a + i # 64)).
+        read64_agree q.mem s.mem a (λ i small. after.unchanged (a + i # 64) (apart i small)) in
+    let low = λ (a : Bits 64) (is_below : toNat a + 8 ≤ 0x460010).
+        word a (λ i small. (inl (grind (small, is_below)), inl (grind (small, is_below)), inl (grind (small, is_below)))) in
+    let middle = λ (a : Bits 64) (lo : 0x460038 ≤ toNat a) (hi : toNat a + 8 ≤ 0x47c7f0).
+        word a (λ i small. (inr (grind (lo, hi, small)), inl (grind (hi, small)), inl (grind (hi, small)))) in
+    let upper = λ (a : Bits 64) (lo : 0x47ca98 ≤ toNat a) (hi : toNat a + 8 ≤ 0x490000).
+        word a (λ i small. (inr (grind (lo, hi, small)), inr (grind (lo, hi, small)), inl (grind (hi, small)))) in
+    let local = λ (i : ℕ) (bound : i + 8 ≤ frame_size).
+        word (s.sp + i # 64) (λ j small.
+          let addr : toNat (s.sp + i # 64 + j # 64) ≡ toNat s.sp + i + j =
+              grind (frame.roof, bound, small) in
+          (inr (omega (addr, frame.room)), inr (omega (addr, frame.room)), inr (omega addr))) in
+    record {
+      aligned = rw after.sp frame.aligned; room = rw after.sp frame.room; roof = rw after.sp frame.roof;
+      stack = λ i small. rw after.sp (after.permissions (s.sp - 128 # 64 + i # 64) ∙ frame.stack i small);
+      rw = rw_agrees q.mem s.mem after.permissions _ frame.rw;
+      ro = ro_agrees q.mem s.mem after.permissions _ frame.ro;
+      known = (upper (0x47f008 # 64) omega omega ∙ frame.known.0,
+        (middle heap_gate omega omega ∙ frame.known.1.0,
+        (after.queue,
+         (low (0x460008 # 64) omega ∙ frame.known.1.1.1.0,
+          (rw after.sp (local 8 omega ∙ frame.known.1.1.1.1.0),
+           (rw after.sp (local 24 omega ∙ frame.known.1.1.1.1.1.0), tt))))));
+    }
+
+pub completes_cleanup_and_retries : {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → s.pc ≡ scavenge → s.status ≡ Running →
+    s.regs (30 # 5) ≡ scavenge_return → s.regs (21 # 5) ≡ 64 # 64 → s.tpidrEl0 ≡ 0x47eff0 # 64 →
+    TextIntact l s → SweepFrame s → CleanupFrame s →
+    (q : LinuxState) × Steps svc s q × RetryReady q
+completes_cleanup_and_retries {svc} l ok s pc running link scale tp text sweep cleanup =
+    let a = scavenge_all_and_return {svc = svc} l ok s pc running link text sweep in
+    let returned = gam s (finished s) in
+    let stable = result_of_sweep l ok s text sweep in
+    let frame = cleanup_follows_sweep s returned stable cleanup in
+    let keeps_text : TextIntact l returned = λ b lo hi.
+        stable.unchanged b (inl (omega hi), inl (omega hi), inl (omega hi)) ∙ text b lo hi in
+    let c = cleanup_issues_retry {svc = svc} l ok returned a.1 stable.running (stable.x21 ∙ scale) (stable.tp ∙ tp)
+        frame.room (rw (stable.x28, stable.sp) (omega sweep.guard)) keeps_text frame in
+    (gam returned (retry_svc returned), steps_app a.0 c.0, c.1)
