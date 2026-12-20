@@ -1,0 +1,223 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Prints the listings as AArch64 assembly, for the AArch64 backend in `tools/arm64-asm`. Nothing
+-- proves this printing; x86-64's `Print` and `Machine` are the reference.
+--
+-- `rsp` is `x9`, a stack of the runtime's own: each procedure keeps its return address just below
+-- it, as x86-64's `call` does, and the entrance moves `sp` below every frame, since AArch64's
+-- signal handlers spare nothing below `sp`. `x12` and `x13` hold addresses and operands.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String, ◌++◌
+from RattleTableAssembly.Assembly use
+    Code, Line, Offset, Register, Source, add, arithmetic, call_procedure, compare_swap, divide,
+    down, emit, immediate, jump, jump_to_abort, jump_unless, keep_larger, keep_low, label,
+    load_built_in, load_cache, load_cache_size, load_entry, load_limit, load_overflow, load_shared,
+    load_target, mask, memory_at, move, move_large, multiply, nothing, out_of_room, register, ret,
+    scramble, shift_right, store, subtract, up, ◌▸◌
+from RattleTableAssembly.Compile use scratch_bytes
+from RattleTableAssembly.Listings use entered, listings, number_of
+from RattleTableAssembly.Reserve use frames_bytes
+from RattleTableRuntime.Language use Comparison, Name, at_most, below, equal, start, type_depth, unequal
+from RattleTables.BuiltIn use built_in_bytes
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+
+abbrev digit : ℕ → String
+digit n = get_or [ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" ] (n % 10) ""
+
+abbrev digits : (most n : ℕ) → String
+digits zero _ = ""
+digits (suc most) n = elim (ltb n 10) [ true ↦ digit n | false ↦ digits most (n / 10) ++ digit n ]
+
+abbrev decimal : ℕ → String
+decimal = digits 20
+
+abbrev cat : List String → String
+cat [] = ""
+cat (first ∷ rest) = first ++ cat rest
+
+abbrev line : String → String
+line text = text ++ " ; "
+
+abbrev reg : Register → String
+reg number =
+    get_or [ "x9", "x10", "x0", "x11", "x1", "x2", "x3", "x4", "x5", "x6" ] number
+      "an_expression_is_too_deep"
+
+abbrev wreg : Register → String
+wreg number =
+    get_or [ "w9", "w10", "w0", "w11", "w1", "w2", "w3", "w4", "w5", "w6" ] number
+      "an_expression_is_too_deep"
+
+abbrev chunk : (n part : ℕ) → ℕ
+chunk n part = (n / (2 ^ (16 * part))) % 65536
+
+abbrev movk_part : String → (n part : ℕ) → String
+movk_part to n part =
+    cond (eqb (chunk n part) 0) "" (
+      line (cat [ "movk ", to, ", #", decimal (chunk n part), ", lsl #", decimal (16 * part) ]))
+
+abbrev materialize : String → ℕ → String
+materialize to n =
+    cat [ line (cat [ "movz ", to, ", #", decimal (chunk n 0) ]), movk_part to n 1,
+      movk_part to n 2, movk_part to n 3 ]
+
+abbrev small : Offset → Bool
+small (up n) = ltb n 256
+small (down n) = ltb n 257
+
+abbrev magnitude : Offset → ℕ
+magnitude (up n) = n
+magnitude (down n) = n
+
+abbrev toward : Offset → String
+toward (up _) = "add"
+toward (down _) = "sub"
+
+abbrev signed : Offset → String
+signed (up n) = decimal n
+signed (down n) = "-" ++ decimal n
+
+-- Leaves the address in `x12`.
+abbrev full_address : Register → Offset → String
+full_address base offset =
+    cat [ materialize "x12" (magnitude offset),
+      line (cat [ toward offset, " x12, ", reg base, ", x12" ]) ]
+
+-- Code for a large offset, and then the operand.
+abbrev address_setup : Register → Offset → String
+address_setup base offset = cond (small offset) "" (full_address base offset)
+
+abbrev operand : Register → Offset → String
+operand base offset =
+    cond (small offset) (cat [ "[", reg base, ", #", signed offset, "]" ]) "[x12]"
+
+abbrev source_setup : Source → String
+source_setup (register _) = ""
+source_setup (memory_at base offset) =
+    cat [ address_setup base offset, line (cat [ "ldr x13, ", operand base offset ]) ]
+source_setup (immediate n) = materialize "x13" n
+
+abbrev source_reg : Source → String
+source_reg (register from) = reg from
+source_reg _ = "x13"
+
+abbrev alu : String → Register → Source → String
+alu operator to from =
+    cat [ source_setup from,
+      line (cat [ operator, " ", reg to, ", ", reg to, ", ", source_reg from ]) ]
+
+abbrev adr : String → String → String
+adr to symbol =
+    cat [ line (cat [ "adrp ", to, ", ", symbol ]),
+      line (cat [ "add ", to, ", ", to, ", :lo12:", symbol ]) ]
+
+abbrev lab : (listing n : ℕ) → String
+lab listing n = cat [ ".Lt", decimal listing, "_", decimal n ]
+
+abbrev opposite : Comparison → String
+opposite equal = "ne"
+opposite unequal = "eq"
+opposite below = "hs"
+opposite at_most = "hi"
+
+abbrev procedure : ℕ → String
+procedure number = "__rt_table_" ++ decimal number
+
+printed : ℕ → Line → String
+printed _ (move to from) =
+    cat [ source_setup from, line (cat [ "mov ", reg to, ", ", source_reg from ]) ]
+printed _ (move_large to n) = materialize (reg to) n
+printed _ (store base offset from) =
+    cat [ address_setup base offset, line (cat [ "str ", reg from, ", ", operand base offset ]) ]
+printed _ (arithmetic add to from) = alu "add" to from
+printed _ (arithmetic subtract to from) = alu "sub" to from
+printed _ (arithmetic mask to from) = alu "and" to from
+printed _ (arithmetic multiply to from) = alu "mul" to from
+printed _ (shift_right to bits) =
+    line (cat [ "lsr ", reg to, ", ", reg to, ", #", decimal bits ])
+printed _ (keep_low to bits) = alu "and" to (immediate (2 ^ bits - 1))
+printed _ (divide by) =
+    cat [ line ("udiv x12, x0, " ++ reg by), line (cat [ "msub x11, x12, ", reg by, ", x0" ]),
+      line "mov x0, x12" ]
+printed _ (keep_larger to from) =
+    cat [ line (cat [ "cmp ", reg to, ", ", reg from ]),
+      line (cat [ "csel ", reg to, ", ", reg from, ", ", reg to, ", lo" ]) ]
+printed _ (scramble to) =
+    cat [ materialize "x0" 11400714819323198485, line (cat [ "mul ", reg to, ", ", reg to, ", x0" ]) ]
+printed _ (load_entry to offset) =
+    cat [ address_setup to offset, line (cat [ "ldrh ", wreg to, ", ", operand to offset ]) ]
+printed _ (load_target to offset) =
+    cat [ cond (small offset)
+        (line (cat [ toward offset, " ", reg to, ", ", reg to, ", #", decimal (magnitude offset) ]))
+        (cat [ full_address to offset, line (cat [ "mov ", reg to, ", x12" ]) ]),
+      line (cat [ "ldr x13, [", reg to, "]" ]), line (cat [ "add ", reg to, ", ", reg to, ", x13" ]) ]
+printed _ (load_built_in to) = adr (reg to) "__rt_table_built_in"
+printed _ (load_overflow to) = adr (reg to) "__rt_table_overflow"
+printed _ (load_cache to) =
+    cat [ adr (reg to) "__rt_table_settings", line (cat [ "ldr ", reg to, ", [", reg to, "]" ]) ]
+printed _ (load_cache_size to) =
+    cat [ adr (reg to) "__rt_table_settings",
+      line (cat [ "ldr ", reg to, ", [", reg to, ", #8]" ]) ]
+printed _ (load_limit to type_depth) =
+    cat [ adr (reg to) "__rt_table_type_depth", line (cat [ "ldr ", reg to, ", [", reg to, "]" ]) ]
+printed _ (load_shared to offset) =
+    cat [ full_address to offset, line (cat [ "ldar ", reg to, ", [x12]" ]) ]
+printed _ (compare_swap base offset from) =
+    cat [ full_address base offset, line (cat [ "casal x0, ", reg from, ", [x12]" ]) ]
+printed listing (jump_unless comparison left right to) =
+    cat [ source_setup right, line (cat [ "cmp ", reg left, ", ", source_reg right ]),
+      line (cat [ "b.", opposite comparison, " ", lab listing to ]) ]
+printed listing (jump to) = line ("b " ++ lab listing to)
+printed listing (label name) = line (lab listing name ++ ":")
+printed _ (call_procedure name) = line ("bl " ++ procedure (number_of name))
+printed _ ret = cat [ line "ldr x30, [x9], #8", line "ret" ]
+printed _ jump_to_abort = line "b __rt_table_overflow"
+printed _ out_of_room = line "b __rt_table_overflow"
+
+printed_code : ℕ → Code → String
+printed_code _ nothing = ""
+printed_code listing (emit it) = printed listing it
+printed_code listing (first ▸ second) = printed_code listing first ++ printed_code listing second
+
+abbrev header : ℕ → String
+header number =
+    cat [ line ".balign 4", line (".globl " ++ procedure number),
+      line (".hidden " ++ procedure number), line (".type " ++ (procedure number ++ ",%function")),
+      line (procedure number ++ ":") ]
+
+-- Compiled code calls an entrance with up to four arguments in `x0` to `x3`, as AAPCS64 has it.
+-- It may change `x0` to `x15` and the flags.
+abbrev entrance : ℕ → Name → String
+entrance number name =
+    cat [ header number, line "stp x29, x30, [sp, #-16]!", line "mov x29, sp",
+      materialize "x13" scratch_bytes, line "sub x9, sp, x13", line "str x0, [x9, #-16]",
+      line "str x1, [x9, #-24]", line "str x2, [x9, #-32]", line "str x3, [x9, #-40]",
+      line "mov x10, x9", line "mov x11, #0", materialize "x13" (frames_bytes + 16),
+      line "sub x13, x9, x13", line "and x13, x13, #-16", line "mov sp, x13",
+      line ("bl " ++ procedure (number_of name)), line "mov sp, x29",
+      line "ldp x29, x30, [sp], #16", line "ret" ]
+
+abbrev body : ℕ → Code → String
+body number code = cat [ header number, line "str x30, [x9, #-8]!", printed_code number code ]
+
+all_listings : ℕ → List Code → String
+all_listings _ [] = ""
+all_listings number (code ∷ rest) =
+    cond (ltb number (length entered)) (entrance number (get_or entered number start))
+      (body number code)
+    ++ all_listings (suc number) rest
+
+abbrev bytes : List ℕ → String
+bytes [] = ""
+bytes (first ∷ rest) = line (".byte " ++ decimal first) ++ bytes rest
+
+pub text : String
+text =
+    cat [ line ".text", all_listings 0 listings, line ".section .rodata", line ".balign 8",
+      line ".globl __rt_table_built_in", line ".hidden __rt_table_built_in",
+      line "__rt_table_built_in:", bytes built_in_bytes ]
