@@ -101,6 +101,10 @@ byte-specific proofs and rerun the native tests on the new file.
    blocking read when the available space meets that threshold.
    The decoder prologue checks its 3,968-byte frame guard and saves
    the input address and length, result address, and actual link.
+   The linked sizing code computes the same saturating products, sum,
+   and minimum as the captured MIR. A checked size guard selects the
+   zeroed allocator or the out-of-memory routine. The zeroed allocator
+   receives the computed size and alignment one.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -136,6 +140,9 @@ byte-specific proofs and rerun the native tests on the new file.
    call step and resumes the caller with the helper's exit witness. The
    distance-one proof also composes with that caller for all runs
    greater than one byte.
+   The inline match path for runs bounded by both distance and 32
+   checks the shared MIR, native snapshot copy and continuation under
+   its window and frame premises.
    The decoder still needs to establish the helper entry and lift the
    native guard and resume to the shared state.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the

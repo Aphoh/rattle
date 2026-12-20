@@ -69,5 +69,6 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceReadArgs.Process.process_loop_requests_read \
     --show ZipGraceReadArgs.Process.process_eof_calls_decoder \
     --show ZipGraceReadArgs.DecodeMir.paired_decode_call \
-    --show ZipGraceReadArgs.DecodeStart.saves_decoder_input \
+    --show ZipGraceReadArgs.DecodeSizeMir.paired_decoder_first_allocation \
+    --show ZipGraceReadArgs.DecodeSizeMir.source_calls_sized_allocator \
     "$ANTT_CACHE_DIR"

@@ -52,3 +52,8 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   helper's entry and memory premises. The [distance-one caller
   theorem](projects/caller-full/src/Lib.antt) uses the same continuation
   for all linked distance-one helper calls.
+- [Inline match copy](projects/inline/src/Bridge.antt) checks the shared
+  MIR and native path for a run bounded by both the distance and 32.
+  It checks the full 32-byte snapshot and returns to the same decoder
+  continuation. It requires the initialized source window and the
+  writable destination in its entry state.

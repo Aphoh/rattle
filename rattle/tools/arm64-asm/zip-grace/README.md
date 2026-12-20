@@ -130,7 +130,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   state are explicit premises.
   The loop-header proof checks the capacity guard and reaches the read
   when at least 256 KiB remain. The decoder entry proof checks the
-  stack guard and the saved link and argument slots.
+  stack guard and the saved link and argument slots. It then matches
+  the first native allocation size to the captured MIR and checks the
+  actual guard and the call with alignment one.
 - `zip-svc-check` checks all 49,152 aligned words in the executable mapping
   and proves that a finite modeled process trace stays single threaded if
   each executed `RET` targets a continuation of a certified direct call.

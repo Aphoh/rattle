@@ -38,6 +38,33 @@ def quote(path: Path) -> str:
     if any(lines[index:end].count(operation) != 1 for operation in read_operations):
         raise ValueError("the optimized rt_f0 stdin expressions or decoder call changed")
 
+    decoder_header = (
+        "after rt_f13 f947dd53088f555a decompress::decode [] Function {"
+    )
+    decoder = [i for i, line in enumerate(lines) if line.startswith(decoder_header)]
+    if len(decoder) != 1:
+        raise ValueError("expected a unique specialised rt_f13")
+    decoder_start = decoder[0] + 1
+    sizing = (
+        "0 Assign(1, Extract(Copy(0), 0, 1))",
+        "0 Assign(2, Binary(Mul(Saturating), Usize, Copy(1), Constant(Usize, 1032)))",
+        "0 Assign(3, Extract(Copy(0), 0, 1))",
+        "0 Assign(4, Binary(Mul(Saturating), Usize, Copy(3), Constant(Usize, 4)))",
+        "0 Assign(5, Binary(Add(Saturating), Usize, Copy(4), Constant(Usize, 65536)))",
+        "0 Loop(..)",
+        "1 WithStorage(6, Term(3), ..)",
+        "2 Assign(7, Binary(Min(Strict), Usize, Copy(5), Copy(2)))",
+        "2 Assign(8, Binary(Gt, Usize, Copy(7), Constant(Usize, 9223372036854775807)))",
+        "2 Cond(Copy(8), .., ..)",
+        "2 if true:",
+        "3 Call(9, Function(ItemId { hash: 138411852230245910 }, []), [])",
+        "3 Unreachable",
+        "2 if false:",
+        "2 Call(10, Function(ItemId { hash: 6789126880004368649 }, []), [Copy(7), Constant(Usize, 1)])",
+    )
+    if tuple(lines[decoder_start:decoder_start + len(sizing)]) != sizing:
+        raise ValueError("the optimized rt_f13 size calculation or first allocation changed")
+
     by_depth: dict[int, list[str]] = {}
     storage = re.compile(r"WithStorage\((\d+), Term\((\d+)\), \.\.\)")
     static = re.compile(r"Assign\((\d+), StaticPointer\(ItemId \{ hash: (\d+) \}\)\)")
