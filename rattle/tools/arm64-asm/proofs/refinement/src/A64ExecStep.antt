@@ -20,13 +20,17 @@ from Arm64Refinement.A64ExecSim use
     in_area, last_of, lift_thread, nat_in, ofNat_toNat8, patch_in, permits_ok, read8_lift, read_act,
     same_read, same_write, stored
 from Arm64Refinement.A64Explain use Explains
+from Arm64Refinement.A64Kernel use has_code, service_at
+from Arm64Refinement.A64Stubs use decode_brk, decode_svc, decode_udf1, fetch_word
 from Arm64Refinement.A64Footprint use each_map, lift_writable
 from Arm64Refinement.A64Steps use ended_step, keeps_step, matched
 from Arm64Refinement.MultiLinux use any_at_brk0, is_brk0, is_running, status_at_proc
 from Arm64Refinement.Processor use Abi, Registers, aarch64, grants_write, lift
-from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
+from RattleFunction.Proofs.Blocks use by_test
+from native.Bool use eqb
 from RattleBehavior.Behavior use Status, crashed, overflowed, panicked
-from RattleFunction.Processor use Rights, atomic, plain, reads, updates, writes
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, reads, updates, writes
 from RattleInstances.Behavior use Source
 from RattleLanguage.Options use is_some
 from RattleThreads.Buffers use Action, Permits, assigned, lets_read, lets_write, loads, locks, read_by, seen_by, stores, through
@@ -104,6 +108,28 @@ pub udf_shows : (p : ProcessState) (i : ℕ) (t : ThreadState) (imm : Bits 16)
 unfolding applyCpu execInstPure fault setStatus
 udf_shows p i t imm = (refl, refl)
 
+-- What `A64Kernel.service_at` serves at: an aligned `svc #0`, `brk #0` or `udf #1`.
+pub kernel_serves : (image : Image) (r : Registers) (s : Service) → service_at image r ≡ some s
+    → (image_inst image r ≡ some (system false (0 # 16)))
+      ⊎ (((image_inst image r ≡ some (system true (0 # 16))) × (s ≡ ends_process overflowed))
+        ⊎ ((imm : Bits 16) × (image_inst image r ≡ some (udf imm)) × (s ≡ ends_process panicked)))
+unfolding service_at X86.Std.BitVec.toNat X86.Std.BitVec.append X86.Std.BitVec.ofNat
+kernel_serves image r s h =
+    let pc = toNat r.pc in
+    let cpu : Cpu Registers = record { registers = r; bytes = λ _. 0 } in
+    let rt : Rights = plain (λ _. false) (λ _. false) in
+    by_test (eqb (pc % 4) 0)
+      (λ al. by_test (has_code image pc [ 0x01, 0x00, 0x00, 0xd4 ])
+        (λ y. inl (fetch_word image rt cpu _ _ _ _ (0xd4000001 # 32) al y refl ∙ decode_svc))
+        (λ n1. by_test (has_code image pc [ 0x01, 0x00, 0x00, 0x00 ])
+          (λ y. inr (inr (1 # 16, fetch_word image rt cpu _ _ _ _ (0x00000001 # 32) al y refl ∙ decode_udf1,
+              sym (some-injective _ _ (rw (al, n1, y) at h)))))
+          (λ n2. by_test (has_code image pc [ 0x00, 0x00, 0x20, 0xd4 ])
+            (λ y. inr (inl (fetch_word image rt cpu _ _ _ _ (0xd4200000 # 32) al y refl ∙ decode_brk,
+                sym (some-injective _ _ (rw (al, n1, n2, y) at h)))))
+            (λ n3. absurd (none-ne-some s (rw (al, n1, n2, n3) at h))))))
+      (λ mis. absurd (none-ne-some s (rw (mis) at h)))
+
 mod _ {abi : Abi} (host : Host (aarch64 abi)) where
   -- The kernel serves only at an `svc #0`, `brk #0` or `udf` of the image.
   abbrev pub ServesAt : Type 0
@@ -111,6 +137,13 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       → (image_inst host.image r ≡ some (system false (0 # 16)))
         ⊎ (((image_inst host.image r ≡ some (system true (0 # 16))) × (s ≡ ends_process overflowed))
           ⊎ ((imm : Bits 16) × (image_inst host.image r ≡ some (udf imm)) × (s ≡ ends_process panicked)))
+
+  -- A host whose kernel is `A64Kernel`'s.
+  abbrev pub IsA64 : Type 0
+  IsA64 = (r : Registers) → host.kernel.service_at r ≡ service_at host.image r
+
+  pub serves_at : IsA64 → ServesAt
+  serves_at is_a64 r s h = kernel_serves host.image r s (sym (is_a64 r) ∙ h)
 
   -- A ready task whose instruction the kernel serves by ending the process: `enters`, then `ends`.
   pub ends_steps : {m : Process (aarch64 abi)} {r : Registers} (i : ℕ) (status : Status)
@@ -206,13 +239,13 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
   pub exec_step :
       {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState} {inst : Instr}
       (i : ℕ) (before : List Label)
-      → ServesAt host → ProcessSteps host m0 before m
+      → IsA64 host → ProcessSteps host m0 before m
       → Explains host p evs m → p.status ≡ Running
       → nthThread p.threads i ≡ some t → t.wait ≡ Ready
       → fetchMem {OsExt = Proc} p.mem t.pc ≡ some inst → isSvc0 inst ≡ false
       → (labels : List Label) × (next : Process (aarch64 abi)) × ProcessSteps host m labels next
         × Explains host (applyCpu p i t (execInstPure inst (threadCpu p t))) (evs ++ [ ev_none ]) next
-  exec_step {p} {evs} {m} {t} {inst} i before serves steps e st found wait fetch svc0 =
+  exec_step {p} {evs} {m} {t} {inst} i before is_a64 steps e st found wait fetch svc0 =
       let mt = matched host e st in
       let ended : m.ended ≡ none = mt.running (rw (st) refl) in
       let at : m.tasks i ≡ ready (regs_of t) =
@@ -227,7 +260,7 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
           let run1 = stays_running host {p = p} {m = m} {t = t} {inst = inst} i sa.0 sa.1 mt st code sa.2 sa.3 in
           let x = exec_sim host {p = p} {m = m} {t = t} {inst = inst} i mt st found wait fetch svc0 svc run1 in
           (x.0, x.1, x.2, keeps_step host {ev = ev_none} e st x.3 x.4 refl refl refl refl))
-        (λ s svc. elim (serves (regs_of t) s svc) [
+        (λ s svc. elim (serves_at host is_a64 (regs_of t) s svc) [
             inl h ↦
               let ie : inst ≡ system false (0 # 16) = some-injective _ _ (sym code ∙ h) in
               absurd (false≢true (sym svc0 ∙ ap isSvc0 ie ∙ svc_word))
@@ -255,12 +288,12 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
   pub halt_step :
       {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
       (i : ℕ) (before : List Label)
-      → ServesAt host → ProcessSteps host m0 before m
+      → IsA64 host → ProcessSteps host m0 before m
       → Explains host p evs m → p.status ≡ Running
       → nthThread p.threads i ≡ some t → t.wait ≡ Ready
       → fetchMem {OsExt = Proc} p.mem t.pc ≡ none
       → ⊥
-  halt_step {p} {evs} {m} {t} i before serves steps e st found wait fetch =
+  halt_step {p} {evs} {m} {t} i before is_a64 steps e st found wait fetch =
       let mt = matched host e st in
       let ended : m.ended ≡ none = mt.running (rw (st) refl) in
       let at : m.tasks i ≡ ready (regs_of t) =
@@ -273,7 +306,7 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
           let run = sa.2.may_run in
           let fe = fetched_same host.image sa.0 (plain (λ _. false) (λ _. false)) (regs_of t) sa.1 (λ _. 0) in
           absurd (none-ne-some run.0 (sym gone ∙ sym fe ∙ run.1)))
-        (λ s svc. elim (serves (regs_of t) s svc) [
+        (λ s svc. elim (serves_at host is_a64 (regs_of t) s svc) [
             inl h ↦ absurd (none-ne-some _ (sym gone ∙ h))
           | inr y ↦ elim y [
                 inl h ↦ absurd (none-ne-some _ (sym gone ∙ h.0))
