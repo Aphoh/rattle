@@ -10,7 +10,7 @@ use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Std.BitVec
 use X86.Init.{
-    [], addBits, addNat, false, modNat, some, subBits, subNat, true, ◌#◌, ◌%◌, ◌+◌, ◌-◌, ◌<◌,
+    Bool, [], addBits, addNat, false, modNat, some, subBits, subNat, true, ◌#◌, ◌%◌, ◌+◌, ◌-◌, ◌<◌,
     ◌^◌, ◌≤◌, ◌∷◌
 }
 from Arm64Refinement.ArithLoop1 use
@@ -68,6 +68,17 @@ from native.List use get_elem?
 from std.Option use none-ne-some, some-injective
 from std.Path use subst
 from Prim.Native.Nat use suc, zero
+from Arm64Refinement.ArithSeg2 use AtFlushLoop
+from Arm64Refinement.AtomicRun use stays_shared
+from Arm64Refinement.BlockWSym use back_facts, run_back, s_back
+from RattleFunction.Cache use Updates, no_updates, then_update
+from RattleFunction.Proofs.Frame use callers_stay_private, frame_after_others, is_spill
+from RattleFunction.Proofs.Moves use frame_after_free
+from RattleFunction.Proofs.Blocks use free_is_possible
+from RattleInstances.Thread use ThreadStep
+from RattleMemory.Memory use deallocate, is_stack
+from RattleTrees.Node use fin
+from std.Path use fun_ext, subst⁻¹
 
 -- The low word that `str w9, [x12]` (0x411238) leaves in `v78`'s storage is 0.
 pub v264_low : (a b : Bits 64) → Bits.toNat (Bits.zext 32 (v_264 a b)) ≡ 0
@@ -88,6 +99,11 @@ lies_on_lower : (low top high : ℕ) (it : RattleLanguage.Bytes.Range) → low �
 lies_on_lower low top high it h1 h2 lies =
     let c = RattleFunction.Proofs.Moves.lies_on_cases top high it h2 lies in
     grind_qf (c, h1, h2)
+
+grow_then : {Tables : Type 0} {cache : RattleFunction.Cache.Cache Tables} {by : RattleFunction.Cache.Purpose → Bool}
+    {a b c : Tables} → Updates cache by a b → Updates cache by b c → Updates cache by a c
+grow_then u no_updates = u
+grow_then u (then_update v purpose h up) = then_update (grow_then u v) purpose h up
 
 abbrev pub new78 : ℕ → RattleMemory.Memory.Block
 new78 a = new_block stack (range a 4) λ _. uninit
@@ -172,7 +188,9 @@ mod _ (room : Routine → ℕ) (setting : Setting) (site : CallSite) (start : St
         call.memory call.cpu.bytes
     pub call_wf : IsWellFormed setting call.memory call.cpu.bytes
     pub call_tables : TablesGrow (arm64 room) setting start.tables call.tables
+    pub call_shared : IsShared call.memory at.p
     pub moved : base.steps < now.steps
+    pub instr_le : base.instructions ≤ now.instructions
 
 mod _ (room : Routine → ℕ) (setting : Setting)
     (has_words : HasArithWords setting.image)
@@ -364,7 +382,7 @@ mod _ (room : Routine → ℕ) (setting : Setting)
           let (_, _, done_eq, _, _, _, _) = alloc skipped in
           absurd (grind_qf only (rw done_eq at never)))
         (λ skipped answer mem1 went1.
-          let (id, after1, done_eq, _, changes1, _, fr1) = alloc skipped in
+          let (id, after1, done_eq, _, changes1, grows1, fr1) = alloc skipped in
           let same1 = from_done _ _ (sym done_eq ∙ went1) in
           let p = pointer_into id A in
           subst (λ q. Reaches (arm64 room) setting Goal
@@ -385,7 +403,7 @@ mod _ (room : Routine → ℕ) (setting : Setting)
                     mapped_done (store_bytes after1 p 4 4 bytes78) (λ c. (tt, c)) (answer2, mem2) went2 in
                   let st2 : store_bytes after1 p 4 4 bytes78 ≡ done mem2 =
                       st_eq ∙ ap (λ c. done c) (ap (λ q. q.1) pair2) in
-                  let (fr2, _, real2) = frame_after_real_store fr1 wf1 p 4 4 bytes78 mem2 now.cpu.bytes
+                  let (fr2, grows2, real2) = frame_after_real_store fr1 wf1 p 4 4 bytes78 mem2 now.cpu.bytes
                       (λ id' old bid found.
                         let e = some-injective id id' bid in
                         let same_old = some-injective (new78 A) old
@@ -449,5 +467,214 @@ mod _ (room : Routine → ℕ) (setting : Setting)
                       call_wf = valid2.0;
                       call_tables = subst (λ t. TablesGrow (arm64 room) setting start.tables t)
                           (sym ae.tables_eq) aw.tables_grow;
+                      call_shared = stays_shared {setting = setting} {p = aw.p} grows2 (stays_shared {setting = setting} {p = aw.p} grows1
+                          (subst (λ m. IsShared m aw.p) (sym ae.memory_eq) aw.p_sh));
                       moved = omega ae.steps_eq;
+                      instr_le = omega ae.moved;
                     })))))
+
+  -- Back from `__rt_timed_wait`: MIR frees `v78` and loops; `b 0x410b80` takes the code to the
+  -- flush loop's head.
+  pub after_wait : {base now : State (arm64 room)} → (wa : AfterWaitW room setting site start entry base now)
+      → ((s : State (arm64 room)) → AtFlushLoop room setting site start entry s → Reaches (arm64 room) setting Goal s)
+      → Reaches (arm64 room) setting Goal now
+  unfolding AllKnown Arm64Refinement.ArithWords.arithPlanAt AArch64.Proofs.Sym.val
+      AArch64.Memory.Mem-readSized AArch64.Memory.Mem-writeSized AArch64.Ops.MemWidth-bytes
+      lift gam applyW symAt AArch64.Proofs.Sym.wrv BitVec.toNat BitVec.add BitVec.ofNat BitVec.sub
+      AArch64.Proofs.Sym.AllRw AArch64.Proofs.Sym.AllRo AArch64.Proofs.Sym.flagsOf
+  after_wait {base} {now} wa rest =
+      Reaches.assumes λ valid_now.
+      let wf_now = valid_now.0 in
+      let aw = wa.at in
+      let call = wa.call in
+      let later = wa.later in
+      let fstart = fstart_of room setting site start entry in
+      let is_st = entry.is_call.passes in
+      let sp0 = Bits.toNat start.cpu.registers.sp in
+      let sp0_lo : setting.stack.start + arith_frame ≤ sp0 =
+          omega (is_st.has_room, has_room (routine_of site)) in
+      let sp0_hi : sp0 ≤ end_of setting.stack = omega is_st.is_on_stack in
+      let sp0_lt47 : sp0 < 2 ^ 47 =
+          let mapped = wf_now.is_mapped (sp0 - 1) (grind (sp0_lo, sp0_hi)) in
+          omega (mapped.1, sp0_lo) in
+      let sp_b = Bits.toNat base.cpu.registers.sp in
+      let sp_eq_nat : sp_b ≡ sp0 - arith_frame =
+          ap Bits.toNat aw.sp_eq ∙ grind (sp0_lo, sp0_lt47, BitVec.toNat_lt start.cpu.registers.sp) in
+      let sp_lo : setting.stack.start ≤ sp_b = omega (sp_eq_nat, sp0_lo) in
+      let sp_hi : sp_b + arith_frame ≤ fstart.top = omega (sp_eq_nat, sp0_lo) in
+      let sp_aligned : sp_b % 16 ≡ 0 = rw sp_eq_nat (grind (is_st.is_aligned, sp0_lo)) in
+      let sp_roof : sp_b + arith_frame < 2 ^ 64 = omega (sp_eq_nat, sp0_lt47) in
+      let A = sp_b + 384 in
+      let A_lt : A < 2 ^ 47 = omega (sp_eq_nat, sp0_lt47) in
+      let A_pos : 0 < A = omega in
+      let D = (the_cache (arm64 room) setting).Describes in
+      let slots = with_slot no_slots wa.id (some (new78 A)) in
+      let rr = wa.ret.returns in
+      let mb = wa.ret.memory in
+      let sp_call : Bits.toNat call.cpu.registers.sp ≡ sp_b = ap Bits.toNat wa.call_sp in
+      let sp_later : Bits.toNat later.cpu.registers.sp ≡ sp_b = rr.is_back.1 ∙ sp_call in
+      let sp_now_eq : now.cpu.registers.sp ≡ base.cpu.registers.sp =
+          ap (λ c. c.registers.sp) wa.cpu_eq ∙ BitVec.ext _ _ sp_later in
+      let sp_n = Bits.toNat now.cpu.registers.sp in
+      let sp_nb : sp_n ≡ sp_b = ap Bits.toNat sp_now_eq in
+      let x27_l : x later.cpu 27 ≡ x call.cpu 27 =
+          some-injective _ _ (ap (λ xs. get_elem? xs 8) rr.keeps_registers) in
+      let x29_l : x later.cpu 29 ≡ x call.cpu 29 =
+          some-injective _ _ (ap (λ xs. get_elem? xs 10) rr.keeps_registers) in
+      let r27 : now.cpu.registers.regs (27 # 5) ≡ 0x43ffe8 # 64 =
+          ap (λ c. c.registers.regs (27 # 5)) wa.cpu_eq
+          ∙ BitVec.ext _ _ (x27_l ∙ ap Bits.toNat wa.call_x27) in
+      let r29 : now.cpu.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64 =
+          ap (λ c. c.registers.regs (29 # 5)) wa.cpu_eq
+          ∙ BitVec.ext _ _ (x29_l ∙ ap Bits.toNat wa.call_x29) in
+      let pc_now : now.cpu.registers.pc ≡ 0x41124c # 64 =
+          ap (λ c. c.registers.pc) wa.cpu_eq ∙ BitVec.ext _ _ (rr.is_back.0 ∙ wa.call_x30) in
+      let unowned : (a : ℕ) → (a < A) ⊎ (A + 4 ≤ a)
+            → (id' : RattleLanguage.Value.BlockId) (part : RattleMemory.Memory.Block)
+            → slots id' ≡ some part → ¬ (in_range part.addresses a ≡ true) =
+          λ a out id' part is_sl inside.
+            by_test (eqb id' wa.id)
+              (λ y.
+                let pe = some-injective (new78 A) part (rw y at is_sl) in
+                let inside' : in_range (range A 4) a ≡ true =
+                    subst (λ blk. in_range blk.addresses a ≡ true) (sym pe) inside in
+                elim out [ | inl lo' ↦ grind (inside', lo') | inr hi' ↦ grind (inside', hi') ])
+              (λ n. none-ne-some part (rw n at is_sl)) in
+      let now_call : (a : ℕ) → sp_b ≤ a → a < sp_b + arith_frame → (a < A) ⊎ (A + 4 ≤ a)
+            → now.cpu.bytes a ≡ call.cpu.bytes a =
+          λ a lo hi out.
+            ap (λ c. c.bytes a) wa.cpu_eq
+            ∙ mb.same_private_bytes a (grind (sp_call, lo))
+                (is_spill wa.call_frame wa.call_wf a (omega (hi, sp_hi))
+                  (grind (lo, hi, sp_lo, sp_hi, sp0_hi, sp_eq_nat, sp0_lo)) (unowned a out)) in
+      let fr_l = frame_after_others wa.call_frame (D later.tables)
+          (callers_stay_private wa.call_frame wa.call_wf) mb
+          (λ a above _. grind (sp_call, above, sp_hi)) wa.ret.in_sync in
+      let fr_now : InFrame fstart (D now.tables) slots now.memory now.cpu.bytes =
+          subst (λ t. InFrame fstart (D t) slots now.memory now.cpu.bytes) (sym wa.tables_eq)
+            (subst (λ m. InFrame fstart (D later.tables) slots m now.cpu.bytes) (sym wa.memory_eq)
+              (subst (λ c. InFrame fstart (D later.tables) slots later.memory c.bytes) (sym wa.cpu_eq) fr_l)) in
+      let shared_now : IsShared now.memory aw.p =
+          subst (λ m. IsShared m aw.p) (sym wa.memory_eq)
+            (stays_shared {setting = setting} {p = aw.p} (record { keeps = mb.same_addresses }) wa.call_shared) in
+      let tables_now : TablesGrow (arm64 room) setting start.tables now.tables =
+          subst (λ t. TablesGrow (arm64 room) setting start.tables t) (sym wa.tables_eq)
+            (grow_then wa.call_tables wa.ret.tables) in
+      let p = pointer_into wa.id A in
+      let L = locals81 aw.prev p in
+      let th3 = wa.thread_eq ∙ ap (λ nd. RattleMachine.Thread.at_node nd site.callers) (root-node _) in
+      let is_slot = with_slot_here no_slots wa.id (some (new78 A)) in
+      let lies_stack : lies_on setting.stack (range A 4) ≡ true =
+          grind (sp_lo, sp_hi, sp_eq_nat, sp0_lo, sp0_hi, A_lt) in
+      Reaches.by_memory th3 tt (may_follow_slot fr_now wa.id (new78 A) is_slot A 4, lies_stack)
+        (λ skipped. free_is_possible now.memory p 4)
+        (λ skipped ans mem3 went3.
+          let (c3, d_eq, pair3) =
+            mapped_done (deallocate now.memory p 4 is_stack) (λ c. (tt, c)) (ans, mem3) went3 in
+          let d3 : deallocate now.memory p 4 is_stack ≡ done mem3 =
+              d_eq ∙ ap (λ c. done c) (ap (λ q. q.1) pair3) in
+          let (fr3s, grows3) = frame_after_free fr_now wa.id (new78 A) is_slot A 4 mem3 d3 in
+          let no_more : with_slot slots wa.id none ≡ no_slots =
+              fun_ext λ other. by_test (eqb other wa.id) (λ y. rw y refl) (λ n. rw n refl) in
+          let fr3 = subst (λ sl. InFrame fstart (D now.tables) sl mem3 now.cpu.bytes) no_more fr3s in
+          let shared3 = stays_shared {setting = setting} {p = aw.p} grows3 shared_now in
+          Reaches.by_step
+            (subst⁻¹ (λ th. ThreadStep (RattleFunction.Processor.program_in setting) th
+                (resumed (flush_loop_tree L) site.callers))
+              (ap (λ nd. RattleMachine.Thread.at_node nd site.callers)
+                (root-node (RattleTrees.Node.choose (fin 0) (λ _. flush_loop_tree L))))
+              (ThreadStep.chooses (fin 0) (λ _. flush_loop_tree L) site.callers (0, omega)))
+            (Reaches.assumes λ valid4.
+              let wf4 = valid4.0 in
+              let rights = plain_rights (arm64 room) setting
+                  (record (after_step (arm64 room) setting now (resumed (step (flush_loop_tree L)) site.callers) mem3) {
+                    touched = RattleFunction.Operations.touched_after
+                        (RattleMachine.World.plain_access (free_stack p 4) tt) now.touched;
+                  }) in
+              let b = lift setting.image rights now.cpu [] in
+              let sp_lo_n : setting.stack.start ≤ sp_n = omega (sp_nb, sp_lo) in
+              let sp_hi_n : sp_n + arith_frame ≤ fstart.top = omega (sp_nb, sp_hi) in
+              let al_n : sp_n % 16 ≡ 0 = rw sp_nb sp_aligned in
+              let no_img : (a : ℕ) → sp_n ≤ a → a < sp_n + arith_frame → setting.image.bytes a ≡ none =
+                  λ a alo ahi. frame_no_image setting now.memory now.cpu.bytes wf_now a
+                      (grind (sp_lo_n, sp_hi_n, sp0_hi, alo, ahi)) in
+              let free_now : (id : RattleLanguage.Value.BlockId) (blk : RattleMemory.Memory.Block)
+                    → RattleFunction.Agreement.own_part setting mem3 id ≡ some blk
+                    → lies_on (range fstart.top (end_of setting.stack - fstart.top)) blk.addresses ≡ true =
+                  λ id blk found. fstart.stack_is_free id blk (sym (fr3.blocks id) ∙ found) in
+              let writes_now : (n : ℕ) → RattleFunction.Agreement.is_private setting mem3 n ≡ true
+                    → Arm64Refinement.Processor.grants_write rights n ≡ true =
+                  λ n pn. grind_qf only pn in
+              let fits_b = fits_frame_at setting mem3 rights now.cpu fstart.top wf4
+                  free_now writes_now sp_lo_n sp_hi_n is_st.is_on_stack stack_high
+                  [] [] [] has_words al_n tt tt tt in
+              let safe_b = safe_frame_at setting mem3 rights now.cpu fstart.top wf4
+                  free_now writes_now sp_lo_n sp_hi_n is_st.is_on_stack stack_high [] [] in
+              let shape_b = shape_of setting.image rights {s = b} (λ _. refl) in
+              let stands_0 : Stands setting.image rights now.cpu (gam b (symAt (0x41124c # 64))) =
+                  λ fails.
+                    let sp0_eq : now.cpu.registers.sp ≡ now.cpu.registers.sp + 0 # 64 =
+                        BitVec.ext _ _ (omega (BitVec.toNat_lt now.cpu.registers.sp)) in
+                    λ i. record (lift setting.image rights now.cpu fails) { pc = pc_now i; sp = sp0_eq i } in
+              by_sym (aapcs64 room) setting fits_b 1 (0x410b80 # 64)
+                (symAt (0x41124c # 64)) s_back shape_b safe_b stands_0 run_back
+                (λ cpu5 k5 st5 hk5.
+                  Reaches.assumes λ valid5.
+                  let wf5 = valid5.0 in
+                  let f = back_facts in
+                  let sp5 : cpu5.registers.sp ≡ now.cpu.registers.sp =
+                      ap (λ s. s.sp) (st5 []) ∙ ap (val b) f.1
+                      ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt now.cpu.registers.sp)) in
+                  let sp5b : Bits.toNat cpu5.registers.sp ≡ sp_b = ap Bits.toNat sp5 ∙ sp_nb in
+                  let keep5 : (a : ℕ) → sp_b ≤ a → a < sp_b + arith_frame → cpu5.bytes a ≡ now.cpu.bytes a =
+                      λ a alo ahi.
+                        stands_keep_outside setting rights now.cpu cpu5 b s_back refl st5 a
+                          (omega (sp_roof, ahi)) (wf4.has_bytes a) (wf5.has_bytes a)
+                          (no_img a (omega (sp_nb, alo)) (omega (sp_nb, ahi)))
+                          (ap (λ ws. Mem-read8 (applyW b ws) (a # 64)) f.4) in
+                  let fr5 = frame_after_stack_writes fr3 wf4 sp_n sp_lo_n sp_hi_n is_st.is_on_stack
+                      (stands_keep_outside_frame setting rights mem3 now.cpu cpu5 b s_back sp_n refl st5 wf4 wf5
+                        (λ n _ _. ap (λ ws. Mem-read8 (applyW b ws) (n # 64)) f.4)) in
+                  let all5 : (a : ℕ) → sp_b ≤ a → a < sp_b + arith_frame → (a < A) ⊎ (A + 4 ≤ a)
+                        → cpu5.bytes a ≡ call.cpu.bytes a =
+                      λ a lo hi out. keep5 a lo hi ∙ now_call a lo hi out in
+                  let cs : SavedCallee call.cpu.bytes sp_b start.cpu.registers =
+                      subst (λ n. SavedCallee call.cpu.bytes n start.cpu.registers) sp_call wa.call_saved in
+                  let c8 : Read64 call.cpu.bytes (sp_b + 24) (aw.v8 # 64) =
+                      subst (λ n. Read64 call.cpu.bytes (n + 24) (aw.v8 # 64)) sp_call wa.call_slot_v8 in
+                  let c40 : Read64 call.cpu.bytes (sp_b + 40) (aw.tries # 64) =
+                      subst (λ n. Read64 call.cpu.bytes (n + 40) (aw.tries # 64)) sp_call wa.call_slot_tries in
+                  rest _ (record {
+                    p = aw.p;
+                    p_at = aw.p_at;
+                    p_sh = shared3;
+                    prev = L;
+                    v8 = aw.v8;
+                    v8_lt = aw.v8_lt;
+                    prev_v8 = aw.prev_v8;
+                    prev_9 = aw.prev_9;
+                    tries = aw.tries;
+                    tries_le = aw.tries_le;
+                    prev_12 = aw.prev_12;
+                    thread_eq = refl;
+                    pc_eq = ap (λ s. s.pc) (st5 []) ∙ f.0;
+                    sp_eq = sp5 ∙ sp_now_eq ∙ aw.sp_eq;
+                    x29_eq = ap (λ s. s.regs (29 # 5)) (st5 []) ∙ ap (val b) f.2 ∙ r29;
+                    x27_eq = ap (λ s. s.regs (27 # 5)) (st5 []) ∙ ap (val b) f.3 ∙ r27;
+                    saved = rw sp5b (saved_preserved {r = start.cpu.registers} cs
+                        (λ a alo ahi. all5 a (omega alo) ahi (inr (omega alo))));
+                    slot_v8 = rw sp5b (λ j hj. all5 (sp_b + 24 + j) omega (omega hj) (inl (omega hj)) ∙ c8 j hj);
+                    slot_tries = rw sp5b (λ j hj. all5 (sp_b + 40 + j) omega (omega hj) (inl (omega hj)) ∙ c40 j hj);
+                    in_frame = fr5;
+                    tables_grow = tables_now;
+                    both_moved = (omega (aw.both_moved.0, wa.moved), omega (aw.both_moved.1, wa.instr_le));
+                  }))))
+
+  -- Block W whole: from 0x411210 (MIR at block W) to the flush loop's head at 0x410b80.
+  pub block_w : {now : State (arm64 room)} → AtBlockW room setting site start entry now
+      → ((s : State (arm64 room)) → AtFlushLoop room setting site start entry s → Reaches (arm64 room) setting Goal s)
+      → Reaches (arm64 room) setting Goal now
+  block_w aw rest =
+      to_wait_entry aw λ s1 ae.
+      wait_step ae λ s2 wa.
+      after_wait wa rest
