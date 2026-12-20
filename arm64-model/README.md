@@ -50,7 +50,7 @@ the PC: this is the single-threaded semantics, and the ARMv8 memory model is a s
 
 ## Linux
 
-`antt/AArch64/Linux` is a single-threaded process under Linux on AArch64, for 4 KiB and 64 KiB
+`antt/AArch64/Linux` is a single-threaded process under Linux on AArch64, for 4 KiB, 16 KiB and 64 KiB
 pages (`Abi.PageSize`):
 
 - `Abi`: the generic system-call numbers, errnos and auxv keys it uses.
