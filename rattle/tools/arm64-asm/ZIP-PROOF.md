@@ -73,6 +73,14 @@ byte-specific proofs and rerun the native tests on the new file.
    path, and reaches the exact first `mmap` instruction. The captured
    MIR's pending request and the linked runtime's raw and rounded
    lengths each specify 1 MiB, or sixteen Grace pages.
+   For a modeled free mapping at `0x600000`, the native allocator and
+   captured MIR return the same payload pointer and write both mapping
+   header words. The composed native path initializes the input vector
+   and blocks on the first read into that payload. The proof takes the
+   saved frame and intact text at the mapping request as premises.
+   Separate checks cover the successful native return and vector setup
+   for every admitted free mapping and the source header stores for a
+   symbolic aligned base and live provenance.
    The executable runner theorem covers the first scan iteration.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
@@ -89,7 +97,9 @@ byte-specific proofs and rerun the native tests on the new file.
    The process proof records the actual blocking request and the response,
    then follows the linked continuation to the error branch or EOF, or
    returns to the loop header with the used length incremented by the
-   positive byte count.
+   positive byte count. It identifies the bytes written by the kernel
+   and proves that they survive the caller's continuation when its
+   writes are disjoint from the read buffer.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated
@@ -104,7 +114,8 @@ byte-specific proofs and rerun the native tests on the new file.
    The linked sizing code computes the same saturating products, sum,
    and minimum as the captured MIR. A checked size guard selects the
    zeroed allocator or the out-of-memory routine. The zeroed allocator
-   receives the computed size and alignment one.
+   receives the computed size and alignment one. The out-of-memory
+   routine reaches the linked trap and the modeled Linux SIGTRAP.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -143,8 +154,11 @@ byte-specific proofs and rerun the native tests on the new file.
    The inline match path for runs bounded by both distance and 32
    checks the shared MIR, native snapshot copy and continuation under
    its window and frame premises.
-   The decoder still needs to establish the helper entry and lift the
-   native guard and resume to the shared state.
+   The combined dispatch theorem checks both paths from the linked
+   guard when the run is at most 32 bytes or the distance is below 32.
+   The preceding history guard pairs the native invalid-distance branch
+   with the MIR error branch. Its valid continuation requires the
+   intervening lookup's effects and matching caller state.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the
    first direct allocator call now has a native proof from an admitted
    first-growth launch, given stack-limit headroom. A checked MIR
@@ -161,7 +175,9 @@ byte-specific proofs and rerun the native tests on the new file.
    accesses and the unchanged slots at return. The first mapping
    request's success and ENOMEM steps are checked in the native and
    shared process relations under their page, availability, and host
-   premises. The allocator's continuation after the reply remains open.
+   premises. The successful return is paired through both header writes
+   at one placement. The remaining source sizing and control path needs
+   to be proved for arbitrary admitted placements.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -194,7 +210,7 @@ byte-specific proofs and rerun the native tests on the new file.
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
 | Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
-| Optimized decoder's near-match dispatch | Checked native guards, call, helper return and join. The shared proof includes every distance-one helper call under explicit initial ABI, window, stack, and memory premises. |
+| Optimized decoder's near-match dispatch | Checked invalid-distance rejection, inline copies, and helper calls through the join. The valid history-guard continuation uses explicit lookup and caller-state premises. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

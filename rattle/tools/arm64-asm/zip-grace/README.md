@@ -110,6 +110,21 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   operation with Linux `mmap` at the linked `svc` instruction. Both
   request lengths equal sixteen Grace pages. The adjacent native and
   shared-model proofs cover success at a free address and ENOMEM.
+- `zip-map-success-bridge-check` follows a successful mapping reply at
+  the modeled free address `0x600000` through the allocator's actual
+  return. It pairs both header words and the returned pointer
+  `0x600040` with the captured MIR, whose payload is live and writable.
+  It also follows the native descriptor stores and initialization of the
+  used length through the first blocking read into that payload. The
+  launch theorem takes explicit premises on placement, intact executable
+  bytes, and the saved frame at the mapping request.
+- `zip-heap-map-any-check` checks the native allocator return and vector
+  construction at every admitted free placement, given the saved
+  frame at the request. `zip-map-pointer-tail-check` checks the
+  seven MIR statements that store both headers and form the payload
+  pointer for a symbolic aligned base and live provenance, given the
+  preceding sizing locals. The paired launch proof uses the concrete
+  address above.
 - `zip-deterministic-prefix-check` follows the executable Linux runner
   from launch through the first allocator iteration with its fixed
   `sysinfo` bytes, an admitted first probe, and stack headroom. Its
@@ -124,6 +139,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   cover blocking at the exact read site, handling the signed return
   value, and following the error, EOF, or positive-count continuation.
   The positive case checks the used-length store and loop backedge.
+  The reply theorem also identifies the bytes supplied by the kernel
+  and preserves them through the continuation when the input buffer is
+  disjoint from the caller's writes.
   The EOF process theorem resumes the blocked read, checks the caller's
   descriptor through the continuation, constructs the input slice, and
   follows the actual decoder call. The descriptor contents in the reply
@@ -132,7 +150,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   when at least 256 KiB remain. The decoder entry proof checks the
   stack guard and the saved link and argument slots. It then matches
   the first native allocation size to the captured MIR and checks the
-  actual guard and the call with alignment one.
+  actual guard and the call with alignment one. The linked
+  out-of-memory routine reaches `BRK`, which the modeled process
+  reports as SIGTRAP.
 - `zip-svc-check` checks all 49,152 aligned words in the executable mapping
   and proves that a finite modeled process trace stays single threaded if
   each executed `RET` targets a continuation of a certified direct call.

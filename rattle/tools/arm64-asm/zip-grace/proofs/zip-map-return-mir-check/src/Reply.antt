@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use bit_and, ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use on_memory, plain
+from RattleLanguage.Bytes use Range, end_of, number_bytes, overlap, range
+
+from RattleLanguage.MemoryOp use map_pages, store
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use ltb, eqb
+from RattleLanguage.Value use Pointer, Value, byte, no_provenance, ptr, to_block
+from RattleMachine.History use History, record_access
+from RattleMachine.World use World, perform, plain_access, refusals
+from RattleMachineTests.Script use Script, op_script, ret_script
+from RattleMemory.Memory use Block, Memory, allocate, is_clear_of, new_block, pages, perform_memory, pointer_into
+from RattleMemory.Result use Result, done, ◌>>=◌
+from std.List use [], ◌∷◌, ◌++◌
+from std.Logic use inl
+from std.Option use Option, some, none
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from std.Bool use false, true, ◌&&◌
+from RattleLanguage.Options use all
+from RattleLanguage.Target use address_space
+from native.List use get_elem?, length
+from ZipGraceAllocatorMir.State use target
+from ZipGraceMapMir.Machine use loaded_memory
+from ZipGraceMapMir.Prefix use checks_requested_size, expected_bytes, first_map_request, no_memory_writes
+
+abbrev pub mapped_base : ℕ
+mapped_base = 0x600000
+
+abbrev pub pages_block : ℕ → Block
+pages_block base = new_block pages (range base expected_bytes) λ _. byte 0 no_provenance
+
+abbrev pub mapped_memory : ℕ → Memory
+mapped_memory base = loaded_memory ++ [ pages_block base ]
+
+abbrev pub at : ℕ → Pointer
+at = pointer_into 2
+
+abbrev pub mapped_world : ℕ → World
+mapped_world base =
+    elim (perform target 0 (plain (map_pages expected_bytes)) (some base) first_map_request.world)
+        [ done (_, world) ↦ world | _ ↦ first_map_request.world ]
+
+abbrev pub header : ℕ → ℕ → Script Value → Script Value
+header addr value next =
+    op_script (inl (on_memory (store (at addr) 8 8
+        (number_bytes target.endianness 8 value (to_block 2))))) (λ _. next)
+
+abbrev pub expected_tail : ℕ → Script Value
+expected_tail base =
+    header (base + 48) base
+        (header (base + 56) (base + expected_bytes)
+            (ret_script (ptr (at (base + 64)))))
+
+pub computed_tail : first_map_request.next (some (at mapped_base)) ≡ expected_tail mapped_base
+unfolding first_map_request checks_requested_size
+computed_tail = refl
+
+pub allocation : perform target 0 (plain (map_pages expected_bytes)) (some mapped_base)
+    first_map_request.world ≡ done (some (at mapped_base), mapped_world mapped_base)
+unfolding first_map_request checks_requested_size
+allocation = refl
+
+pub zeroed_mapping : (mapped_world mapped_base).memory ≡ mapped_memory mapped_base
+unfolding first_map_request
+zeroed_mapping = refl
+
+pub record PlacementAllowed (base : ℕ) : Type 0 where
+    pub above_statics : 0x4600c0 ≤ base
+    pub aligned : base % 65536 ≡ 0
+    pub fits : base + expected_bytes < 0x10000000000000000
+
+clear_after : (fresh : Range) → (old : Block) → end_of old.addresses ≤ fresh.start →
+    is_clear_of fresh old ≡ true
+clear_after fresh old apart =
+    let disjoint : overlap old.addresses fresh ≡ false = grind (apart) in
+    let missing : old.live && overlap old.addresses fresh ≡ false = grind (disjoint) in
+    rw missing refl
+
+allocate_accepted : (new : Block) (memory : Memory) →
+    (ltb 0 new.addresses.start && eqb (new.addresses.start % target.page_size) 0) ≡ true →
+    ltb (end_of new.addresses) (address_space target) ≡ true →
+    all (is_clear_of new.addresses) memory ≡ true →
+    allocate target new target.page_size memory ≡
+        done (pointer_into (length memory) new.addresses.start, memory ++ [ new ])
+allocate_accepted new memory aligned inside fresh = rw (aligned, inside, fresh) refl
+
+pub allocates_pages_at : (base : ℕ) → PlacementAllowed base →
+    perform_memory target (map_pages expected_bytes) (some base) loaded_memory
+      ≡ done (some (at base), mapped_memory base)
+allocates_pages_at base allowed =
+    let new = pages_block base in
+    let aligned : (ltb 0 base && eqb (base % 65536) 0) ≡ true =
+        grind (allowed.above_statics, allowed.aligned) in
+    let inside : ltb (end_of new.addresses) (address_space target) ≡ true = grind (allowed.fits) in
+    let ledger : Block = elim (get_elem? loaded_memory 0) [ some old ↦ old | none ↦ new ] in
+    let filled : Block = elim (get_elem? loaded_memory 1) [ some old ↦ old | none ↦ new ] in
+    let ledger_clear = clear_after new.addresses ledger (omega allowed.above_statics) in
+    let filled_clear = clear_after new.addresses filled allowed.above_statics in
+    let clear : all (is_clear_of new.addresses) loaded_memory ≡ true =
+        (λ i. ledger_clear i && (filled_clear i && true)) in
+    ap (λ answer. answer >>= λ got. done (some got.0, got.1))
+        (allocate_accepted new loaded_memory aligned inside clear)
+
+abbrev pub reply_from_memory :
+    Result (Option Pointer × Memory) → World → Result (Option Pointer × World)
+reply_from_memory result world = do
+    outcome ← result
+    history ← elim (plain_access (map_pages expected_bytes) outcome.0) as (λ _. Result History) [
+      some changed ↦ record_access 0 changed world.history
+      | none ↦ done world.history
+    ]
+    done (outcome.0, record world { memory = outcome.1; history = history;
+        trace = refusals (map_pages expected_bytes) outcome.0 world.trace })
+
+pub world_allocation_at : (base : ℕ) → PlacementAllowed base →
+    (world : World) ×
+        (perform target 0 (plain (map_pages expected_bytes)) (some base)
+            first_map_request.world ≡ done (some (at base), world)) ×
+        (world.memory ≡ mapped_memory base)
+unfolding first_map_request checks_requested_size
+world_allocation_at base allowed =
+    let world = first_map_request.world in
+    let changed = record world {
+        memory = mapped_memory base;
+        history = elim (reply_from_memory (done (some (at base), mapped_memory base)) world) [
+          done (_, after) ↦ after.history | _ ↦ world.history
+        ];
+    } in
+    let memory_step = ap (perform_memory target (map_pages expected_bytes) (some base)) no_memory_writes
+        ∙ allocates_pages_at base allowed in
+    let step = ap (λ memory_reply. reply_from_memory memory_reply world) memory_step in
+    (changed, step, refl)
+
+
+-- On a page boundary the alignment mask reduces (base + 96) to (base + 64).
+pub aligned_payload_geometry : (base : ℕ) → PlacementAllowed base →
+    let latest = base + 96 in
+    let aligned = latest - bit_and latest 63 in
+    (aligned ≡ base + 64) × (aligned - aligned % 16 - 16 ≡ base + 48)
+aligned_payload_geometry base allowed =
+    let latest = base + 96 in
+    let mask : bit_and latest 63 ≡ 32 =
+        bit_and-two-pow-sub-one 6 latest ∙ omega allowed.aligned in
+    let payload : latest - bit_and latest 63 ≡ base + 64 = omega mask in
+    let header : (base + 64) - (base + 64) % 16 - 16 ≡ base + 48 =
+        omega allowed.aligned in
+    (payload, ap (λ n. n - n % 16 - 16) payload ∙ header)

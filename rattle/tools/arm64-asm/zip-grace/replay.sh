@@ -39,6 +39,9 @@ python3 -B "$bundle/decoder/fixture/quote-keep.py" "$bundle/decoder/fixture/deco
     --check "$bundle/proofs/zip-keep-mir-check/src/Capture.antt"
 python3 -B "$bundle/decoder/fixture/quote-map.py" "$bundle/decoder/fixture/decompress.mir.gz" \
     --check "$bundle/proofs/zip-map-mir-check/src/Capture.antt"
+python3 -B "$bundle/decoder/fixture/quote-pointer-tail.py" \
+    "$bundle/proofs/zip-map-mir-check/src/Capture.antt" |
+    cmp - "$bundle/proofs/zip-map-pointer-tail-check/src/Quote.antt"
 bash rattle/bootstrap/mounts/generate.sh
 
 cache=$(mktemp -d)
@@ -48,7 +51,8 @@ export ANTT_CACHE_DIR
 for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
-    zip-null-keep-check zip-keep-bridge-check zip-map-bridge-check zip-deterministic-prefix-check \
+    zip-null-keep-check zip-keep-bridge-check zip-map-success-bridge-check zip-map-pointer-tail-check \
+    zip-heap-map-any-check zip-deterministic-prefix-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
@@ -60,14 +64,17 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceAllocatorMir.Pair.process_launch_paired_allocator_return \
     --show ZipGraceKeepBridge.process_launch_paired_keep_return_or_traps \
     --show ZipGraceMapBridge.process_launch_paired_mmap_or_traps \
-    --show ZipGraceFirstHeapMap.first_mmap_simulates \
-    --show ZipGraceFirstHeapMap.first_mmap_refusal_simulates \
+    --show ZipGraceMapSuccessBridge.process_launch_paired_mmap_return_or_traps \
+    --show ZipGraceMapSuccessBridge.FirstRead.process_launch_requests_first_read_or_traps \
+    --show ZipGraceMapPointerTail.Body.pointer_tail_denotes \
+    --show ZipGraceHeapMapAny.Success.process_builds_input_vector_at \
     --show ZipGraceRunnerPrefix.launch_runner_first_iteration_without_retry \
     --show ZipGraceExit.exits_from_main \
     --show GraceZipWholeSvc.Single.single_from_launch \
     --show GraceZipReturnSlotSyscalls.Connect.returns_after_saved_pair \
-    --show ZipGraceReadArgs.Process.process_loop_requests_read \
+    --show ZipGraceReadArgs.Process.consumed_payload_survives \
     --show ZipGraceReadArgs.Process.process_eof_calls_decoder \
+    --show ZipGraceReadArgs.AllocationAbort.allocation_failure_traps \
     --show ZipGraceReadArgs.DecodeMir.paired_decode_call \
     --show ZipGraceReadArgs.DecodeSizeMir.paired_decoder_first_allocation \
     --show ZipGraceReadArgs.DecodeSizeMir.source_calls_sized_allocator \

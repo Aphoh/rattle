@@ -1,0 +1,183 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-canWrite, Mem-perm, Option-w, Option-x, Mem-read64, Mem-write64, Mem-writeSized, Perm-rw, vmMetaUnit
+from AArch64.Ops use X64
+from AArch64.Proofs.Mem use Outside, read64_write64_apart, read64_write64, toNat_add
+from AArch64.Proofs.Sym use Sym, allPerm_applyW, allPerm_ws, applyW, fetch_ok, gam, perm_ws, steps_app
+from AArch64.Semantics use Steps, stay, step
+from AArch64.State use Running, advancePC, setMem
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, !◌, ◌&&◌, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use true
+from std.List use []
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceAfterFirstAllocator use map_return
+from ZipGraceFirstAllocator.CallerFrame use cell_outside_write
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceFirstHeapMap use frame_size, request_bytes
+from ZipGraceHeapMapAny.Metadata use first_store_decodes, second_store_decodes, store_step, stored, write_metadata
+from ZipGraceHeapMapAny.Sizing use BodyStack, before_first_store, end_spill, first_store, header_spill, metadata_address,
+    payload_spill, raw_base_in_x9, reads_size, size_fits, sizing_registers, sizing_scratch
+from ZipGraceHeapMapAny.StackEffects use OutsideScratch, scratch_preserves, scratch_writes
+from ZipGraceHeapMapAny.Tail use before_second_store, end_fp, end_regs, end_scratch, finish_scratch, finishes,
+    first_store_done, generic_return, readies_end_store, restore_words, second_store, second_store_done
+from ZipGraceHeapMapReturn.Body use size_body
+from ZipGraceMainEntry use TextIntact, tiny_fits
+from ZipGraceMainLimit use loaded_code_in
+
+abbrev pub header_base : Bits 64 → Bits 64
+header_base a = a + 48 # 64
+
+abbrev pub header_end : Bits 64 → Bits 64
+header_end a = a + 56 # 64
+
+pub record HeaderFrame (s : LinuxState) (a : Bits 64) : Type 0 where
+    pub first_write : Mem-canWrite s.mem (header_base a) 8 ≡ true
+    pub second_write : Mem-canWrite s.mem (header_end a) 8 ≡ true
+    pub text_outside : (b : Bits 64) → 0x410000 ≤ toNat b → toNat b < 0x4383f0 →
+        Outside (header_base a) 8 b × Outside (header_end a) 8 b
+    pub stack_outside : (i : ℕ) → i < frame_size →
+        (Outside (header_base a) 8 (s.sp + i # 64)) × (Outside (header_end a) 8 (s.sp + i # 64))
+    pub header_outside : (i : ℕ) → i < 16 → OutsideScratch s (header_base a + i # 64)
+
+move_stack : (s t : LinuxState) → BodyStack s → t.sp ≡ s.sp →
+    ((b : Bits 64) → Mem-perm t.mem b ≡ Mem-perm s.mem b) → BodyStack t
+move_stack s t f sp perm = record {
+    aligned = rw sp f.aligned; above_text = rw sp f.above_text; roof = rw sp f.roof;
+    stack = λ i small. rw sp (perm (s.sp + i # 64) ∙ f.stack i small);
+}
+
+keeps_low_text : (l : Launch) → (s : LinuxState) → (σ : Sym) → BodyStack s → scratch_writes σ.ws ≡ true →
+    TextIntact l s → TextIntact l (gam s σ)
+unfolding gam
+keeps_low_text l s σ stack safe text b lo hi =
+    scratch_preserves s stack.roof σ.ws safe b (inl (omega (hi, stack.above_text))) ∙ text b lo hi
+
+keeps_text_after_store : (l : Launch) → (s : LinuxState) → (a value : Bits 64) →
+    TextIntact l s → ((b : Bits 64) → 0x410000 ≤ toNat b → toNat b < 0x4383f0 → Outside a 8 b) →
+    TextIntact l (stored s a value)
+unfolding advancePC setMem
+keeps_text_after_store l s a value text apart b lo hi =
+    cell_outside_write s.mem a value b (apart b lo hi) ∙ text b lo hi
+
+keeps_word_after_store : (s : LinuxState) → (a value : Bits 64) → (i : ℕ) →
+    ((k : ℕ) → k < 8 → Outside a 8 (s.sp + (i + k) # 64)) →
+    Mem-read64 (stored s a value).mem (s.sp + i # 64) ≡ Mem-read64 s.mem (s.sp + i # 64)
+unfolding advancePC setMem BitVec.add BitVec.ofNat BitVec.toNat
+keeps_word_after_store s a value i apart =
+    read64_agree (Mem-write64 s.mem a value) s.mem (s.sp + i # 64)
+      (λ k near.
+        let equal : s.sp + i # 64 + k # 64 ≡ s.sp + (i + k) # 64 =
+            BitVec.ext _ _ (grind (BitVec.toNat_lt s.sp)) in
+        rw equal (cell_outside_write s.mem a value _ (apart k near)))
+
+keeps_word_above_scratch : (s : LinuxState) → (σ : Sym) → BodyStack s → scratch_writes σ.ws ≡ true →
+    (i : ℕ) → 232 ≤ i → i + 8 ≤ frame_size →
+    Mem-read64 (gam s σ).mem (s.sp + i # 64) ≡ Mem-read64 s.mem (s.sp + i # 64)
+unfolding gam BitVec.add BitVec.ofNat BitVec.toNat
+keeps_word_above_scratch s σ f valid i lo hi =
+    read64_agree (applyW s σ.ws) s.mem (s.sp + i # 64)
+      (λ k small.
+        let addr = s.sp + i # 64 + k # 64 in
+        let above : toNat s.sp + 232 ≤ toNat addr = grind (lo, hi, small, f.roof) in
+        scratch_preserves s f.roof σ.ws valid addr (inr above))
+
+pub arbitrary_map_body_returns :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → (a : Bits 64) → s.pc ≡ size_body → s.status ≡ Running →
+    s.regs (23 # 5) ≡ a → s.regs (21 # 5) ≡ 64 # 64 → s.regs (29 # 5) ≡ s.sp + 448 # 64 →
+    0 < toNat a → toNat a % 65536 ≡ 0 → toNat a + request_bytes ≤ 2 ^ 48 →
+    TextIntact l s → BodyStack s → HeaderFrame s a →
+    Mem-read64 s.mem (s.sp + 192 # 64) ≡ request_bytes # 64 →
+    Mem-read64 s.mem (s.sp + 456 # 64) ≡ map_return →
+    (q : LinuxState) × Steps svc s q × (q.pc ≡ map_return) × (q.status ≡ Running)
+      × (q.sp ≡ s.sp + frame_size # 64) × (q.regs (0 # 5) ≡ a + 64 # 64)
+      × (q.regs (19 # 5) ≡ Mem-read64 s.mem (s.sp + 432 # 64))
+      × (Mem-read64 q.mem (header_base a) ≡ a)
+      × (Mem-read64 q.mem (header_end a) ≡ a + request_bytes # 64)
+      × TextIntact l q × ((b : Bits 64) → Mem-perm q.mem b ≡ Mem-perm s.mem b)
+unfolding gam applyW advancePC setMem Mem-canWrite Mem-writeSized BitVec.ofNat BitVec.toNat BitVec.add
+arbitrary_map_body_returns {svc} l ok s a pc running x23 scale fp positive aligned room text stack headers length link =
+    let fit0 = size_fits l ok s text stack length in
+    let reach0 = reads_size {svc = svc} s a pc running x23 scale fit0 in
+    let w0 = before_first_store a in let s0 = gam s w0 in
+    let facts0 = sizing_registers s a in
+    let perms0 = permission_log s w0.ws in
+    let text0 = keeps_low_text l s w0 stack (sizing_scratch a) text in
+    let stack0 = move_stack s s0 stack facts0.2 perms0 in
+    let at0 = tiny_fits s0 0x414974 1 stack0.aligned (loaded_code_in l ok s0 text0 0x414974 1 omega omega) in
+    let fetch0 = fetch_ok at0 [] first_store write_metadata first_store_decodes in
+    let h0 = header_base a in let h1 = header_end a in let e = a + request_bytes # 64 in
+    let s1 = stored s0 h0 a in
+    let step0 = store_step {svc = svc} s0 h0 a facts0.1 (rw facts0.0 fetch0)
+        (metadata_address s a aligned room) (raw_base_in_x9 s a)
+        (allPerm_applyW s w0.ws (λ t. Option-w t && ! Option-x t) h0 8 ∙ headers.first_write) in
+    let perms1 = λ (b : Bits 64). perm_ws s0.mem X64 h0 a b ∙ perms0 b in
+    let txt1 = keeps_text_after_store l s0 h0 a text0 (λ b lo hi. (headers.text_outside b lo hi).0) in
+    let stack1 = move_stack s s1 stack facts0.2 perms1 in
+    let keep1 : (i : ℕ) → i + 8 ≤ frame_size → Mem-read64 s1.mem (s1.sp + i # 64) ≡ Mem-read64 s0.mem (s0.sp + i # 64) =
+        λ i hi. keeps_word_after_store s0 h0 a i (λ k small. rw facts0.2 (headers.stack_outside (i + k) (omega small)).0) in
+    let reach1 = readies_end_store {svc = svc} l ok s1 a (rw facts0.0 refl) facts0.1 facts0.3 txt1 stack1
+        (keep1 208 omega ∙ rw facts0.2 (header_spill s a fit0 aligned room))
+        (keep1 216 omega ∙ rw facts0.2 (end_spill s a fit0 room))
+        (keep1 200 omega ∙ rw facts0.2 (payload_spill s a fit0 aligned room)) in
+    let w1 = before_second_store a in let s2 = gam s1 w1 in
+    let facts1 = end_regs s1 a (omega room) in
+    let sp2 = facts1.4 ∙ facts0.2 in
+    let perms2 = λ (b : Bits 64). permission_log s1 w1.ws b ∙ perms1 b in
+    let txt2 = keeps_low_text l s1 w1 stack1 (end_scratch a) txt1 in
+    let stack2 = move_stack s s2 stack sp2 perms2 in
+    let at1 = tiny_fits s2 0x41499c 1 stack2.aligned (loaded_code_in l ok s2 txt2 0x41499c 1 omega omega) in
+    let fetch1 = fetch_ok at1 [] second_store write_metadata second_store_decodes in
+    let s3 = stored s2 h1 e in
+    let step1 = store_step {svc = svc} s2 h1 e facts1.1 (rw facts1.0 fetch1) facts1.2 facts1.3
+        (allPerm_applyW s1 w1.ws (λ t. Option-w t && ! Option-x t) h1 8 ∙ allPerm_ws s0.mem X64 h0 a (λ t. Option-w t && ! Option-x t) h1 8
+          ∙ allPerm_applyW s w0.ws (λ t. Option-w t && ! Option-x t) h1 8 ∙ headers.second_write) in
+    let perms3 = λ (b : Bits 64). perm_ws s2.mem X64 h1 e b ∙ perms2 b in
+    let txt3 = keeps_text_after_store l s2 h1 e txt2 (λ b lo hi. (headers.text_outside b lo hi).1) in
+    let stack3 = move_stack s s3 stack sp2 perms3 in
+    let keep3 : (i : ℕ) → i + 8 ≤ frame_size → Mem-read64 s3.mem (s3.sp + i # 64) ≡ Mem-read64 s2.mem (s2.sp + i # 64) =
+        λ i hi. keeps_word_after_store s2 h1 e i (λ k small. rw sp2 (headers.stack_outside (i + k) (omega small)).1) in
+    let saved : (i : ℕ) → 232 ≤ i → i + 8 ≤ frame_size →
+          Mem-read64 s3.mem (s3.sp + i # 64) ≡ Mem-read64 s.mem (s.sp + i # 64) =
+        λ i lo hi. keep3 i hi
+          ∙ rw facts1.4 (keeps_word_above_scratch s1 w1 stack1 (end_scratch a) i lo hi)
+          ∙ keep1 i hi ∙ rw facts0.2 (keeps_word_above_scratch s w0 stack (sizing_scratch a) i lo hi) in
+    let carry_payload : Mem-read64 s2.mem (s2.sp + 200 # 64) ≡ a + 64 # 64 =
+        rw facts1.4 reach1.1 in
+    let pword = keep3 200 omega ∙ carry_payload in
+    let fp3 = end_fp s1 a ∙ facts0.4 ∙ fp ∙ sym (ap (λ z. z + 448 # 64) sp2) in
+    let r = generic_return {svc = svc} l ok s3 a (rw facts1.0 refl) facts1.1 facts1.5 fp3 txt3 stack3 pword
+        (restore_words s3 (saved 456 omega omega ∙ link)) (omega room) in
+    let final = finishes s3 a in
+    let final_text : TextIntact l r.0 = rw r.7 (keeps_low_text l s3 final stack3 (finish_scratch s3 a) txt3) in
+    let final_perm : (b : Bits 64) → Mem-perm r.0.mem b ≡ Mem-perm s.mem b =
+        λ b. rw r.7 (permission_log s3 final.ws b ∙ perms3 b) in
+    let relative_headers : (i : ℕ) → i < 8 → header_end a + i # 64 ≡ header_base a + (8 + i) # 64 =
+        λ i small. BitVec.ext _ _ (grind (room, small)) in
+    let before_final_base : Mem-read64 s3.mem h0 ≡ a =
+        read64_write64_apart s2.mem h1 h0 e (grind (room))
+        ∙ read64_agree s2.mem s1.mem h0 (λ i small.
+            scratch_preserves s1 stack1.roof w1.ws (end_scratch a) (h0 + i # 64)
+              (rw facts0.2 (headers.header_outside i (omega small))))
+        ∙ read64_write64 s0.mem h0 a in
+    let m0 : Mem-read64 r.0.mem h0 ≡ a = rw r.7
+        (read64_agree (applyW s3 final.ws) s3.mem h0 (λ i small.
+            scratch_preserves s3 stack3.roof final.ws (finish_scratch s3 a) (h0 + i # 64)
+                (rw sp2 (headers.header_outside i (omega small)))) ∙ before_final_base) in
+    let m1 : Mem-read64 r.0.mem h1 ≡ e = rw r.7
+        (read64_agree (applyW s3 final.ws) s3.mem h1 (λ i small.
+            scratch_preserves s3 stack3.roof final.ws (finish_scratch s3 a) (h1 + i # 64)
+                (subst (OutsideScratch s3) (sym (relative_headers i small)) (rw sp2 (headers.header_outside (8 + i) (omega small)))))
+         ∙ read64_write64 s2.mem h1 e) in
+    (r.0, steps_app reach0 (step step0 (steps_app reach1.0 (step step1 r.1))),
+     r.2, r.3, r.4 ∙ ap (λ z. z + frame_size # 64) sp2, r.5,
+     r.6 ∙ saved 432 omega omega, m0, m1, final_text, final_perm)

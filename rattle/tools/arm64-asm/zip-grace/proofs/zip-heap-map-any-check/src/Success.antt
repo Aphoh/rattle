@@ -1,0 +1,139 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use PageSize, k64
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Free, LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, p_step, singleProcWith
+from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, cellPerm, vmMetaUnit
+from AArch64.Proofs.Sym use add_assoc, gam, steps_app
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use true
+from std.List use List
+from std.Option use some
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+from ZipGraceAfterFirstAllocator use map_return
+from ZipGraceFirstHeapMap use MmapReady, frame_size, process_first_mmap_success, request_bytes
+from ZipGraceHeapMapAny.Path use arbitrary_map_body_returns
+from ZipGraceHeapMapAny.Placement use admitted_alignment, header_admission, writable_was_used
+from ZipGraceHeapMapAny.Sizing use BodyStack
+from ZipGraceHeapMapAny.Vector use makes_vector
+from ZipGraceHeapMapReturn use mmap_reply, reply_preserves_bytes, reply_text, successful_syscall_returns
+from ZipGraceHeapMapReturn.Body use at_sizing, branches_on_pointer, sizing_endpoint
+from ZipGraceHeapMapReturn.Vector use VectorFrame, vector_pc
+from ZipGraceMainEntry use TextIntact, tiny_fits
+from ZipGraceMainLimit use loaded_code_in
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+
+abbrev pub stack_bytes : ℕ
+stack_bytes = frame_size + 0x718
+
+pub record BeforeAnyReply (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub above_text : 0x490000 ≤ toNat s.sp
+    pub roof : toNat s.sp + stack_bytes < 2 ^ 64
+    pub stack : (i : ℕ) → i < stack_bytes → Mem-perm s.mem (s.sp + i # 64) ≡ some Perm-rw
+    pub length : Mem-read64 s.mem (s.sp + 192 # 64) ≡ request_bytes # 64
+    pub link : Mem-read64 s.mem (s.sp + 456 # 64) ≡ map_return
+    pub vector_slot : Mem-read64 s.mem (s.sp + 432 # 64) ≡ s.sp + (frame_size + 0x700) # 64
+    pub fp : s.regs (29 # 5) ≡ s.sp + 448 # 64
+    pub scale : s.regs (21 # 5) ≡ 64 # 64
+    pub page : s.os.page ≡ k64
+    pub lowest : 4096 ≤ s.os.lowest
+
+pub record InputVector (s q : LinuxState) (a : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ vector_pc
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp + frame_size # 64
+    pub slot : q.regs (19 # 5) ≡ q.sp + 0x700 # 64
+    pub address : Mem-read64 q.mem (q.sp + 0x700 # 64) ≡ a + 64 # 64
+    pub length : Mem-read64 q.mem (q.sp + 0x708 # 64) ≡ 524288 # 64
+    pub capacity : Mem-read64 q.mem (q.sp + 0x710 # 64) ≡ 524288 # 64
+    pub caller_permissions : (i : ℕ) → i < 0x718 → Mem-perm q.mem (q.sp + i # 64) ≡ some Perm-rw
+    pub lower_pair_permissions : (i : ℕ) → i < 16 → Mem-perm q.mem (q.sp - 16 # 64 + i # 64) ≡ some Perm-rw
+
+keeps_stack_byte : (s : LinuxState) → (a : Bits 64) → (r : MmapReady s) → Free s a request_bytes →
+    BeforeAnyReply s → (i : ℕ) → i < stack_bytes →
+    (mmap_reply s a).mem.cells (s.sp + i # 64) ≡ s.mem.cells (s.sp + i # 64)
+keeps_stack_byte s a r fr f i small =
+    reply_preserves_bytes s a (s.sp + i # 64) r fr (writable_was_used s _ (f.stack i small))
+
+keeps_stack_word : (s : LinuxState) → (a : Bits 64) → (r : MmapReady s) → Free s a request_bytes →
+    BeforeAnyReply s → (i : ℕ) → i + 8 ≤ stack_bytes →
+    Mem-read64 (mmap_reply s a).mem (s.sp + i # 64) ≡ Mem-read64 s.mem (s.sp + i # 64)
+unfolding BitVec.ofNat BitVec.toNat BitVec.add
+keeps_stack_word s a r fr f i within =
+    read64_agree (mmap_reply s a).mem s.mem (s.sp + i # 64)
+        (λ k small.
+          let equal : s.sp + i # 64 + k # 64 ≡ s.sp + (i + k) # 64 =
+              BitVec.ext _ _ (grind (BitVec.toNat_lt s.sp, within, small)) in
+          rw equal (keeps_stack_byte s a r fr f (i + k) (omega (within, small))))
+
+pub process_builds_input_vector_at :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) → (a : Bits 64) →
+    (r : MmapReady s) → Free s a request_bytes → TextIntact l s → BeforeAnyReply s →
+    (q : LinuxState) × (events : List KernelEvent) ×
+      ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × InputVector s q a
+unfolding Mem-perm BitVec.add BitVec.sub BitVec.ofNat BitVec.toNat
+process_builds_input_vector_at l ok mask s a r free text f =
+    let mw = successful_syscall_returns {svc = NoSvc} l ok s a r free text f.aligned f.above_text in
+    let helper_text : TextIntact l mw.0 = λ b lo hi.
+        ap (λ m. m.cells b) mw.6 ∙ reply_text l ok s a r free text b lo hi in
+    let positive : 0 < toNat a = omega (free.3, f.lowest) in
+    let branches = branches_on_pointer {svc = NoSvc} mw.0 a mw.2 mw.3 mw.4 positive
+        (tiny_fits mw.0 0x414898 12 (rw mw.5 f.aligned) (loaded_code_in l ok mw.0 helper_text 0x414898 12 omega omega)) in
+    let w = gam mw.0 (at_sizing a) in
+    let at = sizing_endpoint mw.0 a in
+    let sp = at.3 ∙ mw.5 in
+    let mem = at.4 ∙ mw.6 in
+    let same_perm : (i : ℕ) → i < stack_bytes → Mem-perm w.mem (w.sp + i # 64) ≡ some Perm-rw =
+        λ i small. rw (sp, mem)
+          (ap cellPerm (keeps_stack_byte s a r free f i small) ∙ f.stack i small) in
+    let word : (i : ℕ) → i + 8 ≤ stack_bytes → Mem-read64 w.mem (w.sp + i # 64) ≡ Mem-read64 s.mem (s.sp + i # 64) =
+        λ i fits. rw (sp, mem) (keeps_stack_word s a r free f i fits) in
+    let original : BodyStack s = record {
+        aligned = f.aligned; above_text = f.above_text; roof = omega f.roof;
+        stack = λ i small. f.stack i (omega small);
+    } in
+    let stack : BodyStack w = record {
+        aligned = rw sp f.aligned; above_text = rw sp f.above_text; roof = rw sp (omega f.roof);
+        stack = λ i small. same_perm i (omega small);
+    } in
+    let h = header_admission l ok s w a r free text original sp mem in
+    let w_text : TextIntact l w = λ b lo hi. ap (λ m. m.cells b) at.4 ∙ helper_text b lo hi in
+    let fp = at.6 ∙ mw.9 ∙ f.fp ∙ sym (ap (λ b. b + 448 # 64) sp) in
+    let scale = at.5 ∙ mw.8 ∙ f.scale in
+    let ret = arbitrary_map_body_returns {svc = NoSvc} l ok w a at.0 at.1 at.2 scale fp positive
+        (admitted_alignment s a f.page free) free.1 w_text stack h (word 192 omega ∙ f.length) (word 456 omega ∙ f.link) in
+    let main_sp = ret.4 ∙ ap (λ b. b + frame_size # 64) sp in
+    let main_sp_nat : toNat ret.0.sp ≡ toNat s.sp + frame_size = grind (ap toNat main_sp, f.roof) in
+    let vframe : VectorFrame ret.0 = record {
+        aligned = grind (main_sp_nat, f.aligned); room = omega (main_sp_nat, f.above_text);
+        roof = omega (main_sp_nat, f.roof);
+        stack = λ i small.
+          let addr = ret.0.sp + i # 64 in
+          let same : addr ≡ w.sp + (frame_size + i) # 64 = ap (λ z. z + i # 64) ret.4 ∙
+              sym (add_assoc w.sp (frame_size # 64) (i # 64)) ∙
+              ap (λ j. w.sp + j) (BitVec.ext ((frame_size # 64) + i # 64) ((frame_size + i) # 64) (grind small)) in
+          ret.10 addr ∙ ap (Mem-perm w.mem) same ∙ same_perm (frame_size + i) (omega small);
+        slot = ret.6 ∙ word 432 omega ∙ f.vector_slot ∙
+            add_assoc s.sp (frame_size # 64) (0x700 # 64) ∙ sym (ap (λ z. z + 0x700 # 64) main_sp);
+    } in
+    let vec = makes_vector {svc = NoSvc} l ok ret.0 (a + 64 # 64) (grind free.1) ret.2 ret.3 ret.5 ret.9 vframe in
+    let pure = lift_pure_running mask (steps_app mw.1 (steps_app branches (steps_app ret.1 vec.1))) vec.3 in
+    let vector_sp = vec.4 ∙ main_sp in
+    (vec.0, _, p_step (process_first_mmap_success mask s a r free) pure.1, record {
+      pc = vec.2; running = vec.3; sp = vector_sp;
+      slot = vec.5 ∙ sym (ap (λ z. z + 0x700 # 64) vec.4);
+      address = rw vec.4 vec.6; length = rw vec.4 vec.7; capacity = rw vec.4 vec.8;
+      caller_permissions = λ i small. rw vec.4 (vec.9 (ret.0.sp + i # 64) ∙ vframe.stack i small);
+      lower_pair_permissions = λ i small.
+          let target = vec.0.sp - 16 # 64 + i # 64 in
+          let same : target ≡ w.sp + (448 + i) # 64 =
+              BitVec.ext _ _ (grind (ap toNat vector_sp, ap toNat sp, f.roof, f.above_text, small)) in
+          vec.9 target ∙ ret.10 target ∙ ap (Mem-perm w.mem) same ∙ same_perm (448 + i) (omega small);
+    })

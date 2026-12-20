@@ -57,3 +57,9 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   It checks the full 32-byte snapshot and returns to the same decoder
   continuation. It requires the initialized source window and the
   writable destination in its entry state.
+- [Match dispatch](projects/dispatch/src/Lib.antt) checks the linked
+  choice between the inline path and the helper when the run is at
+  most 32 bytes or the distance is below 32. The preceding history
+  guard pairs the native rejection of an invalid distance with the
+  captured MIR error branch. The continuation after a valid guard
+  takes the intervening table lookup's effects as a premise.

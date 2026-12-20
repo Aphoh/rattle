@@ -1,0 +1,94 @@
+-- SPDX-License-Identifier: Apache-2.0
+pub mod FirstRead
+from AArch64.Linux.Abi use SIGTRAP, k64, sysinfo_size
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Free, LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, p_step, procSteps_trans, singleProcWith, startProcess
+from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, cellPerm
+from AArch64.State use Signaled
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Value use ptr
+from RattleMachine.Machine use MayEnd, Steps
+from RattleMemory.Memory use access
+from RattleMemory.Result use done
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+from native.List use length
+from std.Bool use true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ◌≡◌, ◌∙◌
+from ZipGraceFirstHeapMap use MapHeadroom, process_first_mmap_success, request_bytes
+from ZipGraceHeapMapReturn.Concrete use MainReturn, base_address
+from ZipGraceHeapMapReturn.Success use BeforeMapReply, through_map_return
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceMainEntry use TextIntact
+from ZipGraceMapBridge use PairedMapRequest, process_launch_paired_mmap_or_traps
+from ZipGraceMapMir.Machine use invocation, program
+from ZipGraceMapMir.Prefix use expected_bytes, first_map_request
+from ZipGraceMapReturnMir.Memory use after_end, decode_word, final_block, payload_access, read_back_headers
+from ZipGraceMapReturnMir.Reply use at, mapped_base
+from ZipGraceMapReturnMir.Run use after_headers, map_may_return_nonnull, outcome, state, writes_after_launch
+from ZipGraceProcessStartup use launch_mask, lift_pure_running
+
+pub record ReplyConditions (l : Launch) (s : LinuxState) : Type 0 where
+    pub free : Free s base_address request_bytes
+    pub text : TextIntact l s
+    pub frame : BeforeMapReply s
+
+pub record PairedMapReturn (q : LinuxState) : Type 0 where
+    pub sizing : LinuxState
+    pub native : MainReturn sizing q
+    pub source : MayEnd program invocation outcome []
+    pub source_at_headers : Steps program first_map_request.initial (state after_headers)
+    pub source_payload : access (after_end mapped_base).memory (at (mapped_base + 64)) 524288
+        ≡ done (2, final_block mapped_base)
+    pub source_header_base : decode_word (after_end mapped_base).memory (mapped_base + 48)
+        ≡ some (ptr (at mapped_base))
+    pub source_header_end : decode_word (after_end mapped_base).memory (mapped_base + 56)
+        ≡ some (ptr (at (mapped_base + expected_bytes)))
+    pub same_payload : q.regs (0 # 5) ≡ (at (mapped_base + 64)).address # 64
+    pub same_base : Mem-read64 q.mem ((mapped_base + 48) # 64) ≡ (at mapped_base).address # 64
+    pub same_end : Mem-read64 q.mem ((mapped_base + 56) # 64)
+        ≡ (at (mapped_base + expected_bytes)).address # 64
+    pub native_payload_permissions : (address : Bits 64) →
+        mapped_base + 64 ≤ toNat address → toNat address < mapped_base + 64 + 524288 →
+        Mem-perm q.mem address ≡ some Perm-rw
+
+pub pair_mmap_success : (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → PairedMapRequest s → ReplyConditions l s →
+    (q : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × PairedMapReturn q
+unfolding Mem-perm cellPerm
+pair_mmap_success l ok mask s request conditions =
+    let hardware = through_map_return l ok s request.native conditions.free conditions.text conditions.frame in
+    let facts = hardware.2.returned in
+    let walked = lift_pure_running mask hardware.2.from_reply facts.running in
+    let step = process_first_mmap_success mask s base_address request.native conditions.free in
+    (hardware.1, _, p_step step walked.1, record {
+        sizing = hardware.0; native = facts; source = map_may_return_nonnull;
+        source_at_headers = writes_after_launch; source_payload = payload_access;
+        source_header_base = read_back_headers.0; source_header_end = read_back_headers.1;
+        same_payload = facts.address; same_base = facts.raw_base; same_end = facts.raw_end;
+        native_payload_permissions = λ address lo hi. facts.permissions address ∙
+            ap cellPerm (hardware.2.mapped_cells address (omega lo) (omega hi));
+    })
+
+pub process_launch_paired_mmap_return_or_traps : (l : Launch) → launchOk k64 image l ≡ true →
+    (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PairedMapRequest s → ReplyConditions l s) →
+    (q : LinuxState) × (events : List KernelEvent) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) q) ×
+      (refusals : ℕ) × (refusals ≤ 7) ×
+      (PairedMapReturn q ⊎ ((q.status ≡ Signaled (SIGTRAP # 7)) × (q.pc ≡ 0x410638 # 64)))
+process_launch_paired_mmap_return_or_traps l ok bytes length headroom reply =
+    let prefix = process_launch_paired_mmap_or_traps l ok bytes length headroom in
+    elim prefix.5 [
+      inl request ↦
+        let ret = pair_mmap_success l ok (launch_mask l) prefix.0 request (reply prefix.0 request) in
+        (ret.0, _, procSteps_trans prefix.2 ret.2, prefix.3, prefix.4, inl ret.3)
+    | inr trapped ↦ (prefix.0, prefix.1, prefix.2, prefix.3, prefix.4, inr trapped)
+    ]
