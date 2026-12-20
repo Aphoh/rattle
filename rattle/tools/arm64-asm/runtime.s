@@ -613,8 +613,9 @@ function __rt_spawn
     // Linux refuses a stack of 64 TiB or more, which no address space holds.
 1:  lsr x12,x11,#46
     cbnz x12,.Lspawn_failed
-    add x11,x11,#15
-    and x11,x11,#-16
+    // Whole pages, as on x86-64, where the region's rounding is stack too.
+    add x11,x11,#0xfff
+    and x11,x11,#-4096
     // With C, libc has to know the thread, as its malloc keeps state there.
     ldr x12,=pthread_create
     cbnz x12,.Lspawn_c
