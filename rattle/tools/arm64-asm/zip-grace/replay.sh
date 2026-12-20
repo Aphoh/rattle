@@ -229,4 +229,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.CompareCall.comparison_returns \
     --show ZipGraceChecksumBlock.CompareLoop.compares_nonempty_windows \
     --show ZipGraceChecksumBlock.TrailerCompare.compares_four_trailer_bytes \
+    --show ZipGraceChecksumBlock.TrailerLength.checks_trailer_length \
+    --show ZipGraceChecksumBlock.TrailerCompareResult.records_trailer_comparison \
+    --show ZipGraceChecksumBlock.TrailerDecision.sets_decoder_result \
+    --show ZipGraceChecksumBlock.TrailerValidate.validates_prepared_trailer \
     "$ANTT_CACHE_DIR"

@@ -1,0 +1,118 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The linked decoder turns the trailer predicate into its result tag.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Perm-rw, vmMetaUnit
+from AArch64.Ops use B8, X64
+from AArch64.Proofs.Mem use Outside, add_zero
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, Fits, Plan, Sym, gam, lit, look_ok, rel, run_ok, symTo
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from Arm64.Args use get
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from GraceZipElf.Raw use packed_at, raw_byte
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceDecoderStoredSetup use frame_bytes, preserve, writes
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceMainEntry use TextIntact, fresh_cpu, tiny
+from ZipGraceMainLimit use loaded_code_in, sub_zero
+from ZipGraceStart use words_at
+
+abbrev flag : Bool → Bits 8
+flag accepted = cond accepted (1 # 8) (0 # 8)
+
+unfoldable plan : Bool → Bits 64 → Plan
+plan accepted produced = record (tiny 0x41bff8 21) {
+    above = 2912; low = 0x490000;
+    known = [(rel (2880 # 64), B8, zext 64 (flag accepted)), (rel (2552 # 64), X64, produced)];
+}
+
+abbrev entry : Sym
+entry = freshAt (0x41bff8 # 64)
+
+abbrev decided : Bool → Bits 64 → Sym
+decided accepted produced = get (symTo (plan accepted produced) 12 (0x41c050 # 64) entry)
+
+runs_decision : (accepted : Bool) → (produced : Bits 64) →
+    symTo (plan accepted produced) 12 (0x41c050 # 64) entry ≡ some (decided accepted produced)
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan tiny words_at packed_at raw_byte freshAt get
+runs_decision true produced = refl
+runs_decision false produced = refl
+
+pub record DecisionFrame (s : LinuxState) (accepted : Bool) (produced : Bits 64) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 ≤ toNat s.sp
+    pub roof : toNat s.sp + frame_bytes < 2 ^ 64
+    pub writable : (i : ℕ) → i < 2912 → Mem-perm s.mem (s.sp + i # 64) ≡ some Perm-rw
+    pub accepted_byte : Mem-read8 s.mem (s.sp + 2880 # 64) ≡ flag accepted
+    pub produced_word : Mem-read64 s.mem (s.sp + 2552 # 64) ≡ produced
+
+pub record Decided (s q : LinuxState) (accepted : Bool) (produced : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ 0x41c050 # 64
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub limit : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub tag : Mem-read64 q.mem (q.sp + 104 # 64) ≡ cond accepted (0 # 64) (1 # 64)
+    pub success_length : accepted ≡ true → Mem-read64 q.mem (q.sp + 2904 # 64) ≡ produced
+    pub error_value : accepted ≡ false → Mem-read64 q.mem (q.sp + 112 # 64) ≡ 0 # 64
+    pub permissions : (address : Bits 64) → Mem-perm q.mem address ≡ Mem-perm s.mem address
+    pub cells : (address : Bits 64) → Outside s.sp frame_bytes address → q.mem.cells address ≡ s.mem.cells address
+
+unfoldable decision_fit : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (accepted : Bool) → (produced : Bits 64) → DecisionFrame s accepted produced → Fits (plan accepted produced) s
+unfolding plan tiny AllKnown AllRo AllRw AArch64.Memory.Mem-readSized AArch64.Proofs.Sym.val
+decision_fit l ok s text accepted produced frame = record {
+    aligned = frame.aligned; base = omega; low_lt = omega; room = inr frame.room; roof = omega frame.roof;
+    frame = λ i small. subst (λ a. Mem-perm s.mem (a + i # 64) ≡ some Perm-rw) (sym (sub_zero s.sp)) (frame.writable i small);
+    code = loaded_code_in l ok s text 0x41bff8 21 omega omega;
+    rws = tt; ros = tt; known = (ap (zext 64) frame.accepted_byte, (frame.produced_word, tt));
+    tls_roof = grind (BitVec.toNat_lt s.tpidrEl0); tls_base = λ h. absurd (omega h);
+    tls_rw = λ _ h. absurd (omega h); tls_low = λ h. absurd (omega h);
+    tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+}
+
+effects : (s : LinuxState) → (accepted : Bool) → (produced : Bits 64) →
+    Fits (plan accepted produced) s → toNat s.sp + frame_bytes < 2 ^ 64 →
+    Decided s (gam s (decided accepted produced)) accepted produced
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan tiny words_at packed_at raw_byte freshAt get
+    writes ZipGraceDecoderStoredSetup.address_in_frame
+effects s true produced fit roof =
+    let d = decided true produced in let q = gam s d in let sp = add_zero s.sp in
+    record {
+        pc = refl; running = refl; sp = sp; limit = refl;
+        tag = ap (λ a. Mem-read64 q.mem (a + 104 # 64)) sp ∙ look_ok fit d.ws X64 (rel (104 # 64)) (lit (0 # 64)) refl;
+        success_length = λ _. ap (λ a. Mem-read64 q.mem (a + 2904 # 64)) sp ∙ look_ok fit d.ws X64 (rel (2904 # 64)) (lit produced) refl;
+        error_value = λ no. absurd cc;
+        permissions = permission_log s d.ws; cells = preserve s roof d.ws refl;
+    }
+effects s false produced fit roof =
+    let d = decided false produced in let q = gam s d in let sp = add_zero s.sp in
+    record {
+        pc = refl; running = refl; sp = sp; limit = refl;
+        tag = ap (λ a. Mem-read64 q.mem (a + 104 # 64)) sp ∙ look_ok fit d.ws X64 (rel (104 # 64)) (lit (1 # 64)) refl;
+        success_length = λ yes. absurd cc;
+        error_value = λ _. ap (λ a. Mem-read64 q.mem (a + 112 # 64)) sp ∙ look_ok fit d.ws X64 (rel (112 # 64)) (lit (0 # 64)) refl;
+        permissions = permission_log s d.ws; cells = preserve s roof d.ws refl;
+    }
+
+pub sets_decoder_result :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41bff8 # 64 → s.status ≡ Running → (accepted : Bool) → (produced : Bits 64) →
+    DecisionFrame s accepted produced → (q : LinuxState) × Steps svc s q × Decided s q accepted produced
+sets_decoder_result {svc} l ok s text pc running accepted produced frame =
+    let fit = decision_fit l ok s text accepted produced frame in
+    let warm = subst (λ a. gam s (freshAt a) ≡ s) pc (fresh_cpu s running) in
+    let d = decided accepted produced in
+    let path = run_ok fit svc 12 (0x41c050 # 64) entry d (runs_decision accepted produced) in
+    (gam s d, subst (λ t. Steps svc t (gam s d)) warm path, effects s accepted produced fit frame.roof)
