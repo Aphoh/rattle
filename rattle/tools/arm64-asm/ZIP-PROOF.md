@@ -34,11 +34,16 @@ byte-specific proofs and rerun the native tests on the new file.
    `_start`. The same path now covers the argument and environment walk
    and records the relocated stack-top store. It then enters
    `__rt_arguments` and writes the original `argv` and `envp` pointers
-   to the linked slots. Both argument-count paths reach the common
-   environment-loop entry at `0x410228`. An exact launch has a matching initial
+   to the linked slots. Both argument-count paths continue through the
+   environment walk and publish the auxiliary-vector pointer before entering
+   `__rt_find_tls` at `0x410258`. The launch path continues through the
+   auxiliary vector, program-header lookup, and main thread-pointer write.
+   It returns to `_start` at `0x410028` with `TPIDR_EL0 = 0x47eff0`.
+   An exact launch has a matching initial
    shared-machine state, including its memory rights. The page-aware
    `mmap`, `munmap`, and `mremap` simulations are checked against the same
    model as stdin, given the host classification and ownership premises.
+   The 64 KiB stack-probe step has separate native and shared-model checks.
    The remaining startup and per-step ownership proofs
    are open.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
@@ -56,8 +61,9 @@ byte-specific proofs and rerun the native tests on the new file.
    `__rt_copy`, and `__rt_repeat` helpers have memory-effect proofs. The
    three call sites in `rt_f26` are checked from the call instructions
    through the helper returns, given the required arguments and memory.
-   The near copy branch has a machine-checked result for distances 2–31
-   and every legal run length, with the caller's window and stack conditions.
+   The linked `rt_f26` routine has a machine-checked entry-to-return result
+   for all distances 1–31 and every legal run length, with the caller's
+   window and stack conditions. Its shared `Implements` proof is open.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -65,8 +71,12 @@ byte-specific proofs and rerun the native tests on the new file.
    sites when execution enters its setup instruction with intact text.
    Every finite modeled process trace from an accepted 64 KiB launch
    preserves executable bytes and permissions, including across ordinary
-   CPU steps. The remaining invariant must track reachable PCs, return
-   addresses, and entry to the certified syscall setups.
+   CPU steps. Both kernels also checked all 49,152 aligned words in the
+   executable mapping and identified exactly 27 syscall instructions. The
+   only setup that selects `clone` precedes `0x410720` in `__rt_spawn`.
+   No direct branch from outside that routine enters it. The remaining
+   invariant must track reachable PCs, return addresses, and how execution
+   enters the syscall setups.
    A kernel-checked lemma gives unchanged thread IDs if the proof
    establishes the no-clone condition for every reachable state.
 7. **Compose and replay.** Connect the existing codec contract to the
@@ -78,8 +88,15 @@ byte-specific proofs and rerun the native tests on the new file.
 | Obligation | Checked |
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
+| Optimized repeat routine | Native entry-to-return and both source copy clauses checked, with explicit window and stack premises |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
+| Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |
+
+The [per-function inventory](zip-grace/functions.tsv) gives each emitted
+function's item ID, symbol, linked address, and progress on its native contract
+and its shared MIR `Implements` theorem. A caller can use the latter theorem
+once its explicit entry, memory, and placement premises are discharged.
 
 ## Reproduce the native run
 
@@ -107,7 +124,7 @@ vector in both cases.
 ## Proof artifacts
 
 The [replay bundle](zip-grace/) contains the ELF packer, loader and startup
-proofs, the combined stdin and mapping patch, and native test scripts.
+proofs, the combined stdin and mapping patches, and native test scripts.
 Additional proof work and full replay logs live in the ignored local
 work directory `rattle/build/zip-proof/`.
 

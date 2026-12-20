@@ -19,19 +19,35 @@ replaying that cache with both kernels.
 sh replay.sh /path/to/disposable-pr30-source /path/to/decompress
 ```
 
+The Linux x86-64 replay tools came from `rattle-3237c1496`.
+
+| Tool | SHA-256 |
+|---|---|
+| `rattle` | `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0` |
+| `antt` | `d0c5009a2caf3a12c0257a93821281ee17e197efe77560d6b2658cbfbcccb6fe` |
+| `antt-core` | `7709d3742e266f46716e9cf932f2281bdfcc743c7c82d41d82c4ab55b2328a17` |
+
 - `refinement` checks the shared stdin request and reply simulation and the
   page-aware mapping simulation for `mmap`, `munmap` and `mremap`. The individual
   theorems have explicit host classification, ownership and resume premises.
-- `zip-argjoin-check` checks a native modeled startup path from every accepted
-  launch to the linked address `0x410228`, where `__rt_arguments` begins its next
-  environment loop. Both empty and nonempty argument vectors are covered.
+- `stack-probe.patch` adds the native process step for the single-threaded
+  64 KiB stack probe and checks its simulation. The simulation has explicit
+  premises for the native stack layout and the shared stack claim.
+- `zip-argtail-check` checks a native modeled startup path from every accepted
+  launch through `__rt_arguments` to entry of `__rt_find_tls` at `0x410258`.
+  It covers empty and nonempty argument and environment vectors and checks
+  the stored auxiliary-vector pointer and environment end pointer.
 - `zip-argv-memory-check` checks the two relocated pointers at `0x460050` and
   `0x460058` as concrete memory reads after the linked stores.
+- `zip-tls-connect-check` checks a modeled path from every accepted launch
+  that walks the loader's auxiliary vector, finds the pinned ELF's TLS header,
+  and installs `TPIDR_EL0 = 0x47eff0`. Its final PC is `0x410028`, where `_start`
+  calls the main stack-limit routine.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer
 represents the file bytes as integers, and ELF parsing is in AnTT. The final
-process proof still needs to compose startup through TLS and stack claims,
+process proof still needs to compose startup through the stack claim,
 connect the program's MIR and runtime calls to the native steps, and prove
 the syscall reachability invariant for every execution.
 

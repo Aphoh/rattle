@@ -19,6 +19,8 @@ if [ -e elf-raw ] || [ -e rattle/tools/arm64-asm/proofs/zip-argjoin-check ]; the
     exit 1
 fi
 patch --batch --forward --fuzz=0 -p1 < "$bundle/stdin-and-page64-map-transitions.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/stack-probe.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/auxv.patch"
 cp -R "$bundle/elf-raw" elf-raw
 cp -R "$bundle/proofs/." rattle/tools/arm64-asm/proofs/
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -28,7 +30,7 @@ cache=$(mktemp -d)
 trap 'rm -rf "$cache"' EXIT
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
-for project in refinement zip-argjoin-check zip-argv-memory-check; do
+for project in refinement zip-argv-memory-check zip-tls-connect-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
