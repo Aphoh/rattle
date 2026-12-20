@@ -7,14 +7,15 @@
 
 from AArch64.Linux.Threads use Dead, applyCpu, fromCpu, retThread, updateThread, setThread, threadCpu, tx, FutexWait, ProcessState, Ready, ThreadState, WaitState, nthThread
 from AArch64.Memory use Mem-read8
-from AArch64.State use Exited, Running
+from AArch64.State use ExecStatus, Exited, Running
 from RattleFunction.Proofs.Blocks use by_test
 from Arm64Refinement.A64Kernel use Resumes, has_code, reg, runtime_numbers, service_at
 from Arm64Refinement.A64SysDoes use add_small
 from RattleLanguage.Syntax use i64
 from Prim.Native.Nat use ◌-◌
 from RattleLanguage.Value use from_bits
-from Arm64Refinement.MultiLinux use is_running, status_at_proc, write_request
+from Arm64Refinement.MultiLinux use event_of_kernel, is_running, status_at_proc, write_request
+from AArch64.Linux.Threads use ev_write
 from RattleBehavior.Behavior use Status, exited
 from RattleFunction.Processor use Image
 from Arm64Refinement.Processor use Abi, Registers, aarch64
@@ -24,8 +25,11 @@ from RattleThreads.Kernel use
 from RattleThreads.Buffers use Buffered, assigned, seen_by
 from AArch64.Linux.Process use LinuxState, LinuxSvc, neg, readBytes, writeError, written, x
 from AArch64.Linux.Abi use EPIPE, SIGPIPE, SIG_IGN, sys_write
+from AArch64.Linux.Abi use sys_sched_yield
 from AArch64.Semantics use wrapSvcState
 from Arm64.Answers use wrap_os, wrap_ret, write_answers
+from Arm64.Answers use yield_answers
+from AArch64.Linux.Process use ret
 from Arm64Refinement.HelloExecutable use epipe, err_small
 from std.Logic use inl, inr, ◌⊎◌
 from RattleDenotation.Platform use Event, Exchange, SystemCall, replied, requested
@@ -34,6 +38,25 @@ from RattleLinux.Proofs use call_of
 from Arm64Refinement.A64SysWrite use write_finds, write_row, write_transfer
 from Rattle.linux.specs.Lemmas.Operands use find_transfer, itself
 from RattleLanguage.Value use fits
+from RattleThreads.Machine use settles, skips_sleep, sleeps, stops_sleeping
+from AArch64.Linux.Process use futexHolds
+from RattleThreads.Kernel use waits
+from RattleThreads.Machine use Label, count_below, word_at
+from std.Bool use cond, not, ◌&&◌
+from AArch64.Linux.Threads use Wakes, waitersOn, waitingOn, wakes_nil, wakes_skip, wakes_wake
+from RattleThreads.Machine use sleeps_at, wakes_some, woken_up
+from RattleThreads.Kernel use IsEnough, wakes, yields
+from RattleThreads.Machine use charged, has_yielded, grants_thread
+from RattleThreads.Kernel use ends_thread, starts_thread
+from RattleThreads.Machine use leaves, refuses_thread
+from AArch64.Linux.Threads use anyAlive
+from AArch64.Linux.Threads use spawnedChild
+from Arm64Refinement.AtomicRmw use read32_bytes
+from AArch64.Memory use Mem, Mem-read32
+from AArch64.Proofs.Mem use toNat_add
+use X86.Base.Bits
+from RattleLanguage.Bytes use Range
+from X86.Init use Bool
 from RattleThreads.Machine use KernelStep
 from RattleThreads.Machine use
     Host, Process, Task, absent, advancing, answered, asking, asleep, by_kernel, by_user, copying, ends, entered,
@@ -48,7 +71,7 @@ from native.List use length
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 
 -- The status that `exit_group` gives.
 pub low_byte : (v : Bits 64) → toNat (v &&& 0xff # 64) ≡ toNat v % 256
@@ -86,9 +109,11 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
   -- A ready thread is ready, a waiting one sleeps in the kernel, and a dead one is gone.
   abbrev pub TaskIs : WaitState → Registers → Task (aarch64 abi) → Type 0
   TaskIs Ready registers task = task ≡ ready registers
-  TaskIs (FutexWait _ _) registers task =
-      (service : Service) × (host.kernel.service_at registers ≡ some service)
-      × (task ≡ in_kernel registers service (asleep false))
+  TaskIs (FutexWait a _) registers task =
+      (expected : ℕ) × (timeout : Option Range)
+      × (host.kernel.service_at registers ≡ some (waits (toNat a) expected timeout))
+      × (task ≡ in_kernel registers (waits (toNat a) expected timeout) (asleep false))
+      × (toNat registers.pc + 4 < 2 ^ 64)
   TaskIs Dead _ task = task ≡ absent
 
   pub record Matches (p : ProcessState) (m : Process (aarch64 abi)) : Type 0 where
@@ -606,3 +631,831 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
           subst (λ w. TaskIs host w (regs_of t) (m.tasks i)) wait (mt.tasks i t found) in
       let run = answer_steps i (from_bits i64 (toNat v)) ended at svc known answer resumed in
       (run.0, run.1, thread_set i mt st found refl refl run.2)
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- A futex wait that Linux answers at once (EAGAIN, EFAULT, EINVAL) is the shared machine
+  -- answering the wait without sleeping.
+  pub skip_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {address expected : ℕ}
+      {timeout : Option Range} (i : ℕ) (v : Bits 64)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → host.kernel.service_at (regs_of t) ≡ some (waits address expected timeout)
+      → host.kernel.Resumes (regs_of t) (from_bits i64 (toNat v)) (ret_regs (regs_of t) v)
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step ] last
+        × Matches host (updateThread p i (retThread t v)) last
+  skip_sim i v mt st found wait svc resumed =
+      answer_sim host i v mt st found wait svc refl (skips_sleep _) resumed
+
+  -- A sleeping thread that Linux wakes with an answer (ETIMEDOUT, EINTR) is the shared kernel
+  -- ending its sleep with that answer.
+  pub stop_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {a : Bits 64} {timed : Bool}
+      (i : ℕ) (v : Bits 64)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ FutexWait a timed
+      → host.kernel.Resumes (regs_of t) (from_bits i64 (toNat v)) (ret_regs (regs_of t) v)
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ other_step, other_step ] last
+        × Matches host (updateThread p i (retThread t v)) last
+  unfolding retThread
+  stop_sim {p} {m} {t} {a} {timed} i v mt st found wait resumed =
+      let r = regs_of t in
+      let result = from_bits i64 (toNat v) in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let task : TaskIs host (FutexWait a timed) r (m.tasks i) =
+          subst (λ w. TaskIs host w r (m.tasks i)) wait (mt.tasks i t found) in
+      let m1 = with_task m i (in_kernel r (waits (toNat a) task.0 task.1) (answered result)) in
+      let s1 = by_kernel task.3 (stops_sleeping result) in
+      let s2 = by_user (assigned_own m.tasks i _) (resumes resumed) in
+      (with_task m1 i (ready (ret_regs r v)),
+        then_steps i ended s1 (then_steps i ended s2 stays),
+        thread_set host i mt st found refl refl (record {
+          tasks = λ j. grind_qf;
+          traced = refl;
+          memory = refl;
+          ends_as = refl;
+          counts = refl;
+        }))
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- What a run of the shared machine leaves when thread `i` has a new task and nothing else changed.
+  pub record Leaves (m : Process (aarch64 abi)) (i : ℕ) (task : Task (aarch64 abi)) (last : Process (aarch64 abi))
+      : Type 0 where
+    pub tasks : (j : ℕ) → last.tasks j ≡ assigned m.tasks i task j
+    pub memory : last.memory ≡ m.memory
+    pub ends_as : last.ended ≡ m.ended
+    pub counts : last.task_count ≡ m.task_count
+
+  -- A thread's new state on both sides keeps them matched, whatever it waits on.
+  pub thread_put :
+      {p : ProcessState} {m last : Process (aarch64 abi)} {t u : ThreadState} {task : Task (aarch64 abi)} (i : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → u.tid ≡ t.tid
+      → TaskIs host u.wait (regs_of u) task
+      → Leaves m i task last
+      → Matches host (updateThread p i u) last
+  unfolding updateThread
+  thread_put {p} {m} {last} {t} {u} {task} i mt st found tid is left =
+      let ts = p.threads in
+      let at_i : (j : ℕ) → j ≡ i → nthThread (setThread ts i u) j ≡ some u = λ j ji.
+          subst (λ k. nthThread (setThread ts i u) k ≡ some u) (sym ji) (nth_set_same ts i u found) in
+      record {
+        tasks = λ j t' e. by_test (eqb j i)
+          (λ y.
+            let ji : j ≡ i = grind (y) in
+            let tu : u ≡ t' = some-injective _ _ (sym (at_i j ji) ∙ e) in
+            let own : assigned m.tasks i task j ≡ task = rw (y) refl in
+            subst (λ v. TaskIs host v.wait (regs_of v) (last.tasks j)) tu
+              (subst (λ k. TaskIs host u.wait (regs_of u) k) (sym (left.tasks j ∙ own)) is))
+          (λ n.
+            let other : nthThread ts j ≡ some t' = sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e in
+            let keep : assigned m.tasks i task j ≡ m.tasks j = rw (n) refl in
+            subst (λ k. TaskIs host t'.wait (regs_of t') k) (sym (left.tasks j ∙ keep)) (mt.tasks j t' other));
+        beyond = λ j e. by_test (eqb j i)
+          (λ y. absurd (none-ne-some u (sym e ∙ at_i j (grind (y)))))
+          (λ n.
+            let other : nthThread ts j ≡ none = sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e in
+            let keep : assigned m.tasks i task j ≡ m.tasks j = rw (n) refl in
+            left.tasks j ∙ keep ∙ mt.beyond j other);
+        tid_is = λ j t' e. by_test (eqb j i)
+          (λ y.
+            let ji : j ≡ i = grind (y) in
+            let tu : u ≡ t' = some-injective _ _ (sym (at_i j ji) ∙ e) in
+            subst (λ v. v.tid ≡ suc j) tu (tid ∙ mt.tid_is i t found ∙ ap suc (sym ji)))
+          (λ n. mt.tid_is j t' (sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e));
+        next_tid = mt.next_tid ∙ ap suc (sym (length_set ts i u));
+        task_count = left.counts ∙ mt.task_count ∙ sym (length_set ts i u);
+        drained = λ id. ap (λ mm. mm.buffers id) left.memory ∙ mt.drained id;
+        ram = λ b. ap (λ mm. mm.ram (toNat b)) left.memory ∙ mt.ram b;
+        running = λ _. left.ends_as ∙ mt.running (rw (st) refl);
+        ended = λ _. rw (st) refl;
+        shows = λ status e.
+            absurd (none-ne-some status (sym (mt.running (rw (st) refl)) ∙ sym left.ends_as ∙ e));
+      }
+
+-- Four bytes that agree read as the word the shared machine sees.
+pub word_read : (ram : ℕ → ℕ) (mem : Mem (Unit {0})) (a : Bits 64)
+    → ((b : Bits 64) → ram (toNat b) ≡ toNat (Mem-read8 mem b))
+    → toNat a + 4 ≤ 2 ^ 64
+    → toNat (Mem-read32 mem a) ≡ word_at ram (toNat a)
+word_read ram mem a same hi =
+    let bs : ℕ → ℕ = λ i. ram (toNat a + i) in
+    let at : (i : ℕ) → i < 4 → toNat (Mem-read8 mem (a + i # 64)) ≡ bs i = λ i lt.
+        sym (same (a + i # 64)) ∙ ap ram (toNat_add a (i # 64) ∙ grind (toNat_ofNat 64 i, lt, hi)) in
+    let small : (i : ℕ) → i < 4 → bs i < 256 = λ i lt.
+        grind (toNat_lt (Mem-read8 mem (a + i # 64)), at i lt) in
+    read32_bytes mem a bs small at ∙ grind
+
+pub slice_low : (b : Bits 64) → toNat (Bits.slice b 0 32) ≡ toNat b % 2 ^ 32
+unfolding X86.Std.BitVec.toNat Bits.slice Bits.zext X86.Init.◌>>>◌ X86.Std.BitVec.setWidth X86.Std.BitVec.ofNat
+slice_low b = grind
+
+-- Linux's futex check, as numbers.
+pub futex_word : (p : ProcessState) (t : ThreadState)
+    → futexHolds (threadCpu p t) ≡ true
+    → toNat (Mem-read32 p.mem (tx t 0)) ≡ toNat (Bits.slice (tx t 2) 0 32)
+unfolding futexHolds threadCpu x tx
+futex_word p t h = grind (h)
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- A futex wait whose word holds what the thread expects is the shared machine putting the
+  -- thread to sleep on that word.
+  pub sleep_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {timeout : Option Range} (i : ℕ) (w : Bool)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → futexHolds (threadCpu p t) ≡ true
+      → toNat (tx t 0) + 4 ≤ 2 ^ 64
+      → host.kernel.service_at (regs_of t)
+          ≡ some (waits (toNat (tx t 0)) (reg (regs_of t) 2 % 2 ^ 32) timeout)
+      → toNat t.pc + 4 < 2 ^ 64
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step ] last
+        × Matches host (updateThread p i (record t { wait = FutexWait (tx t 0) w })) last
+  unfolding tx
+  sleep_sim {p} {m} {t} {timeout} i w mt st found wait holds hi svc room =
+      let r = regs_of t in
+      let service = waits (toNat (tx t 0)) (reg r 2 % 2 ^ 32) timeout in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ v. TaskIs host v r (m.tasks i)) wait (mt.tasks i t found) in
+      let word : word_at m.memory.ram (toNat (tx t 0)) ≡ reg r 2 % 2 ^ 32 =
+          sym (word_read m.memory.ram p.mem (tx t 0) mt.ram hi) ∙ futex_word p t holds ∙ slice_low (tx t 2) in
+      let m1 = with_task m i (in_kernel r service entered) in
+      let m2 = with_task m1 i (in_kernel r service (asleep true)) in
+      let s1 = by_user at (enters svc) in
+      let s2 = by_kernel (assigned_own m.tasks i _) (sleeps (mt.drained i) word) in
+      let s3 = by_kernel (assigned_own m1.tasks i _) settles in
+      (with_task m2 i (in_kernel r service (asleep false)),
+        then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3 stays)),
+        thread_put host i mt st found refl (reg r 2 % 2 ^ 32, timeout, svc, refl, room) (record {
+          tasks = λ j. grind_qf;
+          memory = refl;
+          ends_as = refl;
+          counts = refl;
+        }))
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  pub steps_append : {a b c : Process (aarch64 abi)} {xs ys : List Label}
+      → ProcessSteps host a xs b → ProcessSteps host b ys c → ProcessSteps host a (xs ++ ys) c
+  steps_append stays later = later
+  steps_append (then_steps id e step rest) later = then_steps id e step (steps_append rest later)
+
+-- ## Futex wakes
+
+-- Thread `j` waits on `a` in this list.
+abbrev pub waits_opt : Bits 64 → Option ThreadState → Bool
+waits_opt a x = elim x [
+  | some t ↦ waitingOn a t.wait
+  | none ↦ false
+]
+
+abbrev pub waits_in : Bits 64 → List ThreadState → ℕ → Bool
+waits_in a ts j = waits_opt a (nthThread ts j)
+
+-- Linux woke thread `j`: it waited on `a` before and doesn't after.
+abbrev pub woke : Bits 64 → List ThreadState → List ThreadState → ℕ → Bool
+woke a ts ts' j = waits_in a ts j && not (waits_in a ts' j)
+
+pub count_shift : (size : ℕ) (f : ℕ → Bool)
+    → count_below (suc size) f ≡ cond (f 0) 1 0 + count_below size (λ j. f (suc j))
+count_shift zero f = refl
+count_shift (suc size) f =
+    ap (λ c. cond (f (suc size)) 1 0 + c) (count_shift size f) ∙ grind
+
+pub wakes_length : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k → length ts' ≡ length ts
+wakes_length wakes_nil = refl
+wakes_length (wakes_wake _ w) = ap suc (wakes_length w)
+wakes_length (wakes_skip w) = ap suc (wakes_length w)
+
+pub woke_wake : (a : Bits 64) {timed : Bool} (t : ThreadState) (ts ts' : List ThreadState)
+    → t.wait ≡ FutexWait a timed → woke a (t ∷ ts) (retThread t (0 # 64) ∷ ts') 0 ≡ true
+unfolding nthThread waitingOn retThread
+woke_wake a t ts ts' e = rw (e) grind
+
+pub woke_skip : (a : Bits 64) (t : ThreadState) (ts ts' : List ThreadState)
+    → woke a (t ∷ ts) (t ∷ ts') 0 ≡ false
+unfolding nthThread
+woke_skip a t ts ts' = by_test (waitingOn a t.wait) (λ y. rw (y) refl) (λ n. rw (n) refl)
+
+-- Linux wakes as many threads as it says.
+pub wakes_count : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k → count_below (length ts) (woke a ts ts') ≡ k
+unfolding nthThread
+wakes_count wakes_nil = refl
+wakes_count {a} (wakes_wake {t = t} {ts = ts} {ts' = ts'} {k = k} e w) =
+    let tail : count_below (length ts) (λ j. woke a (t ∷ ts) (retThread t (0 # 64) ∷ ts') (suc j)) ≡ k =
+        wakes_count w in
+    count_shift (length ts) (woke a (t ∷ ts) (retThread t (0 # 64) ∷ ts')) ∙ rw (woke_wake a t ts ts' e) (ap (λ c. 1 + c) tail ∙ grind)
+wakes_count {a} (wakes_skip {t = t} {ts = ts} {ts' = ts'} {k = k} w) =
+    let tail : count_below (length ts) (λ j. woke a (t ∷ ts) (t ∷ ts') (suc j)) ≡ k = wakes_count w in
+    count_shift (length ts) (woke a (t ∷ ts) (t ∷ ts')) ∙ rw (woke_skip a t ts ts') (ap (λ c. 0 + c) tail ∙ grind)
+
+-- A thread Linux didn't wake is as it was.
+pub wakes_same : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k → (j : ℕ) → woke a ts ts' j ≡ false → nthThread ts' j ≡ nthThread ts j
+unfolding nthThread
+wakes_same wakes_nil j _ = refl
+wakes_same {a} (wakes_wake {t = t} {ts = ts} {ts' = ts'} e w) zero f =
+    absurd (grind_qf only (sym (woke_wake a t ts ts' e) ∙ f))
+wakes_same (wakes_wake e w) (suc j) f = wakes_same w j f
+wakes_same (wakes_skip w) zero _ = refl
+wakes_same (wakes_skip w) (suc j) f = wakes_same w j f
+
+-- A thread Linux woke waited on `a`, and now has 0 from its call.
+pub wakes_woken : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k → (j : ℕ) → woke a ts ts' j ≡ true
+    → (t : ThreadState) × (timed : Bool) × (nthThread ts j ≡ some t) × (t.wait ≡ FutexWait a timed)
+      × (nthThread ts' j ≡ some (retThread t (0 # 64)))
+unfolding nthThread
+wakes_woken wakes_nil j h = absurd (grind_qf only h)
+wakes_woken (wakes_wake {timed = timed} {t = t} e w) zero _ = (t, timed, refl, e, refl)
+wakes_woken (wakes_wake e w) (suc j) h = wakes_woken w j h
+wakes_woken {a} (wakes_skip {t = t} {ts = ts} {ts' = ts'} w) zero h =
+    absurd (grind_qf only (sym (woke_skip a t ts ts') ∙ h))
+wakes_woken (wakes_skip w) (suc j) h = wakes_woken w j h
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- A woken task, once it has returned 0 from its call.
+  abbrev pub finish : Task (aarch64 abi) → Task (aarch64 abi)
+  finish (in_kernel registers _ _) = ready (ret_regs registers (0 # 64))
+  finish task = task
+
+  -- Threads woken with 0 return from their calls, one after another.
+  pub resume_loop :
+      (n : ℕ) (s : Process (aarch64 abi)) (pending : ℕ → Bool)
+      → s.ended ≡ none
+      → ((r : Registers) → toNat r.pc + 4 < 2 ^ 64 → host.kernel.Resumes r (pos 0) (ret_regs r (0 # 64)))
+      → ((o : ℕ) → pending o ≡ true
+          → (r : Registers) × (service : Service) × (s.tasks o ≡ in_kernel r service (answered (pos 0)))
+            × (toNat r.pc + 4 < 2 ^ 64))
+      → (labels : List Label) × (last : Process (aarch64 abi)) × ProcessSteps host s labels last
+        × ((o : ℕ) → last.tasks o ≡ cond (ltb o n && pending o) (finish (s.tasks o)) (s.tasks o))
+        × (last.memory ≡ s.memory) × (last.ended ≡ s.ended) × (last.task_count ≡ s.task_count)
+  resume_loop zero s pending ended resumes_zero sleeping =
+      ([], s, stays, λ o. let z : ltb o 0 ≡ false = grind in rw (z) refl, refl, refl, refl)
+  resume_loop (suc n) s pending ended resumes_zero sleeping =
+      let prev = resume_loop n s pending ended resumes_zero sleeping in
+      let last = prev.1 in
+      let same : (o : ℕ) → eqb o n ≡ false
+          → cond (ltb o n && pending o) (finish (s.tasks o)) (s.tasks o)
+            ≡ cond (ltb o (suc n) && pending o) (finish (s.tasks o)) (s.tasks o) = λ o ne.
+          by_test (ltb o n)
+            (λ y. let up : ltb o (suc n) ≡ true = grind (y) in rw (y, up) refl)
+            (λ no. let up : ltb o (suc n) ≡ false = grind (no, ne) in rw (no, up) refl) in
+      by_test (pending n)
+        (λ yes.
+          let w = sleeping n yes in
+          let at : last.tasks n ≡ in_kernel w.0 w.1 (answered (pos 0)) =
+              let nn : ltb n n ≡ false = grind in
+              prev.3 n ∙ rw (nn) w.2 in
+          let step = by_user at (resumes (resumes_zero w.0 w.3)) in
+          (prev.0 ++ [ other_step ], with_task last n (ready (ret_regs w.0 (0 # 64))),
+            steps_append host prev.2 (then_steps n (prev.5 ∙ ended) step stays),
+            λ o. by_test (eqb o n)
+              (λ y.
+                let on : o ≡ n = grind (y) in
+                rw (y) (subst (λ k. ready (ret_regs w.0 (0 # 64))
+                    ≡ cond (ltb k (suc n) && pending k) (finish (s.tasks k)) (s.tasks k)) (sym on)
+                  (let lt : ltb n (suc n) ≡ true = grind in rw (yes, lt, w.2) refl)))
+              (λ no. rw (no) (prev.3 o ∙ same o no)),
+            prev.4, prev.5, prev.6))
+        (λ no.
+          (prev.0, last, prev.2,
+            λ o. prev.3 o ∙ by_test (eqb o n)
+              (λ y.
+                let on : o ≡ n = grind (y) in
+                subst (λ k. cond (ltb k n && pending k) (finish (s.tasks k)) (s.tasks k)
+                    ≡ cond (ltb k (suc n) && pending k) (finish (s.tasks k)) (s.tasks k)) (sym on)
+                  (rw (no) grind))
+              (λ ne. same o ne),
+            prev.4, prev.5, prev.6))
+
+  -- A new thread list keeps the two machines matched when each thread matches its task.
+  pub threads_put :
+      {p : ProcessState} {m last : Process (aarch64 abi)} (ts' : List ThreadState)
+      → Matches host p m → p.status ≡ Running
+      → ((j : ℕ) (u : ThreadState) → nthThread ts' j ≡ some u → TaskIs host u.wait (regs_of u) (last.tasks j))
+      → ((j : ℕ) → nthThread ts' j ≡ none → last.tasks j ≡ absent)
+      → ((j : ℕ) (u : ThreadState) → nthThread ts' j ≡ some u → u.tid ≡ suc j)
+      → length ts' ≡ length p.threads
+      → last.memory ≡ m.memory → last.ended ≡ m.ended → last.task_count ≡ m.task_count
+      → Matches host (record p { threads = ts' }) last
+  threads_put {p} {m} {last} ts' mt st is gone tids len memory ends_as counts = record {
+      tasks = is;
+      beyond = gone;
+      tid_is = tids;
+      next_tid = mt.next_tid ∙ ap suc (sym len);
+      task_count = counts ∙ mt.task_count ∙ sym len;
+      drained = λ id. ap (λ mm. mm.buffers id) memory ∙ mt.drained id;
+      ram = λ b. ap (λ mm. mm.ram (toNat b)) memory ∙ mt.ram b;
+      running = λ _. ends_as ∙ mt.running (rw (st) refl);
+      ended = λ _. rw (st) refl;
+      shows = λ status e.
+          absurd (none-ne-some status (sym (mt.running (rw (st) refl)) ∙ sym ends_as ∙ e));
+    }
+
+-- Linux's wake keeps each thread's id, and adds or removes none.
+pub wakes_tid : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k
+    → ((j : ℕ) (u : ThreadState) → nthThread ts j ≡ some u → u.tid ≡ suc j)
+    → (j : ℕ) (u : ThreadState) → nthThread ts' j ≡ some u → u.tid ≡ suc j
+unfolding retThread
+wakes_tid {a} {n} {k} {ts} {ts'} w tids j u e = by_test (woke a ts ts' j)
+    (λ y.
+      let it = wakes_woken w j y in
+      let same : retThread it.0 (0 # 64) ≡ u = some-injective _ _ (sym it.4 ∙ e) in
+      subst (λ v. v.tid ≡ suc j) same (tids j it.0 it.2))
+    (λ no. tids j u (sym (wakes_same w j no) ∙ e))
+
+pub wakes_none : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k → (j : ℕ) → nthThread ts' j ≡ none → nthThread ts j ≡ none
+wakes_none {a} {n} {k} {ts} {ts'} w j e = by_test (woke a ts ts' j)
+    (λ y. absurd (none-ne-some _ (sym e ∙ (wakes_woken w j y).4)))
+    (λ no. sym (wakes_same w j no) ∙ e)
+
+pub bits_eqb : (b a : Bits 64) → eqb (toNat b) (toNat a) ≡ (b == a)
+bits_eqb b a = grind
+
+-- When no thread waits on `a`, none does at any index.
+pub none_waiting : (a : Bits 64) (ts : List ThreadState) → waitersOn a ts ≡ zero
+    → (o : ℕ) → waits_in a ts o ≡ false
+unfolding nthThread waitersOn
+none_waiting a [] _ o = refl
+none_waiting a (t ∷ ts) e o = by_test (waitingOn a t.wait)
+    (λ y. let bad : suc (waitersOn a ts) ≡ zero = rw (y) at e in absurd (grind_qf only bad))
+    (λ no.
+      let rest : waitersOn a ts ≡ zero = rw (no) at e in
+      elim o as (λ k. waits_in a (t ∷ ts) k ≡ false) [
+        | zero ↦ no
+        | suc k ↦ none_waiting a ts rest k
+      ])
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- A task sleeps on `a` on the shared machine exactly when its thread waits on `a` in Linux.
+  pub sleeps_task : (a : Bits 64) (w : WaitState) (r : Registers) (task : Task (aarch64 abi))
+      → TaskIs host w r task → sleeps_at (toNat a) task ≡ waitingOn a w
+  unfolding waitingOn
+  sleeps_task a Ready r task is = rw (is) refl
+  sleeps_task a (FutexWait b _) r task is = rw (is.3) (bits_eqb b a)
+  sleeps_task a Dead r task is = rw (is) refl
+
+  pub sleeps_same : {p : ProcessState} {m : Process (aarch64 abi)} (a : Bits 64)
+      → Matches host p m → (o : ℕ) → sleeps_at (toNat a) (m.tasks o) ≡ waits_in a p.threads o
+  sleeps_same {p} {m} a mt o =
+      elim (nthThread p.threads o) as (λ x. nthThread p.threads o ≡ x
+          → sleeps_at (toNat a) (m.tasks o) ≡ elim x [ | some t ↦ waitingOn a t.wait | none ↦ false ]) [
+        | none ↦ λ e. rw (mt.beyond o e) refl
+        | some u ↦ λ e. sleeps_task a u.wait (regs_of u) (m.tasks o) (mt.tasks o u e)
+      ] refl
+
+pub nth_lt : (ts : List ThreadState) (j : ℕ) {u : ThreadState} → nthThread ts j ≡ some u → ltb j (length ts) ≡ true
+unfolding nthThread
+nth_lt [] j {u} e = absurd (none-ne-some u e)
+nth_lt (t ∷ ts) zero e = grind
+nth_lt (t ∷ ts) (suc j) e = grind (nth_lt ts j e)
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  pub kept_task : (f : ℕ → Task (aarch64 abi)) (i : ℕ) (task : Task (aarch64 abi)) (o : ℕ)
+      → (i ≡ o → ⊥) → assigned f i task o ≡ f o
+  kept_task f i task o ne = by_test (eqb o i)
+      (λ y. let oi : o ≡ i = grind (y) in absurd (ne (sym oi)))
+      (λ n. rw (n) refl)
+
+  -- Linux's futex wake is the shared machine waking the same threads: each woken thread
+  -- returns 0, and the waker returns how many it woke.
+  pub wake_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {ts' : List ThreadState}
+      {count : Option ℕ} (i k : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → Wakes (tx t 0) (toNat (Bits.slice (tx t 2) 0 32)) (setThread p.threads i (retThread t (k # 64))) ts' k
+      → (k ≡ toNat (Bits.slice (tx t 2) 0 32)) ⊎ (waitersOn (tx t 0) ts' ≡ zero)
+      → host.kernel.service_at (regs_of t) ≡ some (wakes (toNat (tx t 0)) count)
+      → (k ≡ toNat (Bits.slice (tx t 2) 0 32) → IsEnough count (some k))
+      → host.kernel.Resumes (regs_of t) (from_bits i64 (toNat (k # 64))) (ret_regs (regs_of t) (k # 64))
+      → ((r : Registers) → toNat r.pc + 4 < 2 ^ 64 → host.kernel.Resumes r (pos 0) (ret_regs r (0 # 64)))
+      → (labels : List Label) × (last : Process (aarch64 abi))
+        × ProcessSteps host m labels last
+        × Matches host (record p { threads = ts' }) last
+  unfolding retThread waitingOn
+  wake_sim {p} {m} {t} {ts'} {count} i k mt st found wait w woke_enough svc enough resumed resumes_zero =
+      let a = tx t 0 in
+      let r = regs_of t in
+      let waker = retThread t (k # 64) in
+      let ts0 = setThread p.threads i waker in
+      let woken = woke a ts0 ts' in
+      let service = wakes (toNat a) count in
+      let result = from_bits i64 (toNat (k # 64)) in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ v. TaskIs host v r (m.tasks i)) wait (mt.tasks i t found) in
+      let at_i : nthThread ts0 i ≡ some waker = nth_set_same p.threads i waker found in
+      let not_i : (o : ℕ) → woken o ≡ true → i ≡ o → ⊥ = λ o y io.
+          let it = wakes_woken w o y in
+          let same : waker ≡ it.0 =
+              some-injective _ _ (sym at_i ∙ subst (λ j. nthThread ts0 j ≡ some it.0) (sym io) it.2) in
+          let bad : Ready ≡ FutexWait a it.1 = ap (λ v. v.wait) same ∙ it.3 in
+          absurd (grind_qf only bad) in
+      let asleep_at : (o : ℕ) (y : woken o ≡ true)
+          → TaskIs host (FutexWait a (wakes_woken w o y).1) (regs_of (wakes_woken w o y).0) (m.tasks o) = λ o y.
+          let it = wakes_woken w o y in
+          subst (λ v. TaskIs host v (regs_of it.0) (m.tasks o)) it.3
+            (mt.tasks o it.0 (sym (nth_set_other p.threads i o waker (not_i o y)) ∙ it.2)) in
+      let m1 = with_task m i (in_kernel r service entered) in
+      let mw = record m1 { tasks = λ o. cond (woken o) (woken_up (m1.tasks o)) (m1.tasks o) } in
+      let m2 = with_task mw i (in_kernel r service (answered result)) in
+      let m3 = with_task m2 i (ready (ret_regs r (k # 64))) in
+      let sleepers : (o : ℕ) → woken o ≡ true → sleeps_at (toNat a) (m1.tasks o) ≡ true = λ o y.
+          rw (kept_task m.tasks i (in_kernel r service entered) o (not_i o y), (asleep_at o y).3) grind in
+      let counted : count_below m.task_count woken ≡ k =
+          ap (λ n. count_below n woken) (mt.task_count ∙ sym (length_set p.threads i waker)) ∙ wakes_count w in
+      let enough_case = elim woke_enough as (λ _. IsEnough count (some (count_below m1.task_count woken))
+            ⊎ ((o : ℕ) → woken o ≡ sleeps_at (toNat a) (m1.tasks o))) [
+        | inl e ↦ inl (subst (λ c. IsEnough count (some c)) (sym counted) (enough e))
+        | inr z ↦ inr (λ o.
+            let lhs : woken o ≡ waits_in a ts0 o = rw (none_waiting a ts' z o) grind in
+            lhs ∙ by_test (eqb o i)
+              (λ y.
+                let oi : o ≡ i = grind (y) in
+                subst (λ j. waits_in a ts0 j ≡ sleeps_at (toNat a) (m1.tasks j)) (sym oi)
+                  (rw (at_i, assigned_own m.tasks i (in_kernel r service entered)) refl))
+              (λ n.
+                let ne : i ≡ o → ⊥ = λ e. grind (e, n) in
+                ap (waits_opt a) (nth_set_other p.threads i o waker ne) ∙ sym (sleeps_same host a mt o)
+                  ∙ ap (sleeps_at (toNat a)) (sym (kept_task m.tasks i (in_kernel r service entered) o ne))))
+      ] in
+      let s1 = by_user at (enters svc) in
+      let s2 = by_kernel (assigned_own m.tasks i _) (wakes_some woken result (λ _ _. mt.drained i) sleepers enough_case) in
+      let s3 = by_user (assigned_own mw.tasks i _) (resumes resumed) in
+      let wakened : (o : ℕ) → woken o ≡ true
+          → (r' : Registers) × (sv : Service) × (m3.tasks o ≡ in_kernel r' sv (answered (pos 0)))
+            × (toNat r'.pc + 4 < 2 ^ 64) = λ o y.
+          let it = wakes_woken w o y in
+          let ne = not_i o y in
+          let sl = asleep_at o y in
+          (regs_of it.0, waits (toNat a) sl.0 sl.1,
+            kept_task m2.tasks i (ready (ret_regs r (k # 64))) o ne ∙ kept_task mw.tasks i (in_kernel r service (answered result)) o ne
+              ∙ rw (y, kept_task m.tasks i (in_kernel r service entered) o ne, sl.3) refl,
+            sl.4) in
+      let loop = resume_loop host (length p.threads) m3 woken ended resumes_zero wakened in
+      let last = loop.1 in
+      let rest_task : (j : ℕ) → woken j ≡ false → (i ≡ j → ⊥) → last.tasks j ≡ m.tasks j = λ j no ne.
+          let c : (ltb j (length p.threads) && woken j) ≡ false = grind (no) in
+          loop.3 j ∙ rw (c) refl ∙ kept_task m2.tasks i (ready (ret_regs r (k # 64))) j ne ∙ kept_task mw.tasks i (in_kernel r service (answered result)) j ne
+            ∙ rw (no) refl ∙ kept_task m.tasks i (in_kernel r service entered) j ne in
+      let tids0 : (j : ℕ) (u : ThreadState) → nthThread ts0 j ≡ some u → u.tid ≡ suc j = λ j u e.
+          by_test (eqb j i)
+            (λ y.
+              let ji : j ≡ i = grind (y) in
+              let wu : waker ≡ u = some-injective _ _ (sym at_i ∙ subst (λ x. nthThread ts0 x ≡ some u) ji e) in
+              subst (λ v. v.tid ≡ suc j) wu (mt.tid_is i t found ∙ ap suc (sym ji)))
+            (λ n. mt.tid_is j u (sym (nth_set_other p.threads i j waker (λ e'. grind (e', n))) ∙ e)) in
+      ([ advancing i, other_step, other_step ] ++ loop.0, last,
+        steps_append host (then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3 stays))) loop.2,
+        threads_put host ts' mt st
+          (λ j u e. by_test (woken j)
+            (λ y.
+              let it = wakes_woken w j y in
+              let uq : retThread it.0 (0 # 64) ≡ u = some-injective _ _ (sym it.4 ∙ e) in
+              let lt : ltb j (length p.threads) ≡ true = sym (ap (ltb j) (length_set p.threads i waker)) ∙ nth_lt ts0 j it.2 in
+              subst (λ v. TaskIs host v.wait (regs_of v) (last.tasks j)) uq
+                (let c1 : cond (ltb j (length p.threads) && woken j) (finish host (m3.tasks j)) (m3.tasks j)
+                     ≡ finish host (m3.tasks j) = rw (lt, y) refl in
+                  loop.3 j ∙ c1 ∙ ap (finish host) (wakened j y).2))
+            (λ no.
+              let old : nthThread ts0 j ≡ some u = sym (wakes_same w j no) ∙ e in
+              by_test (eqb j i)
+                (λ y.
+                  let ji : j ≡ i = grind (y) in
+                  let wu : waker ≡ u = some-injective _ _ (sym at_i ∙ subst (λ x. nthThread ts0 x ≡ some u) ji old) in
+                  let c : (ltb j (length p.threads) && woken j) ≡ false = grind (no) in
+                  subst (λ v. TaskIs host v.wait (regs_of v) (last.tasks j)) wu
+                    (loop.3 j ∙ rw (c) refl ∙ subst (λ x. m3.tasks x ≡ ready (ret_regs r (k # 64))) (sym ji)
+                      (assigned_own m2.tasks i _)))
+                (λ n.
+                  let ne : i ≡ j → ⊥ = λ e'. grind (e', n) in
+                  subst (λ x. TaskIs host u.wait (regs_of u) x) (sym (rest_task j no ne))
+                    (mt.tasks j u (sym (nth_set_other p.threads i j waker ne) ∙ old)))))
+          (λ j e.
+            let n0 : nthThread ts0 j ≡ none = wakes_none w j e in
+            let ne : i ≡ j → ⊥ = λ ij. none-ne-some waker (sym n0 ∙ subst (λ x. nthThread ts0 x ≡ some waker) ij at_i) in
+            let no : woken j ≡ false = rw (n0) refl in
+            rest_task j no ne ∙ mt.beyond j (sym (nth_set_other p.threads i j waker ne) ∙ n0))
+          (wakes_tid w tids0)
+          (wakes_length w ∙ length_set p.threads i waker)
+          loop.4 loop.5 loop.6)
+
+-- A call Linux answers with `v` alone, seen from the thread.
+pub ret_answered : (p : ProcessState) (t : ThreadState) (raw : LinuxState) (v : Bits 64)
+    → raw ≡ ret (threadCpu p t) v
+    → (regs_of (fromCpu t (wrapSvcState (threadCpu p t) raw)) ≡ ret_regs (regs_of t) v)
+      × ((wrapSvcState (threadCpu p t) raw).mem ≡ p.mem)
+      × ((wrapSvcState (threadCpu p t) raw).status ≡ p.status)
+unfolding threadCpu fromCpu X86.Std.BitVec.add AArch64.Linux.Process.ret X86.Std.BitVec.ofNat
+ret_answered p t raw v e =
+    let w = ap (wrapSvcState (threadCpu p t)) e ∙ wrap_ret (threadCpu p t) v in
+    (ap (λ s. regs_of (fromCpu t s)) w, ap (λ s. s.mem) w, ap (λ s. s.status) w)
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- Linux's `sched_yield` is the shared kernel's yield.
+  pub yield_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {raw : LinuxState} (i : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → x (threadCpu p t) 8 ≡ sys_sched_yield
+      → LinuxSvc (threadCpu p t) raw
+      → host.kernel.service_at (regs_of t) ≡ some yields
+      → host.kernel.Resumes (regs_of t) (from_bits i64 (toNat (0 # 64))) (ret_regs (regs_of t) (0 # 64))
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step ] last
+        × Matches host (applyCpu p i t (wrapSvcState (threadCpu p t) raw)) last
+  yield_sim {p} {m} {t} {raw} i mt st found wait k8 step svc resumed =
+      let r = regs_of t in
+      let ans = ret_answered p t raw (0 # 64) (yield_answers k8 step) in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ w. TaskIs host w r (m.tasks i)) wait (mt.tasks i t found) in
+      let run = answer_steps host i (from_bits i64 (toNat (0 # 64))) ended at svc refl
+          (has_yielded (from_bits i64 (toNat (0 # 64)))) resumed in
+      (run.0, run.1, thread_updated host i mt st found wait ans.1 ans.2 ans.0 run.2)
+
+-- ## Threads started by `clone`
+
+pub length_snoc : (ts : List ThreadState) (c : ThreadState) → length (ts ++ [ c ]) ≡ suc (length ts)
+length_snoc [] c = refl
+length_snoc (t ∷ ts) c = ap suc (length_snoc ts c)
+
+pub nth_snoc : (ts : List ThreadState) (c : ThreadState) (j : ℕ)
+    → ((j < length ts) × (nthThread (ts ++ [ c ]) j ≡ nthThread ts j))
+      ⊎ ((j ≡ length ts) × (nthThread (ts ++ [ c ]) j ≡ some c))
+      ⊎ ((length ts < j) × (nthThread (ts ++ [ c ]) j ≡ none))
+unfolding nthThread
+nth_snoc [] c zero = inr (inl (refl, refl))
+nth_snoc [] c (suc j) = inr (inr (grind, refl))
+nth_snoc (t ∷ ts) c zero = inl (grind, refl)
+nth_snoc (t ∷ ts) c (suc j) = elim (nth_snoc ts c j) [
+    inl h ↦ inl (grind (h.0), h.1)
+  | inr h ↦ elim h [
+      inl h2 ↦ inr (inl (ap suc h2.0, h2.1))
+    | inr h3 ↦ inr (inr (grind (h3.0), h3.1))
+    ]
+  ]
+
+pub nth_beyond : (ts : List ThreadState) (j : ℕ) → length ts ≤ j → nthThread ts j ≡ none
+unfolding nthThread
+nth_beyond [] j _ = refl
+nth_beyond (t ∷ ts) zero le = absurd (grind (le))
+nth_beyond (t ∷ ts) (suc j) le = nth_beyond ts j (grind (le))
+
+pub nth_none_ge : (ts : List ThreadState) (j : ℕ) → nthThread ts j ≡ none → length ts ≤ j
+unfolding nthThread
+nth_none_ge [] j _ = grind
+nth_none_ge (t ∷ ts) zero e = absurd (none-ne-some t (sym e))
+nth_none_ge (t ∷ ts) (suc j) e = grind (nth_none_ge ts j e)
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- A new running Linux process, with the same memory, matches a shared process thread by thread.
+  pub matches_new :
+      {p q : ProcessState} {m last : Process (aarch64 abi)}
+      → Matches host p m → p.status ≡ Running → q.status ≡ Running → q.mem ≡ p.mem
+      → ((j : ℕ) (u : ThreadState) → nthThread q.threads j ≡ some u → TaskIs host u.wait (regs_of u) (last.tasks j))
+      → ((j : ℕ) → nthThread q.threads j ≡ none → last.tasks j ≡ absent)
+      → ((j : ℕ) (u : ThreadState) → nthThread q.threads j ≡ some u → u.tid ≡ suc j)
+      → q.nextTid ≡ suc (length q.threads)
+      → last.task_count ≡ length q.threads
+      → last.memory ≡ m.memory → last.ended ≡ m.ended
+      → Matches host q last
+  matches_new {p} {q} {m} {last} mt st qst qmem is gone tids next counts memory ends_as = record {
+      tasks = is;
+      beyond = gone;
+      tid_is = tids;
+      next_tid = next;
+      task_count = counts;
+      drained = λ id. ap (λ mm. mm.buffers id) memory ∙ mt.drained id;
+      ram = λ b. ap (λ mm. mm.ram (toNat b)) memory ∙ mt.ram b ∙ ap (λ M. toNat (Mem-read8 M b)) (sym qmem);
+      running = λ _. ends_as ∙ mt.running (rw (st) refl);
+      ended = λ _. rw (qst) refl;
+      shows = λ status e.
+          absurd (none-ne-some status (sym (mt.running (rw (st) refl)) ∙ sym ends_as ∙ e));
+    }
+
+  -- Linux's `clone` is the shared kernel starting a thread: the new thread is the next task.
+  pub clone_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} (i : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → host.kernel.service_at (regs_of t) ≡ some starts_thread
+      → host.kernel.Forks (regs_of t) (regs_of (spawnedChild t p.nextTid))
+      → host.kernel.Resumes (regs_of t) (pos (suc (length p.threads))) (ret_regs (regs_of t) (p.nextTid # 64))
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step ] last
+        × Matches host (record p {
+            threads = setThread p.threads i (retThread t (p.nextTid # 64)) ++ [ spawnedChild t p.nextTid ];
+            nextTid = suc p.nextTid;
+          }) last
+  unfolding retThread spawnedChild
+  clone_sim {p} {m} {t} i mt st found wait svc forks resumed =
+      let r = regs_of t in
+      let n = length p.threads in
+      let waker = retThread t (p.nextTid # 64) in
+      let child = spawnedChild t p.nextTid in
+      let c = regs_of child in
+      let ts1 = setThread p.threads i waker in
+      let len1 : length ts1 ≡ n = length_set p.threads i waker in
+      let i_lt : i < n = grind (nth_lt p.threads i found) in
+      let cnt : m.task_count ≡ n = mt.task_count in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ v. TaskIs host v r (m.tasks i)) wait (mt.tasks i t found) in
+      let at_i : nthThread ts1 i ≡ some waker = nth_set_same p.threads i waker found in
+      let m1 = with_task m i (in_kernel r starts_thread entered) in
+      let mg = record (with_task m1 m1.task_count (ready c)) {
+            task_count = suc m1.task_count;
+            ledger = charged m1.ledger starts_thread;
+          } in
+      let m2 = with_task mg i (in_kernel r starts_thread (answered (pos (suc n)))) in
+      let m3 = with_task m2 i (ready (ret_regs r (p.nextTid # 64))) in
+      let s1 = by_user at (enters svc) in
+      let s2 = by_kernel (assigned_own m.tasks i _) (grants_thread c n (mt.drained i) forks) in
+      let s3 = by_user (assigned_own mg.tasks i _) (resumes resumed) in
+      let other : (j : ℕ) → (i ≡ j → ⊥) → (m.task_count ≡ j → ⊥) → m3.tasks j ≡ m.tasks j = λ j ne nc.
+          kept_task host m2.tasks i (ready (ret_regs r (p.nextTid # 64))) j ne
+            ∙ kept_task host mg.tasks i (in_kernel r starts_thread (answered (pos (suc n)))) j ne
+            ∙ kept_task host m1.tasks m.task_count (ready c) j nc
+            ∙ kept_task host m.tasks i (in_kernel r starts_thread entered) j ne in
+      let i_n : i ≡ n → ⊥ = λ e. grind (e, i_lt) in
+      let at_n : m3.tasks n ≡ ready c =
+          kept_task host m2.tasks i (ready (ret_regs r (p.nextTid # 64))) n i_n
+            ∙ kept_task host mg.tasks i (in_kernel r starts_thread (answered (pos (suc n)))) n i_n
+            ∙ subst (λ x. assigned m1.tasks m.task_count (ready c) x ≡ ready c) cnt
+                (assigned_own m1.tasks m.task_count (ready c)) in
+      let tids1 : (j : ℕ) (u : ThreadState) → nthThread ts1 j ≡ some u → u.tid ≡ suc j = λ j u e.
+          by_test (eqb j i)
+            (λ y.
+              let ji : j ≡ i = grind (y) in
+              let wu : waker ≡ u = some-injective _ _ (sym at_i ∙ subst (λ x. nthThread ts1 x ≡ some u) ji e) in
+              subst (λ v. v.tid ≡ suc j) wu (mt.tid_is i t found ∙ ap suc (sym ji)))
+            (λ no. mt.tid_is j u (sym (nth_set_other p.threads i j waker (λ e'. grind (e', no))) ∙ e)) in
+      (m3,
+        then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3 stays)),
+        matches_new mt st st refl
+          (λ j u e. elim (nth_snoc ts1 child j) [
+              inl h ↦
+                let old : nthThread ts1 j ≡ some u = sym h.1 ∙ e in
+                by_test (eqb j i)
+                  (λ y.
+                    let ji : j ≡ i = grind (y) in
+                    let wu : waker ≡ u = some-injective _ _ (sym at_i ∙ subst (λ x. nthThread ts1 x ≡ some u) ji old) in
+                    subst (λ v. TaskIs host v.wait (regs_of v) (m3.tasks j)) wu
+                      (subst (λ x. m3.tasks x ≡ ready (ret_regs r (p.nextTid # 64))) (sym ji)
+                        (assigned_own m2.tasks i _)))
+                  (λ no.
+                    let ne : i ≡ j → ⊥ = λ e'. grind (e', no) in
+                    let nc : m.task_count ≡ j → ⊥ = λ e'. grind (e', cnt, h.0, len1) in
+                    subst (λ x. TaskIs host u.wait (regs_of u) x) (sym (other j ne nc))
+                      (mt.tasks j u (sym (nth_set_other p.threads i j waker ne) ∙ old)))
+            | inr h ↦ elim h [
+                inl h2 ↦
+                  let cu : child ≡ u = some-injective _ _ (sym h2.1 ∙ e) in
+                  let jn : j ≡ n = h2.0 ∙ len1 in
+                  subst (λ v. TaskIs host v.wait (regs_of v) (m3.tasks j)) cu
+                    (subst (λ x. m3.tasks x ≡ ready c) (sym jn) at_n)
+              | inr h3 ↦ absurd (none-ne-some u (sym h3.1 ∙ e))
+              ]
+            ])
+          (λ j e. elim (nth_snoc ts1 child j) [
+              inl h ↦ absurd (grind (h.0, nth_none_ge ts1 j (sym h.1 ∙ e)))
+            | inr h ↦ elim h [
+                inl h2 ↦ absurd (none-ne-some child (sym e ∙ h2.1))
+              | inr h3 ↦
+                  let ne : i ≡ j → ⊥ = λ e'. grind (e', i_lt, h3.0, len1) in
+                  let nc : m.task_count ≡ j → ⊥ = λ e'. grind (e', cnt, h3.0, len1) in
+                  other j ne nc ∙ mt.beyond j (nth_beyond p.threads j (grind (h3.0, len1)))
+              ]
+            ])
+          (λ j u e. elim (nth_snoc ts1 child j) [
+              inl h ↦ tids1 j u (sym h.1 ∙ e)
+            | inr h ↦ elim h [
+                inl h2 ↦
+                  let cu : child ≡ u = some-injective _ _ (sym h2.1 ∙ e) in
+                  subst (λ v. v.tid ≡ suc j) cu (mt.next_tid ∙ ap suc (sym (h2.0 ∙ len1)))
+              | inr h3 ↦ absurd (none-ne-some u (sym h3.1 ∙ e))
+              ]
+            ])
+          (ap suc (mt.next_tid ∙ ap suc (sym len1) ∙ sym (length_snoc ts1 child)))
+          (ap suc (cnt ∙ sym len1) ∙ sym (length_snoc ts1 child))
+          refl refl)
+
+  -- A `clone` that Linux refuses is the shared kernel refusing to start a thread.
+  pub refused_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} (i error : ℕ) (v : Bits 64)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → host.kernel.service_at (regs_of t) ≡ some starts_thread
+      → host.kernel.Resumes (regs_of t) (negsuc error) (ret_regs (regs_of t) v)
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step ] last
+        × Matches host (updateThread p i (retThread t v)) last
+  unfolding retThread
+  refused_sim {p} {m} {t} i error v mt st found wait svc resumed =
+      let r = regs_of t in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ w. TaskIs host w r (m.tasks i)) wait (mt.tasks i t found) in
+      let m1 = with_task m i (in_kernel r starts_thread entered) in
+      let mg = record m1 {
+            ledger = record (charged m1.ledger starts_thread) {
+              refused_threads = suc m1.ledger.refused_threads;
+            };
+          } in
+      let m2 = with_task mg i (in_kernel r starts_thread (answered (negsuc error))) in
+      let s1 = by_user at (enters svc) in
+      let s2 = by_kernel (assigned_own m.tasks i _) (refuses_thread error) in
+      let s3 = by_user (assigned_own mg.tasks i _) (resumes resumed) in
+      (with_task m2 i (ready (ret_regs r v)),
+        then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3 stays)),
+        thread_put host i mt st found refl refl (record {
+          tasks = λ j. grind_qf;
+          memory = refl;
+          ends_as = refl;
+          counts = refl;
+        }))
+
+  -- A thread's `exit` while others live is the shared thread leaving.
+  pub exit_thread_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {status : ExecStatus} (i : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → host.kernel.service_at (regs_of t) ≡ some ends_thread
+      → anyAlive (setThread p.threads i (record t { wait = Dead })) ≡ true
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step ] last
+        × Matches host (record p {
+            threads = setThread p.threads i (record t { wait = Dead });
+            status = if anyAlive (setThread p.threads i (record t { wait = Dead })) then Running else status;
+          }) last
+  unfolding updateThread
+  exit_thread_sim {p} {m} {t} {status} i mt st found wait svc alive =
+      let r = regs_of t in
+      let ts' = setThread p.threads i (record t { wait = Dead }) in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ w. TaskIs host w r (m.tasks i)) wait (mt.tasks i t found) in
+      let m1 = with_task m i (in_kernel r ends_thread entered) in
+      let s1 = by_user at (enters svc) in
+      let s2 = by_user (assigned_own m.tasks i _) leaves in
+      let still : (if anyAlive ts' then Running else status) ≡ Running = rw (alive) refl in
+      (with_task m1 i absent,
+        then_steps i ended s1 (then_steps i ended s2 stays),
+        subst (λ x. Matches host (record p { threads = ts'; status = x }) (with_task m1 i absent))
+          (st ∙ sym still)
+          (thread_put host i mt st found refl refl (record {
+            tasks = λ j. grind_qf;
+            memory = refl;
+            ends_as = refl;
+            counts = refl;
+          })))
+
+-- ## Traces
+
+pub app_two : (xs : List Event) (a b : Event) → (xs ++ [ a ]) ++ [ b ] ≡ xs ++ [ a, b ]
+app_two [] a b = refl
+app_two (y ∷ ys) a b = ap (λ zs. y ∷ zs) (app_two ys a b)
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- `write_sim`, with the shared trace growing by the events Linux's `write` shows.
+  pub write_traced :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {raw : LinuxState} (i : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → x (threadCpu p t) 8 ≡ sys_write → p.os.handlers SIGPIPE ≡ SIG_IGN
+      → LinuxSvc (threadCpu p t) raw
+      → host.kernel.service_at (regs_of t)
+          ≡ some (finds_transfer (find_transfer itself write_row (reg (regs_of t))))
+      → 0 < reg (regs_of t) 2 → reg (regs_of t) 2 < 2 ^ 63
+      → host.system_calls "write" ≡ some (call_of write_row)
+      → ((v : Bits 64) → host.kernel.Resumes (regs_of t) (from_bits i64 (toNat v)) (ret_regs (regs_of t) v))
+      → reg (regs_of t) 0 < 2 ^ 32 → reg (regs_of t) 1 + reg (regs_of t) 2 ≤ 2 ^ 64
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step, other_step, other_step, other_step ] last
+        × Matches host (applyCpu p i t (wrapSvcState (threadCpu p t) raw)) last
+        × (last.trace ≡ m.trace ++ event_of_kernel
+            (ev_write t.tid (x (threadCpu p t) 0)
+              (readBytes p.mem (x (threadCpu p t) 1) (toNat (x (threadCpu p t) 2)))
+              (x (wrapSvcState (threadCpu p t) raw) 0)))
+  unfolding threadCpu x fromCpu
+  write_traced {p} {m} {t} {raw} i mt st found wait k8 ig step svc lt big named resumed small fits =
+      let r = regs_of t in
+      let ans = write_answered p t raw k8 ig step in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ w. TaskIs host w r (m.tasks i)) wait (mt.tasks i t found) in
+      let it = write_transfer (reg r) in
+      let ok = write_ok host (reg r) (seen_by m.memory i)
+          (m.trace ++ [ requested i (request_for it (sent_of host m i it)) ]) (threadCpu p t) ans.0 ans.4 refl big in
+      let run = write_steps host i (from_bits i64 (toNat ans.0)) ended at svc lt named ok.0 ok.1 (resumed ans.0) in
+      let eqf : (b : Bits 64) → seen_by m.memory i (toNat b) ≡ toNat (Mem-read8 p.mem b) = λ b.
+          seen_drained m.memory i (mt.drained i) (toNat b) ∙ mt.ram b in
+      let req = write_request_is (seen_by m.memory i) p r eqf small fits in
+      let v0 : x (wrapSvcState (threadCpu p t) raw) 0 ≡ ans.0 =
+          ap (λ R. R.regs (0x0 # 5)) ans.1 ∙ rw (x0_is_x0) refl in
+      let tid1 : t.tid - 1 ≡ i = ap (λ n. n - 1) (mt.tid_is i t found) ∙ grind in
+      (run.0, run.1, thread_updated host i mt st found wait ans.2 ans.3 ans.1 run.2,
+        run.2.traced ∙ app_two m.trace _ _ ∙ rw (req, tid1, v0) refl)
