@@ -37,7 +37,9 @@ from RattleLanguage.Value use fits
 from RattleThreads.Machine use settles, skips_sleep, sleeps, stops_sleeping
 from AArch64.Linux.Process use futexHolds
 from RattleThreads.Kernel use waits
-from RattleThreads.Machine use Label, word_at
+from RattleThreads.Machine use Label, count_below, word_at
+from std.Bool use cond, not, ◌&&◌
+from AArch64.Linux.Threads use Wakes, waitingOn, wakes_nil, wakes_skip, wakes_wake
 from Arm64Refinement.AtomicRmw use read32_bytes
 from AArch64.Memory use Mem, Mem-read32
 from AArch64.Proofs.Mem use toNat_add
@@ -788,3 +790,75 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       → ProcessSteps host a xs b → ProcessSteps host b ys c → ProcessSteps host a (xs ++ ys) c
   steps_append stays later = later
   steps_append (then_steps id e step rest) later = then_steps id e step (steps_append rest later)
+
+-- ## Futex wakes
+
+-- Thread `j` waits on `a` in this list.
+abbrev pub waits_in : Bits 64 → List ThreadState → ℕ → Bool
+waits_in a ts j = elim (nthThread ts j) [
+  | some t ↦ waitingOn a t.wait
+  | none ↦ false
+]
+
+-- Linux woke thread `j`: it waited on `a` before and doesn't after.
+abbrev pub woke : Bits 64 → List ThreadState → List ThreadState → ℕ → Bool
+woke a ts ts' j = waits_in a ts j && not (waits_in a ts' j)
+
+pub count_shift : (size : ℕ) (f : ℕ → Bool)
+    → count_below (suc size) f ≡ cond (f 0) 1 0 + count_below size (λ j. f (suc j))
+count_shift zero f = refl
+count_shift (suc size) f =
+    ap (λ c. cond (f (suc size)) 1 0 + c) (count_shift size f) ∙ grind
+
+pub wakes_length : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k → length ts' ≡ length ts
+wakes_length wakes_nil = refl
+wakes_length (wakes_wake _ w) = ap suc (wakes_length w)
+wakes_length (wakes_skip w) = ap suc (wakes_length w)
+
+pub woke_wake : (a : Bits 64) {timed : Bool} (t : ThreadState) (ts ts' : List ThreadState)
+    → t.wait ≡ FutexWait a timed → woke a (t ∷ ts) (retThread t (0 # 64) ∷ ts') 0 ≡ true
+unfolding nthThread waitingOn retThread
+woke_wake a t ts ts' e = rw (e) grind
+
+pub woke_skip : (a : Bits 64) (t : ThreadState) (ts ts' : List ThreadState)
+    → woke a (t ∷ ts) (t ∷ ts') 0 ≡ false
+unfolding nthThread
+woke_skip a t ts ts' = by_test (waitingOn a t.wait) (λ y. rw (y) refl) (λ n. rw (n) refl)
+
+-- Linux wakes as many threads as it says.
+pub wakes_count : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k → count_below (length ts) (woke a ts ts') ≡ k
+unfolding nthThread
+wakes_count wakes_nil = refl
+wakes_count {a} (wakes_wake {t = t} {ts = ts} {ts' = ts'} {k = k} e w) =
+    let tail : count_below (length ts) (λ j. woke a (t ∷ ts) (retThread t (0 # 64) ∷ ts') (suc j)) ≡ k =
+        wakes_count w in
+    count_shift (length ts) (woke a (t ∷ ts) (retThread t (0 # 64) ∷ ts')) ∙ rw (woke_wake a t ts ts' e) (ap (λ c. 1 + c) tail ∙ grind)
+wakes_count {a} (wakes_skip {t = t} {ts = ts} {ts' = ts'} {k = k} w) =
+    let tail : count_below (length ts) (λ j. woke a (t ∷ ts) (t ∷ ts') (suc j)) ≡ k = wakes_count w in
+    count_shift (length ts) (woke a (t ∷ ts) (t ∷ ts')) ∙ rw (woke_skip a t ts ts') (ap (λ c. 0 + c) tail ∙ grind)
+
+-- A thread Linux didn't wake is as it was.
+pub wakes_same : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k → (j : ℕ) → woke a ts ts' j ≡ false → nthThread ts' j ≡ nthThread ts j
+unfolding nthThread
+wakes_same wakes_nil j _ = refl
+wakes_same {a} (wakes_wake {t = t} {ts = ts} {ts' = ts'} e w) zero f =
+    absurd (grind_qf only (sym (woke_wake a t ts ts' e) ∙ f))
+wakes_same (wakes_wake e w) (suc j) f = wakes_same w j f
+wakes_same (wakes_skip w) zero _ = refl
+wakes_same (wakes_skip w) (suc j) f = wakes_same w j f
+
+-- A thread Linux woke waited on `a`, and now has 0 from its call.
+pub wakes_woken : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState}
+    → Wakes a n ts ts' k → (j : ℕ) → woke a ts ts' j ≡ true
+    → (t : ThreadState) × (timed : Bool) × (nthThread ts j ≡ some t) × (t.wait ≡ FutexWait a timed)
+      × (nthThread ts' j ≡ some (retThread t (0 # 64)))
+unfolding nthThread
+wakes_woken wakes_nil j h = absurd (grind_qf only h)
+wakes_woken (wakes_wake {timed = timed} {t = t} e w) zero _ = (t, timed, refl, e, refl)
+wakes_woken (wakes_wake e w) (suc j) h = wakes_woken w j h
+wakes_woken {a} (wakes_skip {t = t} {ts = ts} {ts' = ts'} w) zero h =
+    absurd (grind_qf only (sym (woke_skip a t ts ts') ∙ h))
+wakes_woken (wakes_skip w) (suc j) h = wakes_woken w j h
