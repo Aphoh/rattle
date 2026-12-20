@@ -62,6 +62,15 @@ for test in early:trap endless:overflow late_return:0 main_ends:0; do
     : > "$out/$name.expected"
     echo "${test#*:}" > "$out/$name.status"
 done
+# large's C array is 3 GB, which x86-64's medium model puts in .lbss. AArch64
+# has no medium model, so the large one reaches it, from .lbss.
+large_c=$out/large.room.o
+"$cc" -O2 -fno-pie -mcmodel=large -c -o "$large_c" "$upstream/large/room.c"
+"${cc%gcc}objcopy" --rename-section .bss=.lbss "$large_c"
+"${rattle[@]}" bodies "${args[@]}" --crate-name large --output "$out/large.rtb" "$upstream/large/src/main.rt"
+"$driver" --whole -o "$out/large" "$out/large.rtb" "${bodies[@]}" "$large_c"
+: > "$out/large.expected"
+echo 42 > "$out/large.status"
 build libc "$upstream/libc/src/main.rt"
 : > "$out/libc.expected"
 echo 0 > "$out/libc.status"
