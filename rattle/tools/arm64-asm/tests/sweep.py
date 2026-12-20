@@ -16,6 +16,7 @@ T = R + "/tools/arm64-asm/tests"
 LIB = os.environ.get("ARM64_LIBRARY", R + "/build/arm64-test")
 OUT = os.environ.get("SWEEP_OUT", R + "/build/arm64-sweep")
 BUILD_TIMEOUT = int(os.environ.get("SWEEP_BUILD_TIMEOUT", 900))
+RUN_TIMEOUT = int(os.environ.get("SWEEP_RUN_TIMEOUT", 180))
 os.makedirs(OUT, exist_ok=True)
 LIBCRATES = ["core", "os", "access", "global", "alloc", "heap", "std"]
 targets = {}  # label -> dict(kind, pkg, kw)
@@ -136,7 +137,7 @@ def one_(lab):
     sh = f"{lim}env {var} qemu-aarch64-static {w}/prog {args} < {inp} > {w}/actual 2> {w}/stderr"
     if kw.get("signal"):
         sh += f" &\nwhile [ ! -s {w}/actual ] && kill -0 $!; do sleep 0.01; done\nkill -{kw['signal']} $!\nwait $!"
-    try: p = run(["bash", "-c", sh], cwd=w + "/scratch", timeout=180)
+    try: p = run(["bash", "-c", sh], cwd=w + "/scratch", timeout=RUN_TIMEOUT)
     except subprocess.TimeoutExpired: return dict(lab=lab, phase="timeout", err="")
     status = p.returncode
     want = kw.get("status", 0)
@@ -164,6 +165,6 @@ res = []
 with cf.ThreadPoolExecutor(int(os.environ.get("SWEEP_JOBS", os.cpu_count()))) as ex:
     for r in ex.map(one, sel):
         res.append(r)
-        if r["phase"] != "ok": print(r["lab"], r["phase"], r.get("status"), r.get("want"), r["err"].strip().splitlines()[-1:] if r["err"] else "", flush=True)
+        if r["phase"] != "ok": print(r["lab"], r["phase"], r.get("status"), r.get("want"), r.get("err", "").strip().splitlines()[-1:], flush=True)
 json.dump(dict(res=res, skip=skip), open(OUT + "/results.json", "w"), indent=1)
 print(collections.Counter(r["phase"] for r in res))
