@@ -7,7 +7,7 @@ from AArch64.Linux.Process use LinuxState
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, startProcess
 from AArch64.Memory use Mem-perm, Mem-read64, Mem-readSized, Mem-write64, Mem-writeSized, Perm-rw, vmMetaUnit
 from AArch64.Ops use MemWidth, X64
-from AArch64.Proofs.Mem use Apart, read64_write64, read64_write64_apart, toNat_add
+from AArch64.Proofs.Mem use Apart, perm_write64, read64_write64, read64_write64_apart, toNat_add
 from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, Fits, Plan, Sym, Val, applyW,
     arg, flagsOf, gam, lit, look_ok, rel, run_ok, val, symTo
 from AArch64.Semantics use Steps
@@ -16,7 +16,7 @@ from Arm64.Args use get
 from Arm64Refinement.PostClaim use freshAt
 from GraceZipElf.Fresh use image
 from GraceZipElf.Raw use packed_at, raw_byte
-from Prim.Native.Nat use ℕ, ◌-◌, ◌%◌, ◌*◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌%◌, ◌*◌, ◌^◌
 from X86.Base.Bits use Bits, toNat
 from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
 use X86.Std.BitVec
@@ -30,15 +30,15 @@ from ZipGraceMainEntry use TextIntact, fresh_cpu
 from ZipGraceMainLimit use loaded_code_in, sub_zero
 from ZipGraceStart use words_at
 from ZipGraceEarlyPrefix use process_launch_reaches_main_or_traps, process_main_first_call
-from ZipGraceFirstAllocator.Cache use WindowIntact
-from ZipGraceFirstAllocator.CallerFrame use main_preserves_loaded_cells
+from ZipGraceFirstAllocator.Cache use WindowIntact, slot_at
+from ZipGraceFirstAllocator.CallerFrame use cell_outside_write, main_preserves_loaded_cells
 from ZipGraceFirstAllocator.Geometry use allocator_frame_from_launch, permission_log
 from ZipGraceFirstAllocator.LaunchFresh use IterationHeadroom
 from ZipGraceFirstAllocator.Native use first_call_arguments, first_slot_address
 from ZipGraceFirstAllocator.Return use NullReturn, allocator_returns_null
 from ZipGraceLaunchFirstCall use MainHeadroom, main_stack_at_launch
 from ZipGraceLaunchMain use LaunchMainReady
-from ZipGraceMainFirstCall use FirstCall, main_writes, plan_fits, static_slot
+from ZipGraceMainFirstCall use FirstCall, frame_base, main_writes, plan_fits, static_slot
 from ZipGraceProcessStartup use NoSvc, launch_mask, lift_pure_running
 
 pub record ContinuationFrame (s : LinuxState) : Type 0 where
@@ -236,13 +236,23 @@ main_heap_slot l ok probe main c a ready headroom first =
         (first.call_preserves_memory ∙ first.memory) ∙
         (look_ok fit main_writes X64 (rel (0xfffffffffffff6b0 # 64)) (lit static_slot) refl)
 
+-- Keep inherits the caller's frame, pinned text and untouched control words.
+pub record KeepContext (l : Launch) (main q : LinuxState) : Type 0 where
+    pub sp : q.sp ≡ frame_base main
+    pub x28 : q.regs (28 # 5) ≡ main.regs (28 # 5)
+    pub text : TextIntact l q
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm main.mem a
+    pub controls : (a : Bits 64) → 0x47c7d8 ≤ toNat a → toNat a < 0x47c7e8 →
+        q.mem.cells a ≡ (ZipGraceStart.launch_cpu l).mem.cells a
+    pub empty_slots : (i : ℕ) → i < 16 → Mem-read64 q.mem (slot_at i) ≡ 0 # 64
+
 pub process_main_first_keep : (l : Launch) → launchOk k64 image l ≡ true →
     (probe main : LinuxState) → LaunchMainReady l probe main → IterationHeadroom l probe →
     (ret out : LinuxState) × (events : List KernelEvent) ×
       ProcSteps (singleProcWith (launch_mask l) main) events (singleProcWith (launch_mask l) out) ×
       KeepCall ret out × (out.regs (0 # 5) ≡ 0 # 64)
       × (Mem-read64 out.mem (out.sp + 24 # 64) ≡ 0 # 64)
-      × (Mem-read64 out.mem (out.sp + 16 # 64) ≡ static_slot)
+      × (Mem-read64 out.mem (out.sp + 16 # 64) ≡ static_slot) × KeepContext l main out
 unfolding BitVec.sub BitVec.toNat BitVec.ofNat
 process_main_first_keep l ok probe main ready headroom =
     let main_room : MainHeadroom l probe = omega headroom in
@@ -287,8 +297,38 @@ process_main_first_keep l ok probe main ready headroom =
                     BitVec.toNat_ofNat 64 i, front.high, small) in
             finish.2.unchanged (a.sp + 16 # 64 + i # 64) (inr (omega addr)))
         ∙ saved_heap in
+    let kept = result.2 in
+    let a_high = frame.room in
+    let spill_addr = ret.sp + 24 # 64 in
+    let spill_above : 0x490000 ≤ toNat spill_addr =
+        grind (toNat_add ret.sp (24 # 64), finish.2.sp, front.high, a_high) in
+    let spill_roof : toNat spill_addr + 8 < 2 ^ 64 =
+        grind (toNat_add ret.sp (24 # 64), finish.2.sp, front.high) in
+    let before_spill : (z : Bits 64) → toNat z < 0x47c8f0 → result.0.mem.cells z ≡ ret.mem.cells z =
+        λ z lo. ap (λ m. m.cells z) kept.memory
+            ∙ cell_outside_write ret.mem spill_addr (ret.regs (0 # 5)) z
+                (grind (lo, spill_above, spill_roof)) in
+    let context : KeepContext l main result.0 = record {
+        sp = kept.sp ∙ finish.2.sp ∙ base;
+        x28 = kept.x28 ∙ finish.2.x28 ∙ entry.callee_limit;
+        text = λ z lo hi. before_spill z (omega hi) ∙ finish.2.unchanged z (inl (omega hi)) ∙ text z lo hi;
+        permissions = λ z. ap (λ m. Mem-perm m z) kept.memory
+            ∙ perm_write64 ret.mem spill_addr z (ret.regs (0 # 5))
+            ∙ finish.2.permissions z
+            ∙ ap (λ m. Mem-perm m z) (entry.call_preserves_memory ∙ entry.memory)
+            ∙ permission_log main main_writes z;
+        controls = λ z lo hi. before_spill z (omega hi)
+            ∙ finish.2.unchanged z (inl (omega hi)) ∙ loaded z (omega hi)
+            ∙ ready.kept_cells z lo (omega hi);
+        empty_slots = λ i bound.
+            read64_agree result.0.mem ret.mem (slot_at i) (λ j small.
+                before_spill (slot_at i + j # 64)
+                    (grind (toNat_add (slot_at i) (j # 64),
+                        BitVec.toNat_ofNat 64 j, bound, small)))
+            ∙ finish.2.empty_slots i bound;
+    } in
     (ret, result.0, _, procSteps_trans native.3 (procSteps_trans finished.1 continued.1),
-        result.2, result.3, result.2.spilled ∙ finish.2.result, result.2.static_slot ∙ heap)
+        result.2, result.3, result.2.spilled ∙ finish.2.result, result.2.static_slot ∙ heap, context)
 
 pub process_launch_first_keep_or_traps : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
     (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →

@@ -33,6 +33,8 @@ python3 -B "$bundle/decoder/fixture/quote-main-prefix.py" \
 python3 -B "$bundle/decoder/fixture/check-allocator.py" \
     "$bundle/decoder/fixture/decompress.mir.gz" \
     "$bundle/proofs/zip-first-allocator-check"
+python3 -B "$bundle/decoder/fixture/quote-take.py" "$bundle/decoder/fixture/decompress.mir.gz" \
+    --check "$bundle/proofs/zip-allocator-mir-check/src/Capture.antt"
 bash rattle/bootstrap/mounts/generate.sh
 
 cache=$(mktemp -d)
@@ -41,7 +43,8 @@ ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
 for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
-    zip-first-allocator-check zip-after-first-allocator-check zip-deterministic-prefix-check \
+    zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
+    zip-null-keep-check zip-deterministic-prefix-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
@@ -51,15 +54,15 @@ done
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceSpanningProbe.runner_grows_spanning_probe \
     --show ZipGraceMainMirPrefix.Process.process_with_source \
-    --show ZipGraceFirstAllocator.ProcReturn.process_launch_first_null_return_or_traps \
-    --show ZipGraceFirstAllocator.MirNull.paired_null_return \
-    --show ZipGraceAfterFirstAllocator.process_launch_first_keep_or_traps \
-    --show ZipGraceAfterFirstAllocator.empty_cache_after_keep \
+    --show ZipGraceAllocatorMir.Pair.process_launch_paired_allocator_return \
+    --show ZipGraceAllocatorMir.Audit.full_scan_effects \
+    --show ZipGraceNullKeep.process_launch_first_map_or_traps \
     --show ZipGraceRunnerPrefix.launch_runner_first_iteration_without_retry \
     --show ZipGraceExit.exits_from_main \
     --show GraceZipWholeSvc.Single.single_from_launch \
     --show GraceZipReturnSlotSyscalls.Connect.returns_after_saved_pair \
     --show ZipGraceReadArgs.Process.process_read_request \
     --show ZipGraceReadArgs.Process.process_consumes_read_reply \
-    --show ZipGraceReadArgs.Decode.enters_decoder \
+    --show ZipGraceReadArgs.Process.process_eof_calls_decoder \
+    --show ZipGraceReadArgs.DecodeMir.paired_decode_call \
     "$ANTT_CACHE_DIR"

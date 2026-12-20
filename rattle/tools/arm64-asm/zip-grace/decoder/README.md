@@ -39,6 +39,13 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
 - [Short distance-one repeat](projects/unit/src/Bridge.antt) covers runs
   of 1 through 15 bytes. It derives the seed load, byte stores, stack
   lifetimes, and exact output from the initial ABI and window premises.
+- [Long distance-one source trace](projects/bulk-one/src/Trace.antt)
+  reduces the pinned MIR to both copy loops, including the initialized
+  16-byte temporary, tail-copy bounds, and frees.
+- [Long distance-one simulation](projects/bulk-run/src/Bridge.antt)
+  relates those loops to the linked return, given source memory
+  operation and history witnesses. Producing those witnesses from
+  the initial window and frame remains open.
 - [Fast decoder call site](projects/caller/) checks the linked dispatch
   to `rt_f26` and the continuation at `0x421714`. Its shared theorem
   follows the actual MIR call and return at distances 2–31 given the

@@ -32,9 +32,11 @@ def quote(path: Path) -> str:
         "6 Assign(322, Binary(Sub(Strict), Usize, Copy(320), Copy(22)))",
         "8 Assign(324, Intrinsic(WithAddr, [Copy(321), Constant(Usize, 1)]))",
         "6 Assign(325, Intrinsic(SystemCall(read), [Constant(Int(U32), 0), Copy(324), Copy(322)]))",
+        "3 Assign(346, Construct(Term(6), 0, [Copy(343), Copy(345)]))",
+        "3 Call(347, Function(ItemId { hash: 17962568987486147930 }, []), [Copy(346)])",
     )
     if any(lines[index:end].count(operation) != 1 for operation in read_operations):
-        raise ValueError("the optimized rt_f0 stdin expressions changed")
+        raise ValueError("the optimized rt_f0 stdin expressions or decoder call changed")
 
     by_depth: dict[int, list[str]] = {}
     storage = re.compile(r"WithStorage\((\d+), Term\((\d+)\), \.\.\)")

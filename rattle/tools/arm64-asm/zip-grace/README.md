@@ -89,12 +89,20 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
 - `zip-first-allocator-check` starts with a zeroed allocator cache from the
   loader. It follows 32 acquire-release exchanges across slots 16–31,
   preserves each slot's zero value, restores the saved link word and
-  caller registers, and returns null at `0x410e38`. The captured MIR exit
-  also returns null. The complete MIR scan refinement remains open.
+  caller registers, and returns null at `0x410e38`.
+- `zip-allocator-mir-check` runs the exact captured MIR for that
+  invocation in the shared one-thread machine with the KEPT static
+  initialized by its loader. The source audit checks all 32 lookups
+  and 32 acquire-release swaps. The paired theorem matches the slot
+  addresses, null return, and empty-cache state to the native path.
 - `zip-after-first-allocator-check` follows the process to the linked
-  `kept::keep` call with arguments null and 524288. From a future
+  `kept::keep` call with arguments null and 524288. Given a
   `keep` return preserving two caller slots, it checks the path that
   enters the allocator's mapping call with the original heap pointer.
+- `zip-null-keep-check` proves that actual null `keep` call and return.
+  It derives the two zeroed cache control words from the loaded ELF,
+  checks the zero-to-zero comparisons and swaps, and composes the native
+  process trace to `Heaps::map` with explicit stack headroom.
 - `zip-deterministic-prefix-check` follows the executable Linux runner
   from launch through the first allocator iteration with its fixed
   `sysinfo` bytes, an admitted first probe, and stack headroom. Its
@@ -109,8 +117,10 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   cover blocking at the exact read site, handling the signed return
   value, and following the error, EOF, or positive-count continuation.
   The positive case checks the used-length store and loop backedge.
-  A separate proof checks the linked decoder call given the prepared
-  input slice. The construction of that slice after EOF remains open.
+  The EOF process theorem resumes the blocked read, checks the caller's
+  descriptor through the continuation, constructs the input slice, and
+  follows the actual decoder call. The descriptor contents in the reply
+  state are explicit premises.
 - `zip-svc-check` checks all 49,152 aligned words in the executable mapping
   and proves that a finite modeled process trace stays single threaded if
   each executed `RET` targets a continuation of a certified direct call.

@@ -1,0 +1,129 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Explicit relator for a finite local memory trace. Only object-level
+-- memory facts and the final postcondition appear in the prerequisites.
+from GraceZipEffect.Guard use guard
+from GraceZipEffect.Memory use ask
+from GraceZipEffect.Run use Run, local, back
+from GraceZipEffect.Storage use Room, push, opened, fresh, allocates
+from GraceZipMir26.Empty use arm
+from Prim.Native.Nat use ℕ, suc
+from RattleDenotation.Context use Context, has_type
+from RattleFunction.Operations use MayFollow, IsLocal, touched_after, perform_local
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Simulation use State, arrives
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load, store
+from RattleLanguage.Syntax use non_null
+from RattleLanguage.Value use Pointer, ptr, Value
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Memory, store_bytes, load_bytes
+from RattleMemory.Result use done
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use step, pure
+from native.List use drop
+from std.Bool use true
+from std.List use List
+from std.Path use refl, ◌≡◌, subst⁻¹
+
+mod _ (p : Processor) (s : Setting) (callers : List Caller) (Goal : State p → Type 0) where
+  pub record Proof (t : Computation) : Type 1 where
+    pub pre : State p → Type 0
+    pub run : (x : State p) → pre x → Run p s callers Goal x t
+
+  unfoldable pub finish : (v : Value) → Proof (pure v)
+  finish v = record {
+    pre = λ x. Goal (record x {thread = at_node (ret v) callers});
+    run = λ x h. subst⁻¹ (λ node. RattleFunction.Simulation.Reaches p s Goal (record x {thread = at_node node callers}))
+      (root-node (ret v)) (arrives h)
+  }
+
+  unfoldable pub tick : {t : Computation} → Proof t → Proof (step t)
+  tick {t} k = record {
+    pre = λ x. k.pre (record x {steps = suc x.steps});
+    run = λ x h. back p s callers Goal x t (k.run (record x {steps = suc x.steps}) h)
+  }
+
+  unfoldable pub check : (b : std.Bool.Bool) → {t : Computation} → Proof t → Proof (guard b t)
+  check b {t} k = record {
+    pre = λ x. b ≡ true × k.pre x;
+    run = λ x h. rw h.0 (k.run x h.1)
+  }
+
+  unfoldable pub assuming : {t : Computation} (A : Type 0) → (A → Proof t) → Proof t
+  assuming A k = record {
+    pre = λ x. (a : A) × (k a).pre x;
+    run = λ x h. (k h.0).run x h.1
+  }
+
+  unfoldable pub change : {t u : Computation} → t ≡ u → Proof u → Proof t
+  change {t} {u} e k = record {
+    pre = k.pre;
+    run = λ x h. rw e (k.run x h)
+  }
+
+  abbrev pub alloc : Context → ℕ → ℕ → (Pointer → Computation) → Computation
+  alloc c size align t = ask (allocate_stack size align) λ q.
+      guard (has_type (arm c) (ptr q) non_null) (t q)
+
+  unfoldable pub reserve : (c : Context) (size align : ℕ) {t : Pointer → Computation} →
+      ((q : Pointer) → Proof (t q)) → Proof (alloc c size align t)
+  reserve c size align {t} k = record {
+    pre = λ x. (a : ℕ) × Room s x.memory size align a ×
+        ((j : ℕ) → (k (fresh x.memory j a)).pre (push p x size align a j));
+    run = λ x h.
+      local p s callers Goal x (allocate_stack size align)
+        (λ q. guard (has_type (arm c) (ptr q) non_null) (t q))
+        h.0 h.1.place (λ j. (fresh x.memory j h.0, opened x.memory j size h.0))
+        (allocates s x.memory size align h.0 h.1) λ j.
+          let good : has_type (arm c) (ptr (fresh x.memory j h.0)) non_null ≡ true =
+              grind_qf (h.1.positive, h.1.fits) in
+          rw good ((k (fresh x.memory j h.0)).run (push p x size align h.0 j) (h.2 j))
+  }
+
+  abbrev pub closed : State p → Pointer → ℕ → Memory → State p
+  closed x tmp size m = record x {
+    memory = m; steps = suc x.steps; frames = drop 1 x.frames;
+    touched = touched_after (plain_access (free_stack tmp size) tt) x.touched
+  }
+
+  unfoldable pub release : (tmp : Pointer) (size : ℕ) {t : Computation} → Proof t →
+      Proof (ask (free_stack tmp size) (λ _. t))
+  release tmp size {t} k = record {
+    pre = λ x. IsLocal s x.memory (free_stack tmp size) tt ×
+      (m : Memory) × (perform_local x.memory (free_stack tmp size) tt 0 ≡ done (tt, m)) ×
+        k.pre (closed x tmp size m);
+    run = λ x h. local p s callers Goal x (free_stack tmp size) (λ _. t)
+      tt h.0 (λ _. (tt, h.1)) (λ _. h.2) (λ _. k.run (closed x tmp size h.1) h.3)
+  }
+
+  abbrev pub written : State p → Pointer → ℕ → Bytes → Memory → State p
+  written x dst size bs m = record x {
+    memory = m; steps = suc x.steps;
+    touched = touched_after (plain_access (store dst size 1 bs) tt) x.touched
+  }
+
+  unfoldable pub write : (dst : Pointer) (size : ℕ) (bs : Bytes) {t : Computation} →
+      Proof t → Proof (ask (store dst size 1 bs) (λ _. t))
+  write dst size bs {t} k = record {
+    pre = λ x. MayFollow s x.memory dst × (m : Memory) ×
+        (store_bytes x.memory dst size 1 bs ≡ done m) × k.pre (written x dst size bs m);
+    run = λ x h. local p s callers Goal x (store dst size 1 bs) (λ _. t)
+      tt h.0 (λ _. (tt, h.1)) (λ _. rw h.2 refl) (λ _. k.run (written x dst size bs h.1) h.3)
+  }
+
+  abbrev pub seen : State p → Pointer → ℕ → Bytes → State p
+  seen x src size bs = record x {
+    steps = suc x.steps;
+    touched = touched_after (plain_access (load src size 1) bs) x.touched
+  }
+
+  unfoldable pub read : (src : Pointer) (size : ℕ) {t : Bytes → Computation} →
+      ((bs : Bytes) → Proof (t bs)) → Proof (ask (load src size 1) t)
+  read src size {t} k = record {
+    pre = λ x. MayFollow s x.memory src × (bs : Bytes) ×
+        (load_bytes x.memory src size 1 ≡ done bs) × (k bs).pre (seen x src size bs);
+    run = λ x h. local p s callers Goal x (load src size 1) t
+      tt h.0 (λ _. (h.1, x.memory)) (λ _. rw h.2 refl) (λ _. (k h.1).run (seen x src size h.1) h.3)
+  }

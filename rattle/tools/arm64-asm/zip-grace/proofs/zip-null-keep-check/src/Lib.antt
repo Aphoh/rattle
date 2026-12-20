@@ -1,0 +1,478 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Eval use execInstPure
+from AArch64.Linux.Abi use SIGTRAP, k64, sysinfo_size
+from AArch64.Linux.Facts use layout, perm_stack, read64_agree, room, sp_nat
+from AArch64.Linux.Load use Launch, cell, launchOk, segCell, spAt, stackGap, start
+from AArch64.Linux.Process use LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, startProcess
+from AArch64.Memory use Mem-allPerm, Mem-canWrite, Mem-perm, Mem-read64, Mem-readSized, Mem-writeSized,
+    Option-r, Option-w, Option-x, Perm-rw, cellPerm, vmMetaUnit
+from AArch64.Ops use AddWithCarry64, CS, ConditionHolds, X64
+from AArch64.Proofs.Insn use lsl_zero
+from AArch64.Proofs.Loop use pinR
+from Arm64Refinement.Claim use pinV
+from AArch64.Proofs.Mem use Outside, allPerm_of, toNat_add
+from AArch64.Proofs.Sym use Val, Wr, AllKnown, AllRo, AllRw, Fits, Plan, Sym, applyW, arg, extF, ext_ok,
+    fetchV, flagsOf, gam, jump, lit, rel, run_ok, step_by, steps_app, symTo, tls, val
+from AArch64.Semantics use Steps, isSvc0, stay, step
+from AArch64.State use Running, Signaled, readReg64, setPC
+from AArch64.Syntax use Reg-lr, SUBS, gpr, ret, sp
+from Arm64.AddStart use add0
+from Arm64.Launched use lowR_and
+from Arm64.Args use get
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image, image_of, launch, launch_ok, parsed, segment_of, stack_above_image
+from GraceZipElf.Raw use file, packed_at, raw_byte
+from Prim.Native.Nat use ℕ, ◌-◌, ◌%◌, ◌*◌, ◌^◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌, ~~~◌
+use X86.Std.BitVec
+from native.Bool use leb, leb-eq-true_iff
+from std.Bool use Bool, false, true, ◌&&◌
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceAfterFirstAllocator use ContinuationFrame, KeepContext, MapCall, empty_cache_after_keep, keep_entry, keep_return, process_main_first_keep
+from ZipGraceFirstAllocator.CallerFrame use cell_outside_write
+from ZipGraceFirstAllocator.Effects use word_width, width_eq
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceFirstAllocator.LaunchFresh use IterationHeadroom
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceLaunchFirstCall use MainHeadroom, main_stack_at_launch
+from ZipGraceEarlyPrefix use process_launch_reaches_main_or_traps
+from ZipGraceProcessStartup use NoSvc, launch_mask, lift_pure_running
+from ZipGraceMainEntry use TextIntact, fresh_cpu
+from ZipGraceMainFirstCall use branch_stack, check_stack, main_frame, static_slot
+from ZipGraceMainLimit use loaded_code_in
+from ZipGraceStart use launch_cpu, words_at
+
+abbrev pub frame_size : ℕ
+frame_size = 256
+
+abbrev pub base : LinuxState → Bits 64
+base s = BitVec.sub s.sp (frame_size # 64)
+
+abbrev pub first_control : Bits 64
+first_control = 0x47c7d8 # 64
+
+abbrev pub second_control : Bits 64
+second_control = 0x47c7e0 # 64
+
+pub record KeepStack (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 + frame_size ≤ toNat s.sp
+    pub guard : toNat (s.regs (28 # 5)) ≤ toNat (base s)
+    pub writable : (i : ℕ) → i < frame_size → Mem-perm s.mem (base s + i # 64) ≡ some Perm-rw
+
+pub record NullControls (s : LinuxState) : Type 0 where
+    pub first : Mem-read64 s.mem first_control ≡ 0 # 64
+    pub second : Mem-read64 s.mem second_control ≡ 0 # 64
+    pub first_writable : Mem-canWrite s.mem first_control 8 ≡ true
+    pub first_readable : Mem-allPerm s.mem Option-r first_control 8 ≡ true
+    pub second_writable : Mem-canWrite s.mem second_control 8 ≡ true
+    pub second_readable : Mem-allPerm s.mem Option-r second_control 8 ≡ true
+
+unfoldable pub plan_at : ℕ → ℕ → Plan
+plan_at addr count = record {
+    below = frame_size; above = 0; low = 0x490000; floor = 0x410000;
+    code = addr # 64; words = words_at addr count;
+    rws = (first_control, 8) ∷ (second_control, 8) ∷ [];
+    ros = []; known = (lit first_control, X64, 0 # 64) ∷ (lit second_control, X64, 0 # 64) ∷ [];
+    fixed = []; tls_below = 0; tls_size = 0;
+}
+
+pub plan_fits : (a n : ℕ) → 0x410000 ≤ a → a + 4 * n ≤ 0x4383f0 →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → KeepStack s → NullControls s → Fits (plan_at a n) s
+unfolding plan_at AllKnown AllRo AllRw Mem-readSized val
+plan_fits a n lo hi l ok s text stack controls = record {
+    aligned = stack.aligned; base = omega stack.room; low_lt = omega; room = inr stack.room;
+    roof = grind (BitVec.toNat_lt s.sp); frame = λ i small. stack.writable i (omega small);
+    code = loaded_code_in l ok s text a n lo hi;
+    rws = (controls.first_writable, controls.first_readable, (controls.second_writable, controls.second_readable, tt)); ros = tt;
+    known = (controls.first, (controls.second, tt));
+    tls_roof = grind (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+    tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h);
+    tls_out = λ h. absurd (omega h)
+}
+
+unfoldable pub entry : Sym
+entry = pinR (pinR (freshAt keep_entry) (0 # 5) (lit (0 # 64))) (1 # 5) (lit (524288 # 64))
+
+entry_agrees : (s : LinuxState) → s.pc ≡ keep_entry → s.status ≡ Running →
+    s.regs (0 # 5) ≡ 0 # 64 → s.regs (1 # 5) ≡ 524288 # 64 → gam s entry ≡ s
+unfolding entry val pinR freshAt BitVec.ofNat BitVec.toNat
+entry_agrees s pc running null size =
+    sym (pinV s (pinR (freshAt keep_entry) (0 # 5) (lit (0 # 64))) (1 # 5) (lit (524288 # 64)) size)
+    ∙ sym (pinV s (freshAt keep_entry) (0 # 5) (lit (0 # 64)) null)
+    ∙ ap (λ p. gam s (freshAt p)) (sym pc) ∙ fresh_cpu s running
+
+unfoldable pub before_guard : Sym
+before_guard = get (symTo (plan_at 0x4136e4 12) 8 (0x413704 # 64) entry)
+
+abbrev pub compared : LinuxState → Sym
+compared s = extF s before_guard SUBS sp (gpr (28 # 5))
+
+abbrev pub guarded : LinuxState → Sym
+guarded s = jump (compared s) (0x413710 # 64)
+
+unfoldable pub after_cas : LinuxState → Sym
+after_cas s = get (symTo (plan_at 0x413710 54) 54 (0x4137e8 # 64) (guarded s))
+
+unfoldable pub before_indices : LinuxState → Sym
+before_indices s = get (symTo (plan_at 0x4137e8 225) 90 (0x413b6c # 64) (after_cas s))
+
+unfoldable pub before_insert : LinuxState → Sym
+before_insert s = get (symTo (plan_at 0x413b6c 174) 55 (0x413e24 # 64) (before_indices s))
+
+unfoldable pub before_restore : LinuxState → Sym
+before_restore s = get (symTo (plan_at 0x413e24 105) 70 (0x413fc8 # 64) (before_insert s))
+
+unfoldable pub restored : LinuxState → Sym
+restored s = get (symTo (plan_at 0x413fc8 8) 7 (0x413fe4 # 64) (before_restore s))
+
+abbrev pub returned : LinuxState → Sym
+returned s = jump (restored s) keep_return
+
+unfoldable pub eval_code : Unit {0}
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan_at words_at packed_at raw_byte entry pinR freshAt before_guard extF get
+eval_code = tt
+
+pub prologue_eval : symTo (plan_at 0x4136e4 12) 8 (0x413704 # 64) entry ≡ some before_guard
+unfolding eval_code
+prologue_eval = refl
+
+carry_of_ge : (a b : Bits 64) → ConditionHolds CS (AddWithCarry64 a (~~~ b) true).1 ≡ leb (toNat b) (toNat a)
+unfolding ConditionHolds AddWithCarry64 BitVec.toNat BitVec.ofNat Bits.msb BitVec.~~~◌ BitVec.add Bits.bit Bits.zext
+    BitVec.getLsbD BitVec.setWidth BitVec.◌>>>◌
+carry_of_ge a b = grind (BitVec.toNat_lt a, BitVec.toNat_lt b)
+
+pub guard_holds : (s : LinuxState) → KeepStack s → ConditionHolds CS (gam s (compared s)).pstate ≡ true
+unfolding eval_code
+guard_holds s stack =
+    let current : s.sp + 0xffffffffffffff00 # 64 ≡ base s =
+        BitVec.ext _ _ (grind (stack.room, BitVec.toNat_lt s.sp)) in
+    let extension : BitVec.◌<<<◌ (s.regs (28 # 5)) 0 ≡ s.regs (28 # 5) = lsl_zero (s.regs (28 # 5)) in
+    let compare : Bits 64 → Bits 64 → std.Bool.Bool =
+        λ a b. ConditionHolds CS (AddWithCarry64 a (~~~ b) true).1 in
+    ap (λ a. compare a (BitVec.◌<<<◌ (s.regs (28 # 5)) 0)) current
+    ∙ ap (compare (base s)) extension
+    ∙ carry_of_ge (base s) (s.regs (28 # 5))
+    ∙ (leb-eq-true_iff _ _).1 stack.guard
+
+pub guard_trace : {svc : LinuxState → LinuxState → Type 0} → (s : LinuxState) → KeepStack s →
+    Fits (plan_at 0x4136e4 12) s → Steps svc (gam s before_guard) (gam s (guarded s))
+unfolding eval_code setPC
+guard_trace {svc} s stack fit =
+    let cmp = step_by fit svc before_guard (compared s) check_stack refl refl (ext_ok s before_guard SUBS sp (gpr (28 # 5))) in
+    let taken = step_by fit svc (compared s) (guarded s) branch_stack refl refl (rw (guard_holds s stack) refl) in
+    step cmp (step taken (stay _))
+
+-- The original two zero-valued controls select their CAS instructions. The
+-- later null branch bypasses both the slot SWP loop and the unmap call.
+pub cas_eval : (s : LinuxState) →
+    symTo (plan_at 0x413710 54) 54 (0x4137e8 # 64) (guarded s) ≡ some (after_cas s)
+unfolding eval_code after_cas
+cas_eval s = refl
+
+pub size_eval : (s : LinuxState) →
+    symTo (plan_at 0x4137e8 225) 90 (0x413b6c # 64) (after_cas s) ≡ some (before_indices s)
+unfolding eval_code after_cas before_indices
+size_eval s = refl
+
+pub class_eval : (s : LinuxState) →
+    symTo (plan_at 0x413b6c 174) 55 (0x413e24 # 64) (before_indices s) ≡ some (before_insert s)
+unfolding eval_code after_cas before_indices before_insert
+class_eval s = refl
+
+pub skips_insert_eval : (s : LinuxState) →
+    symTo (plan_at 0x413e24 105) 70 (0x413fc8 # 64) (before_insert s) ≡ some (before_restore s)
+unfolding eval_code after_cas before_indices before_insert before_restore
+skips_insert_eval s = refl
+
+pub restore_eval : (s : LinuxState) →
+    symTo (plan_at 0x413fc8 8) 7 (0x413fe4 # 64) (before_restore s) ≡ some (restored s)
+unfolding eval_code after_cas before_indices before_insert before_restore restored
+restore_eval s = refl
+
+pub restored_registers : (s : LinuxState) → let q = restored s in
+    (q.pc ≡ 0x413fe4 # 64) × (q.sp ≡ rel (0 # 64)) ×
+    (q.regs (19 # 5) ≡ arg (19 # 5)) × (q.regs (28 # 5) ≡ arg (28 # 5)) ×
+    (q.regs (29 # 5) ≡ arg (29 # 5)) × (q.regs (30 # 5) ≡ arg (30 # 5))
+unfolding eval_code after_cas before_indices before_insert before_restore restored
+restored_registers s = (refl, refl, refl, refl, refl, refl)
+
+pub return_word : (s : LinuxState) →
+    fetchV (plan_at 0x413fc8 8) (restored s).ws (restored s).pc ≡ some (ret Reg-lr)
+unfolding eval_code after_cas before_indices before_insert before_restore restored
+return_word s = refl
+
+pub takes_return : {svc : LinuxState → LinuxState → Type 0} →
+    (s : LinuxState) → Fits (plan_at 0x413fc8 8) s → s.regs (30 # 5) ≡ keep_return →
+    Steps svc (gam s (restored s)) (gam s (returned s))
+unfolding execInstPure Reg-lr readReg64 setPC gam val jump isSvc0 BitVec.toNat BitVec.ofNat
+takes_return {svc} s fit link =
+    let eq = ap (setPC (gam s (restored s))) (ap (val s) (restored_registers s).5 ∙ link) in
+    step (step_by fit svc (restored s) (returned s) (ret Reg-lr) (return_word s) refl eq) (stay _)
+
+abbrev allowed_addr : Val → Bool
+allowed_addr (lit a) = leb 0x47c7d8 (toNat a) && leb (toNat a + 8) 0x47c7e8
+allowed_addr (rel b) = leb (2 ^ 64 - frame_size) (toNat b) && leb (toNat b) (2 ^ 64 - 8)
+allowed_addr _ = false
+
+unfoldable allowed_writes : List Wr → Bool
+allowed_writes [] = true
+allowed_writes (w ∷ ws) = (word_width w.w && allowed_addr w.a) && allowed_writes ws
+
+writes_checked : (s : LinuxState) → allowed_writes (restored s).ws ≡ true
+unfolding eval_code after_cas before_indices before_insert before_restore restored allowed_writes
+writes_checked s = refl
+
+abbrev pub OutsideKeep : LinuxState → Bits 64 → Type 0
+OutsideKeep s a =
+    (toNat a < 0x47c7d8 ⊎ 0x47c7e8 ≤ toNat a)
+      × (toNat a < toNat (base s) ⊎ toNat s.sp ≤ toNat a)
+
+pub stack_base : (s : LinuxState) → KeepStack s → toNat (base s) ≡ toNat s.sp - frame_size
+unfolding BitVec.sub BitVec.toNat BitVec.ofNat
+stack_base s stack = grind (stack.room, BitVec.toNat_lt s.sp)
+
+safe_write : (s : LinuxState) → KeepStack s → (v : Val) → allowed_addr v ≡ true →
+    (a : Bits 64) → OutsideKeep s a → Outside (val s v) 8 a
+unfolding val BitVec.toNat BitVec.ofNat
+safe_write s stack (lit b) checked a outside =
+    let bounds = lowR_and (leb 0x47c7d8 (toNat b)) (leb (toNat b + 8) 0x47c7e8) checked in
+    elim outside.0 [
+        inl lo ↦ grind (lo, bounds.0, bounds.1)
+      | inr hi ↦ grind (hi, bounds.0, bounds.1, BitVec.toNat_lt a)
+    ]
+safe_write s stack (rel b) checked a outside =
+    let bounds = lowR_and (leb (2 ^ 64 - frame_size) (toNat b)) (leb (toNat b) (2 ^ 64 - 8)) checked in
+    let address : toNat (s.sp + b) ≡ toNat s.sp + toNat b - 2 ^ 64 =
+        grind (bounds.0, stack.room, toNat_add s.sp b, BitVec.toNat_lt s.sp, BitVec.toNat_lt b) in
+    let lo : toNat (base s) ≤ toNat (s.sp + b) = grind (stack_base s stack, address, stack.room, bounds.0) in
+    let hi : toNat (s.sp + b) + 8 ≤ toNat s.sp = grind (address, stack.room, bounds.1) in
+    elim outside.1 [
+        inl low ↦ grind (low, lo, hi, BitVec.toNat_lt s.sp)
+      | inr high ↦ grind (high, lo, hi, BitVec.toNat_lt a)
+    ]
+safe_write s stack (arg _) bad a outside = absurd cc
+safe_write s stack (tls _) bad a outside = absurd cc
+
+stable_cells : (s : LinuxState) → KeepStack s → (ws : List Wr) → allowed_writes ws ≡ true →
+    (a : Bits 64) → OutsideKeep s a → (applyW s ws).cells a ≡ s.mem.cells a
+unfolding applyW allowed_writes Mem-writeSized
+stable_cells s stack [] checked a outside = refl
+stable_cells s stack (w ∷ ws) checked a outside =
+    let facts = lowR_and (word_width w.w && allowed_addr w.a) (allowed_writes ws) checked in
+    let word = lowR_and (word_width w.w) (allowed_addr w.a) facts.0 in
+    let away = safe_write s stack w.a word.1 a outside in
+    rw (width_eq w.w word.0) (cell_outside_write (applyW s ws) (val s w.a) (val s w.v) a away)
+    ∙ stable_cells s stack ws facts.1 a outside
+
+pub record KeepReturned (s q : LinuxState) : Type 0 where
+    pub pc : q.pc ≡ keep_return
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub x19 : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub x28 : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub lr : q.regs (30 # 5) ≡ s.regs (30 # 5)
+    pub tp : q.tpidrEl0 ≡ s.tpidrEl0
+    pub os : q.os ≡ s.os
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → OutsideKeep s a → q.mem.cells a ≡ s.mem.cells a
+
+pub returns_from_null_keep : {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    s.pc ≡ keep_entry → s.status ≡ Running →
+    s.regs (0 # 5) ≡ 0 # 64 → s.regs (1 # 5) ≡ 524288 # 64 → s.regs (30 # 5) ≡ keep_return →
+    TextIntact l s → KeepStack s → NullControls s →
+    (q : LinuxState) × Steps svc s q × KeepReturned s q
+unfolding gam flagsOf val jump
+returns_from_null_keep {svc} l ok s pc running null size link text stack controls =
+    let fits : (a n : ℕ) → 0x410000 ≤ a → a + 4 * n ≤ 0x4383f0 → Fits (plan_at a n) s =
+        λ a n lo hi. plan_fits a n lo hi l ok s text stack controls in
+    let head_fit = fits 0x4136e4 12 omega omega in
+    let init = entry_agrees s pc running null size in
+    let begin = subst (λ old. Steps svc old (gam s before_guard)) init
+        (run_ok head_fit svc 8 (0x413704 # 64) entry before_guard prologue_eval) in
+    let guard = guard_trace s stack head_fit in
+    let p1 = run_ok (fits 0x413710 54 omega omega) svc 54 (0x4137e8 # 64) (guarded s) (after_cas s) (cas_eval s) in
+    let p2 = run_ok (fits 0x4137e8 225 omega omega) svc 90 (0x413b6c # 64) (after_cas s) (before_indices s) (size_eval s) in
+    let p3 = run_ok (fits 0x413b6c 174 omega omega) svc 55 (0x413e24 # 64) (before_indices s) (before_insert s) (class_eval s) in
+    let p4 = run_ok (fits 0x413e24 105 omega omega) svc 70 (0x413fc8 # 64) (before_insert s) (before_restore s) (skips_insert_eval s) in
+    let end_fit = fits 0x413fc8 8 omega omega in
+    let p5 = run_ok end_fit svc 7 (0x413fe4 # 64) (before_restore s) (restored s) (restore_eval s) in
+    let trace = steps_app begin (steps_app guard (steps_app p1 (steps_app p2 (steps_app p3
+        (steps_app p4 (steps_app p5 (takes_return s end_fit link))))))) in
+    let x = restored_registers s in
+    (gam s (returned s), trace, record {
+        pc = refl; running = refl; sp = ap (val s) x.1 ∙ add0 s.sp;
+        x19 = ap (val s) x.2; x28 = ap (val s) x.3; fp = ap (val s) x.4; lr = ap (val s) x.5;
+        tp = refl; os = refl;
+        permissions = permission_log s (restored s).ws;
+        cells = stable_cells s stack (restored s).ws (writes_checked s);
+    })
+
+caller_word : (s q : LinuxState) → KeepStack s → KeepReturned s q → ContinuationFrame s →
+    (off : ℕ) → off + 8 ≤ 32 →
+    Mem-read64 q.mem (q.sp + off # 64) ≡ Mem-read64 s.mem (s.sp + off # 64)
+caller_word s q stack kept front off under =
+    ap (λ spv. Mem-read64 q.mem (spv + off # 64)) kept.sp
+    ∙ read64_agree q.mem s.mem (s.sp + off # 64) (λ i small.
+        let a = s.sp + off # 64 + i # 64 in
+        let nat_a : toNat a ≡ toNat s.sp + off + i =
+            grind (toNat_add s.sp (off # 64), toNat_add (s.sp + off # 64) (i # 64),
+                BitVec.toNat_ofNat 64 off, BitVec.toNat_ofNat 64 i, front.high, under, small) in
+        kept.cells a (inr (omega (nat_a, stack.room)), inr (omega nat_a)))
+
+pub null_keep_reaches_map : {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    s.pc ≡ keep_entry → s.status ≡ Running →
+    s.regs (0 # 5) ≡ 0 # 64 → s.regs (1 # 5) ≡ 524288 # 64 → s.regs (30 # 5) ≡ keep_return →
+    TextIntact l s → KeepStack s → NullControls s → ContinuationFrame s →
+    Mem-read64 s.mem (s.sp + 24 # 64) ≡ 0 # 64 → (heap : Bits 64) →
+    Mem-read64 s.mem (s.sp + 16 # 64) ≡ heap →
+    (ret out : LinuxState) × Steps svc s out × KeepReturned s ret × MapCall ret out heap
+null_keep_reaches_map {svc} l ok s pc running null size link text stack controls frame spilled heap saved =
+    let keep = returns_from_null_keep {svc = svc} l ok s pc running null size link text stack controls in
+    let ret = keep.0 in let stable = keep.2 in
+    let front : ContinuationFrame ret = record {
+        aligned = rw stable.sp frame.aligned; low = rw stable.sp frame.low; high = rw stable.sp frame.high;
+        stack = λ i small. stable.permissions (ret.sp + i # 64)
+            ∙ ap (λ p. Mem-perm s.mem (p + i # 64)) stable.sp ∙ frame.stack i small;
+    } in
+    let code : TextIntact l ret = λ a lo hi.
+        stable.cells a (inl (omega hi), inl (omega (hi, stack_base s stack, stack.room))) ∙ text a lo hi in
+    let map = empty_cache_after_keep {svc = svc} l ok ret stable.pc stable.running code front
+        (caller_word s ret stack stable frame 24 omega ∙ spilled) heap
+        (caller_word s ret stack stable frame 16 omega ∙ saved) in
+    (ret, map.0, steps_app keep.1 map.1, stable, map.2)
+
+-- Both control words are in the pinned RW segment's zero-filled tail.
+pub initial_control_byte : (l : Launch) → launchOk k64 image l ≡ true →
+    (a : Bits 64) → 0x47c7d8 ≤ toNat a → toNat a < 0x47c7e8 →
+    (launch_cpu l).mem.cells a ≡ some (some (Perm-rw, tt), 0 # 8)
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all image image_of segment_of parsed
+    cell segCell start AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+initial_control_byte l ok a lo hi = grind_qf (stack_above_image l ok, lo, hi)
+
+initial_pair :
+    (Mem-read64 (launch_cpu launch).mem first_control ≡ 0 # 64)
+      × (Mem-read64 (launch_cpu launch).mem second_control ≡ 0 # 64)
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all image image_of segment_of parsed
+    cell segCell start launch file packed_at raw_byte
+    AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+initial_pair = (refl, refl)
+
+control_at : (l : Launch) → launchOk k64 image l ≡ true → (main q : LinuxState) →
+    KeepContext l main q → (start : Bits 64) → 0x47c7d8 ≤ toNat start → toNat start + 8 ≤ 0x47c7e8 →
+    Mem-read64 (launch_cpu launch).mem start ≡ 0 # 64 →
+    (Mem-read64 q.mem start ≡ 0 # 64) × (Mem-canWrite q.mem start 8 ≡ true)
+      × (Mem-allPerm q.mem Option-r start 8 ≡ true)
+unfolding Mem-perm Mem-canWrite Option-r Option-w Option-x cellPerm Perm-rw
+control_at l ok main q context start lo hi zero =
+    let bounds : (i : ℕ) → i < 8 →
+            (0x47c7d8 ≤ toNat (start + i # 64)) × (toNat (start + i # 64) < 0x47c7e8) =
+        λ i small. let addr : toNat (start + i # 64) ≡ toNat start + i =
+            grind (toNat_add start (i # 64), BitVec.toNat_ofNat 64 i, hi, small) in
+        (omega (addr, lo), omega (addr, hi, small)) in
+    let cells = λ (i : ℕ) (small : i < 8).
+        let a = start + i # 64 in let b = bounds i small in
+        context.controls a b.0 b.1 ∙ initial_control_byte l ok a b.0 b.1 in
+    let known = read64_agree q.mem (launch_cpu launch).mem start
+        (λ i small. let b = bounds i small in
+            cells i small ∙ sym (initial_control_byte launch launch_ok (start + i # 64) b.0 b.1)) in
+    (known ∙ zero,
+     allPerm_of q.mem _ start 8 (λ i small. rw (cells i small) refl),
+     allPerm_of q.mem Option-r start 8 (λ i small. rw (cells i small) refl))
+
+pub controls_at_keep : (l : Launch) → launchOk k64 image l ≡ true → (main q : LinuxState) →
+    KeepContext l main q → NullControls q
+unfolding BitVec.toNat BitVec.ofNat
+controls_at_keep l ok main q context =
+    let f = control_at l ok main q context first_control omega omega initial_pair.0 in
+    let g = control_at l ok main q context second_control omega omega initial_pair.1 in
+    record {
+        first = f.0; second = g.0; first_writable = f.1; first_readable = f.2;
+        second_writable = g.1; second_readable = g.2;
+    }
+
+abbrev pub KeepHeadroom : Launch → LinuxState → Type 0
+KeepHeadroom l probe = toNat (probe.regs (12 # 5)) ≤ spAt k64 image l - (main_frame + frame_size)
+
+pub keep_stack_at_launch : (l : Launch) → launchOk k64 image l ≡ true →
+    (probe main q : LinuxState) → LaunchMainReady l probe main → KeepContext l main q →
+    KeepHeadroom l probe → KeepStack q × ContinuationFrame q
+unfolding start stackGap BitVec.sub BitVec.toNat BitVec.ofNat
+keep_stack_at_launch l ok probe main q ready context headroom =
+    let launch_room = room k64 image l ok in
+    let bounds = layout launch_room in
+    let above = stack_above_image l ok in
+    let main_sp = ap toNat ready.sp ∙ sp_nat launch_room in
+    let prefix : MainHeadroom l probe = omega headroom in
+    let main_stack = main_stack_at_launch l ok probe main ready prefix in
+    let caller_sp : toNat q.sp ≡ spAt k64 image l - main_frame =
+        grind (ap toNat context.sp, main_sp, launch_room.gap, above, BitVec.toNat_lt main.sp) in
+    let low : toNat (base q) ≡ spAt k64 image l - (main_frame + frame_size) =
+        grind (caller_sp, launch_room.gap, above, BitVec.toNat_lt q.sp) in
+    let permission = λ (a : Bits 64) (inside : l.top - l.size ≤ toNat a) (below : toNat a < l.top).
+        context.permissions a ∙ ready.old_stack_permissions a inside ∙ perm_stack launch_room a inside below in
+    let aligned : toNat q.sp % 16 ≡ 0 =
+        grind (caller_sp, main_sp, main_stack.align, launch_room.gap) in
+    (record {
+        aligned = aligned; room = omega (caller_sp, launch_room.gap, above);
+        guard = rw (context.x28, ready.stack_register, low) headroom;
+        writable = λ i small.
+          let target = base q + i # 64 in
+          let at : toNat target ≡ spAt k64 image l - (main_frame + frame_size) + i =
+              grind (toNat_add (base q) (i # 64), low, bounds.0, bounds.1, bounds.2, launch_room.roof, small) in
+          permission target (omega (at, launch_room.gap)) (omega (at, bounds.0, bounds.1, bounds.2, small));
+    }, record {
+        aligned = aligned; low = omega (caller_sp, launch_room.gap, above);
+        high = omega (caller_sp, bounds.1, launch_room.roof);
+        stack = λ i small.
+          let target = q.sp + i # 64 in
+          let at : toNat target ≡ spAt k64 image l - main_frame + i =
+              grind (toNat_add q.sp (i # 64), caller_sp, bounds.0, bounds.1, bounds.2, launch_room.roof, small) in
+          permission target (omega (at, launch_room.gap)) (omega (at, bounds.0, bounds.1, bounds.2, small));
+    })
+
+pub process_main_first_map : (l : Launch) → launchOk k64 image l ≡ true →
+    (probe main : LinuxState) → LaunchMainReady l probe main → KeepHeadroom l probe →
+    (ret out : LinuxState) × (events : List KernelEvent) ×
+      ProcSteps (singleProcWith (launch_mask l) main) events (singleProcWith (launch_mask l) out)
+      × MapCall ret out static_slot
+process_main_first_map l ok probe main ready headroom =
+    let grew : IterationHeadroom l probe = omega headroom in
+    let start = process_main_first_keep l ok probe main ready grew in
+    let entry = start.4 in
+    let context = start.8 in
+    let frames = keep_stack_at_launch l ok probe main start.1 ready context headroom in
+    let controls = controls_at_keep l ok main start.1 context in
+    let path = null_keep_reaches_map {svc = NoSvc} l ok start.1 entry.pc entry.running start.5 entry.size entry.link
+        context.text frames.0 controls frames.1 start.6 static_slot start.7 in
+    let tail = lift_pure_running (launch_mask l) path.2 path.4.running in
+    (path.0, path.1, _, procSteps_trans start.3 tail.1, path.4)
+
+pub process_launch_first_map_or_traps : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → KeepHeadroom l probe) →
+    (out : LinuxState) × (events : List KernelEvent) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+      (refusals : ℕ) × (refusals ≤ 7) ×
+      (((ret : LinuxState) × MapCall ret out static_slot)
+       ⊎ ((out.status ≡ Signaled (SIGTRAP # 7)) × (out.pc ≡ 0x410638 # 64)))
+process_launch_first_map_or_traps l ok bytes size headroom =
+    let launch = process_launch_reaches_main_or_traps l ok bytes size in
+    elim launch.5 [
+      inl ready ↦
+        let map = process_main_first_map l ok ready.0 launch.0 ready.1 (headroom ready.0 launch.0 ready.1) in
+        (map.1, _, procSteps_trans launch.2 map.3, launch.3, launch.4, inl (map.0, map.4))
+    | inr trapped ↦ (launch.0, launch.1, launch.2, launch.3, launch.4, inr trapped)
+    ]

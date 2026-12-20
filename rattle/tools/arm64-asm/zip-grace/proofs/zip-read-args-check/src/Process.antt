@@ -21,12 +21,14 @@ use X86.Std.BitVec
 use X86.Std.List
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
-from std.Path use ap, refl, subst, ◌≡◌, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
 from ZipGraceMainEntry use TextIntact
 from ZipGraceProcessStartup use NoSvc, lift_pure_running
 from ZipGraceReadArgs use VectorFrame, descriptor_to_read_for, count_of, selected_buffer
+from ZipGraceReadArgs.Decode use DecoderEntry
+from ZipGraceReadArgs.Eof use EofFrame, eof_calls_decoder
 from ZipGraceReadArgs.Result use ResultFrame, decides_read_result, outcome_pc, read_result_negative, reply_classifies
 from ZipGraceReadArgs.Success use SuccessFrame, next_used, success_pc, succeeds_to_eof_or_loop
 from ZipGraceReadCall use ReadTrap, ReadReturnFrame, requests_stdin, returns_from_read_reply_for
@@ -62,6 +64,7 @@ pub process_read_return : (mask : Bits 64) → (l : Launch) → launchOk k64 ima
       × ProcSteps (reading mask trap) events (singleProcWith mask out)
       × (out.pc ≡ 0x412834 # 64) × (x out 0 ≡ x reply 0)
       × (out.status ≡ Running) × (out.mem ≡ reply.mem) × (out.sp ≡ reply.sp + 16 # 64)
+      × (out.regs (19 # 5) ≡ reply.regs (19 # 5))
 unfolding threadAt AArch64.Linux.Threads.nthThread threadCpu updateThread applyCpu fromCpu setThread
 process_read_return mask l ok call trap reply dest count ready answer fp_away lr_away text frame =
     let blocked = record (mainThreadWith mask trap) { wait = InCall [] } in
@@ -71,7 +74,7 @@ process_read_return mask l ok call trap reply dest count ready answer fp_away lr
     let r = returns_from_read_reply_for {svc = NoSvc} l ok call trap reply dest count ready answer
         fp_away lr_away text frame in
     let resume = lift_pure_running mask r.1 r.6 in
-    (r.0, event ∷ resume.0, p_step receive resume.1, r.2, r.3, r.6, r.5, r.7)
+    (r.0, event ∷ resume.0, p_step receive resume.1, r.2, r.3, r.6, r.5, r.7, r.8)
 
 
 -- The caller frame lies immediately above the read stub's saved pair.
@@ -86,6 +89,7 @@ pub record Classified (trap out answer : LinuxState) : Type 0 where
     pub running : out.status ≡ Running
     pub sp : out.sp ≡ answer.sp + 16 # 64
     pub perms : (a : Bits 64) → Mem-perm out.mem a ≡ Mem-perm answer.mem a
+    pub descriptor_reg : out.regs (19 # 5) ≡ answer.regs (19 # 5)
     pub outside : (a : Bits 64) → Outside (out.sp + 1400 # 64) 8 a → out.mem.cells a ≡ answer.mem.cells a
     pub outcome :
         ((bytes : List (Bits 8)) × (x answer 0 ≡ List.length bytes # 64) × (out.pc ≡ 0x4128fc # 64)
@@ -116,6 +120,7 @@ process_decides_read_reply mask l ok call trap reply dest count ready answer fp_
     (d.0, _, procSteps_trans r.2 native.1, record {
         slot = d.2.slot ∙ r.4; running = d.2.running; sp = d.2.sp ∙ r.7;
         perms = λ a. d.2.perms a ∙ ap (λ m. Mem-perm m a) r.6;
+        descriptor_reg = d.2.descriptor_reg ∙ r.8;
         outside = λ a protected. d.2.outside a (subst (λ sp. Outside (sp + 1400 # 64) 8 a) d.2.sp protected) ∙ ap (λ m. m.cells a) r.6;
         outcome = elim (reply_classifies trap reply ready.number answer) [
           inl success ↦ inl (success.0, success.1, pc ∙ rw success.2 refl, success.3)
@@ -178,4 +183,105 @@ process_consumes_read_reply mask l ok call trap reply dest count ready answer fp
             branch = inl (good.0, good.1, good.3, rest.2.pc, rest.2.used_slot);
         })
     | inr fail ↦ (s, c.1, c.2, record { branch = inr fail })
+    ]
+
+pub record EofReply (s : LinuxState) (base reserved capacity used : Bits 64) : Type 0 where
+    pub aligned : toNat (s.sp + 16 # 64) % 16 ≡ 0
+    pub high : 0x4383f0 ≤ toNat (s.sp + 16 # 64)
+    pub roof : toNat (s.sp + 16 # 64) + 1816 < 2 ^ 64
+    pub stack : (i : ℕ) → i < 1816 → Mem-perm s.mem (s.sp + 16 # 64 + i # 64) ≡ some Perm-rw
+    pub descriptor : s.regs (19 # 5) ≡ s.sp + 16 # 64 + 1792 # 64
+    pub used_slot : Mem-readSized s.mem X64 false (s.sp + 16 # 64 + 96 # 64) ≡ used
+    pub base_slot : Mem-readSized s.mem X64 false (s.sp + 16 # 64 + 1792 # 64) ≡ base
+    pub reserved_slot : Mem-readSized s.mem X64 false (s.sp + 16 # 64 + 1800 # 64) ≡ reserved
+    pub capacity_slot : Mem-readSized s.mem X64 false (s.sp + 16 # 64 + 1808 # 64) ≡ capacity
+    pub fits : toNat used ≤ toNat capacity
+
+-- The two 8-byte subranges of the frame are disjoint.
+slots_apart : (sp : Bits 64) → (i j : ℕ) → toNat sp + 1816 < 2 ^ 64 →
+    i + 8 ≤ 1816 → j + 8 ≤ 1816 → (i + 8 ≤ j) ⊎ (j + 8 ≤ i) →
+    Apart (sp + i # 64) 8 (sp + j # 64) 8
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+slots_apart sp i j top first second (inl before) = grind (top, first, second, before)
+slots_apart sp i j top first second (inr after) = grind (top, first, second, after)
+
+negative_nonzero : (errno : ℕ) → 0 < errno → errno < 4096 → neg errno ≡ 0 # 64 → ⊥
+unfolding neg BitVec.sub BitVec.toNat BitVec.ofNat
+negative_nonzero errno positive small none = grind (positive, small, ap toNat none)
+
+pub process_eof_calls_decoder : (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true →
+    (call trap reply : LinuxState) → (dest count : Bits 64) → ReadTrap call trap dest count →
+    evalSvcRel LinuxSvc trap reply → x reply 0 ≡ 0 # 64 →
+    OutsideWrites dest (toNat count) trap.sp → OutsideWrites dest (toNat count) (trap.sp + 8 # 64) →
+    TextIntact l reply → ReadReturnFrame reply →
+    (base reserved capacity used : Bits 64) → EofReply reply base reserved capacity used →
+    (entry out : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (reading mask trap) events (singleProcWith mask out) × DecoderEntry entry out base used
+unfolding Mem-readSized success_pc BitVec.toNat BitVec.ofNat BitVec.add
+process_eof_calls_decoder mask l ok call trap reply dest count ready answer eof fp_away lr_away
+        text saved base reserved capacity used area =
+    let c = process_decides_read_reply mask l ok call trap reply dest count ready answer fp_away lr_away text saved
+        (record { aligned = area.aligned; high = area.high; roof = omega area.roof;
+            stack = λ i small. area.stack i (omega small) }) in
+    let s = c.0 in let outcome = c.3 in
+    let roof : toNat s.sp + 1816 < 2 ^ 64 = rw outcome.sp area.roof in
+    let at_result = s.sp + 1400 # 64 in
+    let offset : toNat at_result ≡ toNat s.sp + 1400 = toNat_add s.sp (1400 # 64) ∙ grind (roof) in
+    let same_slot : (i : ℕ) → i + 8 ≤ 1816 → (1408 ≤ i) ⊎ (i + 8 ≤ 1400) →
+        AArch64.Memory.Mem-read64 s.mem (s.sp + i # 64)
+          ≡ AArch64.Memory.Mem-read64 reply.mem (reply.sp + 16 # 64 + i # 64) =
+        λ i inside apart.
+            let safe = slots_apart s.sp 1400 i roof omega inside apart in
+            read64_agree s.mem reply.mem (s.sp + i # 64)
+                (λ j small. outcome.outside (s.sp + i # 64 + j # 64)
+                    (outside_shift at_result (s.sp + i # 64) 8 8 j safe small))
+              ∙ ap (λ sp. AArch64.Memory.Mem-read64 reply.mem (sp + i # 64)) outcome.sp in
+    let intact : TextIntact l s = λ a lo hi.
+        let safe : Outside at_result 8 a =
+            grind (area.high, roof, hi, ap toNat outcome.sp, offset) in
+        outcome.outside a safe ∙ text a lo hi in
+    elim outcome.outcome [
+      inr failure ↦ absurd (negative_nonzero failure.0 failure.1 failure.2 (sym failure.3 ∙ eof))
+    | inl good ↦
+        let before : SuccessFrame s used (0 # 64) = record {
+            aligned = ap (λ sp. toNat sp % 16) outcome.sp ∙ area.aligned;
+            high = rw outcome.sp area.high;
+            roof = omega roof;
+            stack = λ i small. outcome.perms (s.sp + i # 64) ∙ rw outcome.sp (area.stack i (omega small));
+            used_slot = same_slot 96 omega (inr omega) ∙ area.used_slot;
+            count_slot = outcome.slot ∙ eof;
+        } in
+        let e = succeeds_to_eof_or_loop {svc = NoSvc} l ok s intact good.2 outcome.running used (0 # 64) before in
+        let post = e.0 in let d = e.2 in
+        let zero_count : ((0 # 64) == (0 # 64)) ≡ true = refl in
+        let next_slot : (i : ℕ) → 1792 ≤ i → i + 8 ≤ 1816 →
+            AArch64.Memory.Mem-read64 post.mem (post.sp + i # 64)
+              ≡ AArch64.Memory.Mem-read64 reply.mem (reply.sp + 16 # 64 + i # 64) =
+            λ i lo hi.
+                let previous = s.sp + i # 64 in
+                let a1 = slots_apart s.sp 96 i roof omega hi (inl (omega lo)) in
+                let a2 = slots_apart s.sp 1464 i roof omega hi (inl (omega lo)) in
+                ap (λ sp. AArch64.Memory.Mem-read64 post.mem (sp + i # 64)) d.sp
+                  ∙ read64_agree post.mem s.mem previous
+                    (λ j small. d.outside (previous + j # 64)
+                        (outside_shift (s.sp + 96 # 64) previous 8 8 j a1 small)
+                        (outside_shift (s.sp + 1464 # 64) previous 8 8 j a2 small))
+                  ∙ same_slot i hi (inl (omega lo)) in
+        let sp = d.sp ∙ outcome.sp in
+        let start : EofFrame post base reserved capacity used = record {
+            aligned = ap (λ p. toNat p % 16) sp ∙ area.aligned;
+            high = rw sp area.high; roof = rw sp area.roof;
+            stack = λ i small. d.perms (post.sp + i # 64)
+                ∙ outcome.perms (post.sp + i # 64) ∙ rw sp (area.stack i small);
+            descriptor = d.descriptor_reg ∙ outcome.descriptor_reg ∙ area.descriptor
+                ∙ ap (λ p. p + 1792 # 64) (sym sp);
+            used_slot = d.used_slot ∙ ap (λ zero. next_used zero used (0 # 64)) zero_count;
+            base_slot = next_slot 1792 omega omega ∙ area.base_slot;
+            reserved_slot = next_slot 1800 omega omega ∙ area.reserved_slot;
+            capacity_slot = next_slot 1808 omega omega ∙ area.capacity_slot;
+            fits = area.fits;
+        } in
+        let b = eof_calls_decoder {svc = NoSvc} l ok post d.text (d.pc ∙ ap success_pc zero_count) d.running base reserved capacity used start in
+        let next = lift_pure_running mask (AArch64.Proofs.Sym.steps_app e.1 b.2) b.3.running in
+        (b.0, b.1, _, procSteps_trans c.2 next.1, b.3)
     ]

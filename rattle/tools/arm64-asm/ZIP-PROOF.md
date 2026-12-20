@@ -69,7 +69,8 @@ byte-specific proofs and rerun the native tests on the new file.
    sanitized launch signal mask, records the SIGPIPE installation,
    and reaches `__rt_main` or the linked `SIGTRAP`. Given stack
    headroom, the successful path continues through the first allocator's
-   empty-cache scan and return, then enters `heap::alloc::kept::keep`.
+   empty-cache scan and return, completes the null `heap::alloc::kept::keep`
+   path, and reaches the first mapping call.
    The executable runner theorem covers the first scan iteration.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
@@ -87,9 +88,12 @@ byte-specific proofs and rerun the native tests on the new file.
    then follows the linked continuation to the error branch or EOF, or
    returns to the loop header with the used length incremented by the
    positive byte count.
-   A separate theorem checks the call to `decompress::decode` from a
-   prepared input slice, including its return address and result slot.
-   Connecting that slice to the EOF state remains open.
+   From a blocking read's zero-length reply and a valid caller-frame
+   descriptor, the process checks the linked EOF branch, builds the
+   input slice and enters `decompress::decode` with the accumulated
+   length, result slot and return address. The captured MIR constructs
+   and passes a slice with the matching pointer and length. Establishing
+   the descriptor and ownership throughout the read loop remains open.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -114,7 +118,12 @@ byte-specific proofs and rerun the native tests on the new file.
    those premises.
    The shared distance-one proof covers runs of 1 through 15 bytes from
    the initial writable window and stack premises. It proves exact byte
-   effects and stack lifetimes. Longer runs use a separate bulk loop.
+   effects and stack lifetimes. For longer runs, the MIR denotation
+   now reduces to two checked copy loops with explicit temporary
+   allocations, loads, stores, and frees. A simulation connects those
+   loops to the native return given explicit source memory-operation and
+   history witnesses. Deriving those witnesses from the caller's initial
+   window and stack state remains open.
    The linked `rt_f27` near-match dispatch follows the guards, helper
    call, result store, and join. Its shared proof takes the actual MIR
    call step and resumes the caller with the helper's exit witness. The
@@ -129,9 +138,13 @@ byte-specific proofs and rerun the native tests on the new file.
    proof matches three storage allocations and a linked static lookup to
    the native frame. The first allocator scans all 16 empty cache
    slots, preserves their zero values, restores the saved registers, and
-   returns null to main at `0x410e38`. The captured MIR exit produces the
-   same null. Refinement of the MIR scan and execution of the subsequent
-   allocator call remain open.
+   returns null to main at `0x410e38`. The complete captured MIR scan
+   also runs to a provenance-free null using the one KEPT static at
+   its linked address. The paired theorem checks the slot addresses,
+   the null result, and the empty-cache postcondition. The next native
+   call loads and performs a zero-to-zero compare-and-swap on each of
+   the two cache control words, returns and reaches the mapping call.
+   The mapping call's execution and continuation remain open.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
