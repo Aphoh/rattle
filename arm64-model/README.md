@@ -64,7 +64,9 @@ pages (`Abi.PageSize`):
     fails with an error from outside the process; to a closed pipe, SIGPIPE ends the process unless
     its handler is SIG_IGN, and then the call gives EPIPE.
   - `rt_sigaction(sig, act, NULL, 8)`: records `act`'s handler, or EINVAL and EFAULT.
-  - `prlimit64(0, resource, NULL, old)`: any limits with the soft one at most the hard one.
+  - `prlimit64(0, resource, NULL, old)`: the stack's soft and hard limits from the launch (`Launch.stackSoft`,
+    `stackHard`; nothing sets them), and for another resource any limits with the soft one at most
+    the hard one.
   - `sysinfo`: any 112 bytes. `sched_yield`: 0.
   - `futex`: with one thread a wake wakes no one, and a wait gives EAGAIN, ETIMEDOUT or EFAULT.
 
