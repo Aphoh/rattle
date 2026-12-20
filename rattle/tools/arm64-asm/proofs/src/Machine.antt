@@ -1,0 +1,195 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A deliberately partial decoder for this leaf function. Unsupported encodings
+-- fault, including all 32-bit register writes. Register 31 denotes SP as a
+-- memory base or in the immediate operations here, and XZR in register ADD.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use all_below, eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+pub data Inst : Type 0 where
+  add sub : (rd rn rm : ℕ) → Inst
+  load store : (rt offset : ℕ) → Inst
+  save_pair restore_pair : (rt rt2 : ℕ) → Inst
+  from_sp to_sp reserve branch ret : ℕ → Inst
+  breakpoint unsupported : Inst
+
+abbrev pub select : List (Bool × Inst) → Inst
+select [] = unsupported
+select (test ∷ rest) = cond test.0 test.1 (select rest)
+
+-- Shifted-register ADD/SUB, LSL #0. A mask on bits 15:10 excludes
+-- nonzero shifts. Unsigned-offset LDR/STR and the two pair forms use SP.
+abbrev pub decode : ℕ → Inst
+decode w =
+  let d = w % 32 in
+  let n = w / 32 % 32 in
+  let m = w / 65536 % 32 in
+  let t = w / 1024 % 32 in
+  let off = w / 1024 % 4096 in
+  let sp = eqb n 31 in
+  let plain = eqb (w / 1024 % 64) 0 in
+  select [
+    (eqb (w / 0x200000) (0x8b000000 / 0x200000) && plain, add d n m),
+    (eqb (w / 0x200000) (0xcb000000 / 0x200000) && plain, sub d n m),
+    (eqb (w / 0x400000) (0xf9000000 / 0x400000) && sp, store d (8 * off)),
+    (eqb (w / 0x400000) (0xf9400000 / 0x400000) && sp, load d (8 * off)),
+    (eqb (w / 32768) (0xa9bf0000 / 32768) && sp, save_pair d t),
+    (eqb (w / 32768) (0xa8c10000 / 32768) && sp && not (eqb d t), restore_pair d t),
+    (eqb (w / 32) (0x910003e0 / 32) && ltb d 31, from_sp d),
+    (eqb (w / 1024) (0x91000000 / 1024) && eqb d 31 && ltb n 31, to_sp n),
+    (eqb (w / 0x400000) (0xd1000000 / 0x400000) && sp && eqb d 31, reserve off),
+    (eqb (w / 0x2000000) (0x14000000 / 0x2000000), branch (4 * (w % 0x2000000))),
+    (eqb (w / 1024) (0xd65f0000 / 1024) && eqb d 0, ret n),
+    (eqb w 0xd4200000, breakpoint)
+  ]
+
+pub decode_add9 : decode 0x8b0a0129 ≡ add 9 9 10
+decode_add9 = refl
+
+pub decode_sub9 : decode 0xcb0a0129 ≡ sub 9 9 10
+decode_sub9 = refl
+
+-- As in Processor.Image, code is immutable. Snapshot one bounded executable
+-- interval as little-endian words. Invalid or inaccessible bytes give the
+-- reserved word 0, so a fetch there cannot succeed.
+pub record Image : Type 0 where
+  pub byte : ℕ → ℕ
+  pub executable : ℕ → Bool
+
+abbrev pub read32 : Image → ℕ → ℕ
+read32 im p =
+  cond (all_below 4 (λ k. im.executable (p + k) && ltb (im.byte (p + k)) 256))
+    (im.byte p + 256 * (im.byte (p + 1) + 256 * (im.byte (p + 2) + 256 * im.byte (p + 3)))) 0
+
+abbrev pub snapshot : Image → ℕ → ℕ → List ℕ
+snapshot im p zero = []
+snapshot im p (suc n) = read32 im p ∷ snapshot im (p + 4) n
+
+abbrev pub fetch : ℕ → List ℕ → ℕ → Inst
+fetch start code pc =
+  cond (eqb (start % 4) 0 && leb start pc && eqb (pc % 4) 0) (decode (get_or code ((pc - start) / 4) 0)) unsupported
+
+abbrev pub limit : ℕ
+limit = 2 ^ 64
+
+-- Offset 0 denotes the lowest byte of the private 48-byte frame. Aligned
+-- 64-bit cells suffice because no instruction here accesses partial cells.
+-- Other memory is a separate byte function and instructions cannot write it.
+pub record State : Type 0 where
+  pub pc : ℕ
+  pub sp : ℕ
+  pub x : ℕ → ℕ
+  pub nzcv : ℕ
+  pub stack : ℕ → ℕ
+  pub outside : ℕ → ℕ
+
+abbrev pub byte_at : ℕ → State → ℕ → ℕ
+byte_at base s p =
+  let i = p - base in
+  cond (leb base p && ltb i 48) (s.stack (i / 8 * 8) / 256 ^ (i % 8) % 256) (s.outside p)
+
+-- General register access uses XZR, never SP. Compute both operands before
+-- updating the destination, including when the destination aliases a source.
+abbrev pub put : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+put f i v j = cond (eqb i j) v (f j)
+
+abbrev pub read : State → ℕ → ℕ
+read s i = cond (eqb i 31) 0 (s.x i)
+
+abbrev pub write : State → ℕ → ℕ → State
+write s i v = cond (eqb i 31) s (record s { x = put s.x i v })
+
+pub data Outcome : Type 0 where
+  fault : Outcome
+  running : State → Outcome
+
+abbrev pub next : State → Outcome
+next s = running (record s { pc = s.pc + 4 })
+
+abbrev pub valid_sp : ℕ → Bool
+valid_sp sp = leb sp 48 && eqb (sp % 16) 0
+
+abbrev pub slot : State → ℕ → Bool
+slot s k = valid_sp s.sp && eqb (k % 8) 0 && leb (s.sp + k + 8) 48
+
+-- Turn an absolute frame pointer back into a relative SP. Offset 49
+-- represents an address below this frame and fails valid_sp.
+abbrev pub offset_of : ℕ → ℕ → ℕ
+offset_of base p = cond (leb base p) (p - base) 49
+
+abbrev pub exec : ℕ → Inst → State → Outcome
+exec base (add d n m) s = next (write s d ((read s n + read s m) % limit))
+exec base (sub d n m) s = next (write s d ((read s n + limit - read s m) % limit))
+exec base (store t k) s =
+  cond (slot s k) (next (record s { stack = put s.stack (s.sp + k) (read s t) })) fault
+exec base (load t k) s = cond (slot s k) (next (write s t (s.stack (s.sp + k)))) fault
+exec base (save_pair a b) s =
+  cond (valid_sp s.sp && leb 16 s.sp)
+    (next (record s {
+      sp = s.sp - 16;
+      stack = put (put s.stack (s.sp - 16) (read s a)) (s.sp - 8) (read s b)
+    })) fault
+exec base (restore_pair a b) s =
+  cond (slot s 8)
+    (next (record (write (write s a (s.stack s.sp)) b (s.stack (s.sp + 8))) { sp = s.sp + 16 })) fault
+exec base (reserve k) s =
+  cond (leb k s.sp && valid_sp (s.sp - k)) (next (record s { sp = s.sp - k })) fault
+exec base (from_sp d) s = next (write s d (base + s.sp))
+exec base (to_sp n) s =
+  let sp = offset_of base (read s n) in
+  cond (valid_sp sp) (next (record s { sp = sp })) fault
+exec base (branch k) s = running (record s { pc = s.pc + k })
+exec base (ret n) s = running (record s { pc = read s n })
+exec base breakpoint s = fault
+exec base unsupported s = fault
+
+abbrev pub step : ℕ → ℕ → List ℕ → Outcome → Outcome
+step base start code fault = fault
+step base start code (running s) = exec base (fetch start code s.pc) s
+
+abbrev pub run : ℕ → ℕ → List ℕ → ℕ → Outcome → Outcome
+run base start code zero out = out
+run base start code (suc n) out = run base start code n (step base start code out)
+
+-- No distinctness condition on the operand registers is needed.
+pub add_step : (base start : ℕ) (code : List ℕ) (s : State) (d n m : ℕ) →
+    fetch start code s.pc ≡ add d n m →
+    step base start code (running s) ≡ next (write s d ((read s n + read s m) % limit))
+add_step base start code s d n m h = ap (λ op. exec base op s) h
+
+-- The partial decoder accepts B only with a clear sign bit (imm26 < 2^25).
+pub backward_branch_unsupported : decode 0x17ffffff ≡ unsupported
+backward_branch_unsupported = refl
+
+-- Witness the successor of each instruction in a finite execution. This is
+-- the local analogue of MayRun, under the frame rights checked by the caller.
+abbrev pub MayRun : ℕ → ℕ → List ℕ → Outcome → Type 0
+MayRun base start code out = (t : State) × (step base start code out ≡ running t)
+
+abbrev pub Safe : ℕ → ℕ → List ℕ → ℕ → Outcome → Type 0
+Safe base start code zero out = Unit
+Safe base start code (suc n) out = MayRun base start code out × Safe base start code n (step base start code out)
+
+is_running : Outcome → Bool
+is_running fault = false
+is_running (running s) = true
+
+stuck : (b p : ℕ) (code : List ℕ) (n : ℕ) → run b p code n fault ≡ fault
+stuck b p code zero = refl
+stuck b p code (suc n) = stuck b p code n
+
+successor : (b p : ℕ) (code : List ℕ) (n : ℕ) (out : Outcome) (s : State) →
+    run b p code n out ≡ running s → (t : State) × (out ≡ running t)
+unfolding is_running
+successor b p code n fault s h = absurd (false≢true (ap is_running (sym (stuck b p code n) ∙ h)))
+successor b p code n (running t) s h = (t, refl)
+
+pub safe_run : (b p : ℕ) (code : List ℕ) (n : ℕ) (out : Outcome) (s : State) →
+    run b p code n out ≡ running s → Safe b p code n out
+safe_run b p code zero out s h = tt
+safe_run b p code (suc n) out s h =
+  (successor b p code n (step b p code out) s h, safe_run b p code n (step b p code out) s h)

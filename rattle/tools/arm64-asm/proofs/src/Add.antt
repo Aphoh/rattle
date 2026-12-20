@@ -1,0 +1,115 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Arm64.Machine use Image, Outcome, Safe, State, safe_run, byte_at, fault, limit, next, offset_of, put, run, running, snapshot, valid_sp
+from native.Bool use all_below, eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from std.List use List, [], ◌∷◌
+
+-- Whole-program rt_f1, item 12617cb16359a5d5.
+abbrev pub entry : ℕ
+entry = 0x4109dc
+
+abbrev pub words : List ℕ
+words = [
+  0xa9bf7bfd, 0x910003fd, 0xd10083ff, 0xf90003e0, 0xf90007e1,
+  0xf94003e9, 0xf94007ea, 0x8b0a0129, 0xf9000be9, 0xf9400be0,
+  0x14000002, 0xd4200000, 0x910003bf, 0xa8c17bfd, 0xd65f03c0
+  ]
+
+-- An invocation supplies the base of the frame, 48 bytes below incoming
+-- SP. Initial contents of all six slots and scratch registers are arbitrary.
+pub record Call : Type 0 where
+  pub base : ℕ
+  pub x : ℕ → ℕ
+  pub nzcv : ℕ
+  pub stack : ℕ → ℕ
+  pub outside : ℕ → ℕ
+  pub readable : ℕ → Bool
+  pub writable : ℕ → Bool
+  pub private_byte : ℕ → Bool
+
+abbrev pub initial : Call → State
+initial c = record { pc = entry; sp = 48; x = c.x; nzcv = c.nzcv; stack = c.stack; outside = c.outside }
+
+abbrev pub ready : Call → Bool
+ready c =
+  eqb (c.base % 16) 0 && ltb (c.base + 48) limit &&
+  (leb (c.base + 48) entry || leb (entry + 60) c.base) &&
+  all_below 48 (λ i. c.readable (c.base + i) && c.writable (c.base + i) && c.private_byte (c.base + i)) &&
+  all_below 31 (λ i. ltb (c.x i) limit) && eqb (c.x 30 % 4) 0
+
+-- A single check grants read/write access to the entire private frame.
+-- Each stack instruction still checks the bounds and alignment of its access.
+abbrev pub invoke : Image → Call → Outcome
+invoke im c = cond (ready c) (run c.base entry (snapshot im entry 15) 14 (running (initial c))) fault
+
+abbrev pub sum64 : Call → ℕ
+sum64 c = (c.x 0 + c.x 1) % limit
+
+abbrev pub spills : Call → ℕ → ℕ
+spills c =
+  let saved = put (put c.stack 32 (c.x 29)) 40 (c.x 30) in
+  put (put (put saved 0 (c.x 0)) 8 (c.x 1)) 16 (sum64 c)
+
+-- After B +8, just before restoring SP from X29.
+abbrev pub epilogue : Call → State
+epilogue c =
+  let saved = put c.x 29 (c.base + 32) in
+  let args = put (put saved 9 (c.x 0)) 10 (c.x 1) in
+  record (initial c) {
+    pc = entry + 48; sp = 0; stack = spills c;
+    x = put (put args 9 (sum64 c)) 0 (sum64 c)
+  }
+
+abbrev pub final_state : Call → State
+final_state c = record (epilogue c) {
+  pc = c.x 30; sp = 48; x = put (put (epilogue c).x 29 (c.x 29)) 30 (c.x 30)
+}
+
+pub body : (c : Call) → run c.base entry words 11 (running (initial c)) ≡ running (epilogue c)
+body c = refl
+
+offset : (base : ℕ) → offset_of base (base + 32) ≡ 32
+offset base = grind_qf
+
+pub restore : (c : Call) → run c.base entry words 3 (running (epilogue c)) ≡ running (final_state c)
+restore c =
+  ap (λ p. run c.base entry words 2 (cond (valid_sp p) (next (record (epilogue c) { sp = p })) fault))
+    (offset c.base)
+
+pub execute : (c : Call) → run c.base entry words 14 (running (initial c)) ≡ running (final_state c)
+execute c = ap (run c.base entry words 3) (body c) ∙ restore c
+
+pub record Returns (c : Call) (t : State) : Type 0 where
+  pub result : t.x 0 ≡ (c.x 0 + c.x 1) % limit
+  pub return_pc : t.pc ≡ c.x 30
+  pub restored_sp : c.base + t.sp ≡ c.base + 48
+  pub flags : t.nzcv ≡ c.nzcv
+  pub unchanged : (i : ℕ) → i ≢ 0 → i ≢ 9 → i ≢ 10 → t.x i ≡ c.x i
+  pub frame : (p : ℕ) → (p < c.base) ⊎ (c.base + 48 ≤ p) →
+      byte_at c.base t p ≡ byte_at c.base (initial c) p
+
+preserved : (c : Call) (i : ℕ) → i ≢ 0 → i ≢ 9 → i ≢ 10 → (final_state c).x i ≡ c.x i
+preserved c i a b d = grind_qf
+
+outside_frame : (c : Call) (p : ℕ) → (p < c.base) ⊎ (c.base + 48 ≤ p) →
+    byte_at c.base (final_state c) p ≡ byte_at c.base (initial c) p
+outside_frame c p h =
+  let excluded : (leb c.base p && ltb (p - c.base) 48) ≡ false = grind_qf in
+  rw excluded refl
+
+-- The loaded image must contain the exact words, including the skipped BRK.
+-- Neither the ELF loader nor a MIR denotation is assumed as an axiom.
+pub add_returns : (im : Image) (c : Call) → snapshot im entry 15 ≡ words → ready c ≡ true →
+    (t : State) × (invoke im c ≡ running t) × Safe c.base entry (snapshot im entry 15) 14 (running (initial c)) × Returns c t
+add_returns im c loaded legal =
+  let code = snapshot im entry 15 in
+  let run_code = λ (ws : List ℕ). run c.base entry ws 14 (running (initial c)) in
+  let ran = ap run_code loaded ∙ execute c in
+  (final_state c, ap (λ b. cond b (run_code code) fault) legal ∙ ran,
+    safe_run c.base entry code 14 (running (initial c)) (final_state c) ran,
+    record { result = refl; return_pc = refl; restored_sp = refl; flags = refl;
+      unchanged = preserved c; frame = outside_frame c })
