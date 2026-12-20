@@ -9,7 +9,7 @@ use AArch64.Linux.Abi.{
     EAGAIN, EFAULT, EINTR, EINVAL, ENOMEM, ETIMEDOUT, PageSize, SIGABRT, SIGALRM, SIGHUP, SIGINT,
     SIGKILL, SIGPIPE, SIGQUIT, SIGRTMIN, SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2, SIG_BLOCK, SIG_DFL,
     SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, sigset_size, sys_clone, sys_exit, sys_exit_group, sys_futex,
-    sys_mmap, sys_munmap, sys_ppoll, sys_rt_sigaction, sys_rt_sigprocmask, sys_write, timespec_size
+    pollfd_size, sys_mmap, sys_munmap, sys_ppoll, sys_rt_sigaction, sys_rt_sigprocmask, sys_write, timespec_size
 }
 use AArch64.Linux.Load.{Image, Launch, start}
 use AArch64.Linux.Process.{
@@ -25,10 +25,10 @@ use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Init.{
     Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, false, if◌then◌else◌, modNat,
-    none, refl, some, subNat, suc, true, zero, !◌, ~~~◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌++◌, ◌+◌,
+    mulNat, none, refl, some, subNat, suc, true, zero, !◌, ~~~◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
     ◌-◌, ◌<◌, ◌<<<◌, ◌==◌, ◌^◌, ◌|||◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
 }
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 use std.Path.{ap, subst, sym}
 
 -- Linux hands out no thread id at or above `PID_MAX_LIMIT` (include/linux/threads.h: 4 * 1024 * 1024
@@ -276,9 +276,16 @@ pub data KernelEvent : Type 0 where
   ev_futex_wake : (tid : Nat) (addr : Bits 64) (woken : Nat) → KernelEvent
   ev_futex_timeout : (tid : Nat) (addr : Bits 64) → KernelEvent
   ev_futex_eintr : (tid : Nat) (addr : Bits 64) → KernelEvent
-  ev_ppoll : (tid : Nat) (nfds : Nat) (result : Bits 64) → KernelEvent
+  -- `ppoll(fds, nfds, tmo, sigmask)`: whether there is a timeout, the bytes Linux read (the
+  -- `pollfd` entries, then the timeout if any), the entries it wrote back (none if it failed),
+  -- and the result.
+  ev_ppoll : (tid nfds : Nat) (timed : Bool) (sigmask : Bits 64) (sent received : List (List (Bits 8)))
+      (result : Bits 64) → KernelEvent
   ev_sigaction : (tid : Nat) (sig : Nat) (handler : Bits 64) → KernelEvent
-  ev_sigprocmask : (tid : Nat) (how mask : Bits 64) → KernelEvent
+  -- `rt_sigprocmask(how, set, oldset, size)`, which gives 0: the 8 bytes Linux read at `set` (none
+  -- if it is NULL), the old mask's bytes it wrote at `oldset` (none if it is NULL), and the new mask.
+  ev_sigprocmask : (tid : Nat) (how : Bits 64) (sent : Option (List (Bits 8))) (oldset size : Bits 64)
+      (received : List (Bits 8)) (mask : Bits 64) → KernelEvent
   ev_signal : (sig : Nat) (fatal : Bool) → KernelEvent
 
 unfoldable pub svcEvent : Nat → LinuxState → LinuxState → KernelEvent
@@ -295,7 +302,12 @@ svcEvent tid s s' =
       if x s' 0 == 0 # 64 then ev_munmap tid (x s 0) (pages s.os.page (Bits.toNat (x s 1)))
       else ev_none
     else if x s 8 == sys_ppoll then
-      ev_ppoll tid (Bits.toNat (x s 1)) (x s' 0)
+      ev_ppoll tid (Bits.toNat (x s 1)) (! (x s 2 == 0 # 64)) (x s 3)
+        (readBytes s.mem (x s 0) (Bits.toNat (x s 1) * pollfd_size)
+          ∷ (if x s 2 == 0 # 64 then [] else [ readBytes s.mem (x s 2) timespec_size ]))
+        (if ltb (Bits.toNat (x s' 0)) (2 ^ 63)
+          then [ readBytes s'.mem (x s 0) (Bits.toNat (x s 1) * pollfd_size) ] else [])
+        (x s' 0)
     else if x s 8 == sys_rt_sigaction then
       if x s' 0 == 0 # 64 && ! (x s 1 == 0 # 64) then
         ev_sigaction tid (Bits.toNat (x s 0)) (s'.os.handlers (Bits.toNat (x s 0)))
@@ -444,7 +456,10 @@ pub data ProcStep : ProcessState → KernelEvent → ProcessState → Type 0 whe
         ⊎ (((tx t 1 == 0 # 64) ≡ false) × (Mem-canRead p.mem (tx t 1) sigset_size ≡ true)
           × (updateMask (tx t 0) t.blocked (Mem-read64 p.mem (tx t 1)) ≡ some newBlocked))
       → ((tx t 2 == 0 # 64) ≡ true) ⊎ (Mem-canWrite p.mem (tx t 2) sigset_size ≡ true)
-      → ProcStep p (ev_sigprocmask t.tid (tx t 0) newBlocked)
+      → ProcStep p
+          (ev_sigprocmask t.tid (tx t 0)
+            (if tx t 1 == 0 # 64 then none else some (readBytes p.mem (tx t 1) sigset_size))
+            (tx t 2) (tx t 3) (if tx t 2 == 0 # 64 then [] else le64 t.blocked) newBlocked)
           (record p {
             mem = if tx t 2 == 0 # 64 then p.mem else writeBytes p.mem (tx t 2) (le64 t.blocked);
             threads = setThread p.threads i (record (retThread t (0 # 64)) { blocked = newBlocked });
