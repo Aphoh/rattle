@@ -1,0 +1,228 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- AAPCS64 as the ARM64 backend's whole-program mode uses it (`tools/arm64-asm/src/abi.rt` and
+-- `whole/frame.rt`), as the `Abi` of `Processor.aarch64`. The x86 instance's target-independent part
+-- is reused: a value's bytes (`Holds`), `Passing` by size, and signatures. Only where words go is A64's.
+--
+-- Argument word k is in x_k below 8, and at sp + 8 (k - 8) from there. A value of up to 16 bytes
+-- aligned to 16 starts at an even word, and a two-word value that would start at x7 starts on the
+-- stack. A value larger than 16 bytes goes by address, and so does such a result, into the buffer that
+-- x8 points at; smaller results come back in x0 and x1. The return address is in x30, sp is 16-aligned
+-- and comes back unchanged, and x19..x29 are kept. Every value takes words, a float too. A call
+-- through a pointer takes the same way, and the backend uses no tables or thread pointer.
+from Arm64Refinement.Processor use Abi, Registers, aarch64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use
+    Holds, Passing, Signature, by_address, bytes_from, in_two_words, not_passed, padded,
+    passing_by_size, signature_by, type_of, type_size, word_bytes
+from RattleFunction.Processor use Cpu, Encoding, Processor, Routine, Setting, function, wait, wake
+from RattleFunction.Operations use number
+from RattleLanguage.Syntax use u32
+from RattleFunctionTests.Toy use no_cache
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Value
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use X86.Base.Bits
+
+-- What MIR's semantics knows of AArch64 Linux with 4 KiB pages is what it knows of x86-64: LP64,
+-- little-endian, integers aligned to at most 16, atomics up to 8 bytes, and fetches other than
+-- adding and subtracting done by a loop.
+abbrev pub aarch64_linux : Target
+aarch64_linux = x86_64
+
+abbrev pub signature_for : Declarations → (arguments : List Value) (result : Concrete) → Signature
+signature_for declarations arguments result =
+    signature_by (λ ty. passing_by_size (type_size declarations ty)) arguments result
+
+-- `Slot::allocate`: such a value starts at an even word.
+abbrev pub paired_of : Option Layout → Bool
+paired_of (some layout) = leb 16 layout.align && ltb 0 layout.size && leb layout.size 16
+paired_of none = false
+
+abbrev pub is_paired : Declarations → Value → Bool
+is_paired declarations value = paired_of (layout_of declarations (type_of value))
+
+abbrev pub words_of : Passing → ℕ
+words_of not_passed = 0
+words_of in_two_words = 2
+words_of _ = 1
+
+-- `abi::place`, after `Slot::allocate`.
+abbrev pub first_word : Passing → (paired : Bool) (next : ℕ) → ℕ
+first_word passing paired next =
+    let even = cond paired (next + next % 2) next in
+    cond (eqb (words_of passing) 2 && eqb even 7) 8 even
+
+abbrev pub after_arguments : Declarations → List Passing → List Value → (next : ℕ) → ℕ
+after_arguments declarations (passing ∷ others) (value ∷ rest) next =
+    after_arguments declarations others rest
+      (first_word passing (is_paired declarations value) next + words_of passing)
+after_arguments _ _ _ next = next
+
+abbrev pub x : Cpu Registers → (index : ℕ) → ℕ
+x cpu index = Bits.toNat (cpu.registers.regs (Bits.ofNat 5 index))
+
+abbrev pub sp_of : Cpu Registers → ℕ
+sp_of cpu = Bits.toNat cpu.registers.sp
+
+abbrev pub callee_saved : List ℕ
+callee_saved = [ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29 ]
+
+abbrev pub result_bytes_by : Passing → (buffer : ℕ) → Cpu Registers → ℕ → ℕ
+result_bytes_by by_address buffer s = bytes_from buffer s.bytes
+result_bytes_by in_two_words _ s = word_bytes (x s 0 + 2 ^ 64 * x s 1)
+result_bytes_by _ _ s = word_bytes (x s 0)
+
+-- One call, which starts with `start`.
+mod _ (setting : Setting) (arguments : List Value) (result : Concrete) (start : Cpu Registers) where
+  abbrev pub signature : Signature
+  signature = signature_for setting.program.declarations arguments result
+
+  abbrev pub argument_word : (k : ℕ) → ℕ
+  argument_word k = cond (ltb k 8) (x start k) (load 8 (sp_of start + 8 * (k - 8)) start.bytes)
+
+  -- The callee may overwrite the words that are passed on the stack, but not what they point to.
+  abbrev pub arguments_end : ℕ
+  arguments_end =
+      sp_of start
+        + 8 * (after_arguments setting.program.declarations signature.parameters arguments 0 - 8)
+
+  -- Where a value that goes by address is, padded to whole words.
+  abbrev pub place_for : Concrete → (address : ℕ) → Range
+  place_for ty address = range address (padded (type_size setting.program.declarations ty))
+
+  abbrev pub result_place : Range
+  result_place = elim signature.result [
+    | by_address ↦ place_for result (x start 8)
+    | _ ↦ range arguments_end 0
+  ]
+
+  mod _ (Stands : Encoding) (is_private : (address : ℕ) → Bool) where
+    -- These bytes are in a caller's frame, where MIR can't reach them.
+    pub record IsInCaller (part : Range) : Type 0 where
+      pub is_above : (arguments_end ≤ part.start) × (end_of part ≤ end_of setting.stack)
+      pub each : (address : ℕ) → in_range part address ≡ true → is_private address ≡ true
+
+    abbrev pub HasArgument : Passing → Value → (first : ℕ) → Type 0
+    HasArgument not_passed _ _ = Unit
+    HasArgument in_two_words value k = Holds setting.program.declarations Stands value (
+        word_bytes (argument_word k + 2 ^ 64 * argument_word (k + 1)))
+    HasArgument by_address value k =
+        IsInCaller (place_for (type_of value) (argument_word k))
+        × Holds setting.program.declarations Stands value (bytes_from (argument_word k) start.bytes)
+    HasArgument _ value k =
+        Holds setting.program.declarations Stands value (word_bytes (argument_word k))
+
+    abbrev pub HasArguments : List Passing → List Value → (next : ℕ) → Type 0
+    HasArguments (passing ∷ others) (value ∷ rest) next =
+        let k = first_word passing (is_paired setting.program.declarations value) next in
+        HasArgument passing value k × HasArguments others rest (k + words_of passing)
+    HasArguments _ _ _ = Unit
+
+    -- `room` is how much stack the callee may use below sp.
+    pub record IsStart (room : ℕ) : Type 0 where
+      pub has_arguments : HasArguments signature.parameters arguments 0
+      pub has_result_place : IsInCaller result_place
+      pub can_return : IsUserAddress (x start 30)
+      pub is_aligned : sp_of start % 16 ≡ 0
+      pub has_room : setting.stack.start + room ≤ sp_of start
+      pub is_on_stack : arguments_end ≤ end_of setting.stack
+
+  -- The bytes that a result comes back in.
+  abbrev pub result_bytes : Cpu Registers → ℕ → ℕ
+  result_bytes = result_bytes_by signature.result (x start 8)
+
+  pub record HasReturned (Stands : Encoding) (value : Value) (s : Cpu Registers) : Type 0 where
+    pub has_result : Holds setting.program.declarations Stands value (result_bytes s)
+    pub is_back : (Bits.toNat s.registers.pc ≡ x start 30) × (sp_of s ≡ sp_of start)
+    pub keeps_registers : map (x s) callee_saved ≡ map (x start) callee_saved
+
+-- The runtime's routines (`runtime.s`) take their arguments in x9 up, where `whole/values.rt` loads
+-- them, and give their result in x9. `wait`'s `has_timeout` isn't passed: the backend calls
+-- `__rt_timed_wait`, which takes the nanoseconds in x11. `__rt_wake` wakes at most 2^31 - 1
+-- threads, as Linux reads the count, so only that much of it need be passed.
+pub data Slot : Type 0 where
+  in_register : ℕ → Slot
+  clamped : ℕ → Slot
+  left_out : Slot
+
+abbrev pub clamp : ℕ → ℕ
+clamp n = cond (leb n 2147483647) n 2147483647
+
+abbrev pub routine_registers : Routine → List Slot
+routine_registers wake = [ in_register 9, clamped 10 ]
+routine_registers wait = [ in_register 9, in_register 10, left_out, in_register 11 ]
+routine_registers _ = [ in_register 9, in_register 10, in_register 11 ]
+
+mod _ (setting : Setting) (Stands : Encoding) where
+  abbrev pub InSlot : Cpu Registers → Slot → Value → Type 0
+  InSlot start (in_register r) value =
+      Holds setting.program.declarations Stands value (word_bytes (x start r))
+  InSlot start (clamped r) value =
+      (n : ℕ) × (value ≡ number u32 n) × (clamp n ≡ clamp (x start r % 2 ^ 32))
+  InSlot _ left_out _ = Unit
+
+  abbrev pub InRegisters : Cpu Registers → List Slot → List Value → Type 0
+  InRegisters start (slot ∷ slots) (value ∷ rest) = InSlot start slot value × InRegisters start slots rest
+  InRegisters _ _ _ = Unit
+
+  -- A call of a runtime routine, which keeps to its frame below sp.
+  pub record IsRuntimeStart (routine : Routine) (arguments : List Value) (room : ℕ) (start : Cpu Registers)
+      : Type 0 where
+    pub has_arguments : InRegisters start (routine_registers routine) arguments
+    pub can_return : IsUserAddress (x start 30)
+    pub is_aligned : sp_of start % 16 ≡ 0
+    pub has_room : setting.stack.start + room ≤ sp_of start
+    pub is_on_stack : sp_of start ≤ end_of setting.stack
+
+  pub record HasRuntimeReturned (start : Cpu Registers) (value : Value) (s : Cpu Registers) : Type 0 where
+    pub has_result : Holds setting.program.declarations Stands value (word_bytes (x s 9))
+    pub is_back : (Bits.toNat s.registers.pc ≡ x start 30) × (sp_of s ≡ sp_of start)
+    pub keeps_registers : map (x s) callee_saved ≡ map (x start) callee_saved
+
+abbrev pub passes_by : (room : Routine → ℕ) (setting : Setting) (Stands : Encoding)
+    (is_private : ℕ → Bool) (routine : Routine) (arguments : List Value) (start : Cpu Registers)
+    → Type 0
+passes_by room setting Stands is_private (function c result way) arguments start =
+    IsStart setting arguments result start Stands is_private (room (function c result way))
+passes_by room setting Stands _ routine arguments start =
+    IsRuntimeStart setting Stands routine arguments (room routine) start
+
+abbrev pub returns_by : (setting : Setting) (Stands : Encoding) (routine : Routine)
+    (arguments : List Value) (start : Cpu Registers) (value : Value) (cpu : Cpu Registers) → Type 0
+returns_by setting Stands (function _ result _) arguments start value cpu =
+    HasReturned setting arguments result start Stands value cpu
+returns_by setting Stands _ _ start value cpu = HasRuntimeReturned setting Stands start value cpu
+
+abbrev pub frame_top_by : Setting → Routine → (arguments : List Value) (start : Cpu Registers) → ℕ
+frame_top_by setting (function _ result _) arguments start = arguments_end setting arguments result start
+frame_top_by _ _ _ start = sp_of start
+
+abbrev pub is_lent_by : Setting → Routine → (arguments : List Value) (start : Cpu Registers) → ℕ → Bool
+is_lent_by setting (function _ result _) arguments start = in_range (result_place setting arguments result start)
+is_lent_by _ _ _ _ = λ _. false
+
+-- `room routine` bounds what the routine and its callees put on the stack.
+abbrev pub aapcs64 : (room : Routine → ℕ) → Abi
+aapcs64 room = record {
+  Tables = Unit {0};
+  Passes = λ setting _ Stands is_private routine arguments start.
+      passes_by room setting Stands is_private routine arguments start;
+  Returns = λ setting Stands routine arguments start value cpu.
+      returns_by setting Stands routine arguments start value cpu;
+  frame_top = frame_top_by;
+  is_lent = is_lent_by;
+  cache = λ _ image. no_cache image;
+}
+
+abbrev pub arm64 : (room : Routine → ℕ) → Processor
+arm64 room = aarch64 (aapcs64 room)

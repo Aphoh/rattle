@@ -1,0 +1,968 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Step preservation of `JointInv` for every worker (slot 1) and main (slot 0) transition of
+-- `two_thread.elf`, polymorphic over `p : PageSize`.
+use AArch64.Eval.{execInstPure}
+use AArch64.Linux.Abi.{EAGAIN, PageSize, k4, k64, pageBytes}
+use AArch64.Linux.MultiRun.{stepAt, stepSvc, stepThread}
+use AArch64.Linux.Process.{Proc, neg, pages, unmap}
+use AArch64.Linux.Threads.{
+    Dead, FutexWait, ProcessState, Ready, ThreadState, applyCpu, fromCpu, retThread, setThread,
+    threadCpu, tx
+}
+use AArch64.Memory.{Mem, Mem-canRead, Mem-canWrite, Mem-perm, Mem-read32, vmMetaUnit}
+use AArch64.Semantics.{fetchMem, isSvc0}
+use AArch64.State.{Exited, Running}
+use AArch64.Syntax.{Instr, system}
+use Arm64.TwoThreadAll.{
+    JointInv, MainHolds, MainPhase, MemInv, WorkerHolds, WorkerPhase,
+    M0, M1, M2, M3, M4, M5z, M5o, M6, M7, M8, M9, M10, M11, M12, M13, MWait, M14, M15, M16, M17, M18, M19, M20, M21,
+    W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15, W16, W17, W18, W19, W20, W21, W22, W23, W24, W25, W26, W27,
+    fetch_agree, fetch_from_inv, futexAddr, initMem, mIsWait, mOnExit, mRank,
+    memInv_write_futex, memInv_write_res, resAddr, stackBase, wFutex, wRank, wRes
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, Nat, Option, [], addBits, addNat, eqBits, false, if◌then◌else◌, modNat, none, refl,
+    some, suc, true, zero, ◌#◌, ◌%◌, ◌&&◌, ◌+◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+}
+use X86.Std.BitVec
+from native.Bool use eqb, leb, ltb
+use std.Logic.{inl, inr}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+-- ## Generic `stepAt` unfolding lemmas
+
+pub stepAt_exited : (i : Nat) (q : ProcessState) (c : Bits 64) → q.status ≡ Exited c → stepAt i q ≡ q
+unfolding stepAt stepThread
+stepAt_exited i q c est = simp est refl
+
+pub stepAt_oob2 : (i : Nat) (q : ProcessState) (t0 t1 : ThreadState)
+    → q.status ≡ Running → q.threads ≡ [ t0, t1 ] → 2 ≤ i → stepAt i q ≡ q
+unfolding stepAt stepThread AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.nthThread
+stepAt_oob2 zero _ _ _ _ _ h = absurd omega
+stepAt_oob2 (suc zero) _ _ _ _ _ h = absurd omega
+stepAt_oob2 (suc (suc k)) q t0 t1 est eth _ = simp (est, eth) refl
+
+pub stepAt_wait_0 : (q : ProcessState) (t0 t1 : ThreadState) (a : Bits 64) (tm : Bool)
+    → q.status ≡ Running → q.threads ≡ [ t0, t1 ] → t0.wait ≡ FutexWait a tm → stepAt 0 q ≡ q
+unfolding stepAt stepThread AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.nthThread
+stepAt_wait_0 q t0 t1 a tm est eth ew = simp (est, eth, ew) refl
+
+pub stepAt_dead_1 : (q : ProcessState) (t0 t1 : ThreadState)
+    → q.status ≡ Running → q.threads ≡ [ t0, t1 ] → t1.wait ≡ Dead → stepAt 1 q ≡ q
+unfolding stepAt stepThread AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.nthThread
+stepAt_dead_1 q t0 t1 est eth ew = simp (est, eth, ew) refl
+
+pub stepAt_exec_0 : (q : ProcessState) (t0 t1 : ThreadState) (inst : Instr)
+    → q.status ≡ Running → q.threads ≡ [ t0, t1 ] → t0.wait ≡ Ready
+    → fetchMem {OsExt = Proc} q.mem t0.pc ≡ some inst → isSvc0 inst ≡ false
+    → stepAt 0 q ≡ applyCpu q 0 t0 (execInstPure inst (threadCpu q t0))
+unfolding stepAt stepThread AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.nthThread
+stepAt_exec_0 q t0 t1 inst est eth ew ef ns = simp (est, eth, ew, ef, ns) refl
+
+pub stepAt_exec_1 : (q : ProcessState) (t0 t1 : ThreadState) (inst : Instr)
+    → q.status ≡ Running → q.threads ≡ [ t0, t1 ] → t1.wait ≡ Ready
+    → fetchMem {OsExt = Proc} q.mem t1.pc ≡ some inst → isSvc0 inst ≡ false
+    → stepAt 1 q ≡ applyCpu q 1 t1 (execInstPure inst (threadCpu q t1))
+unfolding stepAt stepThread AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.nthThread
+stepAt_exec_1 q t0 t1 inst est eth ew ef ns = simp (est, eth, ew, ef, ns) refl
+
+pub stepAt_svc_0 : (q : ProcessState) (t0 t1 : ThreadState)
+    → q.status ≡ Running → q.threads ≡ [ t0, t1 ] → t0.wait ≡ Ready
+    → fetchMem {OsExt = Proc} q.mem t0.pc ≡ some (system false (0 # 16))
+    → stepAt 0 q ≡ elim (stepSvc q 0 t0) [ | none ↦ q | some r ↦ r.1 ]
+unfolding stepAt stepThread AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.nthThread isSvc0
+    X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+stepAt_svc_0 q t0 t1 est eth ew ef = simp (est, eth, ew, ef) refl
+
+pub stepAt_svc_1 : (q : ProcessState) (t0 t1 : ThreadState)
+    → q.status ≡ Running → q.threads ≡ [ t0, t1 ] → t1.wait ≡ Ready
+    → fetchMem {OsExt = Proc} q.mem t1.pc ≡ some (system false (0 # 16))
+    → stepAt 1 q ≡ elim (stepSvc q 1 t1) [ | none ↦ q | some r ↦ r.1 ]
+unfolding stepAt stepThread AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.nthThread isSvc0
+    X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+stepAt_svc_1 q t0 t1 est eth ew ef = simp (est, eth, ew, ef) refl
+
+-- ## Page-size-independent code fetch
+
+-- `initMem k4` and `initMem k64` agree on every byte in `[0x400180, 0x400ba0)`.
+initMem_code_eq : (p : PageSize) (a : Bits 64) → 0x400180 ≤ Bits.toNat a → Bits.toNat a < 0x400ba0
+    → (initMem p).cells a ≡ (initMem k4).cells a
+unfolding initMem AArch64.Linux.Threads.startProcess AArch64.Linux.Threads.singleProc
+    AArch64.Linux.Load.start AArch64.Linux.Load.cell AArch64.Linux.Load.segCell
+    AArch64.Linux.Load.pageDown AArch64.Linux.Process.pages AArch64.Linux.Abi.pageBytes
+    Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments Arm64.TwoThreadProcess.launch
+initMem_code_eq k4 _ _ _ = refl
+initMem_code_eq k64 a lo hi =
+    let e1 : leb 0xffffff7f0000 (Bits.toNat a) ≡ false = grind in
+    let e2 : leb 0x400000 (Bits.toNat a) ≡ true = grind in
+    let e3 : ltb (Bits.toNat a) 0x410000 ≡ true = grind in
+    let e4 : ltb (Bits.toNat a) 0x402000 ≡ true = grind in
+    rw (e1, e2, e3, e4) refl
+
+pub fetch_code : {p : PageSize} {m : Mem (Unit {0})} {fv rv : Bits 32}
+    → MemInv p m fv rv → (pc : Bits 64)
+    → 0x400180 ≤ Bits.toNat pc → Bits.toNat pc + 4 ≤ 0x400ba0
+    → fetchMem {OsExt = Proc} m pc ≡ fetchMem {OsExt = Proc} (initMem k4) pc
+fetch_code {p} {m} inv pc lo hi =
+    fetch_from_inv inv pc lo hi
+    ∙ fetch_agree (initMem p) (initMem k4) pc (λ k lt.
+        let nat_eq : Bits.toNat (pc + k # 64) ≡ Bits.toNat pc + k =
+            grind (AArch64.Proofs.Mem.toNat_add pc (k # 64), BitVec.toNat_ofNat 64 k, hi) in
+        initMem_code_eq p (pc + k # 64) (omega (nat_eq, lo)) (omega (nat_eq, hi, lt)))
+
+-- ## Helper for `stackBase` properties (polymorphic in `p`)
+
+stackBase_ge : (p : PageSize) → 0x412000 ≤ Bits.toNat (stackBase p)
+unfolding stackBase BitVec.toNat BitVec.ofNat
+stackBase_ge k4 = omega
+stackBase_ge k64 = omega
+
+stackBase_aligned : (p : PageSize) → Bits.toNat (stackBase p) % pageBytes p ≡ 0
+unfolding stackBase pageBytes BitVec.toNat BitVec.ofNat
+stackBase_aligned k4 = refl
+stackBase_aligned k64 = refl
+
+stackBase_bound : (p : PageSize) → Bits.toNat (stackBase p) + pages p 0x1000 ≤ 2 ^ 64
+unfolding stackBase pages pageBytes BitVec.toNat BitVec.ofNat
+stackBase_bound k4 = omega
+stackBase_bound k64 = omega
+
+-- ## Concrete instruction fetch table from `initMem k4`
+
+unfoldable pub codeAt : Bits 64 → Option Instr
+codeAt pc = fetchMem {OsExt = Proc} (initMem k4) pc
+
+-- Generic pure-instruction helper for worker (slot 1): handles `stepAt_exec_1` and `JointInv` assembly once.
+pub stepWorkerExec : {p : PageSize} {q : ProcessState} (inv : JointInv p q) (wp' : WorkerPhase)
+    (inst : Instr) → inv.t1.wait ≡ Ready
+    → fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ some inst → isSvc0 inst ≡ false
+    → (let s' = execInstPure inst (threadCpu q inv.t1) in
+       (s'.status ≡ Running) × (s'.os ≡ q.os)
+       × MemInv p s'.mem (wFutex wp') (wRes wp')
+       × WorkerHolds p wp' (fromCpu inv.t1 s')
+       × (mOnExit inv.mp ≡ true → wRank wp' ≤ 17)
+       × (mIsWait inv.mp ≡ true → 9 ≤ wRank wp'))
+    → (inv' : JointInv p (stepAt 1 q)) × (inv'.mp ≡ inv.mp) × (inv'.wp ≡ wp')
+unfolding applyCpu setThread
+stepWorkerExec {p} {q} inv wp' inst ew ef ns h =
+    let s' = execInstPure inst (threadCpu q inv.t1) in
+    let eq_step = stepAt_exec_1 q inv.t0 inv.t1 inst inv.status inv.threads ew ef ns in
+    let inv_after : JointInv p (applyCpu q 1 inv.t1 s') = record {
+      mp = inv.mp;
+      wp = wp';
+      t0 = inv.t0;
+      t1 = fromCpu inv.t1 s';
+      status = h.0;
+      threads = ap (λ ts. setThread ts 1 (fromCpu inv.t1 s')) inv.threads;
+      page = ap (λ (o : Proc). o.page) h.1 ∙ inv.page;
+      out = ap (λ (o : Proc). o.out) h.1 ∙ inv.out;
+      mem = h.2;
+      mainH = inv.mainH;
+      workerH = h.3;
+      exit_after_pub = h.4;
+      no_lost_wake = h.5;
+    } in
+    subst (λ s. (inv' : JointInv p s) × (inv'.mp ≡ inv.mp) × (inv'.wp ≡ wp')) (sym eq_step)
+      (inv_after, refl, refl)
+
+-- Generic pure-instruction helper for main (slot 0).
+pub stepMainExec : {p : PageSize} {q : ProcessState} (inv : JointInv p q) (mp' : MainPhase)
+    (inst : Instr) → inv.t0.wait ≡ Ready
+    → fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ some inst → isSvc0 inst ≡ false
+    → (let s' = execInstPure inst (threadCpu q inv.t0) in
+       (s'.status ≡ Running) × (s'.os ≡ q.os) × (s'.mem ≡ q.mem)
+       × MainHolds mp' (fromCpu inv.t0 s')
+       × (mOnExit mp' ≡ true → wRank inv.wp ≤ 17)
+       × (mIsWait mp' ≡ true → 9 ≤ wRank inv.wp))
+    → (inv' : JointInv p (stepAt 0 q)) × (inv'.mp ≡ mp') × (inv'.wp ≡ inv.wp)
+unfolding applyCpu setThread
+stepMainExec {p} {q} inv mp' inst ew ef ns h =
+    let s' = execInstPure inst (threadCpu q inv.t0) in
+    let eq_step = stepAt_exec_0 q inv.t0 inv.t1 inst inv.status inv.threads ew ef ns in
+    let inv_after : JointInv p (applyCpu q 0 inv.t0 s') = record {
+      mp = mp';
+      wp = inv.wp;
+      t0 = fromCpu inv.t0 s';
+      t1 = inv.t1;
+      status = h.0;
+      threads = ap (λ ts. setThread ts 0 (fromCpu inv.t0 s')) inv.threads;
+      page = ap (λ (o : Proc). o.page) h.1 ∙ inv.page;
+      out = ap (λ (o : Proc). o.out) h.1 ∙ inv.out;
+      mem = subst (λ m. MemInv p m (wFutex inv.wp) (wRes inv.wp)) (sym h.2) inv.mem;
+      mainH = h.3;
+      workerH = inv.workerH;
+      exit_after_pub = h.4;
+      no_lost_wake = h.5;
+    } in
+    subst (λ s. (inv' : JointInv p s) × (inv'.mp ≡ mp') × (inv'.wp ≡ inv.wp)) (sym eq_step)
+      (inv_after, refl, refl)
+
+-- ## `wrapSvcState` + `unmap` preserves `MemInv`
+
+wrap_unmap_below : (m : Mem (Unit {0})) (base : Bits 64) (len : Nat) (b : Bits 64)
+    → Bits.toNat b < Bits.toNat base
+    → (if AArch64.Memory.Option-frozen (Mem-perm m b) then m.cells b else (unmap m base len).cells b) ≡ m.cells b
+unfolding unmap AArch64.Linux.Process.inRange
+wrap_unmap_below m base len b lt =
+    let e : leb (Bits.toNat base) (Bits.toNat b) ≡ false = grind in
+    elim (AArch64.Memory.Option-frozen (Mem-perm m b)) as (λ f. (if f then m.cells b else if leb (Bits.toNat base) (Bits.toNat b) && ltb (Bits.toNat b) (Bits.toNat base + len) then none else m.cells b) ≡ m.cells b) [
+      | true ↦ refl
+      | false ↦ rw e refl
+    ]
+
+memInv_wrap_unmap : {p : PageSize} {m : Mem (Unit {0})} {fv rv : Bits 32}
+    → (base : Bits 64) (len : Nat) → 0x412000 ≤ Bits.toNat base
+    → MemInv p m fv rv
+    → MemInv p (record { cells = λ b. if AArch64.Memory.Option-frozen (Mem-perm m b) then m.cells b else (unmap m base len).cells b }) fv rv
+unfolding resAddr futexAddr Mem-canWrite Mem-canRead
+memInv_wrap_unmap {p} {m} base len hi inv =
+    let m' : Mem (Unit {0}) = record { cells = λ b. if AArch64.Memory.Option-frozen (Mem-perm m b) then m.cells b else (unmap m base len).cells b } in
+    let agree_f : (k : Nat) → k < 4 → m'.cells ((0x411fe8 # 64) + k # 64) ≡ m.cells ((0x411fe8 # 64) + k # 64) =
+        λ k lt. wrap_unmap_below m base len ((0x411fe8 # 64) + k # 64) (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi)) in
+    let agree_r : (k : Nat) → k < 4 → m'.cells ((0x411fec # 64) + k # 64) ≡ m.cells ((0x411fec # 64) + k # 64) =
+        λ k lt. wrap_unmap_below m base len ((0x411fec # 64) + k # 64) (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi)) in
+    record {
+      code = λ a lo lt. wrap_unmap_below m base len a (omega (lt, hi)) ∙ inv.code a lo lt;
+      futex_rw = Arm64.TwoThreadAll.allPerm_eq m' m _ (0x411fe8 # 64) 4 agree_f ∙ inv.futex_rw;
+      futex_rd = rw (Arm64.TwoThreadAll.allPerm_eq m' m _ (0x411fe8 # 64) 4 agree_f, Arm64.TwoThreadAll.metaReadable_eq m' m (0x411fe8 # 64) 4 agree_f) inv.futex_rd;
+      futex_val = Arm64.TwoThreadAll.read32_eq m' m (0x411fe8 # 64) agree_f ∙ inv.futex_val;
+      res_rw = Arm64.TwoThreadAll.allPerm_eq m' m _ (0x411fec # 64) 4 agree_r ∙ inv.res_rw;
+      res_rd = rw (Arm64.TwoThreadAll.allPerm_eq m' m _ (0x411fec # 64) 4 agree_r, Arm64.TwoThreadAll.metaReadable_eq m' m (0x411fec # 64) 4 agree_r) inv.res_rd;
+      res_val = Arm64.TwoThreadAll.read32_eq m' m (0x411fec # 64) agree_r ∙ inv.res_val;
+    }
+
+-- Main thread is always alive (`Ready` or `FutexWait`) in any `MainPhase`.
+main_alive : (mp : MainPhase) (t : ThreadState) → MainHolds mp t → AArch64.Linux.Threads.isAlive t.wait ≡ true
+unfolding AArch64.Linux.Threads.isAlive
+main_alive M0 t h = rw h.0 refl
+main_alive M1 t h = rw h.0 refl
+main_alive M2 t h = rw h.0 refl
+main_alive M3 t h = rw h.0 refl
+main_alive M4 t h = rw h.0 refl
+main_alive M5z t h = rw h.0 refl
+main_alive M5o t h = rw h.0 refl
+main_alive M6 t h = rw h.0 refl
+main_alive M7 t h = rw h.0 refl
+main_alive M8 t h = rw h.0 refl
+main_alive M9 t h = rw h.0 refl
+main_alive M10 t h = rw h.0 refl
+main_alive M11 t h = rw h.0 refl
+main_alive M12 t h = rw h.0 refl
+main_alive M13 t h = rw h.0 refl
+main_alive MWait t h = rw h.0 refl
+main_alive M14 t h = rw h.0 refl
+main_alive M15 t h = rw h.0 refl
+main_alive M16 t h = rw h.0 refl
+main_alive M17 t h = rw h.0 refl
+main_alive M18 t h = rw h.0 refl
+main_alive M19 t h = rw h.0 refl
+main_alive M20 t h = rw h.0 refl
+main_alive M21 t h = rw h.0 refl
+
+-- Main's `wait` is `Ready` for every phase other than `MWait`.
+main_ready : (mp : MainPhase) (t : ThreadState) → MainHolds mp t → (mp ≡ MWait → ⊥) → t.wait ≡ Ready
+main_ready M0 _ h _ = h.0
+main_ready M1 _ h _ = h.0
+main_ready M2 _ h _ = h.0
+main_ready M3 _ h _ = h.0
+main_ready M4 _ h _ = h.0
+main_ready M5z _ h _ = h.0
+main_ready M5o _ h _ = h.0
+main_ready M6 _ h _ = h.0
+main_ready M7 _ h _ = h.0
+main_ready M8 _ h _ = h.0
+main_ready M9 _ h _ = h.0
+main_ready M10 _ h _ = h.0
+main_ready M11 _ h _ = h.0
+main_ready M12 _ h _ = h.0
+main_ready M13 _ h _ = h.0
+main_ready MWait _ _ n = absurd (n refl)
+main_ready M14 _ h _ = h.0
+main_ready M15 _ h _ = h.0
+main_ready M16 _ h _ = h.0
+main_ready M17 _ h _ = h.0
+main_ready M18 _ h _ = h.0
+main_ready M19 _ h _ = h.0
+main_ready M20 _ h _ = h.0
+main_ready M21 _ h _ = h.0
+
+-- ## All 28 worker (slot 1) transitions `W0 .. W27`
+
+mod _ where
+  unfolding AArch64.Unfold.all AArch64.Linux.Abi.pageBytes AArch64.Linux.Process.pages
+      AArch64.Linux.Load.pageDown AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt
+      AArch64.Linux.Load.vector AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers AArch64.Linux.Load.cStrings
+      AArch64.Linux.Load.runsByte AArch64.Linux.Load.segCell AArch64.Linux.Process.wordByte
+      AArch64.Linux.Load.stackByte AArch64.Linux.Load.cell AArch64.Linux.Load.start
+      Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments Arm64.TwoThreadImage.runs Arm64.TwoThreadProcess.launch
+      initMem codeAt AArch64.Linux.Threads.startProcess AArch64.Linux.Threads.singleProc AArch64.Linux.Threads.mainThread
+      AArch64.Linux.Threads.fromCpu AArch64.Linux.Threads.threadCpu AArch64.Linux.Threads.tx
+      AArch64.Linux.Threads.retThread AArch64.Linux.Threads.setThread AArch64.Linux.Threads.applyCpu
+      AArch64.Linux.Threads.isAlive AArch64.Linux.Threads.anyAlive AArch64.Linux.Threads.isPlainSvc
+      AArch64.Linux.Abi.sys_exit AArch64.Linux.Abi.sys_exit_group AArch64.Linux.Abi.sys_clone
+      AArch64.Linux.Abi.sys_futex AArch64.Linux.Abi.sys_munmap AArch64.Linux.Abi.sys_rt_sigprocmask
+      AArch64.Linux.Abi.sys_write AArch64.Linux.Abi.sys_rt_sigaction AArch64.Linux.Abi.sys_prlimit64
+      AArch64.Linux.Abi.sys_sysinfo AArch64.Linux.Abi.sys_sched_yield AArch64.Linux.Abi.sys_mmap
+      AArch64.Linux.Abi.sys_mprotect AArch64.Linux.Abi.FUTEX_WAKE AArch64.Linux.Abi.FUTEX_WAKE_PRIVATE
+      AArch64.Linux.Process.isWake AArch64.Linux.Process.x AArch64.Linux.Process.ret AArch64.Linux.Process.aligned
+      AArch64.Linux.Run.answerLinux AArch64.Linux.Run.orElse AArch64.Linux.Run.check
+      AArch64.Linux.Run.rExitGroup AArch64.Linux.Run.rExit AArch64.Linux.Run.rWrite
+      AArch64.Linux.Run.rSigaction AArch64.Linux.Run.rSigactionQuery AArch64.Linux.Run.rPrlimit
+      AArch64.Linux.Run.rSysinfo AArch64.Linux.Run.rYield AArch64.Linux.Run.rWake AArch64.Linux.Run.rAgain
+      AArch64.Linux.Run.rMmap AArch64.Linux.Run.rMunmap AArch64.Linux.Run.rMprotect
+      AArch64.Linux.MultiRun.stepSvc AArch64.Linux.MultiRun.pcheck AArch64.Linux.MultiRun.porElse
+      AArch64.Linux.MultiRun.hExitGroup AArch64.Linux.MultiRun.hExitThread
+      AArch64.Linux.MultiRun.hClone AArch64.Linux.MultiRun.hCloneInvalid AArch64.Linux.MultiRun.hFutexWake
+      AArch64.Linux.MultiRun.hFutexWaitUntimed AArch64.Linux.MultiRun.hFutexWaitTimed
+      AArch64.Linux.MultiRun.hFutexAgain AArch64.Linux.MultiRun.hPlainSvc
+      AArch64.Linux.MultiRun.wakeFifo AArch64.Linux.MultiRun.wakeCount
+      futexAddr resAddr stackBase AArch64.Linux.Run.mapLength wFutex wRes wRank mIsWait mOnExit
+
+  step_worker_go : {p : PageSize} {q : ProcessState} (inv : JointInv p q) (w : WorkerPhase) → inv.wp ≡ w
+      → (inv' : JointInv p (stepAt 1 q))
+        × (((wRank inv.wp ≡ 0) × (wRank inv'.wp ≡ 0)) ⊎ (wRank inv'.wp < wRank inv.wp))
+        × (wRank inv.wp ≤ 8 → inv'.mp ≡ inv.mp)
+  step_worker_go {p} {q} inv W0 ewp =
+      let wh : WorkerHolds p W0 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x40018c # 64) = rw wh.1 (fetch_code inv.mem (0x40018c # 64) omega omega) in
+      let r = stepWorkerExec inv W1 _ wh.0 ef refl
+          (rw wh.2 inv.status, rw wh.2 refl, rw wh.2 (subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem),
+            (wh.0, rw (wh.1, wh.2) refl, rw wh.2 wh.3),
+            λ h. omega (inv.exit_after_pub h, ap wRank ewp),
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W1 ewp =
+      let wh : WorkerHolds p W1 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x4001dc # 64) = rw wh.1 (fetch_code inv.mem (0x4001dc # 64) omega omega) in
+      let r = stepWorkerExec inv W2 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, refl, wh.2),
+            λ h. omega (inv.exit_after_pub h, ap wRank ewp),
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W2 ewp =
+      let wh : WorkerHolds p W2 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x4001e0 # 64) = rw wh.1 (fetch_code inv.mem (0x4001e0 # 64) omega omega) in
+      let r = stepWorkerExec inv W3 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, rw wh.2 refl, wh.3),
+            λ h. omega (inv.exit_after_pub h, ap wRank ewp),
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W3 ewp =
+      let wh : WorkerHolds p W3 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x4001e4 # 64) = rw wh.1 (fetch_code inv.mem (0x4001e4 # 64) omega omega) in
+      let r = stepWorkerExec inv W4 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, rw wh.1 refl, wh.3),
+            λ h. omega (inv.exit_after_pub h, ap wRank ewp),
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W4 ewp =
+      let wh : WorkerHolds p W4 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x4001e8 # 64) = rw wh.1 (fetch_code inv.mem (0x4001e8 # 64) omega omega) in
+      let r = stepWorkerExec inv W5 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, rw wh.3 refl, wh.4),
+            λ h. omega (inv.exit_after_pub h, ap wRank ewp),
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W5 ewp =
+      let wh : WorkerHolds p W5 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x4001ec # 64) = rw wh.1 (fetch_code inv.mem (0x4001ec # 64) omega omega) in
+      let mi : MemInv p q.mem (0 # 32) (0 # 32) = subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem in
+      let r = stepWorkerExec inv W6 _ wh.0 ef refl
+          (rw (wh.3, mi.res_rw) inv.status, rw (wh.3, mi.res_rw) refl,
+            rw (wh.3, mi.res_rw, wh.2) (memInv_write_res mi),
+            (wh.0, rw (wh.3, mi.res_rw, wh.1) refl, rw (wh.3, mi.res_rw) wh.4),
+            λ h. omega (inv.exit_after_pub h, ap wRank ewp),
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W6 ewp =
+      let wh : WorkerHolds p W6 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x4001f0 # 64) = rw wh.1 (fetch_code inv.mem (0x4001f0 # 64) omega omega) in
+      let r = stepWorkerExec inv W7 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, rw wh.1 refl, wh.2),
+            λ h. omega (inv.exit_after_pub h, ap wRank ewp),
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W7 ewp =
+      let wh : WorkerHolds p W7 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x4001f4 # 64) = rw wh.1 (fetch_code inv.mem (0x4001f4 # 64) omega omega) in
+      let r = stepWorkerExec inv W8 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, rw wh.2 refl, wh.3),
+            λ h. omega (inv.exit_after_pub h, ap wRank ewp),
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W8 ewp =
+      let wh : WorkerHolds p W8 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x4001f8 # 64) = rw wh.1 (fetch_code inv.mem (0x4001f8 # 64) omega omega) in
+      let r = stepWorkerExec inv W9 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, refl, wh.2, wh.3),
+            λ h. omega (inv.exit_after_pub h, ap wRank ewp),
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W9 ewp =
+      let wh : WorkerHolds p W9 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x4001fc # 64) = rw wh.1 (fetch_code inv.mem (0x4001fc # 64) omega omega) in
+      let mi : MemInv p q.mem (0 # 32) (42 # 32) = subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem in
+      let r = stepWorkerExec inv W10 _ wh.0 ef refl
+          (rw (wh.3, mi.futex_rw) inv.status, rw (wh.3, mi.futex_rw) refl,
+            rw (wh.3, mi.futex_rw, wh.2) (memInv_write_futex mi),
+            (wh.0, rw (wh.3, mi.futex_rw, wh.1) refl, rw (wh.3, mi.futex_rw) wh.3, rw (wh.3, mi.futex_rw) wh.4),
+            λ _. omega,
+            λ h. omega (inv.no_lost_wake h, ap wRank ewp)) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W10 ewp =
+      let wh : WorkerHolds p W10 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400200 # 64) = rw wh.1 (fetch_code inv.mem (0x400200 # 64) omega omega) in
+      let r = stepWorkerExec inv W11 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, refl, wh.3),
+            λ _. omega,
+            λ _. omega) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W11 ewp =
+      let wh : WorkerHolds p W11 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400204 # 64) = rw wh.1 (fetch_code inv.mem (0x400204 # 64) omega omega) in
+      let r = stepWorkerExec inv W12 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, wh.3, wh.4, rw wh.1 refl),
+            λ _. omega,
+            λ _. omega) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W12 ewp =
+      let wh : WorkerHolds p W12 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400b64 # 64) = rw wh.1 (fetch_code inv.mem (0x400b64 # 64) omega omega) in
+      let r = stepWorkerExec inv W13 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, rw wh.2 refl, wh.3, wh.4, wh.5),
+            λ _. omega,
+            λ _. omega) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W13 ewp =
+      let wh : WorkerHolds p W13 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400b68 # 64) = rw wh.1 (fetch_code inv.mem (0x400b68 # 64) omega omega) in
+      let r = stepWorkerExec inv W14 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, refl, wh.3, wh.4, wh.5),
+            λ _. omega,
+            λ _. omega) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W14 ewp =
+      let wh : WorkerHolds p W14 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400b6c # 64) = rw wh.1 (fetch_code inv.mem (0x400b6c # 64) omega omega) in
+      let r = stepWorkerExec inv W15 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, wh.3, refl, wh.4, wh.5, wh.6),
+            λ _. omega,
+            λ _. omega) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W15 ewp =
+      let wh : WorkerHolds p W15 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400b70 # 64) = rw wh.1 (fetch_code inv.mem (0x400b70 # 64) omega omega) in
+      let r = stepWorkerExec inv W16 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, wh.3, wh.4, wh.5, wh.6, wh.7, rw (wh.4, wh.5) refl, rw (wh.4, wh.5) refl),
+            λ _. omega,
+            λ _. omega) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W16 ewp =
+      let wh : WorkerHolds p W16 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400b74 # 64) = rw wh.1 (fetch_code inv.mem (0x400b74 # 64) omega omega) in
+      let r = stepWorkerExec inv W17 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, wh.3, rw (wh.8, wh.5) refl, wh.6, wh.7),
+            λ _. omega,
+            λ _. omega) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W17 ewp =
+      let wh : WorkerHolds p W17 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400b78 # 64) = rw wh.1 (fetch_code inv.mem (0x400b78 # 64) omega omega) in
+      let r = stepWorkerExec inv W18 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, wh.3, wh.4, refl, wh.5, wh.6),
+            λ _. omega,
+            λ _. omega) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W18 ewp =
+      let wh : WorkerHolds p W18 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ some (system false (0 # 16)) = rw wh.1 (fetch_code inv.mem (0x400b7c # 64) omega omega) in
+      let eq_svc = stepAt_svc_1 q inv.t0 inv.t1 inv.status inv.threads wh.0 ef in
+      goM wh eq_svc inv.mp refl
+    where
+      goM : WorkerHolds p W18 inv.t1
+          → stepAt 1 q ≡ elim (stepSvc q 1 inv.t1) [ | none ↦ q | some r ↦ r.1 ]
+          → (m : MainPhase) → inv.mp ≡ m
+          → (inv' : JointInv p (stepAt 1 q))
+            × (((wRank inv.wp ≡ 0) × (wRank inv'.wp ≡ 0)) ⊎ (wRank inv'.wp < wRank inv.wp))
+            × (wRank inv.wp ≤ 8 → inv'.mp ≡ inv.mp)
+      goM wh eq_svc MWait em =
+          let mh : MainHolds MWait inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+          let eq_step : stepAt 1 q ≡ record q { threads = [ retThread inv.t0 (0 # 64), retThread inv.t1 (1 # 64) ] } =
+              eq_svc ∙ simp (wh.5, wh.3, wh.4, wh.2, inv.threads, mh.0) refl in
+          let inv' : JointInv p (record q { threads = [ retThread inv.t0 (0 # 64), retThread inv.t1 (1 # 64) ] }) = record {
+            mp = M14;
+            wp = W19;
+            t0 = retThread inv.t0 (0 # 64);
+            t1 = retThread inv.t1 (1 # 64);
+            status = inv.status;
+            threads = refl;
+            page = inv.page;
+            out = inv.out;
+            mem = subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem;
+            mainH = (refl, rw mh.1 refl, mh.2);
+            workerH = (refl, rw wh.1 refl, wh.6, wh.7);
+            exit_after_pub = λ _. omega;
+            no_lost_wake = λ h. absurd cc;
+          } in
+          subst (λ s. (inv'' : JointInv p s) × (((wRank inv.wp ≡ 0) × (wRank inv''.wp ≡ 0)) ⊎ (wRank inv''.wp < wRank inv.wp)) × (wRank inv.wp ≤ 8 → inv''.mp ≡ inv.mp))
+            (sym eq_step) (inv', inr (omega (ap wRank ewp)), λ le. absurd (omega (ap wRank ewp, le)))
+      goM wh eq_svc m em =
+          let rd0 : inv.t0.wait ≡ Ready = main_ready inv.mp inv.t0 inv.mainH (λ e. absurd (cc (sym em ∙ e))) in
+          let eq_step : stepAt 1 q ≡ record q { threads = [ inv.t0, retThread inv.t1 (0 # 64) ] } =
+              eq_svc ∙ simp (wh.5, wh.3, wh.4, wh.2, inv.threads, rd0) refl in
+          let inv' : JointInv p (record q { threads = [ inv.t0, retThread inv.t1 (0 # 64) ] }) = record {
+            mp = inv.mp;
+            wp = W19;
+            t0 = inv.t0;
+            t1 = retThread inv.t1 (0 # 64);
+            status = inv.status;
+            threads = refl;
+            page = inv.page;
+            out = inv.out;
+            mem = subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem;
+            mainH = inv.mainH;
+            workerH = (refl, rw wh.1 refl, wh.6, wh.7);
+            exit_after_pub = λ _. omega;
+            no_lost_wake = λ h. absurd (cc (sym h ∙ ap mIsWait em));
+          } in
+          subst (λ s. (inv'' : JointInv p s) × (((wRank inv.wp ≡ 0) × (wRank inv''.wp ≡ 0)) ⊎ (wRank inv''.wp < wRank inv.wp)) × (wRank inv.wp ≤ 8 → inv''.mp ≡ inv.mp))
+            (sym eq_step) (inv', inr (omega (ap wRank ewp)), λ le. absurd (omega (ap wRank ewp, le)))
+  step_worker_go {p} {q} inv W19 ewp =
+      let wh : WorkerHolds p W19 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400b80 # 64) = rw wh.1 (fetch_code inv.mem (0x400b80 # 64) omega omega) in
+      let r = stepWorkerExec inv W20 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, wh.3, wh.2),
+            λ _. omega,
+            λ h. absurd (omega (inv.no_lost_wake h, ap wRank ewp))) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ _. r.1)
+  step_worker_go {p} {q} inv W20 ewp =
+      let wh : WorkerHolds p W20 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400208 # 64) = rw wh.1 (fetch_code inv.mem (0x400208 # 64) omega omega) in
+      let r = stepWorkerExec inv W21 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, rw wh.2 (elim p as (λ p'. BitVec.◌|||◌ (0 # 64) (BitVec.◌<<<◌ (stackBase p') 0) ≡ stackBase p') [ | k4 ↦ refl | k64 ↦ refl ])),
+            λ _. omega,
+            λ h. absurd (omega (inv.no_lost_wake h, ap wRank ewp))) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ _. r.1)
+  step_worker_go {p} {q} inv W21 ewp =
+      let wh : WorkerHolds p W21 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x40020c # 64) = rw wh.1 (fetch_code inv.mem (0x40020c # 64) omega omega) in
+      let r = stepWorkerExec inv W22 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, refl),
+            λ _. omega,
+            λ h. absurd (omega (inv.no_lost_wake h, ap wRank ewp))) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ _. r.1)
+  step_worker_go {p} {q} inv W22 ewp =
+      let wh : WorkerHolds p W22 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400210 # 64) = rw wh.1 (fetch_code inv.mem (0x400210 # 64) omega omega) in
+      let r = stepWorkerExec inv W23 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, wh.3, refl),
+            λ _. omega,
+            λ h. absurd (omega (inv.no_lost_wake h, ap wRank ewp))) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ _. r.1)
+  step_worker_go {p} {q} inv W23 ewp =
+      let wh : WorkerHolds p W23 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ some (system false (0 # 16)) = rw wh.1 (fetch_code inv.mem (0x400214 # 64) omega omega) in
+      let eq_svc = stepAt_svc_1 q inv.t0 inv.t1 inv.status inv.threads wh.0 ef in
+      let al : eqb (Bits.toNat (stackBase p) % pageBytes p) 0 ≡ true = rw (stackBase_aligned p) refl in
+      let bd : leb (Bits.toNat (stackBase p) + pages p 0x1000) (2 ^ 64) ≡ true = grind (stackBase_bound p) in
+      let m' : Mem (Unit {0}) = record { cells = λ b. if AArch64.Memory.Option-frozen (Mem-perm q.mem b) then q.mem.cells b else (unmap q.mem (stackBase p) (pages p 0x1000)).cells b } in
+      let eq_step : stepAt 1 q ≡ record q { mem = m'; threads = [ inv.t0, retThread inv.t1 (0 # 64) ] } =
+          eq_svc ∙ simp (wh.4, wh.2, wh.3, inv.page, al, bd, inv.threads, wh.0) refl in
+      let inv' : JointInv p (record q { mem = m'; threads = [ inv.t0, retThread inv.t1 (0 # 64) ] }) = record {
+        mp = inv.mp;
+        wp = W24;
+        t0 = inv.t0;
+        t1 = retThread inv.t1 (0 # 64);
+        status = inv.status;
+        threads = refl;
+        page = inv.page;
+        out = inv.out;
+        mem = memInv_wrap_unmap (stackBase p) (pages p 0x1000) (stackBase_ge p) (subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem);
+        mainH = inv.mainH;
+        workerH = (refl, rw wh.1 refl);
+        exit_after_pub = λ _. omega;
+        no_lost_wake = λ h. absurd (omega (inv.no_lost_wake h, ap wRank ewp));
+      } in
+      subst (λ s. (inv'' : JointInv p s) × (((wRank inv.wp ≡ 0) × (wRank inv''.wp ≡ 0)) ⊎ (wRank inv''.wp < wRank inv.wp)) × (wRank inv.wp ≤ 8 → inv''.mp ≡ inv.mp))
+        (sym eq_step) (inv', inr (omega (ap wRank ewp)), λ _. refl)
+  step_worker_go {p} {q} inv W24 ewp =
+      let wh : WorkerHolds p W24 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x400218 # 64) = rw wh.1 (fetch_code inv.mem (0x400218 # 64) omega omega) in
+      let r = stepWorkerExec inv W25 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, refl),
+            λ _. omega,
+            λ h. absurd (omega (inv.no_lost_wake h, ap wRank ewp))) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ _. r.1)
+  step_worker_go {p} {q} inv W25 ewp =
+      let wh : WorkerHolds p W25 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ codeAt (0x40021c # 64) = rw wh.1 (fetch_code inv.mem (0x40021c # 64) omega omega) in
+      let r = stepWorkerExec inv W26 _ wh.0 ef refl
+          (inv.status, refl, subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem,
+            (wh.0, rw wh.1 refl, wh.2, refl),
+            λ _. omega,
+            λ h. absurd (omega (inv.no_lost_wake h, ap wRank ewp))) in
+      (r.0, inr (omega (ap wRank ewp, ap wRank r.2)), λ _. r.1)
+  step_worker_go {p} {q} inv W26 ewp =
+      let wh : WorkerHolds p W26 inv.t1 = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t1.pc ≡ some (system false (0 # 16)) = rw wh.1 (fetch_code inv.mem (0x400220 # 64) omega omega) in
+      let eq_svc = stepAt_svc_1 q inv.t0 inv.t1 inv.status inv.threads wh.0 ef in
+      let al0 = main_alive inv.mp inv.t0 inv.mainH in
+      let t1' : ThreadState = record inv.t1 { wait = Dead } in
+      let eq_step : stepAt 1 q ≡ record q { threads = [ inv.t0, t1' ]; status = Running } =
+          eq_svc ∙ simp (wh.3, inv.threads, al0) refl in
+      let inv' : JointInv p (record q { threads = [ inv.t0, t1' ]; status = Running }) = record {
+        mp = inv.mp;
+        wp = W27;
+        t0 = inv.t0;
+        t1 = t1';
+        status = refl;
+        threads = refl;
+        page = inv.page;
+        out = inv.out;
+        mem = subst (λ w. MemInv p q.mem (wFutex w) (wRes w)) ewp inv.mem;
+        mainH = inv.mainH;
+        workerH = refl;
+        exit_after_pub = λ _. omega;
+        no_lost_wake = λ h. absurd (omega (inv.no_lost_wake h, ap wRank ewp));
+      } in
+      subst (λ s. (inv'' : JointInv p s) × (((wRank inv.wp ≡ 0) × (wRank inv''.wp ≡ 0)) ⊎ (wRank inv''.wp < wRank inv.wp)) × (wRank inv.wp ≤ 8 → inv''.mp ≡ inv.mp))
+        (sym eq_step) (inv', inr (omega (ap wRank ewp)), λ _. refl)
+  step_worker_go {p} {q} inv W27 ewp =
+      let wh : inv.t1.wait ≡ Dead = subst (λ w. WorkerHolds p w inv.t1) ewp inv.workerH in
+      let eq_step = stepAt_dead_1 q inv.t0 inv.t1 inv.status inv.threads wh in
+      subst (λ s. (inv'' : JointInv p s) × (((wRank inv.wp ≡ 0) × (wRank inv''.wp ≡ 0)) ⊎ (wRank inv''.wp < wRank inv.wp)) × (wRank inv.wp ≤ 8 → inv''.mp ≡ inv.mp))
+        (sym eq_step) (inv, inl (ap wRank ewp, ap wRank ewp), λ _. refl)
+
+  pub step_worker : {p : PageSize} {q : ProcessState} (inv : JointInv p q)
+      → (inv' : JointInv p (stepAt 1 q))
+        × (((wRank inv.wp ≡ 0) × (wRank inv'.wp ≡ 0)) ⊎ (wRank inv'.wp < wRank inv.wp))
+        × (wRank inv.wp ≤ 8 → inv'.mp ≡ inv.mp)
+  step_worker inv = step_worker_go inv inv.wp refl
+
+-- ## Helper case-splits on `WorkerPhase` for `M4`, `M13`, and `M18`
+
+wFutex_cases : (w : WorkerPhase)
+    → ((wFutex w ≡ 0 # 32) × (18 ≤ wRank w)) ⊎ ((wFutex w ≡ 1 # 32) × (wRank w ≤ 17))
+unfolding wFutex wRank
+wFutex_cases W0 = inl (refl, omega)
+wFutex_cases W1 = inl (refl, omega)
+wFutex_cases W2 = inl (refl, omega)
+wFutex_cases W3 = inl (refl, omega)
+wFutex_cases W4 = inl (refl, omega)
+wFutex_cases W5 = inl (refl, omega)
+wFutex_cases W6 = inl (refl, omega)
+wFutex_cases W7 = inl (refl, omega)
+wFutex_cases W8 = inl (refl, omega)
+wFutex_cases W9 = inl (refl, omega)
+wFutex_cases W10 = inr (refl, omega)
+wFutex_cases W11 = inr (refl, omega)
+wFutex_cases W12 = inr (refl, omega)
+wFutex_cases W13 = inr (refl, omega)
+wFutex_cases W14 = inr (refl, omega)
+wFutex_cases W15 = inr (refl, omega)
+wFutex_cases W16 = inr (refl, omega)
+wFutex_cases W17 = inr (refl, omega)
+wFutex_cases W18 = inr (refl, omega)
+wFutex_cases W19 = inr (refl, omega)
+wFutex_cases W20 = inr (refl, omega)
+wFutex_cases W21 = inr (refl, omega)
+wFutex_cases W22 = inr (refl, omega)
+wFutex_cases W23 = inr (refl, omega)
+wFutex_cases W24 = inr (refl, omega)
+wFutex_cases W25 = inr (refl, omega)
+wFutex_cases W26 = inr (refl, omega)
+wFutex_cases W27 = inr (refl, omega)
+
+wRes_of_le17 : (w : WorkerPhase) → wRank w ≤ 17 → wRes w ≡ 42 # 32
+unfolding wRes wRank
+wRes_of_le17 W0 h = absurd omega
+wRes_of_le17 W1 h = absurd omega
+wRes_of_le17 W2 h = absurd omega
+wRes_of_le17 W3 h = absurd omega
+wRes_of_le17 W4 h = absurd omega
+wRes_of_le17 W5 h = absurd omega
+wRes_of_le17 W6 _ = refl
+wRes_of_le17 W7 _ = refl
+wRes_of_le17 W8 _ = refl
+wRes_of_le17 W9 _ = refl
+wRes_of_le17 W10 _ = refl
+wRes_of_le17 W11 _ = refl
+wRes_of_le17 W12 _ = refl
+wRes_of_le17 W13 _ = refl
+wRes_of_le17 W14 _ = refl
+wRes_of_le17 W15 _ = refl
+wRes_of_le17 W16 _ = refl
+wRes_of_le17 W17 _ = refl
+wRes_of_le17 W18 _ = refl
+wRes_of_le17 W19 _ = refl
+wRes_of_le17 W20 _ = refl
+wRes_of_le17 W21 _ = refl
+wRes_of_le17 W22 _ = refl
+wRes_of_le17 W23 _ = refl
+wRes_of_le17 W24 _ = refl
+wRes_of_le17 W25 _ = refl
+wRes_of_le17 W26 _ = refl
+wRes_of_le17 W27 _ = refl
+
+futexHolds_val : (q : ProcessState) (t : ThreadState) (v : Bits 32)
+    → tx t 0 ≡ 0x411fe8 # 64 → tx t 2 ≡ 0 # 64 → Mem-read32 q.mem (0x411fe8 # 64) ≡ v
+    → AArch64.Linux.Process.futexHolds (threadCpu q t) ≡ (v == 0 # 32)
+unfolding AArch64.Linux.Process.futexHolds AArch64.Linux.Process.x threadCpu tx
+    X86.Std.BitVec.ofNat X86.Std.BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+futexHolds_val q t v e0 e2 rv = rw (e0, e2, rv) refl
+
+-- ## All 24 main (slot 0) transitions `M0 .. M21`, `MWait`
+
+mod _ where
+  unfolding AArch64.Unfold.all AArch64.Linux.Abi.pageBytes AArch64.Linux.Process.pages
+      AArch64.Linux.Load.pageDown AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt
+      AArch64.Linux.Load.vector AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers AArch64.Linux.Load.cStrings
+      AArch64.Linux.Load.runsByte AArch64.Linux.Load.segCell AArch64.Linux.Process.wordByte
+      AArch64.Linux.Load.stackByte AArch64.Linux.Load.cell AArch64.Linux.Load.start
+      Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments Arm64.TwoThreadImage.runs Arm64.TwoThreadProcess.launch
+      initMem codeAt AArch64.Linux.Threads.startProcess AArch64.Linux.Threads.singleProc AArch64.Linux.Threads.mainThread
+      AArch64.Linux.Threads.fromCpu AArch64.Linux.Threads.threadCpu AArch64.Linux.Threads.tx
+      AArch64.Linux.Threads.retThread AArch64.Linux.Threads.setThread AArch64.Linux.Threads.updateThread
+      AArch64.Linux.Abi.sys_exit AArch64.Linux.Abi.sys_exit_group AArch64.Linux.Abi.sys_clone
+      AArch64.Linux.Abi.sys_futex AArch64.Linux.Abi.FUTEX_WAIT AArch64.Linux.Abi.FUTEX_WAIT_PRIVATE
+      AArch64.Linux.Abi.FUTEX_WAKE AArch64.Linux.Abi.FUTEX_WAKE_PRIVATE AArch64.Linux.Abi.EAGAIN
+      AArch64.Linux.Process.isWait AArch64.Linux.Process.isWake
+      AArch64.Linux.Process.x AArch64.Linux.Process.neg
+      AArch64.Linux.MultiRun.stepSvc AArch64.Linux.MultiRun.pcheck AArch64.Linux.MultiRun.porElse
+      AArch64.Linux.MultiRun.hExitGroup AArch64.Linux.MultiRun.hExitThread
+      AArch64.Linux.MultiRun.hClone AArch64.Linux.MultiRun.hCloneInvalid AArch64.Linux.MultiRun.hFutexWake
+      AArch64.Linux.MultiRun.hFutexWaitUntimed AArch64.Linux.MultiRun.hFutexWaitTimed
+      AArch64.Linux.MultiRun.hFutexAgain AArch64.Linux.MultiRun.hPlainSvc
+      futexAddr resAddr wFutex wRes wRank mRank mIsWait mOnExit
+
+  step_main_go : {p : PageSize} {q : ProcessState} (inv : JointInv p q) (m : MainPhase) → inv.mp ≡ m
+      → ((inv' : JointInv p (stepAt 0 q)) × (inv'.wp ≡ inv.wp) × (wRank inv.wp ≤ 8 → mRank inv'.mp < mRank inv.mp))
+        ⊎ (((stepAt 0 q).status ≡ Exited (42 # 64)) × ((stepAt 0 q).os.out ≡ []))
+  step_main_go {p} {q} inv M0 em =
+      let mh : MainHolds M0 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x40018c # 64) = rw mh.1 (fetch_code inv.mem (0x40018c # 64) omega omega) in
+      let r = stepMainExec inv M1 _ mh.0 ef refl
+          (rw mh.2 inv.status, rw mh.2 refl, rw mh.2 refl,
+            (mh.0, rw (mh.1, mh.2) refl, rw mh.2 mh.2),
+            λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M1 em =
+      let mh : MainHolds M1 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x400190 # 64) = rw mh.1 (fetch_code inv.mem (0x400190 # 64) omega omega) in
+      let r = stepMainExec inv M2 _ mh.0 ef refl
+          (rw mh.2 inv.status, rw mh.2 refl, rw mh.2 refl,
+            (mh.0, rw (mh.1, mh.2) refl),
+            λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M2 em =
+      let mh : MainHolds M2 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x400194 # 64) = rw mh.1 (fetch_code inv.mem (0x400194 # 64) omega omega) in
+      let r = stepMainExec inv M3 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, rw mh.1 refl), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M3 em =
+      let mh : MainHolds M3 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x400198 # 64) = rw mh.1 (fetch_code inv.mem (0x400198 # 64) omega omega) in
+      let r = stepMainExec inv M4 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, rw mh.2 refl), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M4 em =
+      let mh : MainHolds M4 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x40019c # 64) = rw mh.1 (fetch_code inv.mem (0x40019c # 64) omega omega) in
+      elim (wFutex_cases inv.wp) [
+        | inl (fv0, ge18) ↦
+            let rv : Mem-read32 q.mem (0x411fe8 # 64) ≡ 0 # 32 = inv.mem.futex_val ∙ fv0 in
+            let r = stepMainExec inv M5z _ mh.0 ef refl
+                (rw (mh.2, inv.mem.futex_rd) inv.status, rw (mh.2, inv.mem.futex_rd) refl, rw (mh.2, inv.mem.futex_rd) refl,
+                  (mh.0, rw (mh.2, inv.mem.futex_rd, mh.1) refl, rw (mh.2, inv.mem.futex_rd) mh.2, rw (mh.2, inv.mem.futex_rd) (BitVec.ext _ _ (omega (ap BitVec.toNat rv)))),
+                  λ h. absurd cc, λ h. absurd cc) in
+            inl (r.0, r.2, λ le8. absurd (omega (ge18, le8)))
+        | inr (fv1, le17) ↦
+            let rv : Mem-read32 q.mem (0x411fe8 # 64) ≡ 1 # 32 = inv.mem.futex_val ∙ fv1 in
+            let r = stepMainExec inv M5o _ mh.0 ef refl
+                (rw (mh.2, inv.mem.futex_rd) inv.status, rw (mh.2, inv.mem.futex_rd) refl, rw (mh.2, inv.mem.futex_rd) refl,
+                  (mh.0, rw (mh.2, inv.mem.futex_rd, mh.1) refl, rw (mh.2, inv.mem.futex_rd) (BitVec.ext _ _ (omega (ap BitVec.toNat rv)))),
+                  λ _. le17, λ h. absurd cc) in
+            inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+      ]
+  step_main_go {p} {q} inv M5z em =
+      let mh : MainHolds M5z inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001a0 # 64) = rw mh.1 (fetch_code inv.mem (0x4001a0 # 64) omega omega) in
+      let r = stepMainExec inv M6 _ mh.0 ef refl
+          (rw mh.3 inv.status, rw mh.3 refl, rw mh.3 refl,
+            (mh.0, rw (mh.1, mh.3) refl, rw mh.3 mh.2),
+            λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M5o em =
+      let mh : MainHolds M5o inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001a0 # 64) = rw mh.1 (fetch_code inv.mem (0x4001a0 # 64) omega omega) in
+      let r = stepMainExec inv M16 _ mh.0 ef refl
+          (rw mh.2 inv.status, rw mh.2 refl, rw mh.2 refl,
+            (mh.0, rw (mh.1, mh.2) refl),
+            λ _. inv.exit_after_pub (ap mOnExit em), λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M6 em =
+      let mh : MainHolds M6 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001a4 # 64) = rw mh.1 (fetch_code inv.mem (0x4001a4 # 64) omega omega) in
+      let r = stepMainExec inv M7 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, mh.2, refl), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M7 em =
+      let mh : MainHolds M7 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001a8 # 64) = rw mh.1 (fetch_code inv.mem (0x4001a8 # 64) omega omega) in
+      let r = stepMainExec inv M8 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, mh.2, mh.3, rw mh.1 refl), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M8 em =
+      let mh : MainHolds M8 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x400b84 # 64) = rw mh.1 (fetch_code inv.mem (0x400b84 # 64) omega omega) in
+      let r = stepMainExec inv M9 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, refl, mh.2, mh.3, mh.4), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M9 em =
+      let mh : MainHolds M9 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x400b88 # 64) = rw mh.1 (fetch_code inv.mem (0x400b88 # 64) omega omega) in
+      let r = stepMainExec inv M10 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, rw mh.3 refl, mh.2, mh.4, mh.5), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M10 em =
+      let mh : MainHolds M10 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x400b8c # 64) = rw mh.1 (fetch_code inv.mem (0x400b8c # 64) omega omega) in
+      let r = stepMainExec inv M11 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, mh.2, refl, mh.3, mh.4, mh.5), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M11 em =
+      let mh : MainHolds M11 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x400b90 # 64) = rw mh.1 (fetch_code inv.mem (0x400b90 # 64) omega omega) in
+      let r = stepMainExec inv M12 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, mh.2, mh.3, rw mh.5 refl, mh.4, mh.6), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M12 em =
+      let mh : MainHolds M12 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x400b94 # 64) = rw mh.1 (fetch_code inv.mem (0x400b94 # 64) omega omega) in
+      let r = stepMainExec inv M13 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, mh.2, mh.3, mh.4, mh.5, refl, mh.6), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M13 em =
+      let mh : MainHolds M13 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ some (system false (0 # 16)) = rw mh.1 (fetch_code inv.mem (0x400b98 # 64) omega omega) in
+      let eq_svc = stepAt_svc_0 q inv.t0 inv.t1 inv.status inv.threads mh.0 ef in
+      elim (wFutex_cases inv.wp) [
+        | inl (fv0, ge18) ↦
+            let fh : AArch64.Linux.Process.futexHolds (threadCpu q inv.t0) ≡ true =
+                futexHolds_val q inv.t0 (0 # 32) mh.2 mh.4 (inv.mem.futex_val ∙ fv0) in
+            let t0' : ThreadState = record inv.t0 { wait = FutexWait (0x411fe8 # 64) false } in
+            let eq_step : stepAt 0 q ≡ record q { threads = [ t0', inv.t1 ] } =
+                eq_svc ∙ simp (mh.6, mh.3, mh.2, mh.4, mh.5, inv.mem.futex_rd, fh, inv.threads) refl in
+            let inv' : JointInv p (record q { threads = [ t0', inv.t1 ] }) = record {
+              mp = MWait; wp = inv.wp; t0 = t0'; t1 = inv.t1;
+              status = inv.status; threads = refl; page = inv.page; out = inv.out;
+              mem = inv.mem; mainH = (refl, mh.1, mh.7); workerH = inv.workerH;
+              exit_after_pub = λ h. absurd cc; no_lost_wake = λ _. omega ge18;
+            } in
+            inl (subst (λ s. (inv'' : JointInv p s) × (inv''.wp ≡ inv.wp) × (wRank inv.wp ≤ 8 → mRank inv''.mp < mRank inv.mp))
+              (sym eq_step) (inv', refl, λ le8. absurd (omega (ge18, le8))))
+        | inr (fv1, le17) ↦
+            let fh : AArch64.Linux.Process.futexHolds (threadCpu q inv.t0) ≡ false =
+                futexHolds_val q inv.t0 (1 # 32) mh.2 mh.4 (inv.mem.futex_val ∙ fv1) in
+            let t0' : ThreadState = retThread inv.t0 (neg EAGAIN) in
+            let eq_step : stepAt 0 q ≡ record q { threads = [ t0', inv.t1 ] } =
+                eq_svc ∙ simp (mh.6, mh.3, mh.2, mh.4, mh.5, inv.mem.futex_rd, fh, inv.threads) refl in
+            let inv' : JointInv p (record q { threads = [ t0', inv.t1 ] }) = record {
+              mp = M14; wp = inv.wp; t0 = t0'; t1 = inv.t1;
+              status = inv.status; threads = refl; page = inv.page; out = inv.out;
+              mem = inv.mem; mainH = (refl, rw mh.1 refl, mh.7); workerH = inv.workerH;
+              exit_after_pub = λ h. absurd cc; no_lost_wake = λ h. absurd cc;
+            } in
+            inl (subst (λ s. (inv'' : JointInv p s) × (inv''.wp ≡ inv.wp) × (wRank inv.wp ≤ 8 → mRank inv''.mp < mRank inv.mp))
+              (sym eq_step) (inv', refl, λ _. omega (ap mRank em)))
+      ]
+  step_main_go {p} {q} inv MWait em =
+      let mh : MainHolds MWait inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let eq_step = stepAt_wait_0 q inv.t0 inv.t1 (0x411fe8 # 64) false inv.status inv.threads mh.0 in
+      inl (subst (λ s. (inv'' : JointInv p s) × (inv''.wp ≡ inv.wp) × (wRank inv.wp ≤ 8 → mRank inv''.mp < mRank inv.mp))
+        (sym eq_step) (inv, refl, λ le8. absurd (omega (inv.no_lost_wake (ap mIsWait em), le8))))
+  step_main_go {p} {q} inv M14 em =
+      let mh : MainHolds M14 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x400b9c # 64) = rw mh.1 (fetch_code inv.mem (0x400b9c # 64) omega omega) in
+      let r = stepMainExec inv M15 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, mh.2), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M15 em =
+      let mh : MainHolds M15 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001ac # 64) = rw mh.1 (fetch_code inv.mem (0x4001ac # 64) omega omega) in
+      let r = stepMainExec inv M2 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl), λ h. absurd cc, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M16 em =
+      let mh : MainHolds M16 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001b0 # 64) = rw mh.1 (fetch_code inv.mem (0x4001b0 # 64) omega omega) in
+      let r = stepMainExec inv M17 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, rw mh.1 refl),
+            λ _. inv.exit_after_pub (ap mOnExit em), λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M17 em =
+      let mh : MainHolds M17 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001b4 # 64) = rw mh.1 (fetch_code inv.mem (0x4001b4 # 64) omega omega) in
+      let r = stepMainExec inv M18 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, rw mh.2 refl),
+            λ _. inv.exit_after_pub (ap mOnExit em), λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M18 em =
+      let mh : MainHolds M18 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001b8 # 64) = rw mh.1 (fetch_code inv.mem (0x4001b8 # 64) omega omega) in
+      let le17 = inv.exit_after_pub (ap mOnExit em) in
+      let rv : Mem-read32 q.mem (0x411fec # 64) ≡ 42 # 32 = inv.mem.res_val ∙ wRes_of_le17 inv.wp le17 in
+      let r = stepMainExec inv M19 _ mh.0 ef refl
+          (rw (mh.2, inv.mem.res_rd) inv.status, rw (mh.2, inv.mem.res_rd) refl, rw (mh.2, inv.mem.res_rd) refl,
+            (mh.0, rw (mh.2, inv.mem.res_rd, mh.1) refl, rw (mh.2, inv.mem.res_rd) (BitVec.ext _ _ (omega (ap BitVec.toNat rv)))),
+            λ _. le17, λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M19 em =
+      let mh : MainHolds M19 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001bc # 64) = rw mh.1 (fetch_code inv.mem (0x4001bc # 64) omega omega) in
+      let r = stepMainExec inv M20 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, rw mh.2 refl),
+            λ _. inv.exit_after_pub (ap mOnExit em), λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M20 em =
+      let mh : MainHolds M20 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ codeAt (0x4001c0 # 64) = rw mh.1 (fetch_code inv.mem (0x4001c0 # 64) omega omega) in
+      let r = stepMainExec inv M21 _ mh.0 ef refl
+          (inv.status, refl, refl, (mh.0, rw mh.1 refl, mh.2, refl),
+            λ _. inv.exit_after_pub (ap mOnExit em), λ h. absurd cc) in
+      inl (r.0, r.2, λ _. omega (ap mRank em, ap mRank r.1))
+  step_main_go {p} {q} inv M21 em =
+      let mh : MainHolds M21 inv.t0 = subst (λ m. MainHolds m inv.t0) em inv.mainH in
+      let ef : fetchMem {OsExt = Proc} q.mem inv.t0.pc ≡ some (system false (0 # 16)) = rw mh.1 (fetch_code inv.mem (0x4001c4 # 64) omega omega) in
+      let eq_svc = stepAt_svc_0 q inv.t0 inv.t1 inv.status inv.threads mh.0 ef in
+      let eq_step : stepAt 0 q ≡ record q { status = Exited (42 # 64) } =
+          eq_svc ∙ simp (mh.3, mh.2) refl in
+      inr (ap (λ (s : ProcessState). s.status) eq_step, ap (λ (s : ProcessState). s.os.out) eq_step ∙ inv.out)
+
+  pub step_main : {p : PageSize} {q : ProcessState} (inv : JointInv p q)
+      → ((inv' : JointInv p (stepAt 0 q)) × (inv'.wp ≡ inv.wp) × (wRank inv.wp ≤ 8 → mRank inv'.mp < mRank inv.mp))
+        ⊎ (((stepAt 0 q).status ≡ Exited (42 # 64)) × ((stepAt 0 q).os.out ≡ []))
+  step_main inv = step_main_go inv inv.mp refl

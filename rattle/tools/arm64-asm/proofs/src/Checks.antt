@@ -1,73 +1,135 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- Regressions for `AArch64.Proofs.Add.add_returns`. A concrete call meets `Ready` and returns as
+-- `Returns` states. Changed code, permissions or stacks do not return, or are not `Ready`.
+use AArch64.Memory.{Mem, Perm, Perm-ro, Perm-rw, Perm-rx, vmMetaUnit}
+use AArch64.Proofs.Add.{Ready, entry, pcAt, wordAt}
+use AArch64.Proofs.Run.{run, run_sound}
+use AArch64.Semantics.{Steps, SvcRel, fetchMem}
+use AArch64.State.{CpuState, ExecStatus, Running}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{Bool, Nat, [], eqBits, eqNat, false, !◌, if◌then◌else◌, none, refl, some, true, ◌#◌, ◌&&◌, ◌==◌, ◌≡◌}
+use X86.Proofs.Basics.{eq_of_beq}
+from Prim.Native.Nat use ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use of_all_below
+from std.Logic use inl, inr
 
-from Arm64.Add use Call, entry, invoke, ready, words
-from Arm64.Machine use Image, Outcome, fault, fetch, limit, running, snapshot, unsupported
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from native.Bool use eqb, leb, ltb
-from native.List use get_or, set
-from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List
-from std.Path use refl, ◌≡◌
+-- The words `ws` at `entry` with permission `code`, a 48-byte frame at 0x800000 with `frame`, and nothing else.
+unfoldable image : (Nat → Bits 32) → Perm → Perm → Mem (Unit {0})
+image ws code frame =
+  record {
+    cells = λ a.
+      if Bits.ule entry a && Bits.ult a (0x410a18 # 64)
+      then some (some (code, tt),
+        (Bits.toNat (ws ((Bits.toNat a - 0x4109dc) / 4)) / 2 ^ (8 * ((Bits.toNat a - 0x4109dc) % 4))) # 8)
+      else if Bits.ule (0x800000 # 64) a && Bits.ult a (0x800030 # 64) then some (some (frame, tt), 0 # 8)
+      else none }
 
--- An executable byte image and a concrete invocation witness both
--- hypotheses, including wraparound and a nonzero return address.
-abbrev image : List ℕ → Image
-image ws = record {
-  executable = λ p. leb entry p && ltb p (entry + 60);
-  byte = λ p. let i = p - entry in get_or ws (i / 4) 0 / 256 ^ (i % 4) % 256
-}
+-- x0 = 2^64 - 1, x1 = 2, x30 is the return address after the BL at 0x4102a0, and xi = i otherwise.
+unfoldable call : (Nat → Bits 32) → Perm → Perm → Bits 64 → CpuState (Unit {0}) (Unit {0})
+call ws code frame sp =
+  record {
+    regs = λ i.
+      if i == 0x0 # 5 then 0xffffffffffffffff # 64
+      else if i == 0x1 # 5 then 0x2 # 64
+      else if i == 0x1e # 5 then 0x4102a4 # 64
+      else Bits.toNat i # 64;
+    vregs = λ _. 0 # 128;
+    sp = sp;
+    pc = entry;
+    pstate = record { n = false; z = true; c = false; v = true };
+    mem = image ws code frame;
+    tpidrEl0 = 0 # 64;
+    fpsr = 0 # 32;
+    dit = false;
+    exclFails = [];
+    status = Running;
+    os = tt }
 
-abbrev example : Call
-example = record {
-  base = 0x800000;
-  x = λ i. cond (eqb i 0) (limit - 1) (cond (eqb i 1) 2 (cond (eqb i 30) 0x4109d8 i));
-  nzcv = 5; stack = λ _. 0; outside = λ _. 0;
-  readable = λ _. true; writable = λ _. true; private_byte = λ _. true
-}
+unfoldable example : CpuState (Unit {0}) (Unit {0})
+example = call wordAt Perm-rx Perm-rw (0x800030 # 64)
 
-loaded : snapshot (image words) entry 15 ≡ words
-loaded = refl
+abbrev codeOk : Nat → Bool
+codeOk k = AArch64.Memory.Mem-canExec example.mem (pcAt k) 4 && AArch64.Memory.Mem-read32 example.mem (pcAt k) == wordAt k
 
-legal : ready example ≡ true
-legal = refl
+-- The frame byte `sp - 48 + i`, as `Ready` names it, is only in the frame.
+abbrev frameAt : Nat → Bits 64
+frameAt i = X86.Std.BitVec.add (X86.Std.BitVec.sub (0x800030 # 64) (48 # 64)) (i # 64)
 
-abbrev returned : Outcome → Bool
-returned fault = false
-returned (running s) = eqb (s.x 0) 1 && eqb s.pc 0x4109d8 && eqb s.sp 48 && eqb (s.x 29) 29
+abbrev frameOk : Nat → Bool
+frameOk i = ! (Bits.ule entry (frameAt i) && Bits.ult (frameAt i) (0x410a18 # 64))
+    && (Bits.ule (0x800000 # 64) (frameAt i) && Bits.ult (frameAt i) (0x800030 # 64))
 
-wraps : returned (invoke (image words) example) ≡ true
+ready : Ready example
+unfolding AArch64.Unfold.all image call example entry wordAt pcAt
+ready =
+  record {
+    at_entry = refl;
+    running = refl;
+    loaded = λ k lt. let h = of_all_below 15 codeOk refl k lt in (grind_qf h, eq_of_beq _ _ (grind_qf h));
+    aligned = refl;
+    room = omega;
+    frame = λ i lt. grind_qf (of_all_below 48 frameOk refl i lt);
+    apart = inr omega }
+
+-- Every run of the model is a trace of it.
+trace : (svc : SvcRel (Unit {0}) (Unit {0})) → Steps svc example (run 14 example)
+trace svc = run_sound svc 14 example
+
+unfoldable isRunning : ExecStatus → Bool
+isRunning Running = true
+isRunning _ = false
+
+unfoldable returned : CpuState (Unit {0}) (Unit {0}) → Bool
+returned t =
+  isRunning t.status && t.regs (0x0 # 5) == 0x1 # 64 && t.pc == 0x4102a4 # 64 && t.sp == 0x800030 # 64
+    && t.regs (0x1d # 5) == 0x1d # 64
+
+wraps : returned (run 14 example) ≡ true
+unfolding AArch64.Unfold.all image call example entry wordAt pcAt run isRunning returned AArch64.Proofs.Run.cont AArch64.Proofs.Run.runWith
 wraps = refl
 
-unaligned : fetch entry words (entry + 1) ≡ unsupported
-unaligned = refl
+unfoldable changed : Nat → Bits 32 → CpuState (Unit {0}) (Unit {0})
+changed k w = call (λ j. if j == k then w else wordAt j) Perm-rx Perm-rw (0x800030 # 64)
 
-denied : invoke (image words) (record example { writable = λ _. false }) ≡ fault
-denied = refl
-
-no_execute : invoke (record (image words) { executable = λ _. false }) example ≡ fault
-no_execute = refl
-
-abbrev changed : ℕ → ℕ → Bool
-changed index word = returned (invoke (image (set words index word)) example)
-
-wrong_source : changed 7 0x8b090129 ≡ false
+wrong_source : returned (run 14 (changed 7 (0x8b090129 # 32))) ≡ false
+unfolding AArch64.Unfold.all image call changed entry wordAt pcAt run isRunning returned AArch64.Proofs.Run.cont AArch64.Proofs.Run.runWith
 wrong_source = refl
 
-subtraction : changed 7 0xcb0a0129 ≡ false
+subtraction : returned (run 14 (changed 7 (0xcb0a0129 # 32))) ≡ false
+unfolding AArch64.Unfold.all image call changed entry wordAt pcAt run isRunning returned AArch64.Proofs.Run.cont AArch64.Proofs.Run.runWith
 subtraction = refl
 
-wrong_restore : changed 12 0x9100039f ≡ false
+wrong_restore : returned (run 14 (changed 12 (0x9100039f # 32))) ≡ false
+unfolding AArch64.Unfold.all image call changed entry wordAt pcAt run isRunning returned AArch64.Proofs.Run.cont AArch64.Proofs.Run.runWith
 wrong_restore = refl
 
-wrong_return : changed 14 0xd65f03a0 ≡ false
+wrong_return : returned (run 14 (changed 14 (0xd65f03a0 # 32))) ≡ false
+unfolding AArch64.Unfold.all image call changed entry wordAt pcAt run isRunning returned AArch64.Proofs.Run.cont AArch64.Proofs.Run.runWith
 wrong_return = refl
 
-overlap : ready (record example { base = 0x4109e0 }) ≡ false
-overlap = refl
-
-misaligned_stack : ready (record example { base = 0x800008 }) ≡ false
-misaligned_stack = refl
-
--- STR X0, [SP, #48] after reserving the whole frame crosses its top.
-past_frame : invoke (image (set words 3 0xf9001be0)) example ≡ fault
+-- STR X0, [SP, #48] after reserving the whole frame writes past its top.
+past_frame : returned (run 14 (changed 3 (0xf9001be0 # 32))) ≡ false
+unfolding AArch64.Unfold.all image call changed entry wordAt pcAt run isRunning returned AArch64.Proofs.Run.cont AArch64.Proofs.Run.runWith
 past_frame = refl
+
+denied : returned (run 14 (call wordAt Perm-rx Perm-ro (0x800030 # 64))) ≡ false
+unfolding AArch64.Unfold.all image call entry wordAt pcAt run isRunning returned AArch64.Proofs.Run.cont AArch64.Proofs.Run.runWith
+denied = refl
+
+no_execute : returned (run 14 (call wordAt Perm-ro Perm-rw (0x800030 # 64))) ≡ false
+unfolding AArch64.Unfold.all image call entry wordAt pcAt run isRunning returned AArch64.Proofs.Run.cont AArch64.Proofs.Run.runWith
+no_execute = refl
+
+unaligned : fetchMem {OsExt = Unit {0}} example.mem (0x4109dd # 64) ≡ none
+unfolding AArch64.Unfold.all image example call entry wordAt
+unaligned = refl
+
+misaligned_stack : Ready (call wordAt Perm-rx Perm-rw (0x800038 # 64)) → ⊥
+unfolding call X86.Std.BitVec.toNat X86.Std.BitVec.ofNat entry
+misaligned_stack r = absurd (grind r.aligned)
+
+-- A frame ending inside the code.
+overlap : Ready (call wordAt Perm-rx Perm-rw (0x410a10 # 64)) → ⊥
+unfolding call X86.Std.BitVec.toNat X86.Std.BitVec.ofNat entry
+overlap r = elim r.apart [ inl h ↦ absurd (grind h) | inr h ↦ absurd (grind h) ]

@@ -1,0 +1,551 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Multi-threaded Linux process model on AArch64 with signals.
+-- Threads share one address space (`mem`) and process state (`os`, `status`), interleaved at
+-- instruction granularity under sequential consistency. Weak memory ordering between threads
+-- belongs to a separate ARMv8 memory-model layer.
+use AArch64.Eval.{execInstPure}
+use AArch64.Linux.Abi.{
+    CLONE_FILES, CLONE_FS, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM,
+    EAGAIN, EFAULT, EINTR, EINVAL, ENOMEM, ETIMEDOUT, PageSize, SIGABRT, SIGALRM, SIGHUP, SIGINT,
+    SIGKILL, SIGPIPE, SIGQUIT, SIGRTMIN, SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2, SIG_BLOCK, SIG_DFL,
+    SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, sigset_size, sys_clone, sys_exit, sys_exit_group, sys_futex,
+    sys_mmap, sys_munmap, sys_ppoll, sys_rt_sigaction, sys_rt_sigprocmask, sys_write, timespec_size
+}
+use AArch64.Linux.Load.{Image, Launch, start}
+use AArch64.Linux.Process.{
+    LinuxState, LinuxSvc, Proc, allFree, allMapped, canCatch, futexHolds, inRange, isFree, isSignal,
+    isWait, isWake, le64, neg, pages, readBytes, writeBytes, x
+}
+use AArch64.Memory.{Mem, Mem-canRead, Mem-canWrite, Mem-read64, vmMetaUnit}
+use AArch64.Ops.{PState}
+use AArch64.Semantics.{evalSvcRel, fetchMem, isSvc0}
+use AArch64.State.{ExecStatus, Exited, Halted, Running, Signaled}
+use AArch64.Syntax.{Instr, system}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, false, if◌then◌else◌, modNat,
+    none, refl, some, subNat, suc, true, zero, !◌, ~~~◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌<◌, ◌<<<◌, ◌==◌, ◌^◌, ◌|||◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+}
+from native.Bool use eqb, leb
+use std.Path.{ap, subst, sym}
+
+-- ## Per-thread and process state
+
+pub data WaitState : Type 0 where
+  Ready : WaitState
+  FutexWait : (uaddr : Bits 64) → (timed : Bool) → WaitState
+  Dead : WaitState
+
+pub record ThreadState : Type 0 where
+  pub regs : Bits 5 → Bits 64
+  pub vregs : Bits 5 → Bits 128
+  pub sp : Bits 64
+  pub pc : Bits 64
+  pub pstate : PState
+  pub tpidrEl0 : Bits 64
+  pub fpsr : Bits 32
+  pub dit : Bool
+  pub exclFails : List Bool
+  -- Signal mask: bit `g - 1` is set when signal `g` is blocked for this thread.
+  pub blocked : Bits 64
+  pub tid : Nat
+  pub wait : WaitState
+
+pub record ProcessState : Type 0 where
+  pub mem : Mem (Unit {0})
+  pub threads : List ThreadState
+  pub nextTid : Nat
+  pub os : Proc
+  pub status : ExecStatus
+
+-- ## Conversions between single-thread CPU state and multi-thread process state
+
+unfoldable pub threadCpu : ProcessState → ThreadState → LinuxState
+threadCpu p t = record {
+  regs = t.regs;
+  vregs = t.vregs;
+  sp = t.sp;
+  pc = t.pc;
+  pstate = t.pstate;
+  mem = p.mem;
+  tpidrEl0 = t.tpidrEl0;
+  fpsr = t.fpsr;
+  dit = t.dit;
+  exclFails = t.exclFails;
+  status = p.status;
+  os = p.os;
+}
+
+unfoldable pub fromCpu : ThreadState → LinuxState → ThreadState
+fromCpu t s = record t {
+  regs = s.regs;
+  vregs = s.vregs;
+  sp = s.sp;
+  pc = s.pc;
+  pstate = s.pstate;
+  tpidrEl0 = s.tpidrEl0;
+  fpsr = s.fpsr;
+  dit = s.dit;
+  exclFails = s.exclFails;
+}
+
+unfoldable pub mainThread : LinuxState → ThreadState
+mainThread s = record {
+  regs = s.regs;
+  vregs = s.vregs;
+  sp = s.sp;
+  pc = s.pc;
+  pstate = s.pstate;
+  tpidrEl0 = s.tpidrEl0;
+  fpsr = s.fpsr;
+  dit = s.dit;
+  exclFails = s.exclFails;
+  blocked = 0 # 64;
+  tid = 1;
+  wait = Ready;
+}
+
+unfoldable pub singleProc : LinuxState → ProcessState
+singleProc s = record {
+  mem = s.mem;
+  threads = [ mainThread s ];
+  nextTid = 2;
+  os = s.os;
+  status = s.status;
+}
+
+unfoldable pub startProcess : PageSize → Image → Launch → ProcessState
+startProcess p img l = singleProc (start p img l)
+
+-- ## Thread-table operations
+
+unfoldable pub nthThread : List ThreadState → Nat → Option ThreadState
+nthThread [] _ = none
+nthThread (t ∷ _) zero = some t
+nthThread (_ ∷ ts) (suc i) = nthThread ts i
+
+unfoldable pub setThread : List ThreadState → Nat → ThreadState → List ThreadState
+setThread [] _ _ = []
+setThread (_ ∷ ts) zero t' = t' ∷ ts
+setThread (t ∷ ts) (suc i) t' = t ∷ setThread ts i t'
+
+unfoldable pub isAlive : WaitState → Bool
+isAlive Ready = true
+isAlive (FutexWait _ _) = true
+isAlive Dead = false
+
+unfoldable pub anyAlive : List ThreadState → Bool
+anyAlive [] = false
+anyAlive (t ∷ ts) = isAlive t.wait || anyAlive ts
+
+unfoldable pub threadAt : ProcessState → Nat → Option ThreadState
+threadAt p i = nthThread p.threads i
+
+unfoldable pub updateThread : ProcessState → Nat → ThreadState → ProcessState
+updateThread p i t = record p { threads = setThread p.threads i t }
+
+unfoldable pub applyCpu : ProcessState → Nat → ThreadState → LinuxState → ProcessState
+applyCpu p i t s' = record p {
+  mem = s'.mem;
+  threads = setThread p.threads i (fromCpu t s');
+  os = s'.os;
+  status = s'.status;
+}
+
+unfoldable pub tx : ThreadState → Nat → Bits 64
+tx t i = t.regs (i # 5)
+
+unfoldable pub retThread : ThreadState → Bits 64 → ThreadState
+retThread t v = record t {
+  regs = λ i. if i == 0x0 # 5 then v else t.regs i;
+  pc = t.pc + 4 # 64;
+  wait = Ready;
+}
+
+-- ## Thread `clone` helpers
+
+unfoldable pub hasFlag : Bits 64 → Bits 64 → Bool
+hasFlag flags f = (flags &&& f) == f
+
+-- Required flags for a thread sharing VM, FS, FILES, SIGHAND, and thread group.
+unfoldable pub requiredThreadFlags : Bits 64
+requiredThreadFlags = CLONE_VM ||| CLONE_FS ||| CLONE_FILES ||| CLONE_SIGHAND ||| CLONE_THREAD
+
+-- Optional flags accepted by the model (`__rt_spawn` passes 0xd0f00 = required | SYSVSEM | SETTLS).
+unfoldable pub allowedThreadFlags : Bits 64
+allowedThreadFlags = requiredThreadFlags ||| CLONE_SYSVSEM ||| CLONE_SETTLS
+
+unfoldable pub isThreadClone : Bits 64 → Bool
+isThreadClone flags =
+    hasFlag flags requiredThreadFlags && ((flags &&& ~~~ allowedThreadFlags) == 0 # 64)
+
+-- Child thread created by `clone(flags, child_stack, ptid, tls, ctid)` on AArch64:
+-- x0 = 0, pc = parent.pc + 4, sp = child_stack (or parent.sp if 0), tpidr_el0 = tls if CLONE_SETTLS.
+unfoldable pub spawnedChild : ThreadState → Nat → ThreadState
+spawnedChild t childTid = record t {
+  regs = λ i. if i == 0x0 # 5 then 0 # 64 else t.regs i;
+  sp = if tx t 1 == 0 # 64 then t.sp else tx t 1;
+  pc = t.pc + 4 # 64;
+  tpidrEl0 = if hasFlag (tx t 0) CLONE_SETTLS then tx t 3 else t.tpidrEl0;
+  exclFails = [];
+  tid = childTid;
+  wait = Ready;
+}
+
+-- ## Multi-thread futex wake relation
+
+unfoldable pub waitingOn : Bits 64 → WaitState → Bool
+waitingOn a (FutexWait u _) = u == a
+waitingOn _ _ = false
+
+unfoldable pub waitersOn : Bits 64 → List ThreadState → Nat
+waitersOn _ [] = zero
+waitersOn a (t ∷ ts) = if waitingOn a t.wait then suc (waitersOn a ts) else waitersOn a ts
+
+-- Nondeterministically wakes up to `n` threads waiting on `a` (in any order).
+-- Each woken thread returns 0 from `futex` and becomes `Ready`.
+pub data Wakes : Bits 64 → Nat → List ThreadState → List ThreadState → Nat → Type 0 where
+  wakes_nil : {a : Bits 64} {n : Nat} → Wakes a n [] [] zero
+  wakes_wake : {a : Bits 64} {timed : Bool} {t : ThreadState} {ts ts' : List ThreadState} {n k : Nat}
+      → t.wait ≡ FutexWait a timed
+      → Wakes a n ts ts' k
+      → Wakes a (suc n) (t ∷ ts) (retThread t (0 # 64) ∷ ts') (suc k)
+  wakes_skip : {a : Bits 64} {t : ThreadState} {ts ts' : List ThreadState} {n k : Nat}
+      → Wakes a n ts ts' k
+      → Wakes a n (t ∷ ts) (t ∷ ts') k
+
+-- ## Signal helpers
+
+unfoldable pub sigBit : Nat → Bits 64
+sigBit g = if isSignal g then (1 # 64) <<< (g - 1) else 0 # 64
+
+unfoldable pub sigMasked : Bits 64 → Nat → Bool
+sigMasked mask g = ! ((mask &&& sigBit g) == 0 # 64)
+
+unfoldable pub unblockableMask : Bits 64
+unblockableMask = sigBit SIGKILL ||| sigBit SIGSTOP
+
+unfoldable pub blockable : Bits 64 → Bits 64
+blockable m = m &&& ~~~ unblockableMask
+
+-- Signals whose default Linux disposition terminates the process (with or without core dump).
+unfoldable pub isFatalDefault : Nat → Bool
+isFatalDefault g =
+    eqb g SIGHUP || eqb g SIGINT || eqb g SIGQUIT || eqb g SIGABRT || eqb g SIGKILL
+    || eqb g SIGUSR1 || eqb g SIGUSR2 || eqb g SIGPIPE || eqb g SIGALRM || eqb g SIGTERM
+    || (leb SIGRTMIN g && leb g 64)
+
+unfoldable pub anyUnblocked : List ThreadState → Nat → Bool
+anyUnblocked [] _ = false
+anyUnblocked (t ∷ ts) g = (isAlive t.wait && ! sigMasked t.blocked g) || anyUnblocked ts g
+
+unfoldable pub updateMask : Bits 64 → Bits 64 → Bits 64 → Option (Bits 64)
+updateMask how old set =
+    if how == SIG_BLOCK then some (blockable (old ||| set))
+    else if how == SIG_UNBLOCK then some (blockable (old &&& ~~~ set))
+    else if how == SIG_SETMASK then some (blockable set)
+    else none
+
+-- ## Syscall classification and kernel events
+
+-- Syscalls handled directly by `LinuxSvc` on the calling thread without thread-table changes.
+unfoldable pub isPlainSvc : Bits 64 → Bool
+isPlainSvc nr =
+    ! (nr == sys_exit || nr == sys_exit_group || nr == sys_clone || nr == sys_futex
+      || nr == sys_rt_sigprocmask)
+
+-- Observable kernel events emitted by process steps (mirroring x86's kernel event trace).
+pub data KernelEvent : Type 0 where
+  ev_none : KernelEvent
+  ev_write : (tid : Nat) (fd : Bits 64) (bytes : List (Bits 8)) (result : Bits 64) → KernelEvent
+  ev_mmap : (tid : Nat) (addr : Bits 64) (len : Nat) → KernelEvent
+  ev_mmap_refused : (tid : Nat) → KernelEvent
+  ev_munmap : (tid : Nat) (addr : Bits 64) (len : Nat) → KernelEvent
+  ev_spawn : (parent child : Nat) → KernelEvent
+  ev_spawn_refused : (parent : Nat) → KernelEvent
+  ev_thread_exit : (tid : Nat) (code : Bits 64) → KernelEvent
+  ev_exit_group : (tid : Nat) (code : Bits 64) → KernelEvent
+  ev_futex_wait : (tid : Nat) (addr : Bits 64) (timed : Bool) → KernelEvent
+  ev_futex_wake : (tid : Nat) (addr : Bits 64) (woken : Nat) → KernelEvent
+  ev_futex_timeout : (tid : Nat) (addr : Bits 64) → KernelEvent
+  ev_futex_eintr : (tid : Nat) (addr : Bits 64) → KernelEvent
+  ev_ppoll : (tid : Nat) (nfds : Nat) (result : Bits 64) → KernelEvent
+  ev_sigaction : (tid : Nat) (sig : Nat) (handler : Bits 64) → KernelEvent
+  ev_sigprocmask : (tid : Nat) (how mask : Bits 64) → KernelEvent
+  ev_signal : (sig : Nat) (fatal : Bool) → KernelEvent
+
+unfoldable pub svcEvent : Nat → LinuxState → LinuxState → KernelEvent
+svcEvent tid s s' =
+    if x s 8 == sys_write then
+      elim s'.status [
+        | Signaled _ ↦ ev_signal SIGPIPE true
+        | _ ↦ ev_write tid (x s 0) (readBytes s.mem (x s 1) (Bits.toNat (x s 2))) (x s' 0)
+      ]
+    else if x s 8 == sys_mmap then
+      if x s' 0 == neg ENOMEM then ev_mmap_refused tid
+      else ev_mmap tid (x s' 0) (pages s.os.page (Bits.toNat (x s 1)))
+    else if x s 8 == sys_munmap then
+      if x s' 0 == 0 # 64 then ev_munmap tid (x s 0) (pages s.os.page (Bits.toNat (x s 1)))
+      else ev_none
+    else if x s 8 == sys_ppoll then
+      ev_ppoll tid (Bits.toNat (x s 1)) (x s' 0)
+    else if x s 8 == sys_rt_sigaction then
+      if x s' 0 == 0 # 64 && ! (x s 1 == 0 # 64) then
+        ev_sigaction tid (Bits.toNat (x s 0)) (s'.os.handlers (Bits.toNat (x s 0)))
+      else ev_none
+    else ev_none
+
+-- ## Multi-threaded process small-step relation (SC interleaving at instruction granularity)
+
+pub data ProcStep : ProcessState → KernelEvent → ProcessState → Type 0 where
+  -- Any ready thread executes one non-SVC A64 instruction against shared memory.
+  p_exec : {p : ProcessState} (i : Nat) {t : ThreadState} {inst : Instr}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some inst → isSvc0 inst ≡ false
+      → ProcStep p ev_none (applyCpu p i t (execInstPure inst (threadCpu p t)))
+  -- Any ready thread faults on an unmapped/non-executable instruction fetch.
+  p_halt_unmapped : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ none
+      → ProcStep p ev_none (record p { status = Halted })
+  -- Any ready thread executes a single-thread syscall from `LinuxSvc` (mmap, munmap, mprotect,
+  -- mremap, write, rt_sigaction, prlimit64, sysinfo, sched_yield, ppoll).
+  p_svc_plain : {p : ProcessState} (i : Nat) {t : ThreadState} {s' : LinuxState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → isPlainSvc (tx t 8) ≡ true
+      → evalSvcRel LinuxSvc (threadCpu p t) s'
+      → ProcStep p (svcEvent t.tid (threadCpu p t) s') (applyCpu p i t s')
+  -- `exit_group(code)`: terminates the entire process regardless of other threads.
+  p_exit_group : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_exit_group
+      → ProcStep p (ev_exit_group t.tid (tx t 0 &&& 0xff # 64))
+          (record p { status = Exited (tx t 0 &&& 0xff # 64) })
+  -- `exit(code)`: terminates only the calling thread; ends the process if it was the last alive thread.
+  p_exit_thread : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_exit
+      → ProcStep p (ev_thread_exit t.tid (tx t 0 &&& 0xff # 64))
+          (let ts' = setThread p.threads i (record t { wait = Dead }) in
+           record p {
+             threads = ts';
+             status = if anyAlive ts' then Running else Exited (tx t 0 &&& 0xff # 64);
+           })
+  -- `clone(flags, child_stack, ptid, tls, ctid)`: spawns a new thread in the shared address space.
+  p_clone : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_clone → isThreadClone (tx t 0) ≡ true
+      → ProcStep p (ev_spawn t.tid p.nextTid)
+          (record p {
+            threads = setThread p.threads i (retThread t (p.nextTid # 64)) ++ [ spawnedChild t p.nextTid ];
+            nextTid = suc p.nextTid;
+          })
+  -- `clone` refused by the kernel (EAGAIN or ENOMEM).
+  p_clone_refused : {p : ProcessState} (i : Nat) {t : ThreadState} (e : Nat)
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_clone → isThreadClone (tx t 0) ≡ true
+      → (e ≡ EAGAIN) ⊎ (e ≡ ENOMEM)
+      → ProcStep p (ev_spawn_refused t.tid) (updateThread p i (retThread t (neg e)))
+  -- `clone` with unsupported flags returns EINVAL.
+  p_clone_invalid : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_clone → isThreadClone (tx t 0) ≡ false
+      → ProcStep p ev_none (updateThread p i (retThread t (neg EINVAL)))
+  -- `futex(uaddr, FUTEX_WAIT[_PRIVATE], val, timeout)`: word matches -> thread blocks on `uaddr`.
+  p_futex_wait : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_futex → isWait (tx t 1) ≡ true
+      → Bits.toNat (tx t 0) % 4 ≡ 0
+      → Mem-canRead p.mem (tx t 0) 4 ≡ true
+      → futexHolds (threadCpu p t) ≡ true
+      → ((tx t 3 == 0 # 64) ≡ true) ⊎ (Mem-canRead p.mem (tx t 3) timespec_size ≡ true)
+      → ProcStep p (ev_futex_wait t.tid (tx t 0) (! (tx t 3 == 0 # 64)))
+          (updateThread p i (record t { wait = FutexWait (tx t 0) (! (tx t 3 == 0 # 64)) }))
+  -- `futex(uaddr, FUTEX_WAIT[_PRIVATE], val, timeout)`: word already differs -> EAGAIN.
+  p_futex_again : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_futex → isWait (tx t 1) ≡ true
+      → Bits.toNat (tx t 0) % 4 ≡ 0
+      → Mem-canRead p.mem (tx t 0) 4 ≡ true
+      → futexHolds (threadCpu p t) ≡ false
+      → ProcStep p ev_none (updateThread p i (retThread t (neg EAGAIN)))
+  -- `futex` wait on unreadable word or unreadable non-null timeout -> EFAULT.
+  p_futex_fault : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_futex → isWait (tx t 1) ≡ true
+      → Bits.toNat (tx t 0) % 4 ≡ 0
+      → (Mem-canRead p.mem (tx t 0) 4 ≡ false)
+        ⊎ (((tx t 3 == 0 # 64) ≡ false) × (Mem-canRead p.mem (tx t 3) timespec_size ≡ false))
+      → ProcStep p ev_none (updateThread p i (retThread t (neg EFAULT)))
+  -- `futex` wait on unaligned address -> EINVAL.
+  p_futex_invalid : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_futex → isWait (tx t 1) ≡ true
+      → eqb (Bits.toNat (tx t 0) % 4) 0 ≡ false
+      → ProcStep p ev_none (updateThread p i (retThread t (neg EINVAL)))
+  -- `futex(uaddr, FUTEX_WAKE[_PRIVATE], val)`: wakes up to `val` waiters on `uaddr` (in any order,
+  -- never losing a wakeup: either `val` threads were woken or no waiters on `uaddr` remain).
+  p_futex_wake : {p : ProcessState} (i : Nat) {t : ThreadState} {ts' : List ThreadState} (k : Nat)
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_futex → isWake (tx t 1) ≡ true
+      → Wakes (tx t 0) (Bits.toNat (Bits.slice (tx t 2) 0 32))
+          (setThread p.threads i (retThread t (k # 64))) ts' k
+      → (k ≡ Bits.toNat (Bits.slice (tx t 2) 0 32)) ⊎ (waitersOn (tx t 0) ts' ≡ zero)
+      → ProcStep p (ev_futex_wake t.tid (tx t 0) k) (record p { threads = ts' })
+  -- A timed futex waiter times out with ETIMEDOUT.
+  p_futex_timeout : {p : ProcessState} (i : Nat) {t : ThreadState} {a : Bits 64}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ FutexWait a true
+      → ProcStep p (ev_futex_timeout t.tid a) (updateThread p i (retThread t (neg ETIMEDOUT)))
+  -- A futex waiter is interrupted (EINTR / spurious wake).
+  p_futex_eintr : {p : ProcessState} (i : Nat) {t : ThreadState} {a : Bits 64} {timed : Bool}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ FutexWait a timed
+      → ProcStep p (ev_futex_eintr t.tid a) (updateThread p i (retThread t (neg EINTR)))
+  -- `rt_sigprocmask(how, set, oldset, 8)`: reads/updates this thread's signal mask.
+  p_sigprocmask : {p : ProcessState} (i : Nat) {t : ThreadState} (newBlocked : Bits 64)
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_rt_sigprocmask → tx t 3 ≡ sigset_size # 64
+      → (((tx t 1 == 0 # 64) ≡ true) × (newBlocked ≡ t.blocked))
+        ⊎ (((tx t 1 == 0 # 64) ≡ false) × (Mem-canRead p.mem (tx t 1) sigset_size ≡ true)
+          × (updateMask (tx t 0) t.blocked (Mem-read64 p.mem (tx t 1)) ≡ some newBlocked))
+      → ((tx t 2 == 0 # 64) ≡ true) ⊎ (Mem-canWrite p.mem (tx t 2) sigset_size ≡ true)
+      → ProcStep p (ev_sigprocmask t.tid (tx t 0) newBlocked)
+          (record p {
+            mem = if tx t 2 == 0 # 64 then p.mem else writeBytes p.mem (tx t 2) (le64 t.blocked);
+            threads = setThread p.threads i (record (retThread t (0 # 64)) { blocked = newBlocked });
+          })
+  -- External `SIGKILL`: cannot be caught or blocked; ends the process immediately.
+  p_signal_kill : {p : ProcessState}
+      → p.status ≡ Running
+      → ProcStep p (ev_signal SIGKILL true) (record p { status = Signaled (SIGKILL # 7) })
+  -- External catchable signal whose disposition is `SIG_IGN`: ignored.
+  p_signal_ignore : {p : ProcessState} (g : Nat)
+      → p.status ≡ Running
+      → canCatch g ≡ true → p.os.handlers g ≡ SIG_IGN
+      → ProcStep p (ev_signal g false) p
+  -- External catchable signal with default fatal disposition, unblocked by some alive thread.
+  p_signal_fatal : {p : ProcessState} (g : Nat)
+      → p.status ≡ Running
+      → canCatch g ≡ true → isFatalDefault g ≡ true
+      → p.os.handlers g ≡ SIG_DFL → anyUnblocked p.threads g ≡ true
+      → ProcStep p (ev_signal g true) (record p { status = Signaled (g # 7) })
+
+pub data ProcSteps : ProcessState → List KernelEvent → ProcessState → Type 0 where
+  p_stay : (p : ProcessState) → ProcSteps p [] p
+  p_step : {p1 p2 p3 : ProcessState} {ev : KernelEvent} {evs : List KernelEvent}
+      → ProcStep p1 ev p2 → ProcSteps p2 evs p3 → ProcSteps p1 (ev ∷ evs) p3
+
+pub procSteps_trans : {p1 p2 p3 : ProcessState} {e1 e2 : List KernelEvent}
+    → ProcSteps p1 e1 p2 → ProcSteps p2 e2 p3 → ProcSteps p1 (e1 ++ e2) p3
+procSteps_trans (p_stay _) q = q
+procSteps_trans (p_step h r) q = p_step h (procSteps_trans r q)
+
+-- ## Single-thread lifting lemma
+
+-- `applyCpu` on a 1-thread `singleProc s` produces `singleProc s'`.
+pub applyCpu_single : (s s' : LinuxState)
+    → applyCpu (singleProc s) zero (mainThread s) s' ≡ singleProc s'
+unfolding applyCpu singleProc mainThread setThread fromCpu
+applyCpu_single s s' = refl
+
+pub threadCpu_single : (s : LinuxState) → threadCpu (singleProc s) (mainThread s) ≡ s
+unfolding threadCpu singleProc mainThread
+threadCpu_single s = refl
+
+-- A plain (non-exit/non-futex) single-threaded step lifts directly to a 1-thread `ProcStep`.
+pub lift_plain_exec : {s : LinuxState} {inst : Instr}
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some inst → isSvc0 inst ≡ false
+    → ProcStep (singleProc s) ev_none (singleProc (execInstPure inst s))
+unfolding threadAt nthThread singleProc mainThread threadCpu
+lift_plain_exec {s} {inst} r f n =
+    subst (λ q. ProcStep (singleProc s) ev_none q) (applyCpu_single s (execInstPure inst s))
+      (subst (λ c. ProcStep (singleProc s) ev_none (applyCpu (singleProc s) zero (mainThread s) (execInstPure inst c)))
+        (sym (threadCpu_single s))
+        (p_exec zero r refl refl f n))
+
+pub lift_halt_unmapped : {s : LinuxState}
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ none
+    → ProcStep (singleProc s) ev_none (singleProc (record s { status = Halted }))
+unfolding threadAt nthThread singleProc mainThread
+lift_halt_unmapped {s} r f = p_halt_unmapped zero r refl refl f
+
+pub lift_svc_plain : {s s' : LinuxState}
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
+    → isPlainSvc (x s 8) ≡ true → evalSvcRel LinuxSvc s s'
+    → ProcStep (singleProc s) (svcEvent 1 s s') (singleProc s')
+unfolding threadAt nthThread tx x singleProc mainThread
+lift_svc_plain {s} {s'} r f pl ev =
+    let q = subst (λ c. evalSvcRel LinuxSvc c s') (sym (threadCpu_single s)) ev in
+    let step1 = p_svc_plain zero r refl refl f pl q in
+    subst (λ e. ProcStep (singleProc s) e (singleProc s')) (ap (λ c. svcEvent 1 c s') (threadCpu_single s))
+      (subst (λ z. ProcStep (singleProc s) (svcEvent 1 (threadCpu (singleProc s) (mainThread s)) s') z)
+        (applyCpu_single s s') step1)
+
+pub lift_exit_group : {s : LinuxState}
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
+    → x s 8 ≡ sys_exit_group
+    → ProcStep (singleProc s) (ev_exit_group 1 (x s 0 &&& 0xff # 64))
+        (singleProc (record s { status = Exited (x s 0 &&& 0xff # 64) }))
+unfolding threadAt nthThread tx x singleProc ◌&&&◌ X86.Std.BitVec.ofNat mainThread
+lift_exit_group {s} r f e = p_exit_group zero r refl refl f e
+
+-- ## Interval lemmas for `allFree` and `allMapped` (avoids byte-by-byte recursion on large mappings)
+
+pub allFree_interval : (m : Mem (Unit {0})) (a : Bits 64) (n : Nat)
+    → Bits.toNat a + n < 2 ^ 64
+    → ((b : Bits 64) → inRange a n b ≡ true → isFree m b ≡ true)
+    → allFree m a n ≡ true
+unfolding allFree inRange
+allFree_interval _ _ zero _ _ = refl
+allFree_interval m a (suc n) bound h =
+    let h0 : isFree m a ≡ true = h a (grind) in
+    let step_nat : Bits.toNat (a + 1 # 64) ≡ Bits.toNat a + 1 =
+        grind (AArch64.Proofs.Mem.toNat_add a (1 # 64), X86.Std.BitVec.toNat_ofNat 64 1, bound) in
+    let rest : allFree m (a + 1 # 64) n ≡ true =
+        allFree_interval m (a + 1 # 64) n (omega (step_nat, bound))
+          (λ b rb. h b (grind (rb, step_nat))) in
+    rw (h0, rest) refl
+
+pub allMapped_interval : (m : Mem (Unit {0})) (a : Bits 64) (n : Nat)
+    → Bits.toNat a + n < 2 ^ 64
+    → ((b : Bits 64) → inRange a n b ≡ true → isFree m b ≡ false)
+    → allMapped m a n ≡ true
+unfolding allMapped inRange
+allMapped_interval _ _ zero _ _ = refl
+allMapped_interval m a (suc n) bound h =
+    let h0 : isFree m a ≡ false = h a (grind) in
+    let step_nat : Bits.toNat (a + 1 # 64) ≡ Bits.toNat a + 1 =
+        grind (AArch64.Proofs.Mem.toNat_add a (1 # 64), X86.Std.BitVec.toNat_ofNat 64 1, bound) in
+    let rest : allMapped m (a + 1 # 64) n ≡ true =
+        allMapped_interval m (a + 1 # 64) n (omega (step_nat, bound))
+          (λ b rb. h b (grind (rb, step_nat))) in
+    rw (h0, rest) refl

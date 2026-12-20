@@ -1,0 +1,286 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- `msr tpidr_el0`: the base takes the new thread pointer.
+
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem, Mem-allPerm, Mem-perm, Perm, cellPerm, vmMetaUnit}
+use AArch64.Linux.Process.{inRange, isFree}
+use AArch64.Proofs.Mem.{add_zero, add_one_add}
+use Arm64.Mapped.{Hf, fits_map}
+use AArch64.Linux.Process.{LinuxState, Proc, mapAnon}
+use AArch64.Ops.{MemWidth}
+use AArch64.Memory.{Mem-readSized, Option-r, Option-x, Perm-rw}
+use X86.Std.List
+use X86.Init.{◌*◌, mulNat}
+use AArch64.Proofs.Sym.{AllCode, AllKnown, AllOut, AllRo, AllRw, Fits, Plan}
+use AArch64.Proofs.Mem.{allPerm_of}
+use X86.Proofs.Basics.{by_cases}
+from native.Bool use leb, ltb
+from Prim.Native.Nat use bit_and
+use native.Bits.{bit_and-mod-two-pow, bit_and-div-two-pow, bit_and-two-pow-sub-one, bit_and-zero}
+use AArch64.Proofs.Sym.{Sym, Val, Wr, and_true, applyW, arg, gam, lit, rel, tls, val}
+use AArch64.State.{CpuState}
+use AArch64.Syntax.{gpr, sysReg}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{◌++◌, ◌%◌, ◌/◌, divNat, subBits, if◌then◌else◌, Bool, List, Nat, Option, some, addNat, eqNat, modNat, inl, inr, none, suc, zero, subNat, ◌<◌, ◌≤◌, ◌-◌, ◌⊎◌, ◌^◌, [], addBits, false, refl, true, ◌#◌, ◌&&◌, ◌+◌, ◌∷◌, ◌≡◌}
+from std.Path use ap, ap₂, fun_ext, subst, sym, ◌∙◌
+
+-- No value read off `tpidr_el0`.
+unfoldable pub noTlsV : Val → Bool
+noTlsV (tls c) = false
+noTlsV v = true
+
+unfoldable pub noTlsA : List Wr → Bool
+noTlsA [] = true
+noTlsA (x ∷ ws) = noTlsV x.a && noTlsA ws
+
+-- Stored values as plain values; addresses kept.
+unfoldable pub flatW : {OsExt : Type 0} → CpuState OsExt (Unit {0}) → List Wr → List Wr
+flatW c [] = []
+flatW c (x ∷ ws) = record x { v = lit (val c x.v) } ∷ flatW c ws
+
+-- The registers and stored values as plain values, past the `msr`.
+unfoldable pub flat : {OsExt : Type 0} → CpuState OsExt (Unit {0}) → Sym → Sym
+flat c σ = record σ { regs = λ i. lit (val c (σ.regs i)); ws = flatW c σ.ws; pc = σ.pc + 4 # 64 }
+
+-- Two states with the same registers, stack pointer and `tpidr_el0` agree on every value.
+module _ {OsExt : Type 0} (c d : CpuState OsExt (Unit {0})) (s : c.sp ≡ d.sp) (r : c.regs ≡ d.regs)
+    (t : c.tpidrEl0 ≡ d.tpidrEl0) where
+  pub val_same : (v : Val) → val c v ≡ val d v
+  unfolding val
+  val_same (lit v) = refl
+  val_same (rel k) = rw s refl
+  val_same (tls k) = rw t refl
+  val_same (arg i) = rw r refl
+
+  pub flatW_same : (ws : List Wr) → flatW c ws ≡ flatW d ws
+  unfolding flatW
+  flatW_same [] = refl
+  flatW_same (x ∷ ws) = ap₂ (λ v rest. record x { v = lit v } ∷ rest) (val_same x.v) (flatW_same ws)
+
+  pub flat_same : (σ : Sym) → flat c σ ≡ flat d σ
+  unfolding flat
+  flat_same σ = ap₂ (λ g W. record σ { regs = λ i. lit (g (σ.regs i)); ws = W; pc = σ.pc + 4 # 64 })
+      (fun_ext val_same) (flatW_same σ.ws)
+
+module _ {OsExt : Type 0} (c : CpuState OsExt (Unit {0})) (t : Bits 64) where
+  pub valT : (v : Val) → noTlsV v ≡ true → val (record c { tpidrEl0 = t }) v ≡ val c v
+  unfolding noTlsV val
+  valT (lit v) h = refl
+  valT (rel d) h = refl
+  valT (arg i) h = refl
+  valT (tls d) h = absurd cc
+
+  pub applyW_tp : (ws : List Wr) → noTlsA ws ≡ true → applyW (record c { tpidrEl0 = t }) (flatW c ws) ≡ applyW c ws
+  unfolding noTlsA applyW flatW val
+  applyW_tp [] h = refl
+  applyW_tp (x ∷ ws) h =
+      let q = and_true (noTlsV x.a) (noTlsA ws) h in
+      rw (applyW_tp ws q.1, valT x.a q.0) refl
+
+pub msr_gam : {OsExt : Type 0} (c : CpuState OsExt (Unit {0})) (σ : Sym)
+    → noTlsV σ.sp ≡ true → noTlsA σ.ws ≡ true
+    → execInstPure (sysReg false (0x5e82 # 15) (gpr (9 # 5))) (gam c σ)
+      ≡ gam (record c { tpidrEl0 = val c (σ.regs (9 # 5)) }) (flat c σ)
+unfolding gam flat execInstPure AArch64.Eval.execSysReg X86.Std.BitVec.toNat X86.Std.BitVec.ofNat AArch64.State.advancePC val
+    AArch64.Proofs.Sym.flagsOf AArch64.State.readReg64
+msr_gam c σ hs hw =
+    rw (valT c (val c (σ.regs (9 # 5))) σ.sp hs, applyW_tp c (val c (σ.regs (9 # 5))) σ.ws hw) refl
+
+module _ {V : Type 0} where
+  pub perm_at : (m : Mem V) (p : Option Perm → Bool) (a : Bits 64) (n : Nat) → Mem-allPerm m p a n ≡ true
+      → (i : Nat) → i < n → p (Mem-perm m (a + i # 64)) ≡ true
+  unfolding Mem-allPerm
+  perm_at m p a zero h i lt = let no : ⊥ = omega in absurd no
+  perm_at m p a (suc n) h zero lt =
+      let q = and_true (p (Mem-perm m a)) (Mem-allPerm m p (a + 1 # 64) n) h in
+      subst (λ x. p (Mem-perm m x) ≡ true) (sym (add_zero a)) q.0
+  perm_at m p a (suc n) h (suc i) lt =
+      let q = and_true (p (Mem-perm m a)) (Mem-allPerm m p (a + 1 # 64) n) h in
+      subst (λ x. p (Mem-perm m x) ≡ true) (add_one_add a i) (perm_at m p (a + 1 # 64) n q.1 i omega)
+
+pub free_perm : (M : Mem (Unit {0})) (b : Bits 64) → isFree M b ≡ true → Mem-perm M b ≡ none
+unfolding isFree Mem-perm cellPerm
+free_perm M b h = elim (M.cells b) as (λ z. elim z [ none ↦ true | some c ↦ false ] ≡ true → cellPerm z ≡ none) [
+    none ↦ λ _. refl
+  | some c ↦ λ e. absurd cc ] h
+
+pub back : (r a : Bits 64) → Bits.toNat r ≤ Bits.toNat a → r + (Bits.toNat a - Bits.toNat r) # 64 ≡ a
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+back r a h = BitVec.ext _ _ (grind (h, BitVec.toNat_lt r, BitVec.toNat_lt a))
+
+-- Free bytes lie apart from bytes that carry a permission.
+pub free_apart : (M : Mem (Unit {0})) (p : Option Perm → Bool) (a r : Bits 64) (n k : Nat)
+    → 0 < n → 0 < k → p none ≡ false → Hf a n M → Mem-allPerm M p r k ≡ true
+    → (Bits.toNat a + n ≤ Bits.toNat r) ⊎ (Bits.toNat r + k ≤ Bits.toNat a)
+unfolding inRange
+free_apart M p a r n k z y pn H A =
+    by_cases (leb (Bits.toNat a + n) (Bits.toNat r))
+      (λ e. inl (grind (e)))
+      (λ e. by_cases (leb (Bits.toNat r + k) (Bits.toNat a))
+        (λ f. inr (grind (f)))
+        (λ f. by_cases (leb (Bits.toNat a) (Bits.toNat r))
+          (λ g.
+            let fr = free_perm M r (H r (grind (e, g))) in
+            let pr = subst (λ x. p (Mem-perm M x) ≡ true) (add_zero r) (perm_at M p r k A 0 (grind (f, g, y))) in
+            absurd (cc (sym pn ∙ ap p (sym fr) ∙ pr)))
+          (λ g.
+            let fr = free_perm M a (H a (grind (e, g, z))) in
+            let pr = subst (λ x. p (Mem-perm M x) ≡ true) (back r a (grind (g)))
+                (perm_at M p r k A (Bits.toNat a - Bits.toNat r) (grind (f, g))) in
+            absurd (cc (sym pn ∙ ap p (sym fr) ∙ pr)))))
+
+-- The ranges of positive length.
+unfoldable pub nz : List (Bits 64 × Nat) → List (Bits 64 × Nat)
+nz [] = []
+nz (r ∷ rs) = if ltb 0 r.1 then r ∷ nz rs else nz rs
+
+-- A plan that also knows `sz` bytes at `tpidr_el0`, apart from the stack and from its own ranges.
+unfoldable pub tlsP : Plan → Nat → Plan
+tlsP P sz = record P { tls_size = sz; floor = P.low; fixed = nz [ (P.code, 4 * List.length P.words) ] ++ (nz P.rws ++ nz P.ros) }
+
+unfoldable pub noTlsK : List (Val × MemWidth × Bits 64) → Bool
+noTlsK [] = true
+noTlsK (k ∷ ks) = noTlsV k.0 && noTlsK ks
+
+pub known_tp : {OsExt : Type 0} (c : CpuState OsExt (Unit {0})) (t : Bits 64) (ks : List (Val × MemWidth × Bits 64))
+    → AllKnown c ks → noTlsK ks ≡ true → AllKnown (record c { tpidrEl0 = t }) ks
+unfolding AllKnown noTlsK
+known_tp c t [] h e = tt
+known_tp c t (k ∷ ks) h e =
+    let q = and_true (noTlsV k.0) (noTlsK ks) e in
+    (rw (valT c t k.0 q.0) h.0, known_tp c t ks h.1 q.1)
+
+pub out_tp : (a t r : Bits 64) (n sz k : Nat) → Bits.toNat a ≤ Bits.toNat t → Bits.toNat t + sz ≤ Bits.toNat a + n
+    → (Bits.toNat a + n ≤ Bits.toNat r) ⊎ (Bits.toNat r + k ≤ Bits.toNat a)
+    → (Bits.toNat t + sz ≤ Bits.toNat r) ⊎ (Bits.toNat r + k ≤ Bits.toNat t)
+out_tp a t r n sz k l u (inl e) = inl (grind (l, u, e))
+out_tp a t r n sz k l u (inr e) = inr (grind (l, u, e))
+
+pub allPerm_add : (m : Mem (Unit {0})) (p : Option Perm → Bool) (a : Bits 64) (j k : Nat) → Mem-allPerm m p a j ≡ true
+    → Mem-allPerm m p (a + j # 64) k ≡ true → Mem-allPerm m p a (j + k) ≡ true
+unfolding Mem-allPerm
+allPerm_add m p a zero k h g =
+    let e : k ≡ 0 + k = omega in
+    subst (λ x. Mem-allPerm m p a x ≡ true) e (subst (λ x. Mem-allPerm m p x k ≡ true) (add_zero a) g)
+allPerm_add m p a (suc j) k h g =
+    let q = and_true (p (Mem-perm m a)) (Mem-allPerm m p (a + 1 # 64) j) h in
+    let r = allPerm_add m p (a + 1 # 64) j k q.1 (subst (λ x. Mem-allPerm m p x k ≡ true) (sym (add_one_add a j)) g) in
+    let e : suc (j + k) ≡ suc j + k = omega in
+    subst (λ x. Mem-allPerm m p a x ≡ true) e (rw (q.0, r) refl)
+
+-- The code a plan names is executable all through.
+pub code_x : (m : Mem (Unit {0})) (a : Bits 64) (ws : List (Option (Bits 32))) → AllCode m a ws
+    → Mem-allPerm m Option-x a (4 * List.length ws) ≡ true
+unfolding AllCode AArch64.Memory.Mem-canExec Mem-allPerm
+code_x m a [] h = refl
+code_x m a (w ∷ ws) h =
+    let e : 4 + 4 * List.length ws ≡ 4 * List.length (w ∷ ws) = omega in
+    subst (λ x. Mem-allPerm m Option-x a x ≡ true) e
+      (allPerm_add m Option-x a 4 (4 * List.length ws) h.0 (code_x m (a + 4 # 64) ws h.2))
+
+module _ (M : Mem (Unit {0})) (a t : Bits 64) (n sz : Nat) (z : 0 < n) (H : Hf a n M)
+    (l : Bits.toNat a ≤ Bits.toNat t) (u : Bits.toNat t + sz ≤ Bits.toNat a + n) where
+  pub allOut_rw : (rs : List (Bits 64 × Nat)) → AllRw M rs → AllOut (Bits.toNat t) sz (nz rs)
+  unfolding AllRw AllOut nz Option-r
+  allOut_rw [] h = tt
+  allOut_rw (r ∷ rs) h = by_cases (ltb 0 r.1)
+      (λ e. rw (e) (out_tp a t r.0 n sz r.1 l u (free_apart M Option-r a r.0 n r.1 z (grind (e)) refl H h.1),
+        allOut_rw rs h.2))
+      (λ e. rw (e) (allOut_rw rs h.2))
+
+  pub allOut_ro : (rs : List (Bits 64 × Nat)) → AllRo M rs → AllOut (Bits.toNat t) sz (nz rs)
+  unfolding AllRo AllOut nz Option-r
+  allOut_ro [] h = tt
+  allOut_ro (r ∷ rs) h = by_cases (ltb 0 r.1)
+      (λ e. rw (e) (out_tp a t r.0 n sz r.1 l u (free_apart M Option-r a r.0 n r.1 z (grind (e)) refl H h.0),
+        allOut_ro rs h.1))
+      (λ e. rw (e) (allOut_ro rs h.1))
+
+-- A free map lies apart from the code.
+pub allOut_code : (M : Mem (Unit {0})) (a t : Bits 64) (n sz : Nat) (z : 0 < n) (H : Hf a n M)
+    (l : Bits.toNat a ≤ Bits.toNat t) (u : Bits.toNat t + sz ≤ Bits.toNat a + n) (c : Bits 64) (ws : List (Option (Bits 32)))
+    → AllCode M c ws → AllOut (Bits.toNat t) sz (nz [ (c, 4 * List.length ws) ])
+unfolding AllOut nz Option-x
+allOut_code M a t n sz z H l u c ws h = by_cases (ltb 0 (4 * List.length ws))
+    (λ e. rw (e) (out_tp a t c n sz (4 * List.length ws) l u
+        (free_apart M Option-x a c n (4 * List.length ws) z (grind (e)) refl H (code_x M c ws h)), tt))
+    (λ e. rw (e) tt)
+
+pub allOut_app : (t sz : Nat) (xs ys : List (Bits 64 × Nat)) → AllOut t sz xs → AllOut t sz ys → AllOut t sz (xs ++ ys)
+unfolding AllOut
+allOut_app t sz [] ys h g = g
+allOut_app t sz (x ∷ xs) ys h g = (h.0, allOut_app t sz xs ys h.1 g)
+
+pub map_rw : (M : Mem (Unit {0})) (a b : Bits 64) (n : Nat) → inRange a n b ≡ true
+    → Mem-perm (mapAnon M a n) b ≡ some Perm-rw
+unfolding mapAnon Mem-perm cellPerm
+map_rw M a b n h = rw (h) refl
+
+pub in_tls : (a t : Bits 64) (n sz i : Nat) → Bits.toNat a ≤ Bits.toNat t → Bits.toNat t + sz ≤ Bits.toNat a + n
+    → Bits.toNat a + n < 2 ^ 64 → i < sz → inRange a n (t + i # 64) ≡ true
+unfolding inRange BitVec.toNat BitVec.ofNat BitVec.add
+in_tls a t n sz i l u b h = grind (l, u, b, h, BitVec.toNat_lt t)
+
+pub sub_nat : (s : Bits 64) (k : Nat) → k ≤ Bits.toNat s → Bits.toNat (s - k # 64) ≡ Bits.toNat s - k
+unfolding BitVec.toNat BitVec.ofNat BitVec.sub
+sub_nat s k h = grind (h, BitVec.toNat_lt s)
+
+pub frame_apart : (P : Plan) (c : LinuxState) (a t : Bits 64) (n sz : Nat) → Fits P c → Hf a n c.mem → 0 < n
+    → 0 < P.below + P.above → Bits.toNat a ≤ Bits.toNat t → Bits.toNat t + sz ≤ Bits.toNat a + n
+    → (Bits.toNat t + sz + P.below ≤ Bits.toNat c.sp) ⊎ (Bits.toNat c.sp + P.above ≤ Bits.toNat t)
+unfolding Option-r Perm-rw
+frame_apart P c a t n sz f H z e l u =
+    let A = allPerm_of c.mem Option-r (c.sp - P.below # 64) (P.below + P.above) (λ i h. rw (f.frame i h) refl) in
+    let d = sub_nat c.sp P.below (grind (f.room)) in
+    elim (free_apart c.mem Option-r a (c.sp - P.below # 64) n (P.below + P.above) z e refl H A) [
+      inl g ↦ inl (grind (g, d, l, u, f.room))
+    | inr g ↦ inr (grind (g, d, l, u, f.room)) ]
+
+-- A granted map at `a`, and `tpidr_el0` set to `t` inside it.
+pub tls_fits : (P : Plan) (c : LinuxState) (a t : Bits 64) (n sz : Nat) (o : Proc)
+    → Fits P c → Hf a n c.mem → 0 < n → 0 < P.below + P.above → noTlsK P.known ≡ true
+    → Bits.toNat a ≤ Bits.toNat t → Bits.toNat t + sz ≤ Bits.toNat a + n → Bits.toNat a + n < 2 ^ 64
+    → (Bits.toNat a + n ≤ P.low) ⊎ (P.low ≤ Bits.toNat a)
+    → Fits (tlsP P sz) (record c { mem = mapAnon c.mem a n; os = o; tpidrEl0 = t })
+unfolding tlsP
+tls_fits P c a t n sz o f H z fz hk l u b hl =
+    let F = fits_map P c n a o H f in
+    record {
+      aligned = F.aligned; room = F.room; roof = F.roof; frame = F.frame; code = F.code; rws = F.rws; ros = F.ros;
+      known = known_tp (record c { mem = mapAnon c.mem a n; os = o }) t P.known F.known hk;
+      tls_roof = grind (u, b);
+      tls_rw = λ i h. map_rw c.mem a (t + i # 64) n (in_tls a t n sz i l u b h);
+      tls_low = λ _. elim hl [ inl e ↦ inl (grind (e, u)) | inr e ↦ inr (grind (e, l)) ];
+      tls_frame = λ _. frame_apart P c a t n sz f H z fz l u;
+      tls_out = λ _. allOut_app (Bits.toNat t) sz (nz [ (P.code, 4 * List.length P.words) ]) (nz P.rws ++ nz P.ros)
+          (allOut_code c.mem a t n sz z H l u P.code P.words f.code)
+          (allOut_app (Bits.toNat t) sz (nz P.rws) (nz P.ros)
+            (allOut_rw c.mem a t n sz z H l u P.rws f.rws) (allOut_ro c.mem a t n sz z H l u P.ros f.ros));
+    }
+
+-- Rounding an aligned address up to 16 leaves it.
+pub round16 : (a : Nat) → a % 16 ≡ 0 → a + 15 < 2 ^ 64 → bit_and (a + 15) 18446744073709551600 ≡ a
+round16 a h b =
+    let e1 : (a + 15) % 2 ^ 4 ≡ 15 = omega in
+    let e2 : (a + 15) / 2 ^ 4 ≡ a / 16 = omega in
+    let m1 : bit_and (a + 15) 18446744073709551600 % 2 ^ 4 ≡ 0 =
+        subst (λ y. bit_and (a + 15) 18446744073709551600 % 2 ^ 4 ≡ bit_and y (18446744073709551600 % 2 ^ 4)) e1
+          (bit_and-mod-two-pow 4 (a + 15) 18446744073709551600) ∙ bit_and-zero 15 in
+    let m2 : bit_and (a + 15) 18446744073709551600 / 2 ^ 4 ≡ bit_and (a / 16) 1152921504606846975 =
+        subst (λ y. bit_and (a + 15) 18446744073709551600 / 2 ^ 4 ≡ bit_and y (18446744073709551600 / 2 ^ 4)) e2
+          (bit_and-div-two-pow 4 (a + 15) 18446744073709551600) in
+    let m3 : bit_and (a / 16) 1152921504606846975 ≡ (a / 16) % 2 ^ 60 = bit_and-two-pow-sub-one 60 (a / 16) in
+    grind (m1, m2, m3, h, b)
+
+-- The word a value names when it is a literal.
+unfoldable pub litOf : Val → Bits 64
+litOf (lit v) = v
+litOf v = 0 # 64
+
+-- A select between two literals is a literal.
+pub lit_if : (C : Bool) (a b : Bits 64) → (if C then lit a else lit b) ≡ lit (litOf (if C then lit a else lit b))
+unfolding litOf
+lit_if true a b = refl
+lit_if false a b = refl

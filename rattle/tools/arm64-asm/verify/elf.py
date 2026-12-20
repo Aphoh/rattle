@@ -25,6 +25,7 @@ PT_GNU_RELRO = 0x6474E552
 METADATA_TYPES = {
     4,  # PT_NOTE
     6,  # PT_PHDR
+    7,  # PT_TLS, which the runtime reads from the program headers
     0x6474E550,  # PT_GNU_EH_FRAME
     PT_GNU_STACK,
     PT_GNU_RELRO,

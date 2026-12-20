@@ -1,0 +1,604 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- `rt_f1`, the wrapping add of the `add` fixture, on the A64 model. Given its fifteen linked words
+-- at `entry` and a writable 48-byte frame below sp, it runs 14 steps and returns `x0 + x1` to x30,
+-- restoring sp, x29 and the flags, and changing no register but x0, x9, x10 and no memory outside the frame.
+use AArch64.Decode.{decode}
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{
+    Mem, Mem-canExec, Mem-canRead, Mem-canWrite, Mem-perm, Mem-read32, Mem-read64, Mem-read8,
+    Mem-write64, Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
+}
+use AArch64.Ops.{W64, X64}
+use AArch64.Proofs.Insn.{add_imm, add_reg, ldp_post_sp, ldr_sp, stp_pre_sp, str_sp, sub_imm}
+use AArch64.Proofs.Mem.{
+    Apart, Outside, allPerm_of, canRead_unit, canRead_write64, canWrite_write64, fetch_write64, perm_write64,
+    read64_write64, read64_write64_apart, read8_write64_outside
+}
+use AArch64.Semantics.{Step, Steps, SvcRel, exec, fetchMem, isSvc0, stay, step}
+use AArch64.State.{CpuState, Running, advancePC, readReg64, setMem, setPC, spAligned, writeReg64, writeRegs, writeSp}
+use AArch64.Syntax.{
+    ADD, Instr, LSL, Offset, PostIndex, PreIndex, SUB, addSubImm, addSubShift, b, gpr, ldp, ldr, ret, sp, stp, str
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Init.{
+    Nat, Option, [], addBits, addNat, eqBits, eqNat, false, modNat, mulNat, refl, some, subBits, subNat, true,
+    ◌#◌, ◌%◌, ◌&&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌!=◌
+}
+use native.Bits.{bit_and-two-pow-sub-one}
+use std.Path.{ap, subst, sym, ◌∙◌}
+use X86.Proofs.Basics.{by_cases, eq_of_beq}
+
+unfoldable pub entry : Bits 64
+entry = 0x4109dc # 64
+
+unfoldable pub wordAt : Nat → Bits 32
+wordAt k = List.getD [
+    0xa9bf7bfd # 32, 0x910003fd # 32, 0xd10083ff # 32, 0xf90003e0 # 32, 0xf90007e1 # 32, 0xf94003e9 # 32,
+    0xf94007ea # 32, 0x8b0a0129 # 32, 0xf9000be9 # 32, 0xf9400be0 # 32, 0x14000002 # 32, 0xd4200000 # 32,
+    0x910003bf # 32, 0xa8c17bfd # 32, 0xd65f03c0 # 32 ] k (0 # 32)
+
+unfoldable pub pcAt : Nat → Bits 64
+pcAt k = entry + (4 * k) # 64
+
+-- The fifteen words of `rt_f1` are executable and in place.
+abbrev pub Loaded : Mem (Unit {0}) → Type 0
+Loaded m = (k : Nat) → k < 15 → (Mem-canExec m (pcAt k) 4 ≡ true) × (Mem-read32 m (pcAt k) ≡ wordAt k)
+
+-- A call of `rt_f1`: at its entry, its code loaded, sp 16-aligned with 48 bytes below it readable,
+-- writable, not executable and not overlapping the code.
+pub record Ready {OsExt : Type 0} (s : CpuState OsExt (Unit {0})) : Type 0 where
+  pub at_entry : s.pc ≡ entry
+  pub running : s.status ≡ Running
+  pub loaded : Loaded s.mem
+  pub aligned : Bits.toNat s.sp % 16 ≡ 0
+  pub room : 48 ≤ Bits.toNat s.sp
+  pub frame : (i : Nat) → i < 48 → Mem-perm s.mem (s.sp - 48 # 64 + i # 64) ≡ some Perm-rw
+  pub apart : (Bits.toNat s.sp ≤ 0x4109dc) ⊎ (0x4109dc + 60 + 48 ≤ Bits.toNat s.sp)
+
+pub record Returns {OsExt : Type 0} (s t : CpuState OsExt (Unit {0})) : Type 0 where
+  pub result : readReg64 t (gpr (0x0 # 5)) ≡ readReg64 s (gpr (0x0 # 5)) + readReg64 s (gpr (0x1 # 5))
+  pub return_pc : t.pc ≡ readReg64 s (gpr (0x1e # 5))
+  pub restored_sp : t.sp ≡ s.sp
+  pub flags : t.pstate ≡ s.pstate
+  pub running : t.status ≡ Running
+  pub kept : (i : Bits 5) → (i == 0x0 # 5) ≡ false → (i == 0x9 # 5) ≡ false → (i == 0xa # 5) ≡ false
+      → t.regs i ≡ s.regs i
+  pub outside : (a : Bits 64) → Outside (s.sp - 48 # 64) 48 a → Mem-read8 t.mem a ≡ Mem-read8 s.mem a
+  pub perms : (a : Bits 64) → Mem-perm t.mem a ≡ Mem-perm s.mem a
+
+-- The frame slots, as the instructions compute them.
+module _ {OsExt : Type 0} where
+  unfoldable pub a32 : CpuState OsExt (Unit {0}) → Bits 64
+  a32 s = s.sp + 0xfffffffffffffff0 # 64
+
+  unfoldable pub a40 : CpuState OsExt (Unit {0}) → Bits 64
+  a40 s = a32 s + 8 # 64
+
+  unfoldable pub lo : CpuState OsExt (Unit {0}) → Bits 64
+  lo s = a32 s - Bits.zext 64 (0x20 # 12)
+
+  unfoldable pub a0 : CpuState OsExt (Unit {0}) → Bits 64
+  a0 s = lo s + 0x0 # 64
+
+  unfoldable pub a8 : CpuState OsExt (Unit {0}) → Bits 64
+  a8 s = lo s + 0x8 # 64
+
+  unfoldable pub a16 : CpuState OsExt (Unit {0}) → Bits 64
+  a16 s = lo s + 0x10 # 64
+
+  unfoldable pub top : CpuState OsExt (Unit {0}) → Bits 64
+  top s = a32 s + Bits.zext 64 (0x0 # 12) + Bits.zext 64 (0x0 # 12)
+
+  unfoldable pub top8 : CpuState OsExt (Unit {0}) → Bits 64
+  top8 s = top s + 8 # 64
+
+  unfoldable pub m1 : CpuState OsExt (Unit {0}) → Mem (Unit {0})
+  m1 s = Mem-write64 (Mem-write64 s.mem (a32 s) (readReg64 s (gpr (0x1d # 5)))) (a32 s + 8 # 64)
+      (readReg64 s (gpr (0x1e # 5)))
+
+  unfoldable pub m4 : CpuState OsExt (Unit {0}) → Mem (Unit {0})
+  m4 s = Mem-write64 (m1 s) (a0 s) (readReg64 s (gpr (0x0 # 5)))
+
+  unfoldable pub m5 : CpuState OsExt (Unit {0}) → Mem (Unit {0})
+  m5 s = Mem-write64 (m4 s) (a8 s) (readReg64 s (gpr (0x1 # 5)))
+
+  unfoldable pub m9 : CpuState OsExt (Unit {0}) → Mem (Unit {0})
+  m9 s = Mem-write64 (m5 s) (a16 s) (Mem-read64 (m5 s) (a0 s) + Mem-read64 (m5 s) (a8 s))
+
+  abbrev pub Slot : CpuState OsExt (Unit {0}) → Bits 64 → Nat → Type 0
+  Slot s a d = Bits.toNat a ≡ Bits.toNat s.sp - 48 + d
+
+module _ {OsExt : Type 0} {s : CpuState OsExt (Unit {0})} (r : Ready s) where
+  pub slot_sp : Slot s s.sp 48
+  slot_sp = omega (r.room)
+
+  pub slot_a32 : Slot s (a32 s) 32
+  unfolding a32 BitVec.toNat BitVec.add BitVec.ofNat
+  slot_a32 = grind (r.room, BitVec.toNat_lt s.sp)
+
+  pub slot_a40 : Slot s (a40 s) 40
+  unfolding a32 a40 BitVec.toNat BitVec.add BitVec.ofNat
+  slot_a40 = grind (r.room, BitVec.toNat_lt s.sp)
+
+  pub slot_lo : Slot s (lo s) 0
+  unfolding a32 lo BitVec.toNat BitVec.add BitVec.sub BitVec.ofNat Bits.zext BitVec.setWidth
+  slot_lo = grind (r.room, BitVec.toNat_lt s.sp)
+
+  pub slot_a0 : Slot s (a0 s) 0
+  unfolding a32 lo a0 BitVec.toNat BitVec.add BitVec.sub BitVec.ofNat Bits.zext BitVec.setWidth
+  slot_a0 = grind (r.room, BitVec.toNat_lt s.sp)
+
+  pub slot_a8 : Slot s (a8 s) 8
+  unfolding a32 lo a8 BitVec.toNat BitVec.add BitVec.sub BitVec.ofNat Bits.zext BitVec.setWidth
+  slot_a8 = grind (r.room, BitVec.toNat_lt s.sp)
+
+  pub slot_a16 : Slot s (a16 s) 16
+  unfolding a32 lo a16 BitVec.toNat BitVec.add BitVec.sub BitVec.ofNat Bits.zext BitVec.setWidth
+  slot_a16 = grind (r.room, BitVec.toNat_lt s.sp)
+
+  pub slot_top : Slot s (top s) 32
+  unfolding a32 top BitVec.toNat BitVec.add BitVec.ofNat Bits.zext BitVec.setWidth
+  slot_top = grind (r.room, BitVec.toNat_lt s.sp)
+
+  pub slot_top8 : Slot s (top8 s) 40
+  unfolding a32 top top8 BitVec.toNat BitVec.add BitVec.ofNat Bits.zext BitVec.setWidth
+  slot_top8 = grind (r.room, BitVec.toNat_lt s.sp)
+
+  pub same_slot : (a c : Bits 64) (d : Nat) → Slot s a d → Slot s c d → a ≡ c
+  same_slot a c d p q = BitVec.ext a c (p ∙ sym q)
+
+  pub sp_back : top s + 0x10 # 64 ≡ s.sp
+  unfolding BitVec.toNat BitVec.add BitVec.ofNat
+  sp_back = BitVec.ext _ _ (grind (slot_top, r.room, BitVec.toNat_lt s.sp))
+
+  pub aligned_at : (x : Bits 64) (d : Nat) → Slot s x d → d % 16 ≡ 0 → (x &&& 15 # 64 == 0 # 64) ≡ true
+  unfolding BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+  aligned_at x d p q = grind (bit_and-two-pow-sub-one 4 (Bits.toNat x), r.aligned, r.room, BitVec.toNat_lt x)
+
+  perm_at : (a : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → (i : Nat) → i < 8
+      → Mem-perm s.mem (a + i # 64) ≡ some Perm-rw
+  unfolding BitVec.toNat BitVec.add BitVec.sub BitVec.ofNat
+  perm_at a d p le i lt =
+      ap (Mem-perm s.mem) (BitVec.ext _ _ (grind (p, r.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt a)))
+        ∙ r.frame (d + i) omega
+
+  pub can_write : (a : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → Mem-canWrite s.mem a 8 ≡ true
+  unfolding Mem-canWrite Option-w Option-x Perm-rw
+  can_write a d p le = allPerm_of s.mem _ a 8 (λ i lt. rw (perm_at a d p le i lt) refl)
+
+  pub can_read : (a : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → Mem-canRead s.mem a 8 ≡ true
+  unfolding Option-r Perm-rw
+  can_read a d p le = canRead_unit s.mem a 8 ∙ allPerm_of s.mem Option-r a 8 (λ i lt. rw (perm_at a d p le i lt) refl)
+
+  pub slots_apart : (a c : Bits 64) (d e : Nat) → Slot s a d → Slot s c e → d + 8 ≤ e → e + 8 ≤ 48
+      → Apart a 8 c 8 × Apart c 8 a 8
+  slots_apart a c d e p q lt le =
+      ((grind (p, q, r.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt a, BitVec.toNat_lt c),
+          grind (p, q, r.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt a, BitVec.toNat_lt c)),
+        (grind (p, q, r.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt a, BitVec.toNat_lt c),
+          grind (p, q, r.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt a, BitVec.toNat_lt c)))
+
+  pub code_apart : (a : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → (k : Nat) → k < 15 → Apart a 8 (pcAt k) 4
+  unfolding pcAt entry BitVec.toNat BitVec.add BitVec.ofNat
+  code_apart a d p le k lt =
+      (grind (p, r.apart, r.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt a),
+        grind (p, r.apart, r.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt a))
+
+  pub outside_slot : (a c : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → Outside (s.sp - 48 # 64) 48 c
+      → Outside a 8 c
+  unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+  outside_slot a c d p le h = grind (p, h, r.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt a, BitVec.toNat_lt c)
+
+-- The states after each executed instruction.
+module _ {OsExt : Type 0} where
+  unfoldable pub t1 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t1 s = advancePC (writeReg64 (setMem s (m1 s)) sp (a32 s))
+
+  unfoldable pub t2 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t2 s = advancePC (writeReg64 (t1 s) (gpr (0x1d # 5)) (readReg64 (t1 s) sp + Bits.zext 64 (0x0 # 12)))
+
+  unfoldable pub t3 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t3 s = advancePC (writeReg64 (t2 s) sp (readReg64 (t2 s) sp - Bits.zext 64 (0x20 # 12)))
+
+  unfoldable pub t4 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t4 s = advancePC (setMem (t3 s) (Mem-write64 (t3 s).mem ((t3 s).sp + 0x0 # 64) (readReg64 (t3 s) (gpr (0x0 # 5)))))
+
+  unfoldable pub t5 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t5 s = advancePC (setMem (t4 s) (Mem-write64 (t4 s).mem ((t4 s).sp + 0x8 # 64) (readReg64 (t4 s) (gpr (0x1 # 5)))))
+
+  unfoldable pub t6 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t6 s = advancePC (writeReg64 (t5 s) (gpr (0x9 # 5)) (Mem-read64 (t5 s).mem ((t5 s).sp + 0x0 # 64)))
+
+  unfoldable pub t7 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t7 s = advancePC (writeReg64 (t6 s) (gpr (0xa # 5)) (Mem-read64 (t6 s).mem ((t6 s).sp + 0x8 # 64)))
+
+  unfoldable pub t8 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t8 s = advancePC (writeReg64 (t7 s) (gpr (0x9 # 5)) (readReg64 (t7 s) (gpr (0x9 # 5)) + readReg64 (t7 s) (gpr (0xa # 5))))
+
+  unfoldable pub t9 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t9 s = advancePC (setMem (t8 s) (Mem-write64 (t8 s).mem ((t8 s).sp + 0x10 # 64) (readReg64 (t8 s) (gpr (0x9 # 5)))))
+
+  unfoldable pub t10 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t10 s = advancePC (writeReg64 (t9 s) (gpr (0x0 # 5)) (Mem-read64 (t9 s).mem ((t9 s).sp + 0x10 # 64)))
+
+  unfoldable pub t11 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t11 s = setPC (t10 s) ((t10 s).pc + 0x8 # 64)
+
+  unfoldable pub t12 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t12 s = advancePC (writeReg64 (t11 s) sp (readReg64 (t11 s) (gpr (0x1d # 5)) + Bits.zext 64 (0x0 # 12)))
+
+  unfoldable pub t13 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t13 s = advancePC (writeReg64 (writeReg64 (writeReg64 (t12 s) sp ((t12 s).sp + 0x10 # 64)) (gpr (0x1d # 5))
+      (Mem-read64 (t12 s).mem (t12 s).sp)) (gpr (0x1e # 5)) (Mem-read64 (t12 s).mem ((t12 s).sp + 8 # 64)))
+
+  unfoldable pub t14 : CpuState OsExt (Unit {0}) → CpuState OsExt (Unit {0})
+  t14 s = setPC (t13 s) (readReg64 (t13 s) (gpr (0x1e # 5)))
+
+  pub exec_b : (x : CpuState OsExt (Unit {0})) → execInstPure (b (0x8 # 64)) x ≡ setPC x (x.pc + 0x8 # 64)
+  unfolding execInstPure
+  exec_b x = refl
+
+  pub exec_ret : (x : CpuState OsExt (Unit {0})) → execInstPure (ret (gpr (0x1e # 5))) x ≡ setPC x (readReg64 x (gpr (0x1e # 5)))
+  unfolding execInstPure
+  exec_ret x = refl
+
+  -- `i` is at pc, and takes `x` to `y`.
+  abbrev pub Next : CpuState OsExt (Unit {0}) → Instr → CpuState OsExt (Unit {0}) → Type 0
+  Next x i y = (fetchMem {OsExt = OsExt} x.mem x.pc ≡ some i) × (execInstPure i x ≡ y)
+
+  pub go : (svc : SvcRel OsExt (Unit {0})) {s1 s2 s3 : CpuState OsExt (Unit {0})} {i : Instr}
+      → s1.status ≡ Running → fetchMem {OsExt = OsExt} s1.mem s1.pc ≡ some i → isSvc0 i ≡ false → execInstPure i s1 ≡ s2
+      → Steps svc s2 s3 → Steps svc s1 s3
+  go svc {s1} st f n e rest = step (subst (Step svc s1) e (exec st f n)) rest
+
+  pub fetch_pc : {m : Mem (Unit {0})} {p : Bits 64} {k : Nat} {o : Option Instr} → p ≡ pcAt k
+      → fetchMem {OsExt = OsExt} m (pcAt k) ≡ o → fetchMem {OsExt = OsExt} m p ≡ o
+  fetch_pc {m} {p} {k} {o} e f = subst (λ x. fetchMem {OsExt = OsExt} m x ≡ o) (sym e) f
+
+-- Everything a step of `rt_f1` builds, to evaluate.
+unfoldable pub run : Unit {0}
+unfolding t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 m1 m4 m5 m9 a32 a40 lo a0 a8 a16 top top8
+    advancePC writeReg64 setMem setPC readReg64 writeRegs writeSp
+run = tt
+
+pub adv : (p : Bits 64) (k : Nat) → p ≡ pcAt k → p + 4 # 64 ≡ pcAt (k + 1)
+unfolding pcAt entry BitVec.toNat BitVec.add BitVec.ofNat
+adv p k e = subst (λ x. x + 4 # 64 ≡ pcAt (k + 1)) (sym e) (BitVec.ext _ _ (grind))
+
+pub jmp : (p : Bits 64) → p ≡ pcAt 10 → p + 0x8 # 64 ≡ pcAt 12
+unfolding pcAt entry BitVec.toNat BitVec.add BitVec.ofNat
+jmp p e = subst (λ x. x + 0x8 # 64 ≡ pcAt 12) (sym e) (BitVec.ext _ _ refl)
+
+pub entry_at : entry ≡ pcAt 0
+unfolding pcAt entry BitVec.toNat BitVec.add BitVec.ofNat
+entry_at = BitVec.ext _ _ refl
+
+pub word_aligned : (k : Nat) → k < 15 → (Bits.toNat (pcAt k) % 4 != 0) ≡ false
+unfolding pcAt entry BitVec.toNat BitVec.add BitVec.ofNat
+word_aligned k lt = grind
+
+-- What the loaded words decode to.
+pub d0 : decode (wordAt 0) ≡ some (stp W64 (gpr (0x1d # 5)) (gpr (0x1e # 5)) (PreIndex sp (0xfffffffffffffff0 # 64)))
+unfolding AArch64.Unfold.all wordAt
+d0 = refl
+
+pub d1 : decode (wordAt 1) ≡ some (addSubImm W64 ADD (gpr (0x1d # 5)) sp (0x0 # 12) false)
+unfolding AArch64.Unfold.all wordAt
+d1 = refl
+
+pub d2 : decode (wordAt 2) ≡ some (addSubImm W64 SUB sp sp (0x20 # 12) false)
+unfolding AArch64.Unfold.all wordAt
+d2 = refl
+
+pub d3 : decode (wordAt 3) ≡ some (str X64 (gpr (0x0 # 5)) (Offset sp (0x0 # 64)))
+unfolding AArch64.Unfold.all wordAt
+d3 = refl
+
+pub d4 : decode (wordAt 4) ≡ some (str X64 (gpr (0x1 # 5)) (Offset sp (0x8 # 64)))
+unfolding AArch64.Unfold.all wordAt
+d4 = refl
+
+pub d5 : decode (wordAt 5) ≡ some (ldr W64 X64 false (gpr (0x9 # 5)) (Offset sp (0x0 # 64)))
+unfolding AArch64.Unfold.all wordAt
+d5 = refl
+
+pub d6 : decode (wordAt 6) ≡ some (ldr W64 X64 false (gpr (0xa # 5)) (Offset sp (0x8 # 64)))
+unfolding AArch64.Unfold.all wordAt
+d6 = refl
+
+pub d7 : decode (wordAt 7) ≡ some (addSubShift W64 ADD (gpr (0x9 # 5)) (gpr (0x9 # 5)) (gpr (0xa # 5)) LSL 0)
+unfolding AArch64.Unfold.all wordAt
+d7 = refl
+
+pub d8 : decode (wordAt 8) ≡ some (str X64 (gpr (0x9 # 5)) (Offset sp (0x10 # 64)))
+unfolding AArch64.Unfold.all wordAt
+d8 = refl
+
+pub d9 : decode (wordAt 9) ≡ some (ldr W64 X64 false (gpr (0x0 # 5)) (Offset sp (0x10 # 64)))
+unfolding AArch64.Unfold.all wordAt
+d9 = refl
+
+pub d10 : decode (wordAt 10) ≡ some (b (0x8 # 64))
+unfolding AArch64.Unfold.all wordAt
+d10 = refl
+
+pub d12 : decode (wordAt 12) ≡ some (addSubImm W64 ADD sp (gpr (0x1d # 5)) (0x0 # 12) false)
+unfolding AArch64.Unfold.all wordAt
+d12 = refl
+
+pub d13 : decode (wordAt 13) ≡ some (ldp W64 false (gpr (0x1d # 5)) (gpr (0x1e # 5)) (PostIndex sp (0x10 # 64)))
+unfolding AArch64.Unfold.all wordAt
+d13 = refl
+
+pub d14 : decode (wordAt 14) ≡ some (ret (gpr (0x1e # 5)))
+unfolding AArch64.Unfold.all wordAt
+d14 = refl
+
+-- Fetch, write and read permission at each memory the run passes through.
+module _ {OsExt : Type 0} {s : CpuState OsExt (Unit {0})} (r : Ready s) where
+  pub fetch0 : (k : Nat) → k < 15 → fetchMem {OsExt = OsExt} s.mem (pcAt k) ≡ decode (wordAt k)
+  unfolding fetchMem
+  fetch0 k lt = rw ((r.loaded k lt).0, (r.loaded k lt).1, word_aligned k lt) refl
+
+  pub fetch1 : (k : Nat) → k < 15 → fetchMem {OsExt = OsExt} (m1 s) (pcAt k) ≡ decode (wordAt k)
+  unfolding m1 a40
+  fetch1 k lt =
+      fetch_write64 {OsExt = OsExt} _ (a32 s + 8 # 64) _ (pcAt k) (code_apart r (a40 s) 40 (slot_a40 r) omega k lt)
+        ∙ fetch_write64 {OsExt = OsExt} s.mem (a32 s) _ (pcAt k) (code_apart r (a32 s) 32 (slot_a32 r) omega k lt)
+        ∙ fetch0 k lt
+
+  pub fetch4 : (k : Nat) → k < 15 → fetchMem {OsExt = OsExt} (m4 s) (pcAt k) ≡ decode (wordAt k)
+  unfolding m4
+  fetch4 k lt =
+      fetch_write64 {OsExt = OsExt} (m1 s) (a0 s) _ (pcAt k) (code_apart r (a0 s) 0 (slot_a0 r) omega k lt) ∙ fetch1 k lt
+
+  pub fetch5 : (k : Nat) → k < 15 → fetchMem {OsExt = OsExt} (m5 s) (pcAt k) ≡ decode (wordAt k)
+  unfolding m5
+  fetch5 k lt =
+      fetch_write64 {OsExt = OsExt} (m4 s) (a8 s) _ (pcAt k) (code_apart r (a8 s) 8 (slot_a8 r) omega k lt) ∙ fetch4 k lt
+
+  pub fetch9 : (k : Nat) → k < 15 → fetchMem {OsExt = OsExt} (m9 s) (pcAt k) ≡ decode (wordAt k)
+  unfolding m9
+  fetch9 k lt =
+      fetch_write64 {OsExt = OsExt} (m5 s) (a16 s) _ (pcAt k) (code_apart r (a16 s) 16 (slot_a16 r) omega k lt)
+        ∙ fetch5 k lt
+
+  pub write1 : (a : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → Mem-canWrite (m1 s) a 8 ≡ true
+  unfolding m1
+  write1 a d p le = canWrite_write64 _ _ _ a 8 ∙ canWrite_write64 s.mem _ _ a 8 ∙ can_write r a d p le
+
+  pub write4 : (a : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → Mem-canWrite (m4 s) a 8 ≡ true
+  unfolding m4
+  write4 a d p le = canWrite_write64 (m1 s) _ _ a 8 ∙ write1 a d p le
+
+  pub write5 : (a : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → Mem-canWrite (m5 s) a 8 ≡ true
+  unfolding m5
+  write5 a d p le = canWrite_write64 (m4 s) _ _ a 8 ∙ write4 a d p le
+
+  pub read5 : (a : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → Mem-canRead (m5 s) a 8 ≡ true
+  unfolding m5 m4 m1
+  read5 a d p le =
+      canRead_write64 (m4 s) _ _ a 8 ∙ canRead_write64 (m1 s) _ _ a 8 ∙ canRead_write64 _ _ _ a 8
+        ∙ canRead_write64 s.mem _ _ a 8 ∙ can_read r a d p le
+
+  pub read9 : (a : Bits 64) (d : Nat) → Slot s a d → d + 8 ≤ 48 → Mem-canRead (m9 s) a 8 ≡ true
+  unfolding m9
+  read9 a d p le = canRead_write64 (m5 s) _ _ a 8 ∙ read5 a d p le
+
+  -- The saved x29 and x30 slots, read back after the body's stores.
+  thru : (c : Bits 64) (e : Nat) → Slot s c e → 24 ≤ e → e + 8 ≤ 48 → Mem-read64 (m9 s) c ≡ Mem-read64 (m1 s) c
+  unfolding m9 m5 m4
+  thru c e p ge le =
+      read64_write64_apart (m5 s) (a16 s) c _ (slots_apart r (a16 s) c 16 e (slot_a16 r) p omega le).0
+        ∙ read64_write64_apart (m4 s) (a8 s) c _ (slots_apart r (a8 s) c 8 e (slot_a8 r) p omega le).0
+        ∙ read64_write64_apart (m1 s) (a0 s) c _ (slots_apart r (a0 s) c 0 e (slot_a0 r) p omega le).0
+
+  x30_back : Mem-read64 (m9 s) (top8 s) ≡ readReg64 s (gpr (0x1e # 5))
+  unfolding m1 a40
+  x30_back =
+      thru (top8 s) 40 (slot_top8 r) omega omega
+        ∙ ap (Mem-read64 (m1 s)) (same_slot r (top8 s) (a40 s) 40 (slot_top8 r) (slot_a40 r))
+        ∙ read64_write64 (Mem-write64 s.mem (a32 s) (readReg64 s (gpr (0x1d # 5)))) (a32 s + 8 # 64)
+            (readReg64 s (gpr (0x1e # 5)))
+
+  x29_back : Mem-read64 (m9 s) (top s) ≡ readReg64 s (gpr (0x1d # 5))
+  unfolding m1 a40
+  x29_back =
+      thru (top s) 32 (slot_top r) omega omega
+        ∙ ap (Mem-read64 (m1 s)) (same_slot r (top s) (a32 s) 32 (slot_top r) (slot_a32 r))
+        ∙ read64_write64_apart (Mem-write64 s.mem (a32 s) (readReg64 s (gpr (0x1d # 5)))) (a40 s) (a32 s)
+            (readReg64 s (gpr (0x1e # 5))) (slots_apart r (a32 s) (a40 s) 32 40 (slot_a32 r) (slot_a40 r) omega omega).1
+        ∙ read64_write64 s.mem (a32 s) (readReg64 s (gpr (0x1d # 5)))
+
+  sum_back : Mem-read64 (m9 s) (a16 s) ≡ readReg64 s (gpr (0x0 # 5)) + readReg64 s (gpr (0x1 # 5))
+  unfolding m9 m5 m4
+  sum_back =
+      read64_write64 (m5 s) (a16 s) (Mem-read64 (m5 s) (a0 s) + Mem-read64 (m5 s) (a8 s))
+        ∙ ap (λ z. z + Mem-read64 (m5 s) (a8 s))
+            (read64_write64_apart (m4 s) (a8 s) (a0 s) (readReg64 s (gpr (0x1 # 5)))
+               (slots_apart r (a0 s) (a8 s) 0 8 (slot_a0 r) (slot_a8 r) omega omega).1
+              ∙ read64_write64 (m1 s) (a0 s) (readReg64 s (gpr (0x0 # 5))))
+        ∙ ap (λ z. readReg64 s (gpr (0x0 # 5)) + z) (read64_write64 (m4 s) (a8 s) (readReg64 s (gpr (0x1 # 5))))
+
+  pub returns : Returns s (t14 s)
+  unfolding run Mem-read64 BitVec.toNat BitVec.append BitVec.ofNat
+  returns = record {
+      result = sum_back;
+      return_pc = x30_back;
+      restored_sp = sp_back r;
+      flags = refl;
+      running = r.running;
+      kept = λ i h0 h9 h10.
+        by_cases (i == 0x1e # 5)
+          (λ h. rw (eq_of_beq i (0x1e # 5) h) x30_back)
+          (λ h30. by_cases (i == 0x1d # 5)
+            (λ h. rw (eq_of_beq i (0x1d # 5) h) x29_back)
+            (λ h29. grind_qf (h30, h29, h0, h9, h10)));
+      outside = λ a h.
+        read8_write64_outside (m5 s) (a16 s) a _ (outside_slot r (a16 s) a 16 (slot_a16 r) omega h)
+          ∙ read8_write64_outside (m4 s) (a8 s) a _ (outside_slot r (a8 s) a 8 (slot_a8 r) omega h)
+          ∙ read8_write64_outside (m1 s) (a0 s) a _ (outside_slot r (a0 s) a 0 (slot_a0 r) omega h)
+          ∙ read8_write64_outside _ (a32 s + 8 # 64) a _ (outside_slot r (a40 s) a 40 (slot_a40 r) omega h)
+          ∙ read8_write64_outside s.mem (a32 s) a _ (outside_slot r (a32 s) a 32 (slot_a32 r) omega h);
+      perms = λ a.
+        perm_write64 (m5 s) (a16 s) a _ ∙ perm_write64 (m4 s) (a8 s) a _ ∙ perm_write64 (m1 s) (a0 s) a _
+          ∙ perm_write64 _ (a32 s + 8 # 64) a _ ∙ perm_write64 s.mem (a32 s) a _ }
+
+  -- The pc before each step, and the steps themselves.
+  pub p0 : s.pc ≡ pcAt 0
+  p0 = r.at_entry ∙ entry_at
+
+  pub p1 : (t1 s).pc ≡ pcAt 1
+  unfolding run
+  p1 = adv _ 0 p0
+
+  pub p2 : (t2 s).pc ≡ pcAt 2
+  unfolding run
+  p2 = adv _ 1 p1
+
+  pub p3 : (t3 s).pc ≡ pcAt 3
+  unfolding run
+  p3 = adv _ 2 p2
+
+  pub p4 : (t4 s).pc ≡ pcAt 4
+  unfolding run
+  p4 = adv _ 3 p3
+
+  pub p5 : (t5 s).pc ≡ pcAt 5
+  unfolding run
+  p5 = adv _ 4 p4
+
+  pub p6 : (t6 s).pc ≡ pcAt 6
+  unfolding run
+  p6 = adv _ 5 p5
+
+  pub p7 : (t7 s).pc ≡ pcAt 7
+  unfolding run
+  p7 = adv _ 6 p6
+
+  pub p8 : (t8 s).pc ≡ pcAt 8
+  unfolding run
+  p8 = adv _ 7 p7
+
+  pub p9 : (t9 s).pc ≡ pcAt 9
+  unfolding run
+  p9 = adv _ 8 p8
+
+  pub p10 : (t10 s).pc ≡ pcAt 10
+  unfolding run
+  p10 = adv _ 9 p9
+
+  pub p12 : (t11 s).pc ≡ pcAt 12
+  unfolding run
+  p12 = jmp _ p10
+
+  pub p13 : (t12 s).pc ≡ pcAt 13
+  unfolding run
+  p13 = adv _ 12 p12
+
+  pub p14 : (t13 s).pc ≡ pcAt 14
+  unfolding run
+  p14 = adv _ 13 p13
+
+  lo_al : spAligned (t3 s) ≡ true
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  lo_al = aligned_at r (lo s) 0 (slot_lo r) refl
+
+  pub step0 : Next s (stp W64 (gpr (0x1d # 5)) (gpr (0x1e # 5)) (PreIndex sp (0xfffffffffffffff0 # 64))) (t1 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step0 = (fetch_pc p0 (fetch0 0 omega ∙ d0),
+      stp_pre_sp s (gpr (0x1d # 5)) (gpr (0x1e # 5)) (0xfffffffffffffff0 # 64)
+          (aligned_at r s.sp 48 (slot_sp r) refl) (can_write r (a32 s) 32 (slot_a32 r) omega)
+          (can_write r (a40 s) 40 (slot_a40 r) omega))
+
+  pub step1 : Next (t1 s) (addSubImm W64 ADD (gpr (0x1d # 5)) sp (0x0 # 12) false) (t2 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step1 = (fetch_pc p1 (fetch1 1 omega ∙ d1),
+      add_imm (t1 s) (gpr (0x1d # 5)) sp (0x0 # 12))
+
+  pub step2 : Next (t2 s) (addSubImm W64 SUB sp sp (0x20 # 12) false) (t3 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step2 = (fetch_pc p2 (fetch1 2 omega ∙ d2),
+      sub_imm (t2 s) sp sp (0x20 # 12))
+
+  pub step3 : Next (t3 s) (str X64 (gpr (0x0 # 5)) (Offset sp (0x0 # 64))) (t4 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step3 = (fetch_pc p3 (fetch1 3 omega ∙ d3),
+      str_sp (t3 s) (gpr (0x0 # 5)) (0x0 # 64) lo_al (write1 (a0 s) 0 (slot_a0 r) omega))
+
+  pub step4 : Next (t4 s) (str X64 (gpr (0x1 # 5)) (Offset sp (0x8 # 64))) (t5 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step4 = (fetch_pc p4 (fetch4 4 omega ∙ d4),
+      str_sp (t4 s) (gpr (0x1 # 5)) (0x8 # 64) lo_al (write4 (a8 s) 8 (slot_a8 r) omega))
+
+  pub step5 : Next (t5 s) (ldr W64 X64 false (gpr (0x9 # 5)) (Offset sp (0x0 # 64))) (t6 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step5 = (fetch_pc p5 (fetch5 5 omega ∙ d5),
+      ldr_sp (t5 s) (gpr (0x9 # 5)) (0x0 # 64) lo_al (read5 (a0 s) 0 (slot_a0 r) omega))
+
+  pub step6 : Next (t6 s) (ldr W64 X64 false (gpr (0xa # 5)) (Offset sp (0x8 # 64))) (t7 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step6 = (fetch_pc p6 (fetch5 6 omega ∙ d6),
+      ldr_sp (t6 s) (gpr (0xa # 5)) (0x8 # 64) lo_al (read5 (a8 s) 8 (slot_a8 r) omega))
+
+  pub step7 : Next (t7 s) (addSubShift W64 ADD (gpr (0x9 # 5)) (gpr (0x9 # 5)) (gpr (0xa # 5)) LSL 0) (t8 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step7 = (fetch_pc p7 (fetch5 7 omega ∙ d7),
+      add_reg (t7 s) (gpr (0x9 # 5)) (gpr (0x9 # 5)) (gpr (0xa # 5)))
+
+  pub step8 : Next (t8 s) (str X64 (gpr (0x9 # 5)) (Offset sp (0x10 # 64))) (t9 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step8 = (fetch_pc p8 (fetch5 8 omega ∙ d8),
+      str_sp (t8 s) (gpr (0x9 # 5)) (0x10 # 64) lo_al (write5 (a16 s) 16 (slot_a16 r) omega))
+
+  pub step9 : Next (t9 s) (ldr W64 X64 false (gpr (0x0 # 5)) (Offset sp (0x10 # 64))) (t10 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step9 = (fetch_pc p9 (fetch9 9 omega ∙ d9),
+      ldr_sp (t9 s) (gpr (0x0 # 5)) (0x10 # 64) lo_al (read9 (a16 s) 16 (slot_a16 r) omega))
+
+  pub step10 : Next (t10 s) (b (0x8 # 64)) (t11 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step10 = (fetch_pc p10 (fetch9 10 omega ∙ d10),
+      exec_b (t10 s))
+
+  pub step11 : Next (t11 s) (addSubImm W64 ADD sp (gpr (0x1d # 5)) (0x0 # 12) false) (t12 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step11 = (fetch_pc p12 (fetch9 12 omega ∙ d12),
+      add_imm (t11 s) sp (gpr (0x1d # 5)) (0x0 # 12))
+
+  pub step12 : Next (t12 s) (ldp W64 false (gpr (0x1d # 5)) (gpr (0x1e # 5)) (PostIndex sp (0x10 # 64))) (t13 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step12 = (fetch_pc p13 (fetch9 13 omega ∙ d13),
+      ldp_post_sp (t12 s) (gpr (0x1d # 5)) (gpr (0x1e # 5)) (0x10 # 64) (aligned_at r (top s) 32 (slot_top r) refl)
+          (read9 (top s) 32 (slot_top r) omega) (read9 (top8 s) 40 (slot_top8 r) omega))
+
+  pub step13 : Next (t13 s) (ret (gpr (0x1e # 5))) (t14 s)
+  unfolding run spAligned BitVec.toNat BitVec.ofNat
+  step13 = (fetch_pc p14 (fetch9 14 omega ∙ d14),
+      exec_ret (t13 s))
+
+-- `rt_f1` called as `Ready` says runs, by 14 steps of the model, to a state that `Returns`.
+pub add_returns : {OsExt : Type 0} (svc : SvcRel OsExt (Unit {0})) (s : CpuState OsExt (Unit {0})) → Ready s
+    → (t : CpuState OsExt (Unit {0})) × Steps svc s t × Returns s t
+unfolding run spAligned isSvc0 BitVec.toNat BitVec.ofNat
+add_returns svc s r =
+    (t14 s,
+      go svc r.running (step0 r).0 refl (step0 r).1
+      (go svc r.running (step1 r).0 refl (step1 r).1
+      (go svc r.running (step2 r).0 refl (step2 r).1
+      (go svc r.running (step3 r).0 refl (step3 r).1
+      (go svc r.running (step4 r).0 refl (step4 r).1
+      (go svc r.running (step5 r).0 refl (step5 r).1
+      (go svc r.running (step6 r).0 refl (step6 r).1
+      (go svc r.running (step7 r).0 refl (step7 r).1
+      (go svc r.running (step8 r).0 refl (step8 r).1
+      (go svc r.running (step9 r).0 refl (step9 r).1
+      (go svc r.running (step10 r).0 refl (step10 r).1
+      (go svc r.running (step11 r).0 refl (step11 r).1
+      (go svc r.running (step12 r).0 refl (step12 r).1
+      (go svc r.running (step13 r).0 refl (step13 r).1
+      (stay (t14 s))))))))))))))),
+      returns r)

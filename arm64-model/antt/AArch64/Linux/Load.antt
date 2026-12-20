@@ -1,0 +1,159 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The state in which `execve` starts a static executable (`fs/binfmt_elf.c`, AArch64 psABI): its
+-- PT_LOAD segments mapped by whole pages, the first stack with argc, argv, envp and auxv, every
+-- register zero, and pc at the entry. Where the stack lies is the `Launch`. Linux would choose it at
+-- random; the layout within it is the one below. No vDSO is mapped.
+use AArch64.Linux.Abi.{AT_ENTRY, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, PageSize, SIG_DFL, pageBytes}
+use AArch64.Linux.Process.{LinuxState, pages, wordByte}
+use AArch64.Memory.{Perm, Perm-rw}
+use AArch64.State.{Running}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, List, Nat, Option, [], !◌, ◌==◌, eqBits, addNat, divNat, false, if◌then◌else◌, modNat, mulNat, none, some, subNat, true, ◌#◌,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌
+}
+use X86.Std.List
+from native.Bool use eqb, leb, ltb
+
+pub record Segment : Type 0 where
+  pub offset : Nat
+  pub vaddr : Nat
+  pub filesz : Nat
+  pub memsz : Nat
+  pub perm : Perm
+
+-- A static executable: its entry, where its program headers are mapped, its PT_LOAD segments in
+-- order of address, and its bytes.
+pub record Image : Type 0 where
+  pub entry : Bits 64
+  pub phdr : Nat
+  pub phnum : Nat
+  pub segments : List Segment
+  pub file : Nat → Bits 8
+
+-- File bytes as runs from offsets; every other byte is zero.
+unfoldable pub runsByte : List (Nat × List (Bits 8)) → Nat → Bits 8
+runsByte [] i = 0 # 8
+runsByte (r ∷ rest) i =
+    if leb r.0 i && ltb i (r.0 + List.length r.1) then List.getD r.1 (i - r.0) (0 # 8) else runsByte rest i
+
+unfoldable pub pageDown : PageSize → Nat → Nat
+pageDown p n = n / pageBytes p * pageBytes p
+
+-- A segment maps its pages from the file. Past `filesz` its last file page is zeroed if it has
+-- `.bss`, and the pages after that are zero.
+unfoldable pub segCell : PageSize → (Nat → Bits 8) → List Segment → Nat → Option (Option (Perm × Unit {0}) × Bits 8)
+segCell p f [] n = none
+segCell p f (g ∷ rest) n =
+    if leb (pageDown p g.vaddr) n && ltb n (pages p (g.vaddr + g.memsz))
+    then some (some (g.perm, tt),
+      if ltb n (pages p (g.vaddr + g.filesz)) && (eqb g.memsz g.filesz || ltb n (g.vaddr + g.filesz))
+      then f (n + g.offset - g.vaddr) else 0 # 8)
+    else segCell p f rest n
+
+pub record Launch : Type 0 where
+  -- The stack is the `size` bytes below `top`.
+  pub top : Nat
+  pub size : Nat
+  pub args : List (List (Bits 8))
+  pub env : List (List (Bits 8))
+  -- The 16 bytes at AT_RANDOM.
+  pub random : List (Bits 8)
+  -- The auxv entries Linux adds to those below (AT_HWCAP, AT_SYSINFO_EHDR, AT_UID, ...), as key and
+  -- value words.
+  pub aux : List (Bits 64)
+
+unfoldable pub cStrings : List (List (Bits 8)) → List (Bits 8)
+cStrings [] = []
+cStrings (s ∷ rest) = s ++ (0 # 8 ∷ cStrings rest)
+
+-- The addresses of strings packed from `a`.
+unfoldable pub pointers : Nat → List (List (Bits 8)) → List (Bits 64)
+pointers a [] = []
+pointers a (s ∷ rest) = a # 64 ∷ pointers (a + List.length s + 1) rest
+
+-- The strings end 8 bytes below the top, and the random bytes are 16-aligned below them.
+unfoldable pub strAt : Launch → Nat
+strAt l = l.top - 8 - List.length (cStrings (l.args ++ l.env))
+
+unfoldable pub rndAt : Launch → Nat
+rndAt l = (strAt l - 16) / 16 * 16
+
+unfoldable pub auxv : PageSize → Image → Launch → List (Bits 64)
+auxv p img l = [
+    AT_PHDR, img.phdr # 64, AT_PHENT, 56 # 64, AT_PHNUM, img.phnum # 64, AT_PAGESZ, pageBytes p # 64,
+    AT_ENTRY, img.entry, AT_RANDOM, rndAt l # 64 ] ++ (l.aux ++ [ AT_NULL, 0 # 64 ])
+
+-- Key and value pairs, none of them keyed AT_NULL or with a key that the loader writes itself:
+-- `create_elf_tables` (fs/binfmt_elf.c) writes each of those once.
+unfoldable pub ownKey : Bits 64 → Bool
+ownKey k = k == AT_NULL || k == AT_PHDR || k == AT_PHENT || k == AT_PHNUM || k == AT_PAGESZ || k == AT_ENTRY
+    || k == AT_RANDOM
+
+unfoldable pub auxOk : List (Bits 64) → Bool
+auxOk [] = true
+auxOk (k ∷ []) = false
+auxOk (k ∷ v ∷ rest) = ! (ownKey k) && auxOk rest
+
+-- argc, argv, envp and auxv, from sp up.
+unfoldable pub vector : PageSize → Image → Launch → List (Bits 64)
+vector p img l =
+    List.length l.args # 64 ∷ (pointers (strAt l) l.args ++ (0 # 64 ∷ (
+      pointers (strAt l + List.length (cStrings l.args)) l.env ++ (0 # 64 ∷ auxv p img l))))
+
+unfoldable pub spAt : PageSize → Image → Launch → Nat
+spAt p img l = (rndAt l - 8 * List.length (vector p img l)) / 16 * 16
+
+unfoldable pub stackByte : PageSize → Image → Launch → Nat → Bits 8
+stackByte p img l n =
+    if leb (strAt l) n && ltb n (strAt l + List.length (cStrings (l.args ++ l.env)))
+    then List.getD (cStrings (l.args ++ l.env)) (n - strAt l) (0 # 8)
+    else if leb (rndAt l) n && ltb n (rndAt l + 16) then List.getD l.random (n - rndAt l) (0 # 8)
+    else if leb (spAt p img l) n && ltb n (spAt p img l + 8 * List.length (vector p img l))
+    then wordByte (List.getD (vector p img l) ((n - spAt p img l) / 8) (0 # 64)) ((n - spAt p img l) % 8)
+    else 0 # 8
+
+unfoldable pub cell : PageSize → Image → Launch → Nat → Option (Option (Perm × Unit {0}) × Bits 8)
+cell p img l n =
+    if leb (l.top - l.size) n && ltb n l.top then some (some (Perm-rw, tt), stackByte p img l n)
+    else segCell p img.file img.segments n
+
+unfoldable pub start : PageSize → Image → Launch → LinuxState
+start p img l =
+  record {
+    regs = λ _. 0 # 64;
+    vregs = λ _. 0 # 128;
+    sp = spAt p img l # 64;
+    pc = img.entry;
+    pstate = record { n = false; z = false; c = false; v = false };
+    mem = record { cells = λ b. cell p img l (Bits.toNat b) };
+    tpidrEl0 = 0 # 64;
+    fpsr = 0 # 32;
+    dit = false;
+    exclFails = [];
+    status = Running;
+    -- Mappings go below the stack, every action is the default and nothing is written yet.
+    os = record { page = p; hint = l.top - l.size; handlers = λ _. SIG_DFL; out = [] } }
+
+-- Each segment's file offset and address agree within a page, and the segments end, in order,
+-- below `lim`.
+unfoldable pub segmentsOk : PageSize → Nat → List Segment → Nat → Bool
+segmentsOk p from [] lim = true
+segmentsOk p from (g ∷ rest) lim =
+    eqb ((g.vaddr + pageBytes p - g.offset % pageBytes p) % pageBytes p) 0 && leb g.offset g.vaddr
+    && leb from (pageDown p g.vaddr) && leb g.filesz g.memsz && segmentsOk p (pages p (g.vaddr + g.memsz)) rest lim
+    && leb (pages p (g.vaddr + g.memsz)) lim
+
+-- `setup_arg_pages` (fs/exec.c) grows the stack 128 KiB below what `execve` put on it, when
+-- RLIMIT_STACK allows, as it does by default.
+unfoldable pub stackGap : Nat
+stackGap = 131072
+
+-- The launches that Linux may make of `img`: a page-aligned stack below 2^48, above the
+-- segments, with `stackGap` bytes free under the vector, 16 random bytes, and auxv in pairs.
+unfoldable pub launchOk : PageSize → Image → Launch → Bool
+launchOk p img l =
+    eqb (l.top % pageBytes p) 0 && eqb (l.size % pageBytes p) 0 && leb l.top (2 ^ 48) && leb l.size l.top
+    && eqb (List.length l.random) 16 && auxOk l.aux && leb (l.top - l.size + stackGap) (spAt p img l)
+    && segmentsOk p 0 img.segments (l.top - l.size)

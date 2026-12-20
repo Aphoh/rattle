@@ -1,0 +1,316 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Connects finite interleaved runs of `AArch64.Linux.Threads` / `AArch64.Linux.MultiRun`
+-- and `AArch64.MemoryModel.IsaEvents.instrEvents` to `AArch64.MemoryModel.Model.Execution`,
+-- and proves **SC ⊆ ARMv8**: every sequentially consistent interleaved run yields a
+-- candidate execution that is `Consistent` under `aarch64.cat` (axiom-free).
+use AArch64.Linux.MultiRun.{SchedAction, runSchedule_sound}
+use AArch64.Linux.Threads.{
+    KernelEvent, ProcStep, ProcSteps, ProcessState, p_exec, p_stay, p_step
+}
+use AArch64.MemoryModel.IsaEvents.{
+    InstrOutcome, instrEvents, noEvents, oneEvent, pairEvent, rmwEvent
+}
+use AArch64.MemoryModel.Model.{
+    Consistent, Event, EventKind, Execution, Fence, IsRead, IsWrite, PlainR, Rd, Wr,
+    coExt, fr, fre, internalRel, obBase
+}
+use AArch64.MemoryModel.Rel.{Empty, Rel, acyclic_of_rank}
+use X86.Init.{
+    Bool, List, Nat, [], false, if◌then◌else◌, none, some, suc, true, zero,
+    ◌*◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌
+}
+use X86.Std.Nat.{addNat, mulNat}
+use std.Logic.{inl, inr}
+use std.Path.{ap, refl, subst, sym, ◌∙◌}
+
+-- ---------------------------------------------------------------------------
+-- Part 1: Abstract SC-to-ARMv8 theorem (`sc_implies_consistent`)
+-- ---------------------------------------------------------------------------
+
+-- Witness that a candidate execution `X` is sequentially consistent with global
+-- timestamp `ts : E → Nat`:
+--   - `po`, `rf`, `co`, and `fr` strictly increase `ts` (SC read-from-latest);
+--   - intra-thread dependencies (`addr`, `dataDep`, `ctrl`) are sub-relations of `po`;
+--   - `rmw` pairs are adjacent in the global SC order (`ts w ≡ suc (ts r)`).
+pub record IsScExecution {E : Type 0} (X : Execution E) (ts : E → Nat) : Type 0 where
+  pub po_lt   : {x y : E} → X.po x y → ts x < ts y
+  pub rf_lt   : {x y : E} → X.rf x y → ts x < ts y
+  pub co_lt   : {x y : E} → X.co x y → ts x < ts y
+  pub fr_lt   : {w r w' : E} → X.rf w r → X.co w w' → ts r < ts w'
+  pub addr_po : {x y : E} → X.addr x y → X.po x y
+  pub data_po : {x y : E} → X.dataDep x y → X.po x y
+  pub ctrl_po : {x y : E} → X.ctrl x y → X.po x y
+  pub rmw_adj : {r w : E} → X.rmw r w → ts w ≡ suc (ts r)
+
+sc_fr_lt : {E : Type 0} {X : Execution E} {ts : E → Nat}
+    → IsScExecution X ts → (x y : E) → fr X x y → ts x < ts y
+sc_fr_lt sc x y (w, r, c) = sc.fr_lt r c
+
+sc_rmw_lt : {E : Type 0} {X : Execution E} {ts : E → Nat}
+    → IsScExecution X ts → {x y : E} → X.rmw x y → ts x < ts y
+sc_rmw_lt sc h = omega (sc.rmw_adj h)
+
+sc_internal_lt : {E : Type 0} {X : Execution E} {ts : E → Nat}
+    → IsScExecution X ts → (x y : E) → internalRel X x y → ts x < ts y
+sc_internal_lt sc x y (inl (p, _))          = sc.po_lt p
+sc_internal_lt sc x y (inr (inl (inl f)))   = sc_fr_lt sc x y f
+sc_internal_lt sc x y (inr (inl (inr c)))   = sc.co_lt c
+sc_internal_lt sc x y (inr (inr r))         = sc.rf_lt r
+
+sc_obBase_lt : {E : Type 0} {X : Execution E} {ts : E → Nat}
+    → IsScExecution X ts → (x y : E) → obBase X x y → ts x < ts y
+-- obs = rfe ∪ fre ∪ coe
+sc_obBase_lt sc x y (inl (inl (r, _)))       = sc.rf_lt r
+sc_obBase_lt sc x y (inl (inr (inl (f, _)))) = sc_fr_lt sc x y f
+sc_obBase_lt sc x y (inl (inr (inr (c, _)))) = sc.co_lt c
+-- dob: addr | data
+sc_obBase_lt sc x y (inr (inl (inl (inl a)))) = sc.po_lt (sc.addr_po a)
+sc_obBase_lt sc x y (inr (inl (inl (inr d)))) = sc.po_lt (sc.data_po d)
+-- dob: ctrl ; [W]
+sc_obBase_lt {ts = ts} sc x y (inr (inl (inr (inl (_, c, (e, _)))))) =
+  omega (sc.po_lt (sc.ctrl_po c), ap ts e)
+-- dob: (ctrl ∪ addr ; po) ; [ISB] ; po ; [R]
+sc_obBase_lt {ts = ts} sc x y (inr (inl (inr (inr (inl (_, inl c, (_, (e1, _), (_, p, (e2, _))))))))) =
+  omega (sc.po_lt (sc.ctrl_po c), ap ts e1, sc.po_lt p, ap ts e2)
+sc_obBase_lt {ts = ts} sc x y (inr (inl (inr (inr (inl (_, inr (_, a, p1), (_, (e1, _), (_, p2, (e2, _))))))))) =
+  omega (sc.po_lt (sc.addr_po a), sc.po_lt p1, ap ts e1, sc.po_lt p2, ap ts e2)
+-- dob: addr ; po ; [W]
+sc_obBase_lt {ts = ts} sc x y (inr (inl (inr (inr (inr (inl (_, a, (_, p, (e, _))))))))) =
+  omega (sc.po_lt (sc.addr_po a), sc.po_lt p, ap ts e)
+-- dob: (addr ∪ data) ; rfi
+sc_obBase_lt sc x y (inr (inl (inr (inr (inr (inr (_, inl a, (r, _)))))))) =
+  omega (sc.po_lt (sc.addr_po a), sc.rf_lt r)
+sc_obBase_lt sc x y (inr (inl (inr (inr (inr (inr (_, inr d, (r, _)))))))) =
+  omega (sc.po_lt (sc.data_po d), sc.rf_lt r)
+-- aob: rmw | [range(rmw)] ; rfi ; [AQ]
+sc_obBase_lt sc x y (inr (inr (inl (inl rm)))) = sc_rmw_lt sc rm
+sc_obBase_lt {ts = ts} sc x y (inr (inr (inl (inr (_, (e1, _), (_, (r, _), (e2, _))))))) =
+  omega (ap ts e1, sc.rf_lt r, ap ts e2)
+-- bob: po ; [DMBFULL] ; po
+sc_obBase_lt {ts = ts} sc x y (inr (inr (inr (inl (_, p1, (_, (e, _), p2)))))) =
+  omega (sc.po_lt p1, ap ts e, sc.po_lt p2)
+-- bob: [L] ; po ; [A]
+sc_obBase_lt {ts = ts} sc x y (inr (inr (inr (inr (inl (_, (e1, _), (_, p, (e2, _)))))))) =
+  omega (ap ts e1, sc.po_lt p, ap ts e2)
+-- bob: [R] ; po ; [DMBLD] ; po
+sc_obBase_lt {ts = ts} sc x y (inr (inr (inr (inr (inr (inl (_, (e1, _), (_, p1, (_, (e2, _), p2))))))))) =
+  omega (ap ts e1, sc.po_lt p1, ap ts e2, sc.po_lt p2)
+-- bob: [A ∪ Q] ; po
+sc_obBase_lt {ts = ts} sc x y (inr (inr (inr (inr (inr (inr (inl (_, (e, _), p)))))))) =
+  omega (ap ts e, sc.po_lt p)
+-- bob: [W] ; po ; [DMBST] ; po ; [W]
+sc_obBase_lt {ts = ts} sc x y (inr (inr (inr (inr (inr (inr (inr (inl (_, (e1, _), (_, p1, (_, (e2, _), (_, p2, (e3, _))))))))))))) =
+  omega (ap ts e1, sc.po_lt p1, ap ts e2, sc.po_lt p2, ap ts e3)
+-- bob: po ; [L]
+sc_obBase_lt {ts = ts} sc x y (inr (inr (inr (inr (inr (inr (inr (inr (inl (_, p, (e, _))))))))))) =
+  omega (sc.po_lt p, ap ts e)
+-- bob: po ; [L] ; coi
+sc_obBase_lt {ts = ts} sc x y (inr (inr (inr (inr (inr (inr (inr (inr (inr (_, p, (_, (e, _), (c, _)))))))))))) =
+  omega (sc.po_lt p, ap ts e, sc.co_lt c)
+
+sc_atomic : {E : Type 0} {X : Execution E} {ts : E → Nat}
+    → IsScExecution X ts
+    → (r w : E) → X.rmw r w × ((w' : E) × fre X r w' × coExt X w' w) → ⊥
+sc_atomic sc r w (rm, (w', (f, _), (c, _))) =
+  omega (sc_fr_lt sc r w' f, sc.co_lt c, sc.rmw_adj rm)
+
+-- Main abstract theorem (**SC ⊆ ARMv8**):
+-- every sequentially consistent execution satisfies all three `aarch64.cat` axioms.
+pub sc_implies_consistent : {E : Type 0} {X : Execution E} {ts : E → Nat}
+    → IsScExecution X ts → Consistent X
+sc_implies_consistent {ts = ts} sc =
+  (acyclic_of_rank ts (sc_internal_lt sc),
+   acyclic_of_rank ts (sc_obBase_lt sc),
+   sc_atomic sc)
+
+-- ---------------------------------------------------------------------------
+-- Part 2: Candidate execution generated from a finite `InstrOutcome` trace
+--         (and from `ProcSteps` / `MultiRun.runSchedule` via `IsaEvents`)
+-- ---------------------------------------------------------------------------
+
+-- An event identifier in a finite interleaved trace: step index `step` plus sub-event slot
+-- (`false` = first/only event of the instruction, `true` = second event of `pairEvent`/`rmwEvent`).
+pub data TraceEv : Type 0 where
+  mkTraceEv : Nat → Bool → TraceEv
+
+abbrev pub evStep : TraceEv → Nat
+evStep (mkTraceEv s _) = s
+
+abbrev pub evSub : TraceEv → Bool
+evSub (mkTraceEv _ b) = b
+
+-- Global SC timestamp of a `TraceEv`: `2 * step + (if sub then 1 else 0)`.
+-- Note that for an `rmwEvent` at step `k`, `(k, false)` has timestamp `2*k` and `(k, true)`
+-- has timestamp `2*k + 1 = suc (2*k)`, so no other event can fall strictly between them.
+abbrev pub evTs : TraceEv → Nat
+evTs (mkTraceEv s b) = 2 * s + (if b then 1 else 0)
+
+abbrev pub nthOutcome : List InstrOutcome → Nat → InstrOutcome
+nthOutcome []        _       = noEvents
+nthOutcome (x ∷ _)   zero    = x
+nthOutcome (_ ∷ xs)  (suc n) = nthOutcome xs n
+
+abbrev dummyEv : Event
+dummyEv = record { tid = none; loc = none; kind = Rd PlainR false; val = 0 }
+
+abbrev pub outcomeEv : InstrOutcome → Bool → Event
+outcomeEv noEvents        _     = dummyEv
+outcomeEv (oneEvent e)    false = e
+outcomeEv (oneEvent _)    true  = dummyEv
+outcomeEv (pairEvent a _) false = a
+outcomeEv (pairEvent _ b) true  = b
+outcomeEv (rmwEvent a _)  false = a
+outcomeEv (rmwEvent _ b)  true  = b
+
+abbrev pub outcomeIsRmw : InstrOutcome → Type 0
+outcomeIsRmw (rmwEvent _ _) = Unit {0}
+outcomeIsRmw _              = ⊥
+
+abbrev pub traceEvAt : List InstrOutcome → TraceEv → Event
+traceEvAt tr e = outcomeEv (nthOutcome tr (evStep e)) (evSub e)
+
+-- Program order: same thread `t` and earlier in the global trace.
+abbrev pub tracePo : List InstrOutcome → Rel TraceEv
+tracePo tr x y =
+  ((t : Nat) × ((traceEvAt tr x).tid ≡ some t) × ((traceEvAt tr y).tid ≡ some t))
+  × (evTs x < evTs y)
+
+-- Coherence order: two writes to the same location ordered by trace timestamp.
+abbrev pub traceCo : List InstrOutcome → Rel TraceEv
+traceCo tr x y =
+  IsWrite (traceEvAt tr x)
+  × IsWrite (traceEvAt tr y)
+  × ((a : Nat) × ((traceEvAt tr x).loc ≡ some a) × ((traceEvAt tr y).loc ≡ some a))
+  × (evTs x < evTs y)
+
+-- Read-from: `x` is the LATEST write to location `a` strictly before read `y`.
+abbrev pub traceRf : List InstrOutcome → Rel TraceEv
+traceRf tr x y =
+  IsWrite (traceEvAt tr x)
+  × IsRead (traceEvAt tr y)
+  × ((a : Nat)
+     × ((traceEvAt tr x).loc ≡ some a)
+     × ((traceEvAt tr y).loc ≡ some a)
+     × (evTs x < evTs y)
+     × ((z : TraceEv) → IsWrite (traceEvAt tr z) → (traceEvAt tr z).loc ≡ some a
+        → evTs x < evTs z → evTs z < evTs y → ⊥))
+
+-- RMW edge: the read `(k, false)` and write `(k, true)` of an `rmwEvent` at step `k`.
+abbrev pub traceRmw : List InstrOutcome → Rel TraceEv
+traceRmw tr x y =
+  (evStep x ≡ evStep y) × (evSub x ≡ false) × (evSub y ≡ true) × outcomeIsRmw (nthOutcome tr (evStep x))
+
+-- Candidate `Execution TraceEv` generated by a finite interleaved trace `tr`.
+-- Intra-thread dependencies (`addr`/`dataDep`/`ctrl`) may be instantiated with any
+-- sub-relation of `tracePo tr` (defaulting to `Empty` here).
+abbrev pub traceExec : List InstrOutcome → Execution TraceEv
+traceExec tr = record {
+  ev      = traceEvAt tr;
+  po      = tracePo tr;
+  rf      = traceRf tr;
+  co      = traceCo tr;
+  addr    = Empty;
+  dataDep = Empty;
+  ctrl    = Empty;
+  rmw     = traceRmw tr
+}
+
+-- `evTs` is injective on `TraceEv`, so two events with equal timestamp are identical.
+evTs_eq_step : (s1 s2 : Nat) (b1 b2 : Bool)
+    → (2 * s1 + (if b1 then 1 else 0)) ≡ (2 * s2 + (if b2 then 1 else 0))
+    → (s1 ≡ s2) × (b1 ≡ b2)
+evTs_eq_step s1 s2 false false e = (omega e, refl)
+evTs_eq_step s1 s2 false true  e = absurd (omega e)
+evTs_eq_step s1 s2 true  false e = absurd (omega e)
+evTs_eq_step s1 s2 true  true  e = (omega e, refl)
+
+evTs_inj : {x y : TraceEv} → evTs x ≡ evTs y → x ≡ y
+evTs_inj {x = mkTraceEv s1 b1} {y = mkTraceEv s2 b2} e =
+  let (es, eb) = evTs_eq_step s1 s2 b1 b2 e in
+  subst (λ s. mkTraceEv s1 b1 ≡ mkTraceEv s b2) es
+    (subst (λ b. mkTraceEv s1 b1 ≡ mkTraceEv s1 b) eb refl)
+
+write_read_disjoint : {e : Event} → IsWrite e → IsRead e → ⊥
+write_read_disjoint {e} w r = go e.kind w r
+  where
+    go : (k : EventKind)
+        → elim k [ | Wr _ _ ↦ Unit {0} | _ ↦ ⊥ ]
+        → elim k [ | Rd _ _ ↦ Unit {0} | _ ↦ ⊥ ] → ⊥
+    go (Rd _ _)  hw _  = hw
+    go (Wr _ _)  _  hr = hr
+    go (Fence _) hw _  = hw
+
+trace_fr_lt : (t : List InstrOutcome) → {w r w' : TraceEv}
+    → traceRf t w r → traceCo t w w' → evTs r < evTs w'
+trace_fr_lt t {w} {r} {w'} (_, rd, (a, ewa, era, hwr, latest)) (_, wr', (a', ewa', ew'a'), hww') =
+  let ea : a ≡ a' =
+    subst (λ o. elim o [ | none ↦ ⊥ | some x ↦ a ≡ x ]) (sym ewa ∙ ewa') refl in
+  let ew'a : (traceEvAt t w').loc ≡ some a = subst (λ x. (traceEvAt t w').loc ≡ some x) (sym ea) ew'a' in
+  let ne : evTs w' ≡ evTs r → ⊥ = λ eq.
+    write_read_disjoint {e = traceEvAt t r} (subst (λ e. IsWrite (traceEvAt t e)) (evTs_inj eq) wr') rd in
+  let nlt : evTs w' < evTs r → ⊥ = λ hlt. latest w' wr' ew'a hww' hlt in
+  omega (ne, nlt)
+
+trace_rmw_adj : (t : List InstrOutcome) → {r w : TraceEv}
+    → traceRmw t r w → evTs w ≡ suc (evTs r)
+trace_rmw_adj t {r = mkTraceEv s1 b1} {w = mkTraceEv s2 b2} (es, eb1, eb2, _) =
+  go b1 b2 eb1 eb2 es
+  where
+    go : (b1 b2 : Bool) → b1 ≡ false → b2 ≡ true → s1 ≡ s2
+        → (2 * s2 + (if b2 then 1 else 0)) ≡ suc (2 * s1 + (if b1 then 1 else 0))
+    go false true  _  _  e = omega e
+    go true  _     h  _  _ = absurd (subst (λ b. elim b [ | true ↦ Unit {0} | false ↦ ⊥ ]) h tt)
+    go false false _  h  _ = absurd (subst (λ b. elim b [ | true ↦ ⊥ | false ↦ Unit {0} ]) h tt)
+
+-- Every finite trace yields an `IsScExecution` witnessed by `evTs`.
+pub traceExec_isSc : (tr : List InstrOutcome) → IsScExecution (traceExec tr) evTs
+traceExec_isSc tr = record {
+  po_lt   = λ (_, h). h;
+  rf_lt   = λ (_, _, (_, _, _, h, _)). h;
+  co_lt   = λ (_, _, _, h). h;
+  fr_lt   = trace_fr_lt tr;
+  addr_po = λ h. absurd h;
+  data_po = λ h. absurd h;
+  ctrl_po = λ h. absurd h;
+  rmw_adj = trace_rmw_adj tr
+}
+
+-- Corollary: every finite `InstrOutcome` trace yields a `Consistent` ARMv8 execution.
+pub traceExec_consistent : (tr : List InstrOutcome) → Consistent (traceExec tr)
+traceExec_consistent tr = sc_implies_consistent (traceExec_isSc tr)
+
+-- ---------------------------------------------------------------------------
+-- Part 3: Extracting `List InstrOutcome` directly from `ProcSteps` and `MultiRun.runSchedule`
+-- ---------------------------------------------------------------------------
+
+-- Extract the single-instruction `InstrOutcome` for one `ProcStep` using `IsaEvents.instrEvents`.
+-- Non-`p_exec` kernel steps (syscalls, futexes, signals, halts) emit `noEvents`.
+abbrev pub stepOutcome : {p q : ProcessState} {ke : KernelEvent} → ProcStep p ke q → InstrOutcome
+stepOutcome (p_exec _ {t = t} {inst = inst} _ _ _ _ _) =
+  instrEvents t.tid 0 0 0 true inst
+stepOutcome _ = noEvents
+
+-- Extract the finite `List InstrOutcome` trace of any `ProcSteps` derivation.
+abbrev pub traceOfSteps : {p q : ProcessState} {evs : List KernelEvent} → ProcSteps p evs q → List InstrOutcome
+traceOfSteps (p_stay _)   = []
+traceOfSteps (p_step s r) = stepOutcome s ∷ traceOfSteps r
+
+-- Candidate `Execution TraceEv` generated by a `ProcSteps` derivation.
+abbrev pub stepsExec : {p q : ProcessState} {evs : List KernelEvent} → ProcSteps p evs q → Execution TraceEv
+stepsExec steps = traceExec (traceOfSteps steps)
+
+-- Candidate `Execution TraceEv` generated by `MultiRun.runSchedule sched p`.
+abbrev pub scheduleExec : List SchedAction → ProcessState → Execution TraceEv
+scheduleExec sched p = stepsExec (runSchedule_sound sched p).1
+
+-- **SC ⊆ ARMv8 for `ProcSteps`**: every finite multi-thread `ProcSteps` run yields
+-- a candidate execution that is `Consistent` under `aarch64.cat`.
+pub procSteps_consistent : {p q : ProcessState} {evs : List KernelEvent}
+    → (steps : ProcSteps p evs q) → Consistent (stepsExec steps)
+procSteps_consistent steps = traceExec_consistent (traceOfSteps steps)
+
+-- **SC ⊆ ARMv8 for `MultiRun.runSchedule`**: every scheduled multi-thread run yields
+-- a candidate execution that is `Consistent` under `aarch64.cat`.
+pub runSchedule_consistent : (sched : List SchedAction) (p : ProcessState)
+    → Consistent (scheduleExec sched p)
+runSchedule_consistent sched p = procSteps_consistent (runSchedule_sound sched p).1
