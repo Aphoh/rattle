@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Context, Frame, Slot, arithmetic, memory, resolve};
+use super::{Callee, Context, Frame, Slot, arithmetic, floats, memory, resolve};
 use crate::{abi, ops};
 use layout::View;
-use mir::{Intrinsic, Operand, Rvalue, Ty, VectorOp, WideOp};
+use mir::{GenericArg, Intrinsic, Mask, Operand, Rvalue, Ty, VectorOp, WideOp};
 
 impl<'a> Context<'a> {
     fn transfer(&mut self, frame: &Frame, dest: Slot, arg: Operand) -> Result<(), String> {
@@ -33,6 +33,44 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
+    /// A generic scalar, such as a field of type `T`, as the scalar it is here.
+    fn scalar_in(&mut self, env: &layout::Environment, ty: Ty) -> Result<Ty, String> {
+        let Ty::Term(_) = ty else {
+            return Ok(ty);
+        };
+        match self.types.view(super::resolve(env, ty)?) {
+            layout::View::Scalar(t) => Ok(t),
+            view => Err(format!("expected a scalar, not {view:?}")),
+        }
+    }
+
+    fn concrete_scalars<'b>(
+        &mut self,
+        env: &layout::Environment,
+        value: Rvalue<'b>,
+    ) -> Result<Rvalue<'b>, String> {
+        Ok(match value {
+            Rvalue::Unary(op, ty, a) => Rvalue::Unary(op, self.scalar_in(env, ty)?, a),
+            Rvalue::Binary(op, ty, a, b) => Rvalue::Binary(op, self.scalar_in(env, ty)?, a, b),
+            Rvalue::MulAdd(mode, ty, a, b, c) => {
+                Rvalue::MulAdd(mode, self.scalar_in(env, ty)?, a, b, c)
+            }
+            Rvalue::Cast(from, to, a) => {
+                Rvalue::Cast(self.scalar_in(env, from)?, self.scalar_in(env, to)?, a)
+            }
+            Rvalue::TruncatingCast(from, to, a) => {
+                Rvalue::TruncatingCast(self.scalar_in(env, from)?, self.scalar_in(env, to)?, a)
+            }
+            Rvalue::SaturatingCast(from, to, a) => {
+                Rvalue::SaturatingCast(self.scalar_in(env, from)?, self.scalar_in(env, to)?, a)
+            }
+            Rvalue::RoundingCast(mode, from, to, a) => {
+                Rvalue::RoundingCast(mode, self.scalar_in(env, from)?, self.scalar_in(env, to)?, a)
+            }
+            other => other,
+        })
+    }
+
     pub(crate) fn assign(
         &mut self,
         frame: &Frame,
@@ -40,8 +78,13 @@ impl<'a> Context<'a> {
         value: Rvalue<'_>,
     ) -> Result<(), String> {
         let dest = frame.local(i);
+        let value = self.concrete_scalars(&frame.env, value)?;
+        let saturate = matches!(&value, Rvalue::SaturatingCast(..));
+        if self.wide(frame, dest, &value)? {
+            return Ok(());
+        }
         match value {
-            Rvalue::Operand(arg) | Rvalue::BitCast(_, _, arg) => {
+            Rvalue::Operand(arg) | Rvalue::BitCast(_, _, arg) | Rvalue::ChooseBits(_, arg) => {
                 return self.transfer(frame, dest, arg);
             }
             Rvalue::Unary(op, ty, a) => {
@@ -56,15 +99,28 @@ impl<'a> Context<'a> {
                 frame.load(&mut self.code, b, 10)?;
                 arithmetic::binary(&mut self.code, op, ty)?;
             }
-            Rvalue::Cast(from, to, a) | Rvalue::TruncatingCast(from, to, a) => {
-                if !matches!(to, Ty::Float(_)) {
+            Rvalue::MulAdd(mode, ty, a, b, c) => {
+                let f = floats::format(ty).ok_or_else(|| "integer mul_add".to_string())?;
+                frame.load(&mut self.code, a, 9)?;
+                frame.load(&mut self.code, b, 10)?;
+                frame.load(&mut self.code, c, 11)?;
+                floats::mul_add(&mut self.code, mode, f)?;
+            }
+            Rvalue::Cast(from, to, a)
+            | Rvalue::TruncatingCast(from, to, a)
+            | Rvalue::SaturatingCast(from, to, a)
+            | Rvalue::RoundingCast(_, from, to, a) => {
+                if floats::format(from).is_some() || floats::format(to).is_some() {
+                    frame.load(&mut self.code, a, 9)?;
+                    floats::cast(&mut self.code, from, to, saturate)?;
+                } else if saturate {
+                    return Err(format!("unsupported saturating cast {from:?} to {to:?}"));
+                } else {
                     let low = abi::width(from)? >= abi::width(to)?;
                     let reg = frame.input(&mut self.code, a, dest.register.unwrap_or(9), low)?;
                     dest.save(&mut self.code, 0, reg);
                     return Ok(());
                 }
-                frame.load(&mut self.code, a, 9)?;
-                arithmetic::cast(&mut self.code, from, to)?;
             }
             Rvalue::SizeOf(t) => {
                 let n = self.size(resolve(&frame.env, t)?)?;
@@ -87,15 +143,34 @@ impl<'a> Context<'a> {
                 };
                 abi::immediate(&mut self.code, 9, n);
             }
-            Rvalue::StaticPointer(id) | Rvalue::ThreadLocalPointer(id) => {
+            Rvalue::StaticPointer(id) => {
                 let name = self.global(id)?;
                 self.code
                     .push_str(&format!("adrp x9,{name}\nadd x9,x9,:lo12:{name}\n"));
             }
-            Rvalue::FunctionPointer(target) => {
-                let f = self.callee(&frame.env, target)?;
-                self.code
-                    .push_str(&format!("adrp x9,rt_f{f}\nadd x9,x9,:lo12:rt_f{f}\n"));
+            Rvalue::ThreadLocalPointer(id) => {
+                let name = self.global(id)?;
+                self.code.push_str(&format!(
+                    "mrs x9,tpidr_el0\nadd x9,x9,#:tprel_hi12:{name},lsl #12\n\
+                     add x9,x9,#:tprel_lo12_nc:{name}\n"
+                ));
+            }
+            Rvalue::FunctionPointer(target) => match self.callee(&frame.env, target)? {
+                Callee::Static(f) => self
+                    .code
+                    .push_str(&format!("adrp x9,rt_f{f}\nadd x9,x9,:lo12:rt_f{f}\n")),
+                Callee::Dynamic(table, offset) => {
+                    frame.load(&mut self.code, table, 9)?;
+                    self.code.push_str(&format!("ldr x9,[x9,#{offset}]\n"));
+                }
+            },
+            Rvalue::TablePointer(index) => self.table_of(frame, GenericArg::Known(index), 9)?,
+            Rvalue::SizeFrom(a) => self.layout_from(frame, a, true)?,
+            Rvalue::AlignFrom(a) => self.layout_from(frame, a, false)?,
+            Rvalue::IsSame(a, b) => {
+                self.table_of(frame, a, 9)?;
+                self.table_of(frame, b, 10)?;
+                self.code.push_str("cmp x9,x10\ncset x9,eq\n");
             }
             Rvalue::AddressOf(place) => {
                 self.address(frame, place)?;
@@ -154,6 +229,16 @@ impl<'a> Context<'a> {
         op: Intrinsic<'_>,
         args: &[Operand],
     ) -> Result<(), String> {
+        if let (Intrinsic::Select(_), 3) = (&op, args.len()) {
+            let (other, end) = (self.label(), self.label());
+            frame.load(&mut self.code, args[0], 13)?;
+            self.code.push_str(&format!("cbz w13,.L{other}\n"));
+            self.transfer(frame, dest, args[1])?;
+            self.code.push_str(&format!("b .L{end}\n.L{other}:\n"));
+            self.transfer(frame, dest, args[2])?;
+            self.code.push_str(&format!(".L{end}:\n"));
+            return Ok(());
+        }
         if args.len() == 1 {
             match &op {
                 Intrinsic::Transmute(_, _) | Intrinsic::BlackBox(_) => {
@@ -179,6 +264,50 @@ impl<'a> Context<'a> {
                 _ => {}
             }
         }
+        if let Intrinsic::SystemCall(ref call) = op
+            && call.name() != b"report"
+        {
+            let Some((x86, narrow)) = allowed(call.name()) else {
+                return Err(format!("unsupported system call {call:?}"));
+            };
+            let code = match (instead(call.name()), aarch64(x86)) {
+                (Some(code), _) => code.to_string(),
+                (None, Some(number)) => format!("mov x8,#{number}\nsvc #0\n"),
+                (None, None) => return Err(format!("unsupported system call {call:?}")),
+            };
+            // The kernel takes at most six arguments. The sizes of strings come after its own.
+            for (index, arg) in args.iter().take(6).enumerate() {
+                frame.load(&mut self.code, *arg, index as u32)?;
+                // A seccomp filter sees the upper half of a `u32`'s register.
+                if (narrow >> index) & 1 == 1 {
+                    self.code.push_str(&format!("mov w{index},w{index}\n"));
+                }
+            }
+            // A call can take fewer arguments than the kernel reads, as `recvfrom_no_address` does.
+            for index in args.len().min(6)..6 {
+                self.code.push_str(&format!("mov x{index},xzr\n"));
+            }
+            if let Some(r) = open_flags(call.name()) {
+                self.code.push_str(&swap_open_flags(r));
+            }
+            self.code.push_str(&code);
+            if call.name() == b"fcntl_getfl" {
+                self.code.push_str(&format!("tbnz x0,#63,1f\n{}1:\n", swap_open_flags(0)));
+            }
+            if let Some(buffer) = stat_buffer(call.name()) {
+                self.code.push_str(&format!("cbnz x0,1f\nmov x9,x{buffer}\nbl __rt_stat_x86\n1:\n"));
+            }
+            dest.save(&mut self.code, 0, 0);
+            return Ok(());
+        }
+        if let Intrinsic::Wide(wide @ (WideOp::OverflowingAdd | WideOp::OverflowingSub | WideOp::OverflowingMul), _) = op
+            && self.overflowing_wide(frame, dest, wide, args)?
+        {
+            return Ok(());
+        }
+        if let Intrinsic::Wide(WideOp::WideningMul, _) = op {
+            return self.widening_mul(frame, dest, args);
+        }
         if args.len() > 3 {
             return Err(format!("unsupported intrinsic {op:?}"));
         }
@@ -192,6 +321,7 @@ impl<'a> Context<'a> {
             Intrinsic::RemapPages => self.code.push_str("bl __rt_remap\n"),
             Intrinsic::UnmapPages => self.code.push_str("bl __rt_unmap\n"),
             Intrinsic::SpinLoop => self.code.push_str("yield\n"),
+            Intrinsic::Spawn if args.len() == 3 => self.code.push_str("bl __rt_spawn\n"),
             Intrinsic::Wake if args.len() == 1 || args.len() == 2 => {
                 if args.len() == 1 {
                     self.code.push_str("mov w10,#0x7fffffff\n");
@@ -200,24 +330,60 @@ impl<'a> Context<'a> {
             }
             Intrinsic::Wait if args.len() == 2 => self.code.push_str("bl __rt_wait\n"),
             Intrinsic::Wait if args.len() == 3 => self.code.push_str("bl __rt_timed_wait\n"),
-            Intrinsic::Wide(WideOp::OverflowingMul, _) => {
+            Intrinsic::Wide(
+                wide @ (WideOp::OverflowingAdd | WideOp::OverflowingSub | WideOp::OverflowingMul),
+                _,
+            ) => {
                 let (off, product) = self.field(dest.ty, 0, 0)?;
                 let (flag, _) = self.field(dest.ty, 0, 1)?;
                 let kind = self.types.view(product);
                 let View::Scalar(t) = kind else {
-                    return Err(format!("expected integer product, got {kind:?}"));
+                    return Err(format!("expected integer result, got {kind:?}"));
                 };
                 let bits = abi::width(t)?;
-                if abi::signed(t) {
-                    return Err("unsupported signed checked multiply".to_string());
-                }
+                let sign = abi::signed(t);
+                // Inputs are extended, so a narrow result is exact in 64 bits.
                 if bits == 64 {
-                    self.code.push_str("umulh x11,x9,x10\nmul x9,x9,x10\n");
+                    let (op, cond) = match (wide, sign) {
+                        (WideOp::OverflowingAdd, false) => ("adds", "hs"),
+                        (WideOp::OverflowingAdd, true) => ("adds", "vs"),
+                        (WideOp::OverflowingSub, false) => ("subs", "lo"),
+                        (WideOp::OverflowingSub, true) => ("subs", "vs"),
+                        (_, false) => ("umulh", "ne"),
+                        (_, true) => ("smulh", "ne"),
+                    };
+                    if wide == WideOp::OverflowingMul {
+                        let high = if sign { "cmp x11,x9,asr #63" } else { "cmp x11,#0" };
+                        self.code.push_str(&format!("{op} x11,x9,x10\nmul x9,x9,x10\n{high}\n"));
+                    } else if args.len() == 3 {
+                        // C holds the carry in, or the inverse of the borrow in.
+                        let (setup, op) = if wide == WideOp::OverflowingAdd {
+                            ("cmp x11,#1", "adcs")
+                        } else {
+                            ("cmp xzr,x11", "sbcs")
+                        };
+                        self.code.push_str(&format!("{setup}\n{op} x9,x9,x10\n"));
+                    } else {
+                        self.code.push_str(&format!("{op} x9,x9,x10\n"));
+                    }
+                    self.code.push_str(&format!("cset x10,{cond}\n"));
                 } else {
-                    self.code
-                        .push_str(&format!("mul x9,x9,x10\nlsr x11,x9,#{bits}\n"));
+                    let op = match wide {
+                        WideOp::OverflowingAdd => "add",
+                        WideOp::OverflowingSub => "sub",
+                        _ => "mul",
+                    };
+                    self.code.push_str(&format!("{op} x9,x9,x10\n"));
+                    if args.len() == 3 {
+                        self.code.push_str(&format!("{op} x9,x9,x11\n"));
+                    }
+                    if sign {
+                        self.code.push_str(&format!("sbfx x11,x9,#0,#{bits}\n"));
+                    } else {
+                        self.code.push_str(&format!("ubfx x11,x9,#0,#{bits}\n"));
+                    }
+                    self.code.push_str("cmp x11,x9\ncset x10,ne\n");
                 }
-                self.code.push_str("cmp x11,#0\ncset x10,ne\n");
                 super::frame::address(&mut self.code, 12, dest.offset + off);
                 memory::access(&mut self.code, "str", 9, 12, bits as u64 / 8)?;
                 super::frame::address(&mut self.code, 12, dest.offset + flag);
@@ -225,24 +391,53 @@ impl<'a> Context<'a> {
                 return Ok(());
             }
             Intrinsic::SystemCall(call) => {
-                match call.name() {
-                    b"read" => self
-                        .code
-                        .push_str("mov x8,#63\nmov x0,x9\nmov x1,x10\nmov x2,x11\n"),
-                    b"write" => self
-                        .code
-                        .push_str("mov x8,#64\nmov x0,x9\nmov x1,x10\nmov x2,x11\n"),
-                    b"report" => self
-                        .code
-                        .push_str("mov x8,#64\nmov x0,#2\nmov x1,x9\nmov x2,x10\n"),
-                    b"exit_group" => self.code.push_str("mov x8,#94\nmov x0,x9\n"),
-                    _ => return Err(format!("unsupported system call {call:?}")),
+                if call.name() != b"report" {
+                    return Err(format!("unsupported system call {call:?}"));
                 }
+                self.code.push_str("mov x8,#64\nmov x0,#2\nmov x1,x9\nmov x2,x10\n");
                 self.code.push_str("svc #0\nmov x9,x0\n");
             }
             _ => ops::intrinsic(&mut self.code, op, args.len())?,
         }
         dest.save(&mut self.code, 0, 9);
+        Ok(())
+    }
+
+    /// The low and high halves of `a * b`, or of `a * b + c + d`.
+    fn widening_mul(&mut self, frame: &Frame, dest: Slot, args: &[Operand]) -> Result<(), String> {
+        let (low, _) = self.field(dest.ty, 0, 0)?;
+        let (high, half) = self.field(dest.ty, 0, 1)?;
+        let View::Scalar(t) = self.types.view(half) else {
+            return Err("expected integer halves".to_string());
+        };
+        let (bits, sign) = (abi::width(t)?, abi::signed(t));
+        if bits > 64 || (args.len() != 2 && args.len() != 4) {
+            return Err(format!("unsupported widening multiply of {bits} bits"));
+        }
+        let regs = [9, 10, 11, 13];
+        for (index, arg) in args.iter().enumerate() {
+            frame.load(&mut self.code, *arg, regs[index])?;
+        }
+        self.code.push_str("mul x14,x9,x10\n");
+        if bits == 64 {
+            let op = if sign { "smulh" } else { "umulh" };
+            self.code.push_str(&format!("{op} x15,x9,x10\n"));
+            for r in &regs[2..args.len()] {
+                let top = if sign { format!("asr x17,x{r},#63\n") } else { "mov x17,xzr\n".to_string() };
+                self.code.push_str(&format!("{top}adds x14,x14,x{r}\nadc x15,x15,x17\n"));
+            }
+        } else {
+            // Inputs are extended, so the whole result is exact in 64 bits.
+            for r in &regs[2..args.len()] {
+                self.code.push_str(&format!("add x14,x14,x{r}\n"));
+            }
+            let shift = if sign { "asr" } else { "lsr" };
+            self.code.push_str(&format!("{shift} x15,x14,#{bits}\n"));
+        }
+        super::frame::address(&mut self.code, 12, dest.offset + low);
+        memory::access(&mut self.code, "str", 14, 12, bits as u64 / 8)?;
+        super::frame::address(&mut self.code, 12, dest.offset + high);
+        memory::access(&mut self.code, "str", 15, 12, bits as u64 / 8)?;
         Ok(())
     }
 
@@ -288,16 +483,45 @@ impl<'a> Context<'a> {
                             self.lane(frame, *a, k, 9)?;
                             arithmetic::cast(&mut self.code, *from, *to)?;
                         }
+                        Rvalue::Unary(op, ty, a) => {
+                            self.lane(frame, *a, k, 9)?;
+                            arithmetic::unary(&mut self.code, *op, *ty)?;
+                        }
                         Rvalue::Binary(op, ty, a, b) => {
                             self.lane(frame, *a, k, 9)?;
                             self.lane(frame, *b, k, 10)?;
                             arithmetic::binary(&mut self.code, *op, *ty)?;
+                        }
+                        Rvalue::MulAdd(mode, ty, a, b, c) => {
+                            let f = floats::format(*ty).ok_or_else(|| "integer mul_add".to_string())?;
+                            self.lane(frame, *a, k, 9)?;
+                            self.lane(frame, *b, k, 10)?;
+                            self.lane(frame, *c, k, 11)?;
+                            floats::mul_add(&mut self.code, *mode, f)?;
                         }
                         _ => return Err(format!("unsupported lane {value:?}")),
                     }
                     if mask {
                         self.code.push_str("neg x9,x9\n");
                     }
+                    super::frame::address(&mut self.code, 12, dest.offset + k * stride);
+                    memory::access(&mut self.code, "str", 9, 12, stride)?;
+                }
+            }
+            VectorOp::Select(Mask::TopBits(m), a, b) => {
+                let View::Simd(elem, n) = self.types.view(dest.ty) else {
+                    return Err("expected vector destination".to_string());
+                };
+                let stride = self.size(elem)?;
+                let View::Simd(mask, _) = self.types.view(frame.arg(m)?.ty) else {
+                    return Err("expected mask vector".to_string());
+                };
+                let top = self.size(mask)? * 8 - 1;
+                for k in 0..n {
+                    self.lane(frame, a, k, 9)?;
+                    self.lane(frame, b, k, 10)?;
+                    self.lane(frame, m, k, 13)?;
+                    self.code.push_str(&format!("tst x13,#{}\ncsel x9,x9,x10,ne\n",1u64 << top));
                     super::frame::address(&mut self.code, 12, dest.offset + k * stride);
                     memory::access(&mut self.code, "str", 9, 12, stride)?;
                 }
@@ -320,5 +544,83 @@ impl<'a> Context<'a> {
             _ => return Err(format!("unsupported vector op {op:?}")),
         }
         Ok(())
+    }
+}
+
+/// The x86-64 number of a call that the runtime allows, and which of its arguments are `u32`s.
+fn allowed(name: &[u8]) -> Option<(u16, u8)> {
+    for call in runtime::calls::CALLS {
+        if call.0.as_bytes() == name {
+            return Some((call.1, call.2));
+        }
+    }
+    None
+}
+
+/// AArch64 Linux's number for the call with this number on x86-64.
+fn aarch64(x86: u16) -> Option<u16> {
+    for pair in super::numbers::AARCH64 {
+        if pair.0 == x86 {
+            return Some(pair.1);
+        }
+    }
+    None
+}
+
+/// For a call that AArch64 Linux lacks, code that does the same with the arguments in place.
+fn instead(name: &[u8]) -> Option<&'static str> {
+    Some(match name {
+        b"open" => "mov x3,x2\nmov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x8,#56\nsvc #0\n", // openat
+        b"mkdir" => "mov x3,x2\nmov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x8,#34\nsvc #0\n", // mkdirat
+        b"access" => "mov x3,x2\nmov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x8,#48\nsvc #0\n", // faccessat
+        b"readlink" => "mov x3,x2\nmov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x8,#78\nsvc #0\n", // readlinkat
+        b"chmod" => "mov x3,x2\nmov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x8,#53\nsvc #0\n", // fchmodat
+        b"mknod" => "mov x3,x2\nmov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x8,#33\nsvc #0\n", // mknodat
+        b"unlink" => "mov x3,x2\nmov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x2,xzr\nmov x8,#35\nsvc #0\n", // unlinkat
+        // AT_REMOVEDIR
+        b"rmdir" => "mov x1,x0\nmov x0,#-100\nmov x2,#0x200\nmov x8,#35\nsvc #0\n", // unlinkat
+        b"chown" => "mov x3,x2\nmov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x4,xzr\nmov x8,#54\nsvc #0\n", // fchownat
+        // AT_SYMLINK_NOFOLLOW
+        b"lchown" => "mov x3,x2\nmov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x4,#0x100\nmov x8,#54\nsvc #0\n", // fchownat
+        b"stat" => "mov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x3,xzr\nmov x8,#79\nsvc #0\n", // newfstatat
+        // AT_SYMLINK_NOFOLLOW
+        b"lstat" => "mov x2,x1\nmov x1,x0\nmov x0,#-100\nmov x3,#0x100\nmov x8,#79\nsvc #0\n", // newfstatat
+        b"rename" => "mov x3,x1\nmov x1,x0\nmov x0,#-100\nmov x2,#-100\nmov x4,xzr\nmov x8,#276\nsvc #0\n", // renameat2
+        b"link" => "mov x3,x1\nmov x1,x0\nmov x0,#-100\nmov x2,#-100\nmov x4,xzr\nmov x8,#37\nsvc #0\n", // linkat
+        b"symlink" => "mov x2,x1\nmov x1,#-100\nmov x8,#36\nsvc #0\n", // symlinkat
+        b"pipe" => "mov x1,xzr\nmov x8,#59\nsvc #0\n", // pipe2
+        b"eventfd" => "mov x1,xzr\nmov x8,#19\nsvc #0\n", // eventfd2
+        b"inotify_init" => "mov x0,xzr\nmov x8,#26\nsvc #0\n", // inotify_init1
+        b"getpgrp" => "mov x0,xzr\nmov x8,#155\nsvc #0\n", // getpgid
+        // dup2 of a descriptor to itself only checks it, which dup3 refuses.
+        b"dup2" => "cmp x0,x1\nb.ne 1f\nmov x2,x1\nmov x1,#1\nmov x8,#25\nsvc #0\n\
+                     tbnz x0,#63,2f\nmov x0,x2\nb 2f\n1:\nmov x2,xzr\nmov x8,#24\nsvc #0\n2:\n",
+        b"poll" => "bl __rt_poll\n", // ppoll
+        _ => return None,
+    })
+}
+
+/// The register that holds the flags of a call that opens a file.
+fn open_flags(name: &[u8]) -> Option<u32> {
+    match name {
+        b"open" => Some(1),
+        b"openat" => Some(2),
+        _ => None,
+    }
+}
+
+/// Turns x86-64's `O_DIRECT`, `O_LARGEFILE`, `O_DIRECTORY` and `O_NOFOLLOW`, bits 14 to 17, into
+/// AArch64's, which has them as `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE`, or back.
+fn swap_open_flags(r: u32) -> String {
+    format!("ubfx w16,w{r},#14,#2\nubfx w17,w{r},#16,#2\nbfi w{r},w17,#14,#2\nbfi w{r},w16,#16,#2\n")
+}
+
+/// The register that holds the `struct stat` that a call fills, which the standard library reads
+/// as x86-64's.
+fn stat_buffer(name: &[u8]) -> Option<u32> {
+    match name {
+        b"fstat" => Some(1),
+        b"newfstatat" | b"stat" | b"lstat" => Some(2),
+        _ => None,
     }
 }

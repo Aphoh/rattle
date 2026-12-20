@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tables for `dyn` values. A table pointer names one concrete witness or
+//! type, and the program has one table for each. Every site that reads a
+//! table gets a fixed entry, which each table fills in for its own witness
+//! once the reachable code is known. An entry that does not apply to a
+//! witness holds 0, and a function that fails to compile for a witness it
+//! was only given by a table becomes a trap.
+
+use super::{Context, Frame, resolve};
+use base::ItemId;
+use layout::{Concrete, Environment, View};
+use mir::{Body, Declaration, FunctionRef, GenericArg, Generics, List, Operand, Term, Ty};
+
+/// A generic argument of a site that reads a table: a known one, the
+/// table's witness, or a part of it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Drop)]
+pub(crate) enum Arg {
+    Known(Concrete),
+    Table,
+    Part(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Drop)]
+pub(crate) enum Entry {
+    Size,
+    Align,
+    Part(u32),
+    Function(ItemId, Vec<Arg>),
+    Method(Arg, ItemId, u32, Vec<Arg>),
+}
+
+/// The operands that a call target reads tables from.
+pub(crate) fn sources(target: &FunctionRef<'_>) -> Vec<Operand> {
+    let mut out = Vec::new();
+    let mut add = |a: GenericArg| {
+        if let GenericArg::FromTable(op) | GenericArg::TablePart(op, _) = a {
+            out.push(op);
+        }
+    };
+    match target {
+        FunctionRef::Function(_, args) => {
+            for a in args.clone() {
+                add(a);
+            }
+        }
+        FunctionRef::Method(w, _, _, args) => {
+            add(*w);
+            for a in args.clone() {
+                add(a);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn pattern(env: &Environment, a: GenericArg, source: &mut Option<Operand>) -> Result<Arg, String> {
+    let (op, arg) = match a {
+        GenericArg::Known(index) => {
+            return env
+                .lookup(index)
+                .map(Arg::Known)
+                .map_err(|e| format!("argument {index}: {e:?}"));
+        }
+        GenericArg::FromTable(op) => (op, Arg::Table),
+        GenericArg::TablePart(op, part) => (op, Arg::Part(part)),
+    };
+    match *source {
+        Some(seen) if seen != op => Err("arguments from two tables".to_string()),
+        _ => {
+            *source = Some(op);
+            Ok(arg)
+        }
+    }
+}
+
+impl<'a> Context<'a> {
+    pub(crate) fn table(&mut self, c: Concrete) -> usize {
+        if let Some(n) = self.tables.get(&c) {
+            return *n;
+        }
+        let n = self.table_list.len();
+        self.tables.insert(c, n);
+        self.table_list.push(c);
+        self.rows.push(Vec::new());
+        n
+    }
+
+    /// The offset of a site's entry in every table.
+    pub(crate) fn entry(&mut self, e: Entry) -> u64 {
+        if let Some(n) = self.entries.get(&e) {
+            return 8 * *n as u64;
+        }
+        let n = self.entry_list.len();
+        self.entries.insert(e.clone(), n);
+        self.entry_list.push(e);
+        8 * n as u64
+    }
+
+    /// The table and entry offset of a call whose target depends on a table,
+    /// or `None` for a target known now.
+    pub(crate) fn dynamic(
+        &mut self,
+        env: &Environment,
+        target: &FunctionRef<'_>,
+    ) -> Result<Option<(Operand, u64)>, String> {
+        let mut source = None;
+        let entry = match target {
+            FunctionRef::Function(id, args) => {
+                let mut list = Vec::new();
+                for a in args.clone() {
+                    list.push(pattern(env, a, &mut source)?);
+                }
+                Entry::Function(*id, list)
+            }
+            FunctionRef::Method(w, trait_id, slot, args) => {
+                let witness = pattern(env, *w, &mut source)?;
+                let mut list = Vec::new();
+                for a in args.clone() {
+                    list.push(pattern(env, a, &mut source)?);
+                }
+                Entry::Method(witness, *trait_id, *slot, list)
+            }
+            _ => return Ok(None),
+        };
+        match source {
+            Some(op) => Ok(Some((op, self.entry(entry)))),
+            None => Ok(None),
+        }
+    }
+
+    /// Puts the table that a generic argument names in `reg`.
+    pub(crate) fn table_of(&mut self, frame: &Frame, a: GenericArg, reg: u32) -> Result<(), String> {
+        match a {
+            GenericArg::Known(index) => {
+                let c = frame
+                    .env
+                    .lookup(index)
+                    .map_err(|e| format!("argument {index}: {e:?}"))?;
+                let n = self.table(c);
+                self.code.push_str(&format!("adrp x{reg},rt_t{n}\nadd x{reg},x{reg},:lo12:rt_t{n}\n"));
+            }
+            GenericArg::FromTable(op) => frame.load(&mut self.code, op, reg)?,
+            GenericArg::TablePart(op, part) => {
+                frame.load(&mut self.code, op, reg)?;
+                let off = self.entry(Entry::Part(part));
+                self.code.push_str(&format!("ldr x{reg},[x{reg},#{off}]\n"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The size or alignment of the type that a generic argument names.
+    pub(crate) fn layout_from(&mut self, frame: &Frame, a: GenericArg, size: bool) -> Result<(), String> {
+        if let GenericArg::Known(index) = a {
+            let c = frame
+                .env
+                .lookup(index)
+                .map_err(|e| format!("argument {index}: {e:?}"))?;
+            let layout = self.types.layout(c).map_err(|e| format!("layout: {e:?}"))?;
+            let n = if size { layout.size() } else { layout.align() };
+            crate::abi::immediate(&mut self.code, 9, n);
+            return Ok(());
+        }
+        self.table_of(frame, a, 9)?;
+        let off = self.entry(if size { Entry::Size } else { Entry::Align });
+        self.code.push_str(&format!("ldr x9,[x9,#{off}]\n"));
+        Ok(())
+    }
+
+    fn substitute(&mut self, w: Concrete, a: &Arg) -> Option<Concrete> {
+        match a {
+            Arg::Known(c) => Some(*c),
+            Arg::Table => Some(w),
+            Arg::Part(i) => self.types.part(w, *i).ok(),
+        }
+    }
+
+    fn row(&mut self, w: Concrete, e: Entry) -> String {
+        let value = match e {
+            Entry::Size | Entry::Align => self.types.layout(w).ok().map(|l| {
+                let n = if e == Entry::Size { l.size() } else { l.align() };
+                format!("{n}")
+            }),
+            Entry::Part(i) => match self.types.part(w, i) {
+                Ok(c) => Some(format!("rt_t{}",self.table(c))),
+                Err(_) => None,
+            },
+            Entry::Function(id, args) => {
+                let mut list = Vec::new();
+                for a in &args {
+                    match self.substitute(w, a) {
+                        Some(c) => list.push(c),
+                        None => return ".xword 0\n".to_string(),
+                    }
+                }
+                Some(format!("rt_f{}",self.speculate(id, list)))
+            }
+            Entry::Method(witness, trait_id, slot, args) => {
+                let found = match self.substitute(w, &witness) {
+                    Some(c) => self.types.method(c, trait_id, slot).ok(),
+                    None => None,
+                };
+                match found {
+                    Some((id, mut list)) => {
+                        for a in &args {
+                            match self.substitute(w, a) {
+                                Some(c) => list.push(c),
+                                None => return ".xword 0\n".to_string(),
+                            }
+                        }
+                        Some(format!("rt_f{}",self.speculate(id, list)))
+                    }
+                    None => None,
+                }
+            }
+        };
+        format!(".xword {}\n",value.unwrap_or_else(|| "0".to_string()))
+    }
+
+    /// Fills in every table's entries for the sites found so far. Gives
+    /// whether it added any.
+    pub(crate) fn fill_tables(&mut self) -> bool {
+        let mut added = false;
+        let mut t = 0;
+        while t < self.table_list.len() {
+            while self.rows[t].len() < self.entry_list.len() {
+                let e = self.entry_list[self.rows[t].len()].clone();
+                let row = self.row(self.table_list[t], e);
+                self.rows[t].push(row);
+                added = true;
+            }
+            t += 1;
+        }
+        added
+    }
+
+    /// Whether a table is a whole witness of a trait, which a body can open.
+    fn opens(&self, c: Concrete, trait_id: ItemId) -> bool {
+        let View::Witness(id) = self.types.view(c) else {
+            return false;
+        };
+        let Some(Declaration::Impl(found)) = self.types.declaration(id) else {
+            return false;
+        };
+        let count = match self.types.argument_count(c) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        found.trait_id == trait_id && count == found.generics.parameter_count as usize
+    }
+
+    /// Compiles again each instance that opens a trait of which there are new
+    /// witnesses. Gives whether there was one.
+    pub(crate) fn reopen(&mut self) -> bool {
+        let mut stale = Vec::new();
+        for (n, (seen, traits)) in &self.opened {
+            let mut t = *seen;
+            while t < self.table_list.len() {
+                let c = self.table_list[t];
+                if traits.iter().any(|id| self.opens(c, *id)) {
+                    stale.push(*n);
+                    break;
+                }
+                t += 1;
+            }
+        }
+        for n in &stale {
+            self.opened.remove(n);
+            let (id, args) = self.instance_list[*n].clone();
+            self.queue.push((id, args, *n));
+        }
+        !stale.is_empty()
+    }
+
+    /// Opens the witness of a table with one copy of the body for each table
+    /// that can be there. A table found later compiles the function again.
+    pub(crate) fn with_witness(
+        &mut self,
+        frame: &mut Frame,
+        table: Operand,
+        trait_id: ItemId,
+        terms: List<'_, Term<'_>>,
+        variables: List<'_, Ty>,
+        inner: Body<'_>,
+    ) -> Result<(), String> {
+        self.opening.push(trait_id);
+        let mut candidates = Vec::new();
+        for t in 0..self.table_list.len() {
+            if self.opens(self.table_list[t], trait_id) {
+                candidates.push(t);
+            }
+        }
+        let end = self.label();
+        frame.load(&mut self.code, table, 13)?;
+        let mut blocks = Vec::new();
+        for t in &candidates {
+            let l = self.label();
+            self.code.push_str(&format!(
+                "adrp x14,rt_t{t}\nadd x14,x14,:lo12:rt_t{t}\ncmp x13,x14\nb.eq .L{l}\n"
+            ));
+            blocks.push(l);
+        }
+        self.code.push_str("udf #0\n");
+        for k in 0..candidates.len() {
+            self.code.push_str(&format!(".L{}:\n", blocks[k]));
+            let mut arguments = Vec::new();
+            for i in 0..frame.env.len() {
+                arguments.push(frame.env.lookup(i).map_err(|e| format!("term {i}: {e:?}"))?);
+            }
+            arguments.push(self.table_list[candidates[k]]);
+            let generics = Generics {
+                parameter_count: arguments.len() as u32,
+                terms: terms.clone(),
+            };
+            let env = self
+                .types
+                .instantiate(&generics, &arguments)
+                .map_err(|e| format!("witness: {e:?}"))?;
+            let base = frame.locals();
+            for ty in variables.clone() {
+                let s = self.slot(resolve(&env, ty)?)?;
+                frame.push_local(s)?;
+            }
+            let outer = std::mem::replace(&mut frame.env, env);
+            let done = self.body(frame, inner.clone());
+            frame.env = outer;
+            frame.truncate_locals(base);
+            done?;
+            self.code.push_str(&format!("b .L{end}\n"));
+        }
+        self.code.push_str(&format!(".L{end}:\n"));
+        Ok(())
+    }
+
+    pub(crate) fn emit_tables(&mut self) {
+        let mut t = 0;
+        while t < self.rows.len() {
+            self.head.push_str(&format!(".section .data.rel.ro,\"aw\",%progbits\n.balign 8\nrt_t{t}:\n"));
+            if self.rows[t].is_empty() {
+                self.head.push_str(".xword 0\n");
+            }
+            for row in &self.rows[t] {
+                self.head.push_str(row);
+            }
+            t += 1;
+        }
+    }
+}

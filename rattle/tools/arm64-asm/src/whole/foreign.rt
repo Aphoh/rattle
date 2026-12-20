@@ -1,0 +1,742 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls across the C boundary. An import gets a body that takes our
+//! convention and calls the C symbol with AAPCS64's, and an `extern "C" fn`
+//! gets an entry that does the reverse. The front end records each crossing
+//! in a constant, as it does for every backend.
+//!
+//! | Value | Ours | AAPCS64 |
+//! | --- | --- | --- |
+//! | A float, or up to four of one kind | The next words | Float registers, or else the stack |
+//! | Up to 16 bytes | The next one or two words | One or two registers, or else the stack |
+//! | More | Its address, in the next word | The address of a copy |
+//! | A result of over 16 bytes | Its address, in `x8` | The same, unless it is floats |
+
+use super::{Context, resolve};
+use crate::abi;
+use base::ItemId;
+use foreign::{Crossing, Role};
+use layout::{Concrete, View};
+use mir::{Constant, Declaration, PackedFunction, Ty};
+use mir_library::Bodies;
+use std::collections::HashMap;
+
+#[derive(Clone, Drop)]
+pub(crate) struct Border {
+    name: String,
+    role: Role,
+    symbol: Option<String>,
+    header: PackedFunction,
+    slices: Vec<bool>,
+    /// Its adapter's instances are named by the result's type and then the
+    /// parameters', which the caller has. An inlined body calls the adapter.
+    adapter: bool,
+}
+
+impl Border {
+    /// C may call it by its name, so it is compiled even if nothing here calls it.
+    pub(crate) fn is_exported(&self) -> bool {
+        self.role == Role::Entry && self.symbol.is_some() && !self.adapter
+    }
+
+    /// The runtime calls it, as C does, as a thread that C started ends.
+    pub(crate) fn is_thread_end(&self) -> bool {
+        self.role == Role::ThreadEnd
+    }
+}
+
+/// Adds the crossings of one crate's functions.
+pub(crate) fn borders(b: &Bodies, out: &mut HashMap<ItemId, Border>) {
+    let mut constants = HashMap::new();
+    for d in b.declarations() {
+        constants.insert(d.id, d);
+    }
+    for f in b.functions() {
+        let Some(d) = constants.get(&Crossing::constant_of(f.id)) else {
+            continue;
+        };
+        let Declaration::Static(s) = d.declaration.get() else {
+            continue;
+        };
+        let Some(bytes) = bytes_of(s.initial) else {
+            continue;
+        };
+        let Some(c) = Crossing::from_bytes(&bytes) else {
+            continue;
+        };
+        let mut slices = Vec::new();
+        for (i, _) in c.header().get().parameters.enumerate() {
+            slices.push(c.is_slice(i));
+        }
+        let border = Border {
+                name: c.name().as_str().to_string(),
+                role: c.role(),
+                symbol: c.symbol().map(|n| n.as_str().to_string()),
+                // Its MIR names the same types with the terms of the item.
+                header: match &f.source {
+                    Some(source) => source.function.clone(),
+                    None => c.header().clone(),
+                },
+                slices,
+                adapter: false,
+        };
+        let adapter = object::foreign_id(foreign::adapter_name(c.name().as_str()).as_str());
+        out.insert(adapter, Border { adapter: true, ..border.clone() });
+        out.insert(c.function(), border);
+    }
+}
+
+fn bytes_of(c: Constant<'_>) -> Option<Vec<u8>> {
+    let Constant::Aggregate(_, _, fields) = c else {
+        return None;
+    };
+    if let Some(bytes) = fields.as_bytes() {
+        return Some(bytes.to_vec());
+    }
+    let mut out = Vec::new();
+    for item in fields {
+        let Constant::Scalar(_, n) = item else {
+            return None;
+        };
+        out.push(n as u8);
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy)]
+struct Value {
+    size: u64,
+    align: u64,
+    /// The size and number of the floats of a homogeneous aggregate.
+    floats: Option<(u64, u64)>,
+    scalar: Option<Ty>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loc {
+    X(u32),
+    V(u32),
+    /// This many bytes into the arguments on the stack.
+    Stack(u64),
+}
+
+#[derive(Clone, Copy)]
+struct Piece {
+    offset: u64,
+    size: u64,
+    loc: Loc,
+}
+
+#[derive(Clone, Drop)]
+enum Place {
+    Direct(Vec<Piece>),
+    /// The address of the value.
+    Indirect(Loc),
+}
+
+/// The next general register, float register and stack offset.
+#[derive(Clone, Copy)]
+struct Aapcs {
+    ngrn: u32,
+    nsrn: u32,
+    nsaa: u64,
+}
+
+impl Aapcs {
+    fn word(&mut self) -> Loc {
+        if self.ngrn < 8 {
+            self.ngrn += 1;
+            Loc::X(self.ngrn - 1)
+        } else {
+            let at = self.nsaa;
+            self.nsaa += 8;
+            Loc::Stack(at)
+        }
+    }
+
+    fn stack(&mut self, size: u64, align: u64) -> Piece {
+        let a = if align >= 16 { 16 } else { 8 };
+        self.nsaa = (self.nsaa + a - 1) & !(a - 1);
+        let at = self.nsaa;
+        let size = (size + 7) & !7;
+        self.nsaa += size;
+        Piece {
+            offset: 0,
+            size,
+            loc: Loc::Stack(at),
+        }
+    }
+
+    fn place(&mut self, v: Value) -> Place {
+        if v.size == 0 {
+            return Place::Direct(Vec::new());
+        }
+        if let Some((each, count)) = v.floats {
+            if self.nsrn + count as u32 <= 8 {
+                let mut pieces = Vec::new();
+                for k in 0..count {
+                    pieces.push(Piece {
+                        offset: k * each,
+                        size: each,
+                        loc: Loc::V(self.nsrn + k as u32),
+                    });
+                }
+                self.nsrn += count as u32;
+                return Place::Direct(pieces);
+            }
+            self.nsrn = 8;
+            return Place::Direct(vec![self.stack(v.size, v.align)]);
+        }
+        if v.size > 16 {
+            return Place::Indirect(self.word());
+        }
+        let words = ((v.size + 7) / 8) as u32;
+        if v.align >= 16 {
+            self.ngrn = (self.ngrn + 1) & !1;
+        }
+        if self.ngrn + words <= 8 {
+            let mut pieces = Vec::new();
+            for k in 0..words {
+                pieces.push(Piece {
+                    offset: 8 * k as u64,
+                    size: 8,
+                    loc: Loc::X(self.ngrn + k),
+                });
+            }
+            self.ngrn += words;
+            return Place::Direct(pieces);
+        }
+        self.ngrn = 8;
+        Place::Direct(vec![self.stack(8 * words as u64, v.align)])
+    }
+}
+
+fn result_place(v: Value) -> Place {
+    let mut pieces = Vec::new();
+    if v.size == 0 {
+        return Place::Direct(pieces);
+    }
+    if let Some((each, count)) = v.floats {
+        for k in 0..count {
+            pieces.push(Piece {
+                offset: k * each,
+                size: each,
+                loc: Loc::V(k as u32),
+            });
+        }
+    } else if v.size > 16 {
+        return Place::Indirect(Loc::X(8));
+    } else {
+        for k in 0..((v.size + 7) / 8) as u32 {
+            pieces.push(Piece {
+                offset: 8 * k as u64,
+                size: 8,
+                loc: Loc::X(k),
+            });
+        }
+    }
+    Place::Direct(pieces)
+}
+
+fn homogeneous(leaves: &[(u64, u64)], size: u64) -> Option<(u64, u64)> {
+    let each = leaves.first()?.1;
+    if leaves.iter().any(|l| l.1 != each) || size % each != 0 {
+        return None;
+    }
+    let count = size / each;
+    if count == 0 || count > 4 || leaves.len() as u64 != count {
+        return None;
+    }
+    Some((each, count))
+}
+
+fn float_register(size: u64, r: u32) -> String {
+    if size == 4 {
+        format!("s{r}")
+    } else {
+        format!("d{r}")
+    }
+}
+
+fn access(out: &mut String, op: &str, reg: &str, base: &str, offset: u64) {
+    if offset < 4096 {
+        out.push_str(&format!("{op} {reg},[{base},#{offset}]\n"));
+    } else {
+        abi::immediate(out, 15, offset);
+        out.push_str(&format!("add x15,{base},x15\n{op} {reg},[x15]\n"));
+    }
+}
+
+/// Narrow integers are kept extended in our words.
+fn extend(out: &mut String, reg: u32, scalar: Option<Ty>) -> Result<(), String> {
+    match scalar {
+        Some(Ty::Bool) => abi::extend(out, reg, Ty::Int(mir::IntTy::U8)),
+        Some(t @ Ty::Int(it)) if it.width() < 64 => abi::extend(out, reg, t),
+        _ => Ok(()),
+    }
+}
+
+/// Where both conventions put a function's values.
+#[derive(Drop)]
+struct Signature {
+    values: Vec<Value>,
+    /// The first word of each parameter, and whether that word is its address.
+    ours: Vec<(u32, bool)>,
+    words: Vec<u32>,
+    /// `None` for the pointer that a call through a pointer calls.
+    theirs: Vec<Option<Place>>,
+    result: Value,
+    theirs_result: Place,
+    ours_stack: u64,
+    theirs_stack: u64,
+}
+
+/// Offsets in an adapter's frame. Outgoing stack arguments are at the bottom.
+#[derive(Drop)]
+struct Frame {
+    /// `x0` to `x8`, then `d0` to `d15`.
+    save: u64,
+    stage: Vec<u64>,
+    copies: Vec<u64>,
+    temp: u64,
+    size: u64,
+}
+
+const FLOATS: u64 = 72;
+
+fn rounded(n: u64) -> u64 {
+    (n + 15) & !15
+}
+
+impl Frame {
+    fn new(sig: &Signature, outgoing: u64) -> Frame {
+        let save = rounded(outgoing);
+        let mut at = save + FLOATS + 128;
+        let (mut stage, mut copies) = (Vec::new(), Vec::new());
+        for v in &sig.values {
+            stage.push(at);
+            at += if v.size <= 32 { rounded(v.size.max(16)) } else { 16 };
+        }
+        for (i, v) in sig.values.iter().enumerate() {
+            copies.push(at);
+            if let Some(Place::Indirect(_)) = &sig.theirs[i] {
+                at += rounded(v.size);
+            }
+        }
+        let temp = at;
+        Frame {
+            save,
+            stage,
+            copies,
+            temp,
+            size: rounded(temp + 32),
+        }
+    }
+}
+
+fn prologue(out: &mut String, label: &str, size: u64) {
+    out.push_str(&format!(
+        "\n.balign 4\n.type {label},%function\n{label}:\nstp x29,x30,[sp,#-16]!\nmov x29,sp\n"
+    ));
+    if size < 4096 {
+        out.push_str(&format!("sub sp,sp,#{size}\n"));
+    } else {
+        abi::immediate(out, 15, size);
+        out.push_str("sub sp,sp,x15\n");
+    }
+}
+
+fn epilogue(out: &mut String, label: &str) {
+    out.push_str(&format!(
+        "mov sp,x29\nldp x29,x30,[sp],#16\nret\n.size {label},.-{label}\n"
+    ));
+}
+
+impl<'a> Context<'a> {
+    /// A foreign function's MIR calls an adapter that only a linker defines,
+    /// so its instances are compiled from its crossing instead.
+    pub(crate) fn is_import(&self, id: ItemId) -> bool {
+        self.borders
+            .get(&id)
+            .is_some_and(|b| matches!(b.role, Role::Import | Role::ShimImport | Role::CallOfPointer))
+    }
+
+    /// Whether a call names an adapter, whose instances the caller's types name.
+    pub(crate) fn is_adapter(&self, id: ItemId) -> bool {
+        self.borders.get(&id).is_some_and(|b| b.adapter)
+    }
+
+    /// The code that C calls for a function, if it crosses.
+    pub(crate) fn c_code(&mut self, id: ItemId) -> Result<Option<String>, String> {
+        match self.borders.get(&id).map(|b| (b.role, b.symbol.clone())) {
+            Some((Role::Entry, _)) => Ok(Some(self.c_entry(id)?)),
+            Some((Role::Import, Some(symbol))) => Ok(Some(symbol)),
+            _ => Ok(None),
+        }
+    }
+
+    fn value(&mut self, ty: Concrete) -> Result<Value, String> {
+        let s = self.slot(ty)?;
+        let mut leaves = Vec::new();
+        let floats = if s.size == 0 || s.size > 32 || !self.leaves(ty, 0, &mut leaves)? {
+            None
+        } else {
+            homogeneous(&leaves, s.size)
+        };
+        Ok(Value {
+            size: s.size,
+            align: s.align,
+            floats,
+            scalar: s.scalar,
+        })
+    }
+
+    /// Adds the scalars of a value by offset, with their sizes. Gives false if
+    /// one is not a float.
+    fn leaves(&mut self, ty: Concrete, base: u64, out: &mut Vec<(u64, u64)>) -> Result<bool, String> {
+        match self.types.view(ty) {
+            View::Scalar(Ty::Float(f) | Ty::MaybeNan(f)) => {
+                let size = match f {
+                    mir::Format::Binary32 => 4,
+                    mir::Format::Binary64 => 8,
+                };
+                out.push((base, size));
+                Ok(true)
+            }
+            View::MaybeUninit(inner) => self.leaves(inner, base, out),
+            View::Array(..) | View::Instance(_) => {
+                let mut fields = Vec::new();
+                {
+                    let shape = self.shape(ty)?;
+                    if shape.variant_count() != 1 || shape.tag().size() != 0 {
+                        return Ok(false);
+                    }
+                    for i in 0..shape.field_count(0).unwrap_or(0) {
+                        if let Some(field) = shape.field(0, i) {
+                            fields.push(field);
+                        }
+                    }
+                }
+                for (offset, t) in fields {
+                    if !self.leaves(t, base + offset, out)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn signature(
+        &mut self,
+        border: &Border,
+        params: &[Concrete],
+        result: Concrete,
+    ) -> Result<Signature, String> {
+        let (mut next, mut c) = (0u32, Aapcs { ngrn: 0, nsrn: 0, nsaa: 0 });
+        let (mut values, mut ours, mut words, mut theirs) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (i, ty) in params.iter().enumerate() {
+            let slot = self.slot(*ty)?;
+            let start = slot.allocate(&mut next);
+            ours.push((start, slot.size > 16));
+            words.push(slot.words());
+            let v = self.value(*ty)?;
+            values.push(v);
+            if i == 0 && border.role == Role::CallOfPointer {
+                theirs.push(None);
+            } else if border.slices.get(i).copied().unwrap_or(false) {
+                let (address, length) = (c.word(), c.word());
+                theirs.push(Some(Place::Direct(vec![
+                    Piece { offset: 0, size: 8, loc: address },
+                    Piece { offset: 8, size: 8, loc: length },
+                ])));
+            } else {
+                theirs.push(Some(c.place(v)));
+            }
+        }
+        let result = self.value(result)?;
+        Ok(Signature {
+            values,
+            ours,
+            words,
+            theirs,
+            result,
+            theirs_result: result_place(result),
+            ours_stack: if next > 8 { 8 * (next as u64 - 8) } else { 0 },
+            theirs_stack: c.nsaa,
+        })
+    }
+
+    fn header_types(
+        &mut self,
+        border: &Border,
+        args: &[Concrete],
+    ) -> Result<(Vec<Concrete>, Concrete), String> {
+        let f = border.header.get();
+        let env = self
+            .types
+            .instantiate(&f.generics, args)
+            .map_err(|e| format!("{}: {e:?}", border.name))?;
+        let mut params = Vec::new();
+        for ty in f.parameters {
+            params.push(resolve(&env, ty)?);
+        }
+        Ok((params, resolve(&env, f.result)?))
+    }
+
+    /// One of our words, as our callee finds it.
+    fn ours_word(&mut self, frame: &Frame, w: u32, reg: u32) {
+        let at = if w < 8 {
+            (frame.save + 8 * w as u64, "sp")
+        } else {
+            (16 + 8 * (w as u64 - 8), "x29")
+        };
+        access(&mut self.code, "ldr", &format!("x{reg}"), at.1, at.0);
+    }
+
+    /// The body of an import or of a call through a C pointer, in our convention.
+    pub(crate) fn import(&mut self, n: usize, id: ItemId, args: &[Concrete]) -> Result<(), String> {
+        let border = self
+            .borders
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("missing function {id:?}"))?;
+        let call = match (border.role, &border.symbol) {
+            // C may return on a stack of its own, as from a coroutine.
+            (Role::Import | Role::ShimImport, Some(symbol)) => format!("bl {symbol}\nbl __rt_stack_enter\n"),
+            (Role::CallOfPointer, _) => "blr x16\nbl __rt_stack_enter\n".to_string(),
+            _ => return Err(format!("unsupported crossing {id:?}")),
+        };
+        let (params, result) = match args.split_first() {
+            Some((result, params)) if border.adapter => (params.to_vec(), *result),
+            _ => self.header_types(&border, args)?,
+        };
+        let sig = self.signature(&border, &params, result)?;
+        let frame = Frame::new(&sig, sig.theirs_stack);
+        let label = format!("rt_f{n}");
+        prologue(&mut self.code, &label, frame.size);
+        for r in 0..9 {
+            access(&mut self.code, "str", &format!("x{r}"), "sp", frame.save + 8 * r);
+        }
+
+        for i in 0..sig.values.len() {
+            let Some(theirs) = &sig.theirs[i] else {
+                continue;
+            };
+            let ((start, by_address), v, stage) = (sig.ours[i], sig.values[i], frame.stage[i]);
+            if !by_address {
+                for k in 0..sig.words[i] {
+                    self.ours_word(&frame, start + k, 9);
+                    access(&mut self.code, "str", "x9", "sp", stage + 8 * k as u64);
+                }
+                continue;
+            }
+            self.ours_word(&frame, start, 13);
+            // C may write to its copy.
+            let to = match theirs {
+                Place::Indirect(_) => frame.copies[i],
+                Place::Direct(_) => stage,
+            };
+            super::frame::address(&mut self.code, 12, to);
+            self.copy(v.size);
+            if let Place::Indirect(_) = theirs {
+                super::frame::address(&mut self.code, 9, to);
+                access(&mut self.code, "str", "x9", "sp", stage);
+            }
+        }
+
+        let mut late = String::new();
+        for i in 0..sig.values.len() {
+            let stage = frame.stage[i];
+            match &sig.theirs[i] {
+                None => {}
+                Some(Place::Direct(pieces)) => {
+                    for p in pieces {
+                        match p.loc {
+                            Loc::X(r) => access(&mut late, "ldr", &format!("x{r}"), "sp", stage + p.offset),
+                            Loc::V(r) => access(&mut self.code, "ldr", &float_register(p.size, r), "sp", stage + p.offset),
+                            Loc::Stack(o) => {
+                                for k in 0..p.size / 8 {
+                                    access(&mut self.code, "ldr", "x9", "sp", stage + p.offset + 8 * k);
+                                    access(&mut self.code, "str", "x9", "sp", o + 8 * k);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Place::Indirect(Loc::X(r))) => access(&mut late, "ldr", &format!("x{r}"), "sp", stage),
+                Some(Place::Indirect(Loc::Stack(o))) => {
+                    access(&mut self.code, "ldr", "x9", "sp", stage);
+                    access(&mut self.code, "str", "x9", "sp", *o);
+                }
+                Some(Place::Indirect(Loc::V(_))) => return Err("float address".to_string()),
+            }
+        }
+        if let Place::Indirect(_) = sig.theirs_result {
+            access(&mut late, "ldr", "x8", "sp", frame.save + 64);
+        }
+        self.code.push_str(&late);
+        if border.role == Role::CallOfPointer {
+            self.ours_word(&frame, sig.ours[0].0, 16);
+        }
+        self.code.push_str(&call);
+
+        if let Place::Direct(pieces) = &sig.theirs_result {
+            if sig.result.floats.is_some() {
+                for p in pieces {
+                    if let Loc::V(r) = p.loc {
+                        access(&mut self.code, "str", &float_register(p.size, r), "sp", frame.temp + p.offset);
+                    }
+                }
+                if sig.result.size <= 16 {
+                    for k in 0..((sig.result.size + 7) / 8) {
+                        access(&mut self.code, "ldr", &format!("x{k}"), "sp", frame.temp + 8 * k);
+                    }
+                } else {
+                    access(&mut self.code, "ldr", "x12", "sp", frame.save + 64);
+                    super::frame::address(&mut self.code, 13, frame.temp);
+                    self.copy(sig.result.size);
+                }
+            } else {
+                extend(&mut self.code, 0, sig.result.scalar)?;
+            }
+        }
+        epilogue(&mut self.code, &label);
+        Ok(())
+    }
+
+    /// The code that C calls for an `extern "C" fn`. It calls our instance.
+    pub(crate) fn c_entry(&mut self, id: ItemId) -> Result<String, String> {
+        if let Some(label) = self.c_entries.get(&id) {
+            return Ok(label.clone());
+        }
+        let border = self
+            .borders
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("missing crossing {id:?}"))?;
+        let n = self.intern(id, Vec::new());
+        let label = format!("rt_c{n}");
+        self.c_entries.insert(id, label.clone());
+
+        let (params, result) = self.header_types(&border, &[])?;
+        let sig = self.signature(&border, &params, result)?;
+        let frame = Frame::new(&sig, sig.ours_stack);
+        let mark = self.code.len();
+        if let Some(symbol) = &border.symbol {
+            self.code
+                .push_str(&format!("\n.globl {symbol}\n.type {symbol},%function\n.set {symbol},{label}\n"));
+        }
+        // The runtime moves the call to a stack of ours first, if it came on C's.
+        let body = format!("rt_b{n}");
+        self.code.push_str(&format!(
+            "\n.balign 4\n.type {label},%function\n{label}:\nadrp x16,{body}\nadd x16,x16,:lo12:{body}\n"
+        ));
+        abi::immediate(&mut self.code, 17, sig.theirs_stack);
+        self.code.push_str(&format!("b __rt_from_c\n.size {label},.-{label}\n"));
+        prologue(&mut self.code, &body, frame.size);
+        self.code.push_str("bl __rt_stack_enter\n");
+        for r in 0..9 {
+            access(&mut self.code, "str", &format!("x{r}"), "sp", frame.save + 8 * r);
+        }
+        for r in 0..16 {
+            access(&mut self.code, "str", &format!("d{r}"), "sp", frame.save + FLOATS + 8 * r);
+        }
+
+        let mut late = String::new();
+        for i in 0..sig.values.len() {
+            let Some(theirs) = &sig.theirs[i] else {
+                continue;
+            };
+            let stage = frame.stage[i];
+            match theirs {
+                Place::Direct(pieces) => {
+                    for p in pieces {
+                        match p.loc {
+                            Loc::X(r) => {
+                                access(&mut self.code, "ldr", "x9", "sp", frame.save + 8 * r as u64);
+                                access(&mut self.code, "str", "x9", "sp", stage + p.offset);
+                            }
+                            Loc::V(r) => {
+                                let reg = if p.size == 4 { "w9" } else { "x9" };
+                                access(&mut self.code, "ldr", reg, "sp", frame.save + FLOATS + 8 * r as u64);
+                                access(&mut self.code, "str", reg, "sp", stage + p.offset);
+                            }
+                            Loc::Stack(o) => {
+                                for k in 0..p.size / 8 {
+                                    access(&mut self.code, "ldr", "x9", "x29", 16 + o + 8 * k);
+                                    access(&mut self.code, "str", "x9", "sp", stage + p.offset + 8 * k);
+                                }
+                            }
+                        }
+                    }
+                }
+                Place::Indirect(loc) => {
+                    match loc {
+                        Loc::X(r) => access(&mut self.code, "ldr", "x9", "sp", frame.save + 8 * *r as u64),
+                        Loc::Stack(o) => access(&mut self.code, "ldr", "x9", "x29", 16 + *o),
+                        Loc::V(_) => return Err("float address".to_string()),
+                    }
+                    access(&mut self.code, "str", "x9", "sp", stage);
+                }
+            }
+
+            let ((start, by_address), v) = (sig.ours[i], sig.values[i]);
+            if by_address {
+                let reg = if start < 8 { start } else { 9 };
+                let out = if start < 8 { &mut late } else { &mut self.code };
+                if let Place::Indirect(_) = theirs {
+                    access(out, "ldr", &format!("x{reg}"), "sp", stage);
+                } else {
+                    super::frame::address(out, reg, stage);
+                }
+                if start >= 8 {
+                    access(&mut self.code, "str", "x9", "sp", 8 * (start as u64 - 8));
+                }
+                continue;
+            }
+            for k in 0..sig.words[i] {
+                let w = start + k;
+                if w < 8 {
+                    access(&mut late, "ldr", &format!("x{w}"), "sp", stage + 8 * k as u64);
+                    extend(&mut late, w, v.scalar)?;
+                } else {
+                    access(&mut self.code, "ldr", "x9", "sp", stage + 8 * k as u64);
+                    extend(&mut self.code, 9, v.scalar)?;
+                    access(&mut self.code, "str", "x9", "sp", 8 * (w as u64 - 8));
+                }
+            }
+        }
+        if sig.result.size > 16 {
+            match sig.theirs_result {
+                Place::Indirect(_) => access(&mut late, "ldr", "x8", "sp", frame.save + 64),
+                Place::Direct(_) => super::frame::address(&mut late, 8, frame.temp),
+            }
+        }
+        self.code.push_str(&late);
+        self.code.push_str(&format!("bl rt_f{n}\n"));
+
+        if let Place::Direct(pieces) = &sig.theirs_result
+            && sig.result.floats.is_some()
+        {
+            if sig.result.size <= 16 {
+                access(&mut self.code, "str", "x0", "sp", frame.temp);
+                access(&mut self.code, "str", "x1", "sp", frame.temp + 8);
+            }
+            for p in pieces {
+                if let Loc::V(r) = p.loc {
+                    access(&mut self.code, "ldr", &float_register(p.size, r), "sp", frame.temp + p.offset);
+                }
+            }
+        }
+        for r in 8..16 {
+            access(&mut self.code, "ldr", &format!("d{r}"), "sp", frame.save + FLOATS + 8 * r);
+        }
+        epilogue(&mut self.code, &body);
+        let text = self.code.split_off(mark);
+        self.adapters.push_str(&text);
+        Ok(label)
+    }
+}

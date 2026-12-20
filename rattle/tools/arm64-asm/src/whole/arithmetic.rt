@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::floats;
 use crate::{abi, ops};
 use mir::{BinaryOp, Mode, Ty, UnaryOp};
 
@@ -7,25 +8,23 @@ use mir::{BinaryOp, Mode, Ty, UnaryOp};
 // result is next read or copied to a field.
 pub(crate) fn cast(out: &mut String, from: Ty, to: Ty) -> Result<(), String> {
     abi::width(from)?;
-    if to == Ty::Float(mir::Format::Binary32) {
-        if abi::signed(from) {
-            out.push_str("scvtf s0,x9\n");
-        } else {
-            out.push_str("ucvtf s0,x9\n");
-        }
-        out.push_str("fmov w9,s0\n");
-    } else {
-        abi::width(to)?;
+    abi::width(to)?;
+    if floats::format(from).is_some() || floats::format(to).is_some() {
+        return floats::cast(out, from, to, false);
     }
     Ok(())
 }
 
 pub(crate) fn unary(out: &mut String, op: UnaryOp, ty: Ty) -> Result<(), String> {
+    if let Some(f) = floats::format(ty) {
+        return floats::unary(out, op, f);
+    }
     let b = abi::width(ty)?;
     match op {
         UnaryOp::Not if ty == Ty::Bool => out.push_str("eor x9,x9,#1\n"),
         UnaryOp::Not => out.push_str("mvn x9,x9\n"),
         UnaryOp::Neg => out.push_str("neg x9,x9\n"),
+        UnaryOp::SwapBytes if b == 8 => {}
         UnaryOp::SwapBytes if b == 16 => out.push_str("rev16 w9,w9\n"),
         UnaryOp::SwapBytes if b == 32 => out.push_str("rev w9,w9\n"),
         UnaryOp::SwapBytes if b == 64 => out.push_str("rev x9,x9\n"),
@@ -34,6 +33,30 @@ pub(crate) fn unary(out: &mut String, op: UnaryOp, ty: Ty) -> Result<(), String>
                 out.push_str(&format!("ubfx x9,x9,#0,#{b}\n"));
             }
             out.push_str(&format!("clz x9,x9\nsub x9,x9,#{}\n",64-b));
+        }
+        UnaryOp::CountOnes => {
+            if b < 64 {
+                out.push_str(&format!("ubfx x9,x9,#0,#{b}\n"));
+            }
+            out.push_str("fmov d16,x9\ncnt v16.8b,v16.8b\naddv b16,v16.8b\nfmov w9,s16\n");
+        }
+        UnaryOp::ReverseBits => {
+            out.push_str("rbit x9,x9\n");
+            if b < 64 {
+                out.push_str(&format!("lsr x9,x9,#{}\n",64-b));
+            }
+        }
+        // Input is sign-extended, so only the minimum overflows.
+        UnaryOp::Abs(mode @ (Mode::Strict | Mode::Wrapping | Mode::Saturating)) if abi::signed(ty) => {
+            out.push_str("cmp x9,#0\ncneg x9,x9,lt\n");
+            if mode == Mode::Saturating {
+                if b == 64 {
+                    out.push_str("cmp x9,#0\ncinv x9,x9,lt\n");
+                } else {
+                    abi::immediate(out, 11, (1u64 << (b - 1)) - 1);
+                    out.push_str("cmp x9,x11\ncsel x9,x9,x11,lo\n");
+                }
+            }
         }
         UnaryOp::TrailingZeros => {
             if b < 64 {
@@ -47,6 +70,9 @@ pub(crate) fn unary(out: &mut String, op: UnaryOp, ty: Ty) -> Result<(), String>
 }
 
 pub(crate) fn binary(out: &mut String, op: BinaryOp, ty: Ty) -> Result<(), String> {
+    if let Some(f) = floats::format(ty) {
+        return floats::binary(out, op, f);
+    }
     let b = abi::width(ty)?;
     let sign = abi::signed(ty);
     match op {
@@ -76,6 +102,46 @@ pub(crate) fn binary(out: &mut String, op: BinaryOp, ty: Ty) -> Result<(), Strin
             }
             out.push_str(&format!("lsr x11,x9,#{b}\ncmp x11,#0\ncsinv x9,x9,xzr,eq\n"));
         }
+        BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating) if b == 64 => {
+            // On overflow, the result takes the sign of the left operand.
+            let (op, sign_of) = if matches!(op,BinaryOp::Add(_)) { ("adds", 10) } else { ("subs", 9) };
+            out.push_str(&format!(
+                "{op} x11,x9,x10\nasr x12,x{sign_of},#63\neor x12,x12,#0x7fffffffffffffff\ncsel x9,x12,x11,vs\n"
+            ));
+        }
+        BinaryOp::Mul(Mode::Saturating) if b == 64 => out.push_str(concat!(
+            "mul x11,x9,x10\nsmulh x12,x9,x10\ncmp x12,x11,asr #63\n",
+            "eor x13,x9,x10\nasr x13,x13,#63\neor x13,x13,#0x7fffffffffffffff\n",
+            "csel x9,x11,x13,eq\n",
+        )),
+        // Both inputs are sign-extended, so the exact result fits in 64 bits.
+        BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating) | BinaryOp::Mul(Mode::Saturating) => {
+            let op = match op {
+                BinaryOp::Add(_) => "add",
+                BinaryOp::Sub(_) => "sub",
+                _ => "mul",
+            };
+            out.push_str(&format!("{op} x9,x9,x10\n"));
+            abi::immediate(out, 11, (1u64 << (b - 1)) - 1);
+            out.push_str("cmp x9,x11\ncsel x9,x9,x11,lt\n");
+            abi::immediate(out, 11, !((1u64 << (b - 1)) - 1));
+            out.push_str("cmp x9,x11\ncsel x9,x9,x11,gt\n");
+        }
+        // A narrow value is repeated across 32 bits, so a 32-bit rotate gives its low bits.
+        BinaryOp::RotateLeft | BinaryOp::RotateRight => {
+            if b < 32 {
+                out.push_str(&format!("ubfx x9,x9,#0,#{b}\n"));
+                if b == 8 {
+                    out.push_str("orr x9,x9,x9,lsl #8\n");
+                }
+                out.push_str("orr x9,x9,x9,lsl #16\n");
+            }
+            let r = if b == 64 { "x" } else { "w" };
+            if op == BinaryOp::RotateLeft {
+                out.push_str(&format!("neg {r}10,{r}10\n"));
+            }
+            out.push_str(&format!("ror {r}9,{r}9,{r}10\n"));
+        }
         _ => return ops::binary(out, op, ty),
     }
     Ok(())
@@ -94,6 +160,9 @@ pub(crate) fn direct(
     b: mir::Operand,
 ) -> Result<bool, String> {
     let bits = abi::width(ty)?;
+    if floats::format(ty).is_some() {
+        return Ok(false);
+    }
     let mnemonic = match op {
         BinaryOp::Add(Mode::Strict | Mode::Wrapping) => "add",
         BinaryOp::Sub(Mode::Strict | Mode::Wrapping) => "sub",

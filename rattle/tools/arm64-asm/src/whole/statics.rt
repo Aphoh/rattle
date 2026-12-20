@@ -6,13 +6,14 @@
 use super::{Context, resolve};
 use base::ItemId;
 use layout::Concrete;
-use mir::{Constant, Declaration, Generics};
+use mir::{Constant, Declaration, Generics, Ty};
 use std::collections::HashMap;
 
 #[derive(Drop)]
 struct Image {
     bytes: Vec<u8>,
-    refs: HashMap<usize, (ItemId, u64)>,
+    /// The symbol whose address is at each offset, and how far into it.
+    refs: HashMap<usize, (String, u64)>,
 }
 
 impl Image {
@@ -24,10 +25,42 @@ impl Image {
     }
 }
 
+/// The function that a static holding only one function pointer points to.
+fn function_of(value: Constant<'_>) -> Option<ItemId> {
+    match value {
+        Constant::Function(f, args) if args.len() == 0 => Some(f),
+        Constant::Aggregate(_, _, fields) => {
+            let mut found = None;
+            for field in fields {
+                if matches!(field, Constant::Scalar(Ty::Unit, _)) {
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = function_of(field);
+                found?;
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
 impl<'a> Context<'a> {
     pub(crate) fn global(&mut self, id: ItemId) -> Result<String, String> {
         if id == ItemId::input_bounds() {
             return Ok("__rt_bounds".to_string());
+        }
+        // A pointer that C may call is the C code for the function.
+        let target = match self.types.declaration(id) {
+            Some(Declaration::Static(s)) => function_of(s.initial),
+            _ => None,
+        };
+        if let Some(f) = target
+            && let Some(code) = self.c_code(f)?
+        {
+            return Ok(code);
         }
         let name = crate::symbol(id);
         if !self.declared.insert(id) {
@@ -35,8 +68,7 @@ impl<'a> Context<'a> {
         }
         let (terms, ty, writable, initial) = match self.types.declaration(id) {
             Some(Declaration::Static(s)) => (s.terms, s.ty, s.writable, Some(s.initial)),
-            // Freestanding programs have exactly one thread. No spawn
-            // intrinsic is accepted by this backend.
+            // Each thread has its own, which starts as zeros.
             Some(Declaration::ThreadLocal(s)) => (s.terms, s.ty, true, None),
             _ => return Err(format!("missing static {name}")),
         };
@@ -63,19 +95,23 @@ impl<'a> Context<'a> {
             self.initialize(&mut image, ty, 0, value)?;
         }
         let zero = image.refs.is_empty() && image.bytes.iter().all(|b| *b == 0);
-        let section = if !writable {
+        let local = matches!(self.types.declaration(id), Some(Declaration::ThreadLocal(_)));
+        let section = if local {
+            ".section .tbss,\"awT\",%nobits"
+        } else if !writable {
             ".section .rodata,\"a\",%progbits"
         } else if zero {
             ".bss"
         } else {
             ".data"
         };
-        self.head.push_str(&format!("{section}\n.balign {align}\n.type {name},%object\n{name}:\n"));
+        let kind = if local { "tls_object" } else { "object" };
+        self.head.push_str(&format!("{section}\n.balign {align}\n.type {name},%{kind}\n{name}:\n"));
         let mut i = 0;
         while i < size {
             if let Some((target, offset)) = image.refs.get(&i) {
                 self.head
-                    .push_str(&format!(".xword {}+{offset}\n",crate::symbol(*target)));
+                    .push_str(&format!(".xword {target}+{offset}\n"));
                 i += 8;
             } else if image.bytes[i] == 0 {
                 let start = i;
@@ -102,8 +138,15 @@ impl<'a> Context<'a> {
         match value {
             Constant::Scalar(_, n) => image.store(start, self.size(ty)?, n),
             Constant::Static(id, offset) => {
-                self.global(id)?;
-                image.refs.insert(start, (id, offset));
+                let name = self.global(id)?;
+                image.refs.insert(start, (name, offset));
+            }
+            Constant::Function(f, args) if args.len() == 0 => {
+                let name = match self.c_code(f)? {
+                    Some(code) => code,
+                    None => format!("rt_f{}", self.intern(f, Vec::new())),
+                };
+                image.refs.insert(start, (name, 0));
             }
             Constant::Aggregate(_, v, fields) => {
                 let shape = self.shape(ty)?;

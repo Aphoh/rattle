@@ -6,7 +6,7 @@
 
 use super::{Context, abi};
 use layout::{Concrete, Environment, View};
-use mir::{AllStatements, Function, Operand, Statement, Ty};
+use mir::{Body, Function, Operand, Statement, Ty};
 use std::collections::HashMap;
 
 pub(crate) fn resolve(env: &Environment, ty: Ty) -> Result<Concrete, String> {
@@ -77,8 +77,12 @@ pub(crate) struct Frame {
     pub targets: Vec<u32>,
     pub end: u32,
     slots: Vec<Slot>,
-    storage: HashMap<(u32, Ty), u64>,
+    /// Each term that is a type, and whether it is a `MaybeUninit`, for constants of a generic type.
+    terms: Vec<Option<(Slot, bool)>>,
+    storage: HashMap<(u32, Concrete), u64>,
     pub size: u64,
+    /// The bytes at the bottom of the frame for stack arguments.
+    pub outgoing: u64,
     pub align: u64,
     pub result: Slot,
     pub pairs: u32,
@@ -89,16 +93,49 @@ impl Frame {
         self.slots[i as usize]
     }
 
-    pub fn storage(&self, i: u32, ty: Ty) -> u64 {
-        *self.storage.get(&(i, ty)).unwrap()
+    pub fn storage(&mut self, i: u32, ty: Concrete, size: u64, align: u64) -> Result<u64, String> {
+        if let Some(offset) = self.storage.get(&(i, ty)) {
+            return Ok(*offset);
+        }
+        let offset = self.reserve(size, align)?;
+        self.storage.insert((i, ty), offset);
+        Ok(offset)
+    }
+
+    pub fn locals(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Adds a local in memory, for a body that opens a witness.
+    pub fn push_local(&mut self, mut s: Slot) -> Result<(), String> {
+        s.offset = self.reserve(rounded(s.size, 8), s.align.max(8))?;
+        self.slots.push(s);
+        Ok(())
+    }
+
+    pub fn truncate_locals(&mut self, n: usize) {
+        self.slots.truncate(n);
+    }
+
+    pub fn finish(&mut self) {
+        self.size = rounded(self.size, 16);
     }
 
     pub fn arg(&self, a: Operand) -> Result<Slot, String> {
         match a {
             Operand::Copy(i) => Ok(self.local(i)),
-            Operand::Constant(t, _) => {
+            Operand::Constant(Ty::Term(k), _) => match self.terms.get(k as usize).copied().flatten() {
+                // Bits of a `MaybeUninit`, say, are an integer's. A larger one is uninitialized,
+                // so any bytes will do.
+                Some((s, uninit)) if s.size <= 16 || uninit => Ok(s),
+                Some((s, _)) => Err(format!("constant of {} bytes of {:?}", s.size, s.ty)),
+                None => Err(format!("constant of term {k}")),
+            },
+            Operand::Constant(t, _) | Operand::WideConstant(t, _) => {
                 let size = if t == Ty::Unit {
                     0
+                } else if super::wide::is_wide(t) {
+                    16
                 } else {
                     abi::width(t)? as u64 / 8
                 };
@@ -163,7 +200,7 @@ impl Frame {
             }
             Operand::Constant(t, n) => {
                 abi::immediate(out, reg, n);
-                if !abi::signed(t) || n < 1u64 << (8 * arg.size - 1) {
+                if !abi::signed(arg.scalar.unwrap_or(t)) || n < 1u64 << (8 * arg.size - 1) {
                     return Ok(());
                 }
             }
@@ -177,7 +214,13 @@ impl Frame {
 
     pub fn word(&self, out: &mut String, a: Operand, w: u32, reg: u32) -> Result<(), String> {
         let slot = self.arg(a)?;
-        if slot.size > 16 {
+        if let Operand::Constant(_, n) = a
+            && slot.size == 16
+        {
+            abi::immediate(out, reg, if w == 0 { n } else { 0 });
+        } else if let Operand::WideConstant(_, n) = a {
+            abi::immediate(out, reg, (n >> (64 * w)) as u64);
+        } else if slot.size > 16 {
             slot.address(out, reg);
         } else if slot.size > 8 {
             abi::memory(out, "ldr", reg, "sp", slot.offset + 8 * w as u64);
@@ -187,14 +230,17 @@ impl Frame {
         Ok(())
     }
 
+    /// 1 TiB, which leaves room to add offsets and sizes to.
+    const MAX_FRAME: u64 = 1 << 40;
+
     fn reserve(&mut self, n: u64, align: u64) -> Result<u64, String> {
         self.align = self.align.max(align);
-        if n > u32::MAX as u64 || self.align > (1 << 30) || self.size > u32::MAX as u64 {
+        if n > Self::MAX_FRAME || self.align > (1 << 30) || self.size > Self::MAX_FRAME {
             return Err("excessive stack frame".to_string());
         }
         let offset = rounded(self.size, align);
         self.size = offset + n;
-        if self.size > u32::MAX as u64 {
+        if self.size > Self::MAX_FRAME {
             return Err("excessive stack frame".to_string());
         }
         Ok(offset)
@@ -202,7 +248,7 @@ impl Frame {
 }
 
 impl<'a> Context<'a> {
-    fn slot(&mut self, ty: Concrete) -> Result<Slot, String> {
+    pub(crate) fn slot(&mut self, ty: Concrete) -> Result<Slot, String> {
         let l = self.types.layout(ty).map_err(|e| format!("layout: {e:?}"))?;
         let scalar = match self.types.view(ty) {
             View::Scalar(Ty::Float(mir::Format::Binary32)) => Some(Ty::Int(mir::IntTy::U32)),
@@ -225,33 +271,33 @@ impl<'a> Context<'a> {
         for ty in f.parameters.clone().chain(f.variables.clone()) {
             slots.push(self.slot(resolve(&env, ty)?)?);
         }
+        let mut terms = Vec::new();
+        for k in 0..env.len() {
+            terms.push(match env.lookup(k) {
+                Ok(c) => match self.types.view(c) {
+                    View::Witness(_) | View::Const(_) => None,
+                    view => self.slot(c).ok().map(|s| (s, matches!(view, View::MaybeUninit(_)))),
+                },
+                _ => None,
+            });
+        }
         let mut frame = Frame {
             env,
             slots,
+            terms,
             result,
             targets: Vec::new(),
             end: self.label(),
             storage: HashMap::new(),
             size: 0,
+            outgoing: 0,
             align: 16,
             pairs: 0,
         };
-        let mut storage = Vec::new();
-        for stmt in AllStatements::new(f.body.clone()) {
-            match stmt {
-                Statement::Call(_, _, args) => {
-                    let mut next = 0;
-                    for arg in args {
-                        frame.arg(arg)?.allocate(&mut next);
-                    }
-                    if next > 8 {
-                        frame.size = frame.size.max(8 * (next as u64 - 8));
-                    }
-                }
-                Statement::WithStorage(i, ty, _) => storage.push((i, ty)),
-                _ => {}
-            }
-        }
+        let mut outgoing = 0;
+        stack_arguments(&frame, f.body.clone(), &mut outgoing)?;
+        frame.outgoing = outgoing;
+        frame.size = outgoing;
         if frame.result.size > 16 {
             frame.result.offset = frame.reserve(8, 8)?;
         }
@@ -264,12 +310,40 @@ impl<'a> Context<'a> {
             let offset = frame.reserve(rounded(s.size, 8), s.align.max(8))?;
             frame.slots[i].offset = offset;
         }
-        for (i, ty) in storage {
-            let s = self.slot(resolve(&frame.env, ty)?)?;
-            let offset = frame.reserve(s.size, s.align)?;
-            frame.storage.insert((i, ty), offset);
-        }
-        frame.size = rounded(frame.size, 16);
         Ok(frame)
     }
+}
+
+/// The most bytes that a call passes on the stack. The locals of a body that
+/// opens a witness are not known yet, so its calls are checked as they are
+/// emitted.
+fn stack_arguments(frame: &Frame, body: Body<'_>, size: &mut u64) -> Result<(), String> {
+    for stmt in body {
+        match stmt {
+            Statement::Call(_, _, args) => {
+                let mut next = 0;
+                for arg in args {
+                    frame.arg(arg)?.allocate(&mut next);
+                }
+                if next > 8 {
+                    *size = (*size).max(8 * (next as u64 - 8));
+                }
+            }
+            Statement::WithStorage(_, _, inner) | Statement::Block(inner) | Statement::Loop(inner) => {
+                stack_arguments(frame, inner, size)?;
+            }
+            Statement::Cond(_, yes, no) => {
+                stack_arguments(frame, yes, size)?;
+                stack_arguments(frame, no, size)?;
+            }
+            Statement::Switch(_, arms, other) => {
+                for arm in arms {
+                    stack_arguments(frame, arm.body, size)?;
+                }
+                stack_arguments(frame, other, size)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }

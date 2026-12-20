@@ -50,7 +50,7 @@ aarch64-linux-gnu-as -o "$out/runtime.o" tools/arm64-asm/runtime.s
 resolves generic arguments and methods, then walks the reachable concrete
 instances. It uses the compiler's layout engine for field projections,
 arrays, statics and enum tags, including niche encodings. It emits integer
-operations, branches, calls through function pointers, memory operations,
+and [float](src/whole/floats.rt) operations, branches, calls through function pointers, memory operations,
 a subset of atomics and [NEON operations](src/whole/neon.rt). Some vector
 operations expand into scalar lanes.
 
@@ -147,22 +147,45 @@ point, non-executable stack and disjoint page-rounded load segments for
 unresolved symbols and remaining relocations. `ADRP` uses architectural
 4 KiB pages on all these kernels.
 
+## Differential tests against the MIR interpreter
+
+Each program in [tests/diff](tests/diff) runs once under the MIR interpreter
+on the host and once as an AArch64 executable. Its standard output and exit
+status must match. An interpreter abort must end the executable with `BRK`,
+which Linux reports as SIGTRAP and gVisor as SIGILL. A program that
+reaches undefined behavior in the interpreter fails the build.
+
+```sh
+# Run after build.sh and tests/bodies.sh. diff.sh needs each library's MIR.
+source bootstrap/steps.sh
+for crate in $(crates library/std); do source_step tools/arm64-asm/tests/rattle-aarch64 build/arm64-test "$crate" mir; done
+tools/arm64-asm/tests/diff.sh build/arm64-test build/arm64-diff
+```
+
+Copy `build/arm64-diff` to AArch64 Linux and run `./run-diff.sh`.
+
 ## Current limits
 
-* The front end and library still assume x86-64 Linux. For example,
-  `std::env::consts::ARCH` still reports x86-64. Avoid target-specific
-  source and layout assumptions. The example's AMD64 assembly codec is
-  outside the scope of this tool.
-* Whole programs have a single thread. The runtime supplies argument and
-  environment ranges, memory mapping, bulk memory helpers, futex operations,
-  basic input and output, and process exit. Thread-local storage uses a
-  single static instance. There is no thread creation, general TLS teardown,
-  stack overflow handling, or full standard library syscall support.
-* The whole-program ABI is internal. It has no C or Rust FFI, dynamic
-  trait dispatch, or general coroutine support. Floating point, 128-bit
-  arithmetic, SIMD and intrinsics have partial coverage. The backend
-  rejects unsupported MIR forms. Passing the tests covers the programs
-  and inputs exercised, without establishing AMD64 parity.
+* A crate built through `tests/rattle-aarch64` sees `aarch64` as
+  `cfg(target_arch)`, and its `std` reports it as
+  `std::env::consts::ARCH`. Avoid target-specific layout assumptions.
+  The zlib example's AMD64 assembly codec and the ray tracer's AVX2
+  kernel are outside the scope of this tool.
+* The runtime supplies argument and environment ranges, memory mapping,
+  bulk memory helpers, futex operations, thread creation with per-thread
+  local-exec TLS, and the system calls that the x86-64 runtime allows
+  and AArch64 Linux has, or does as other calls (`open` as `openat`).
+  `epoll`, `select` and the old time calls are refused. Each function checks its frame against
+  the thread's stack limit. A call that C makes on a stack of its own
+  borrows a stack for its duration. With C, threads start through
+  `pthread_create`, and a thread that C started drops its Rattle thread
+  locals as it ends.
+* The whole-program ABI is internal. C calls in both directions follow
+  AAPCS64, and Rust FFI goes through the shims that `rattle shims`
+  writes. Floating point, 128-bit arithmetic, SIMD and intrinsics have
+  partial coverage. The backend rejects
+  unsupported MIR forms. Passing the tests covers the programs and inputs
+  exercised, without establishing AMD64 parity.
 
 The MIR reader and some fixtures build on
 [wcygan's arm64-asm experiment](https://github.com/wcygan/rattle/tree/87db766366990ce8b995706337026b2a4839e549/rattle/tools/arm64-asm).
