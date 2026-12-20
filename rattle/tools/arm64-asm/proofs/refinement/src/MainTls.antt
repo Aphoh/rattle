@@ -1,0 +1,676 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Shared `RattleThreads.Start.Prepares` proof for `__rt_main_tls` (b38068504 runtime, `.rt_main_tls`
+-- in `.bss` at `0x441000..0x444010`, zero syscalls, zero memory writes for `.tbss`-only PT_TLS).
+-- Runs `_start`'s `bl __rt_main_tls` (`0x410024`) through `__rt_tls_size` (`0x410304`),
+-- `__rt_main_tls` (`0x41035c`), `__rt_tls_fill` (`0x410334`), `msr tpidr_el0, x9` (`0x4103ac`),
+-- and `_start`'s `bl __rt_main_limit` (`0x410028`) to `__rt_main_limit` (`0x41055c`), setting
+-- `tpidr_el0 = 0x442ff0`, `x30 = 0x41002c`, preserving `sp` and all RAM bytes.
+-- Verified byte-for-byte against both `Arm64.ArithImage.image` and `Arm64.HelloImage.image`.
+
+use AArch64.Decode.{decode}
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem, Mem-allPerm, Mem-canExec, Mem-read32, Mem-readSized, Option-r, vmMetaUnit}
+use AArch64.Proofs.Area.{allPerm_same}
+use AArch64.Ops.{X64}
+use AArch64.Proofs.Sym.{AllCode, AllKnown, AllRo, AllRw, Fits, HasWord, Plan, Sym, arg, bind_some, exec_ok, fetch_ok, gam, lit, permV, rel, symStep, symTo, tls}
+use AArch64.Semantics.{fetchMem, isSvc0}
+use AArch64.Syntax.{Instr, gpr, sysReg}
+use Arm64.AddStart.{add0}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    List, Nat, Option, [], addBits, addNat, eqBits, false, if◌then◌else◌, modNat, none, some, subNat,
+    true, ◌#◌, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌==◌, ◌≤◌, ◌∷◌, ◌+++◌
+}
+use X86.Proofs.Basics.{by_cases}
+from AArch64.Linux.Load use Image as ElfImage
+from AArch64.Linux.Process use LinuxState
+from Arm64.ArithImage use image as arith_elf_image
+from Arm64.HelloImage use image as hello_elf_image
+from Arm64Refinement.LinuxPrepares use MemSame, Mirrors
+from Arm64Refinement.Processor use Abi, Registers, aarch64, lift
+from Arm64Refinement.Run use Model, Shape, Stands, advance, moves_none, shape_of
+from Arm64Refinement.SymRun use SafePlan, applyW_shape, fits_fails, gam_fails, moves_exec
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleFunction.Processor use Cpu, Rights
+from RattleLanguage.Bytes use Range
+from RattleThreads.Machine use Host
+from RattleThreads.Start use Prepares, prepares_more, rights_with
+from std.Bool use false≢true
+from std.Logic use inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Verified code words in both `Arm64.ArithImage.image` and `Arm64.HelloImage.image`
+-- ---------------------------------------------------------------------------
+
+-- `_start`'s `bl __rt_main_tls` (`0x410024`) and `bl __rt_main_limit` (`0x410028`).
+unfoldable pub callWords : List (Option (Bits 32))
+callWords = [
+  some (0x940000ce # 32), -- 0x410024: bl 0x41035c <__rt_main_tls>
+  some (0x9400014d # 32)  -- 0x410028: bl 0x41055c <__rt_main_limit>
+]
+
+-- `__rt_tls_size` (`0x410304..0x410330`), `__rt_tls_fill` (`0x410334..0x410358`),
+-- and `__rt_main_tls` (`0x41035c..0x4103b4`), 45 contiguous words.
+unfoldable pub tlsWords : List (Option (Bits 32))
+tlsWords = [
+  some (0x9000018d # 32), -- 0x410304: adrp x13, 0x440000
+  some (0x911161ad # 32), -- 0x410308: add x13, x13, #0x458
+  some (0xf9400dab # 32), -- 0x41030c: ldr x11, [x13, #24]
+  some (0xd280020c # 32), -- 0x410310: mov x12, #0x10
+  some (0xeb0c017f # 32), -- 0x410314: cmp x11, x12
+  some (0x9a8c816b # 32), -- 0x410318: csel x11, x11, x12, hi
+  some (0xd100056e # 32), -- 0x41031c: sub x14, x11, #1
+  some (0x8b0e018c # 32), -- 0x410320: add x12, x12, x14
+  some (0x8a2e018c # 32), -- 0x410324: bic x12, x12, x14
+  some (0xf94009aa # 32), -- 0x410328: ldr x10, [x13, #16]
+  some (0x8b0c014a # 32), -- 0x41032c: add x10, x10, x12
+  some (0xd65f03c0 # 32), -- 0x410330: ret
+  some (0x9000018d # 32), -- 0x410334: adrp x13, 0x440000
+  some (0x911161ad # 32), -- 0x410338: add x13, x13, #0x458
+  some (0xa94039ad # 32), -- 0x41033c: ldp x13, x14, [x13]
+  some (0x8b0c012c # 32), -- 0x410340: add x12, x9, x12
+  some (0xb40000ae # 32), -- 0x410344: cbz x14, 0x410358
+  some (0x384015b0 # 32), -- 0x410348: ldrb w16, [x13], #1
+  some (0x38001590 # 32), -- 0x41034c: strb w16, [x12], #1
+  some (0xf10005ce # 32), -- 0x410350: subs x14, x14, #1
+  some (0x54ffffa1 # 32), -- 0x410354: b.ne 0x410348
+  some (0xd65f03c0 # 32), -- 0x410358: ret
+  some (0xaa1e03e7 # 32), -- 0x41035c: mov x7, x30
+  some (0x97ffffe9 # 32), -- 0x410360: bl 0x410304 <__rt_tls_size>
+  some (0xcb0c0149 # 32), -- 0x410364: sub x9, x10, x12
+  some (0x913ffd29 # 32), -- 0x410368: add x9, x9, #0xfff
+  some (0x9274cd29 # 32), -- 0x41036c: and x9, x9, #-4096
+  some (0x900001ad # 32), -- 0x410370: adrp x13, 0x444000
+  some (0x910041ad # 32), -- 0x410374: add x13, x13, #0x10
+  some (0xcb0901ad # 32), -- 0x410378: sub x13, x13, x9
+  some (0xd282000e # 32), -- 0x41037c: mov x14, #0x1000
+  some (0xeb0e017f # 32), -- 0x410380: cmp x11, x14
+  some (0x9a8e816e # 32), -- 0x410384: csel x14, x11, x14, hi
+  some (0xd10005d0 # 32), -- 0x410388: sub x16, x14, #1
+  some (0x8a3001ad # 32), -- 0x41038c: bic x13, x13, x16
+  some (0xcb0c01a9 # 32), -- 0x410390: sub x9, x13, x12
+  some (0xd1010130 # 32), -- 0x410394: sub x16, x9, #0x40
+  some (0xb0000191 # 32), -- 0x410398: adrp x17, 0x441000
+  some (0x91000231 # 32), -- 0x41039c: add x17, x17, #0x0
+  some (0xeb11021f # 32), -- 0x4103a0: cmp x16, x17
+  some (0x540000a3 # 32), -- 0x4103a4: b.cc 0x4103b8
+  some (0x97ffffe3 # 32), -- 0x4103a8: bl 0x410334 <__rt_tls_fill>
+  some (0xd51bd049 # 32), -- 0x4103ac: msr tpidr_el0, x9
+  some (0xaa0703fe # 32), -- 0x4103b0: mov x30, x7
+  some (0xd65f03c0 # 32)  -- 0x4103b4: ret
+]
+
+unfoldable pub elfWord : ElfImage → Nat → Bits 32
+elfWord img a =
+    img.file (a + 3 - 0x400000) +++ img.file (a + 2 - 0x400000)
+      +++ img.file (a + 1 - 0x400000) +++ img.file (a - 0x400000)
+
+unfoldable pub elfWordsMatch : ElfImage → Nat → List (Option (Bits 32)) → X86.Init.Bool
+elfWordsMatch _ _ [] = true
+elfWordsMatch img a (none ∷ rest) = elfWordsMatch img (a + 4) rest
+elfWordsMatch img a (some w ∷ rest) = (elfWord img a == w) && elfWordsMatch img (a + 4) rest
+
+pub arith_call_words_ok : elfWordsMatch arith_elf_image 0x410024 callWords ≡ true
+unfolding elfWordsMatch elfWord callWords Arm64.ArithImage.image AArch64.Linux.Load.runsByte Arm64.ArithImage.runs
+    X86.Std.BitVec.toNat X86.Std.BitVec.append X86.Std.BitVec.ofNat
+arith_call_words_ok = refl
+
+pub arith_tls_words_ok : elfWordsMatch arith_elf_image 0x410304 tlsWords ≡ true
+unfolding elfWordsMatch elfWord tlsWords Arm64.ArithImage.image AArch64.Linux.Load.runsByte Arm64.ArithImage.runs
+    X86.Std.BitVec.toNat X86.Std.BitVec.append X86.Std.BitVec.ofNat
+arith_tls_words_ok = refl
+
+pub hello_call_words_ok : elfWordsMatch hello_elf_image 0x410024 callWords ≡ true
+unfolding elfWordsMatch elfWord callWords Arm64.HelloImage.image AArch64.Linux.Load.runsByte Arm64.HelloImage.runs
+    X86.Std.BitVec.toNat X86.Std.BitVec.append X86.Std.BitVec.ofNat
+hello_call_words_ok = refl
+
+pub hello_tls_words_ok : elfWordsMatch hello_elf_image 0x410304 tlsWords ≡ true
+unfolding elfWordsMatch elfWord tlsWords Arm64.HelloImage.image AArch64.Linux.Load.runsByte Arm64.HelloImage.runs
+    X86.Std.BitVec.toNat X86.Std.BitVec.append X86.Std.BitVec.ofNat
+hello_tls_words_ok = refl
+
+-- ---------------------------------------------------------------------------
+-- 2. Symbolic plans & `symTo` runs (zero writes, zero syscalls)
+-- ---------------------------------------------------------------------------
+
+unfoldable pub callP : Plan
+callP = record {
+  below = 0; above = 0; floor = 0x410000; low = 0x41002c;
+  code = 0x410024 # 64; words = callWords;
+  rws = [];
+  ros = [];
+  fixed = []; tls_below = 0; tls_size = 0; known = [];
+}
+
+unfoldable pub tlsP : Bits 64 → Plan
+tlsP vaddr = record {
+  below = 0; above = 0; floor = 0x410000; low = 0x440478;
+  code = 0x410304 # 64; words = tlsWords;
+  rws = [];
+  ros = [
+    (0x440458 # 64, 8),
+    (0x440460 # 64, 8),
+    (0x440468 # 64, 8),
+    (0x440470 # 64, 8)
+  ];
+  fixed = []; tls_below = 0; tls_size = 0;
+  known = [
+    (lit (0x440458 # 64), X64, vaddr),
+    (lit (0x440460 # 64), X64, 0 # 64),
+    (lit (0x440468 # 64), X64, 8 # 64),
+    (lit (0x440470 # 64), X64, 8 # 64)
+  ];
+}
+
+unfoldable pub symFresh : Bits 64 → Sym
+symFresh pc = record { regs = λ i. arg i; sp = rel (0 # 64); pc = pc; flags = none; ws = [] }
+
+-- Step 0: `0x410024: bl 0x41035c` (1 step).
+pub step0_run :
+    (s : Sym) × (symTo callP 1 (0x41035c # 64) (symFresh (0x410024 # 64)) ≡ some s)
+      × (s.pc ≡ 0x41035c # 64) × (s.regs (30 # 5) ≡ lit (0x410028 # 64))
+      × (s.sp ≡ rel (0 # 64)) × (s.ws ≡ [])
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run callP callWords symFresh
+step0_run = (_, refl, refl, refl, refl, refl)
+
+-- Piece 1: `0x41035c` → `__rt_tls_size` → `__rt_main_tls` → `__rt_tls_fill` → `0x4103ac` (38 steps).
+pub tls1_init : Sym
+tls1_init = record {
+  regs = λ i. if i == 30 # 5 then lit (0x410028 # 64) else arg i;
+  sp = rel (0 # 64);
+  pc = 0x41035c # 64;
+  flags = none;
+  ws = [];
+}
+
+pub tls1_run : (vaddr : Bits 64)
+    → (s : Sym) × (symTo (tlsP vaddr) 38 (0x4103ac # 64) tls1_init ≡ some s)
+      × (s.pc ≡ 0x4103ac # 64) × (s.regs (9 # 5) ≡ lit (0x442ff0 # 64))
+      × (s.regs (7 # 5) ≡ lit (0x410028 # 64))
+      × (s.sp ≡ rel (0 # 64)) × (s.ws ≡ [])
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run tlsP tlsWords tls1_init
+tls1_run vaddr = (_, refl, refl, refl, refl, refl, refl)
+
+-- Piece 3a: `0x4103b0: mov x30, x7; 0x4103b4: ret` → `0x410028` (2 steps).
+pub tls3a_init : Sym
+tls3a_init = record {
+  regs = λ i. if i == 7 # 5 then lit (0x410028 # 64) else arg i;
+  sp = rel (0 # 64);
+  pc = 0x4103b0 # 64;
+  flags = none;
+  ws = [];
+}
+
+pub tls3a_run : (vaddr : Bits 64)
+    → (s : Sym) × (symTo (tlsP vaddr) 2 (0x410028 # 64) tls3a_init ≡ some s)
+      × (s.pc ≡ 0x410028 # 64) × (s.regs (30 # 5) ≡ lit (0x410028 # 64))
+      × (s.sp ≡ rel (0 # 64)) × (s.ws ≡ [])
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run tlsP tlsWords tls3a_init
+tls3a_run vaddr = (_, refl, refl, refl, refl, refl)
+
+-- Piece 3b: `0x410028: bl 0x41055c` (1 step).
+pub step3b_run :
+    (s : Sym) × (symTo callP 1 (0x41055c # 64) (symFresh (0x410028 # 64)) ≡ some s)
+      × (s.pc ≡ 0x41055c # 64) × (s.regs (30 # 5) ≡ lit (0x41002c # 64))
+      × (s.sp ≡ rel (0 # 64)) × (s.ws ≡ [])
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run callP callWords symFresh
+step3b_run = (_, refl, refl, refl, refl, refl)
+
+-- ---------------------------------------------------------------------------
+-- 3. Self-contained `Prepares` runner for zero-write `Sym` plans + `msr tpidr_el0, x9`
+-- ---------------------------------------------------------------------------
+
+mod _ {abi : Abi} (host : Host (aarch64 abi))
+    {Then : Range → Cpu Registers → Type 0} where
+
+  abbrev R : Rights
+  R = rights_with host none
+
+  prepares_step_local : {P : Plan} {b : Model} (f : Fits P b)
+      (bshape : Shape host.image R b.mem)
+      (safe : SafePlan P b host.image R)
+      {cpu : Cpu Registers} (σ σ' : Sym)
+      → Stands host.image R cpu (gam b σ)
+      → symStep P σ ≡ some σ'
+      → ((next : Cpu Registers)
+          → Stands host.image R next (gam b σ')
+          → Prepares host Then none next)
+      → Prepares host Then none cpu
+  unfolding symStep gam
+  prepares_step_local {P} {b} f bshape safe {cpu} σ σ' st e rest =
+      let q = bind_some _ _ σ' e in
+      by_cases (isSvc0 q.0)
+        (λ h. let u = rw h at q.2 in absurd cc)
+        (λ h.
+          let ex = rw h at q.2 in
+          let go = advance host.image R cpu (gam b σ) (gam b σ') q.0 tt st
+            (fetch_ok f σ.ws σ.pc q.0 q.1) h
+            (λ fails.
+              ap (execInstPure q.0) (gam_fails b σ fails)
+              ∙ exec_ok (fits_fails P b fails f) q.0 σ σ' ex
+              ∙ sym (gam_fails b σ' fails))
+            refl
+            (applyW_shape b σ'.ws bshape)
+            (moves_exec {image = host.image} {rights = R} safe q.0 σ σ' ex) in
+          prepares_more go.0
+            (λ next step. rest next (go.1 next step).1))
+
+  prepares_sym_local : {P : Plan} {b : Model} (f : Fits P b)
+      (bshape : Shape host.image R b.mem)
+      (safe : SafePlan P b host.image R)
+      (n : ℕ) (goal : Bits 64) {cpu : Cpu Registers} (σ σ' : Sym)
+      → Stands host.image R cpu (gam b σ)
+      → symTo P n goal σ ≡ some σ'
+      → ((next : Cpu Registers)
+          → Stands host.image R next (gam b σ')
+          → Prepares host Then none next)
+      → Prepares host Then none cpu
+  unfolding symTo
+  prepares_sym_local _ _ _ zero goal σ σ' st e rest =
+      by_cases (σ.pc == goal)
+        (λ h.
+          let eq : σ ≡ σ' = AArch64.Proofs.Sym.inj (rw h at e) in
+          rest _ (subst (λ z. Stands host.image R _ (gam _ z)) eq st))
+        (λ h. let u = rw h at e in absurd cc)
+  prepares_sym_local {P} {b} f bshape safe (suc n) goal {cpu} σ σ' st e rest =
+      by_cases (σ.pc == goal)
+        (λ h.
+          let eq : σ ≡ σ' = AArch64.Proofs.Sym.inj (rw h at e) in
+          rest _ (subst (λ z. Stands host.image R _ (gam _ z)) eq st))
+        (λ h.
+          let q = bind_some _ _ σ' (rw h at e) in
+          prepares_step_local f bshape safe σ q.0 st q.1
+            (λ mid st_mid.
+              prepares_sym_local f bshape safe n goal q.0 σ' st_mid q.2 rest))
+
+  -- Any zero-write (`below = 0, above = 0, tls_below = 0, tls_size = 0, rws = []`) plan is `SafePlan`.
+  empty_safe : (P : Plan) (b : Model)
+      → P.below ≡ 0 → P.above ≡ 0 → P.tls_below ≡ 0 → P.tls_size ≡ 0 → P.rws ≡ []
+      → SafePlan P b host.image R
+  unfolding permV AArch64.Proofs.Sym.inFrame AArch64.Proofs.Sym.inTls AArch64.Proofs.Sym.inRws
+  empty_safe P b hb ha htb hts hrw (lit y) n hp c _ =
+      absurd (false≢true (subst (λ rs. AArch64.Proofs.Sym.inRws rs y n ≡ true) hrw hp))
+  empty_safe P b hb ha htb hts hrw (rel _) n hp c _ =
+      let u = rw (hb, ha) at hp in grind_qf only u
+  empty_safe P b hb ha htb hts hrw (tls _) n hp c _ =
+      absurd (let u = rw (htb, hts) at hp in grind_qf only u)
+  empty_safe P b hb ha htb hts hrw (arg _) n hp c _ =
+      absurd (false≢true hp)
+
+  -- Extract `(Mem-canExec m 0x4103ac 4 ≡ true) × (Mem-read32 m 0x4103ac ≡ 0xd51bd049)`
+  -- at index 42 (`0x4103ac = 0x410304 + 42 * 4`) from `AllCode m (0x410304 # 64) tlsWords`.
+  msr_word_of : (m : AArch64.Memory.Mem (Unit {0}))
+      → AllCode m (0x410304 # 64) tlsWords
+      → (Mem-canExec m (0x4103ac # 64) 4 ≡ true) × (Mem-read32 m (0x4103ac # 64) ≡ 0xd51bd049 # 32)
+  unfolding AllCode tlsWords HasWord X86.Std.BitVec.ofNat X86.Std.BitVec.add Mem-canExec X86.Std.BitVec.toNat
+  msr_word_of m ac =
+      let tail = ac.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 in
+      (tail.0, tail.1)
+
+  msr_instr : Instr
+  msr_instr = sysReg false (0x5e82 # 15) (gpr (9 # 5))
+
+  msr_decode : decode (0xd51bd049 # 32) ≡ some msr_instr
+  unfolding AArch64.Unfold.all msr_instr
+  msr_decode = refl
+
+  fetch_msr : (m : AArch64.Memory.Mem (Unit {0}))
+      → Mem-canExec m (0x4103ac # 64) 4 ≡ true
+      → Mem-read32 m (0x4103ac # 64) ≡ 0xd51bd049 # 32
+      → fetchMem {OsExt = Unit {0}} m (0x4103ac # 64) ≡ some msr_instr
+  unfolding fetchMem X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+  fetch_msr m ce rd = rw (ce, rd) msr_decode
+
+  exec_msr : (s : Model)
+      → s.pc ≡ 0x4103ac # 64
+      → s.regs (9 # 5) ≡ 0x442ff0 # 64
+      → execInstPure msr_instr s ≡ record s { tpidrEl0 = 0x442ff0 # 64; pc = 0x4103b0 # 64 }
+  unfolding execInstPure AArch64.Eval.execSysReg AArch64.State.advancePC AArch64.State.readReg64 msr_instr
+      X86.Std.BitVec.add X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+  exec_msr s hpc hx9 = rw (hpc, hx9) refl
+
+  -- Direct 1-step `Prepares` execution of `0x4103ac: msr tpidr_el0, x9`.
+  msr_step : (cpu : Cpu Registers)
+      → AllCode (lift host.image R cpu []).mem (0x410304 # 64) tlsWords
+      → cpu.registers.pc ≡ 0x4103ac # 64
+      → cpu.registers.regs (9 # 5) ≡ 0x442ff0 # 64
+      → ((next : Cpu Registers)
+          → next.registers.pc ≡ 0x4103b0 # 64
+          → next.registers.tpidr ≡ 0x442ff0 # 64
+          → next.registers.sp ≡ cpu.registers.sp
+          → next.registers.regs (7 # 5) ≡ cpu.registers.regs (7 # 5)
+          → (lift host.image R next []).mem ≡ (lift host.image R cpu []).mem
+          → Prepares host Then none next)
+      → Prepares host Then none cpu
+  unfolding lift isSvc0 msr_instr
+  msr_step cpu ac hpc hx9 rest =
+      let s : Model = lift host.image R cpu [] in
+      let t : Model = record s { tpidrEl0 = 0x442ff0 # 64; pc = 0x4103b0 # 64 } in
+      let st : Stands host.image R cpu s = λ _. refl in
+      let hw = msr_word_of s.mem ac in
+      let hf : fetchMem {OsExt = Unit {0}} s.mem s.pc ≡ some msr_instr =
+          ap (fetchMem {OsExt = Unit {0}} s.mem) hpc ∙ fetch_msr s.mem hw.0 hw.1 in
+      let hexec : (fails : List X86.Init.Bool)
+          → execInstPure msr_instr (record s { exclFails = fails }) ≡ record t { exclFails = fails } =
+          λ fails. exec_msr (record s { exclFails = fails }) hpc hx9 in
+      let go = advance host.image R cpu s t msr_instr tt st hf refl hexec refl
+          (shape_of host.image R {s = s} st) (moves_none {image = host.image} {rights = R} s.mem) in
+      prepares_more go.0
+        (λ next step.
+          let stn = (go.1 next step).1 in
+          let npc : next.registers.pc ≡ 0x4103b0 # 64 = ap (λ (z : Model). z.pc) (stn []) in
+          let ntp : next.registers.tpidr ≡ 0x442ff0 # 64 = ap (λ (z : Model). z.tpidrEl0) (stn []) in
+          let nsp : next.registers.sp ≡ cpu.registers.sp = ap (λ (z : Model). z.sp) (stn []) in
+          let nx7 : next.registers.regs (7 # 5) ≡ cpu.registers.regs (7 # 5) =
+              ap (λ (z : Model). z.regs (7 # 5)) (stn []) in
+          let nmem : (lift host.image R next []).mem ≡ (lift host.image R cpu []).mem =
+              ap (λ (z : Model). z.mem) (stn []) in
+          rest next npc ntp nsp nx7 nmem)
+
+  stands_fresh : (cpu : Cpu Registers) (pc : Bits 64)
+      → cpu.registers.pc ≡ pc
+      → Stands host.image R cpu (gam (lift host.image R cpu []) (symFresh pc))
+  unfolding gam symFresh AArch64.Proofs.Sym.val lift AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.applyW
+  stands_fresh cpu pc hpc fails = λ i. record {
+    regs = cpu.registers.regs;
+    vregs = cpu.registers.vregs;
+    sp = sym (add0 cpu.registers.sp) i;
+    pc = hpc i;
+    pstate = cpu.registers.pstate;
+    mem = (lift host.image R cpu fails).mem;
+    tpidrEl0 = cpu.registers.tpidr;
+    fpsr = cpu.registers.fpsr;
+    dit = cpu.registers.dit;
+    exclFails = fails;
+    status = AArch64.State.Running;
+    os = tt;
+  }
+
+  stands_sym_regs : (cpu : Cpu Registers) (σ : Sym)
+      → ((j : Bits 5) → cpu.registers.regs j ≡ AArch64.Proofs.Sym.val (lift host.image R cpu []) (σ.regs j))
+      → σ.sp ≡ rel (0 # 64)
+      → cpu.registers.pc ≡ σ.pc
+      → σ.flags ≡ none
+      → σ.ws ≡ []
+      → Stands host.image R cpu (gam (lift host.image R cpu []) σ)
+  unfolding gam AArch64.Proofs.Sym.val lift AArch64.Proofs.Sym.applyW AArch64.Proofs.Sym.flagsOf
+  stands_sym_regs cpu σ hregs hsp hpc hfl hws fails =
+      let esp : cpu.registers.sp ≡ AArch64.Proofs.Sym.val (lift host.image R cpu []) σ.sp =
+          sym (add0 cpu.registers.sp) ∙ ap (AArch64.Proofs.Sym.val (lift host.image R cpu [])) (sym hsp) in
+      let efl : cpu.registers.pstate ≡ elim σ.flags [ none ↦ cpu.registers.pstate | some q ↦ q ] =
+          rw hfl refl in
+      let emem : (lift host.image R cpu fails).mem ≡ AArch64.Proofs.Sym.applyW (lift host.image R cpu []) σ.ws =
+          rw hws refl in
+      λ i. record {
+        regs = std.Path.fun_ext hregs i;
+        vregs = cpu.registers.vregs;
+        sp = esp i;
+        pc = hpc i;
+        pstate = efl i;
+        mem = emem i;
+        tpidrEl0 = cpu.registers.tpidr;
+        fpsr = cpu.registers.fpsr;
+        dit = cpu.registers.dit;
+        exclFails = fails;
+        status = AArch64.State.Running;
+        os = tt;
+      }
+
+  -- Complete `__rt_main_tls` `Prepares` transition from `_start`'s `bl __rt_main_tls` (`0x410024`)
+  -- to `__rt_main_limit`'s entry (`0x41055c`), setting `tpidr_el0 = 0x442ff0`, `x30 = 0x41002c`,
+  -- preserving `sp` and the entire lifted memory.
+  pub main_tls_prepares : (vaddr : Bits 64) (cpu : Cpu Registers)
+      → AllCode (lift host.image R cpu []).mem (0x410024 # 64) callWords
+      → AllCode (lift host.image R cpu []).mem (0x410304 # 64) tlsWords
+      → cpu.registers.pc ≡ 0x410024 # 64
+      → Bits.toNat cpu.registers.sp % 16 ≡ 0
+      → 0x440478 ≤ Bits.toNat cpu.registers.sp
+      → Mem-allPerm (lift host.image R cpu []).mem Option-r (0x440458 # 64) 8 ≡ true
+      → Mem-readSized (lift host.image R cpu []).mem X64 false (0x440458 # 64) ≡ vaddr
+      → Mem-allPerm (lift host.image R cpu []).mem Option-r (0x440460 # 64) 8 ≡ true
+      → Mem-readSized (lift host.image R cpu []).mem X64 false (0x440460 # 64) ≡ 0 # 64
+      → Mem-allPerm (lift host.image R cpu []).mem Option-r (0x440468 # 64) 8 ≡ true
+      → Mem-readSized (lift host.image R cpu []).mem X64 false (0x440468 # 64) ≡ 8 # 64
+      → Mem-allPerm (lift host.image R cpu []).mem Option-r (0x440470 # 64) 8 ≡ true
+      → Mem-readSized (lift host.image R cpu []).mem X64 false (0x440470 # 64) ≡ 8 # 64
+      → ((next : Cpu Registers)
+          → next.registers.pc ≡ 0x41055c # 64
+          → next.registers.regs (30 # 5) ≡ 0x41002c # 64
+          → next.registers.sp ≡ cpu.registers.sp
+          → next.registers.tpidr ≡ 0x442ff0 # 64
+          → (lift host.image R next []).mem ≡ (lift host.image R cpu []).mem
+          → Prepares host Then none next)
+      → Prepares host Then none cpu
+  unfolding callP tlsP AllRw AllRo AllKnown gam AArch64.Proofs.Sym.val AArch64.Proofs.Sym.applyW symFresh tls1_init tls3a_init lift
+  main_tls_prepares vaddr cpu ac_call ac_tls hpc hsp_al hsp_hi rp0 rv0 rp1 rv1 rp2 rv2 rp3 rv3 rest =
+      let b0 : Model = lift host.image R cpu [] in
+      let f0 : Fits callP b0 = record {
+        aligned = hsp_al;
+        base = omega;
+        low_lt = omega;
+        room = inr (omega hsp_hi);
+        roof = omega (X86.Std.BitVec.toNat_lt cpu.registers.sp);
+        frame = λ _ h0. absurd (omega h0);
+        code = ac_call;
+        rws = tt;
+        ros = tt;
+        known = tt;
+        tls_roof = omega (X86.Std.BitVec.toNat_lt cpu.registers.tpidr);
+        tls_base = λ h0. absurd (omega h0);
+        tls_rw = λ _ h0. absurd (omega h0);
+        tls_low = λ h0. absurd (omega h0);
+        tls_frame = λ h0. absurd (omega h0);
+        tls_out = λ h0. absurd (omega h0);
+      } in
+      let st0 : Stands host.image R cpu (gam b0 (symFresh (0x410024 # 64))) =
+          stands_fresh cpu (0x410024 # 64) hpc in
+      prepares_sym_local f0 (shape_of host.image R {s = b0} (λ _. refl))
+        (empty_safe callP b0 refl refl refl refl refl)
+        1 (0x41035c # 64) (symFresh (0x410024 # 64)) step0_run.0 st0 step0_run.1
+        (λ c1 st1.
+          let b1 : Model = lift host.image R c1 [] in
+          let mem1_eq : b1.mem ≡ b0.mem =
+              ap (λ (z : Model). z.mem) (st1 []) ∙ ap (AArch64.Proofs.Sym.applyW b0) step0_run.5 in
+          let c1_pc : c1.registers.pc ≡ 0x41035c # 64 =
+              ap (λ (z : Model). z.pc) (st1 []) ∙ step0_run.2 in
+          let c1_x30 : c1.registers.regs (30 # 5) ≡ 0x410028 # 64 =
+              ap (λ (z : Model). z.regs (30 # 5)) (st1 []) ∙ ap (AArch64.Proofs.Sym.val b0) step0_run.3 in
+          let c1_sp : c1.registers.sp ≡ cpu.registers.sp =
+              ap (λ (z : Model). z.sp) (st1 []) ∙ ap (AArch64.Proofs.Sym.val b0) step0_run.4 ∙ add0 cpu.registers.sp in
+          let f1 : Fits (tlsP vaddr) b1 = record {
+            aligned = subst (λ s. Bits.toNat s % 16 ≡ 0) (sym c1_sp) hsp_al;
+            base = omega;
+            low_lt = omega;
+            room = inr (omega (subst (λ s. 0x440478 ≤ Bits.toNat s) (sym c1_sp) hsp_hi));
+            roof = omega (X86.Std.BitVec.toNat_lt c1.registers.sp);
+            frame = λ _ h0. absurd (omega h0);
+            code = subst (λ m. AllCode m (0x410304 # 64) tlsWords) (sym mem1_eq) ac_tls;
+            rws = tt;
+            ros = (
+              subst (λ m. Mem-allPerm m Option-r (0x440458 # 64) 8 ≡ true) (sym mem1_eq) rp0,
+              (subst (λ m. Mem-allPerm m Option-r (0x440460 # 64) 8 ≡ true) (sym mem1_eq) rp1,
+               (subst (λ m. Mem-allPerm m Option-r (0x440468 # 64) 8 ≡ true) (sym mem1_eq) rp2,
+                (subst (λ m. Mem-allPerm m Option-r (0x440470 # 64) 8 ≡ true) (sym mem1_eq) rp3,
+                 tt))));
+            known = (
+              subst (λ m. Mem-readSized m X64 false (0x440458 # 64) ≡ vaddr) (sym mem1_eq) rv0,
+              (subst (λ m. Mem-readSized m X64 false (0x440460 # 64) ≡ 0 # 64) (sym mem1_eq) rv1,
+               (subst (λ m. Mem-readSized m X64 false (0x440468 # 64) ≡ 8 # 64) (sym mem1_eq) rv2,
+                (subst (λ m. Mem-readSized m X64 false (0x440470 # 64) ≡ 8 # 64) (sym mem1_eq) rv3,
+                 tt))));
+            tls_roof = omega (X86.Std.BitVec.toNat_lt c1.registers.tpidr);
+            tls_base = λ h0. absurd (omega h0);
+            tls_rw = λ _ h0. absurd (omega h0);
+            tls_low = λ h0. absurd (omega h0);
+            tls_frame = λ h0. absurd (omega h0);
+            tls_out = λ h0. absurd (omega h0);
+          } in
+          let r1_eq : (i : Bits 5) → c1.registers.regs i ≡ AArch64.Proofs.Sym.val b1 (tls1_init.regs i) =
+              λ i. by_cases (i == 30 # 5)
+                (λ e. rw e (ap c1.registers.regs (X86.Proofs.Basics.eq_of_beq i (30 # 5) e) ∙ c1_x30))
+                (λ ne. rw ne refl) in
+          let st1_init : Stands host.image R c1 (gam b1 tls1_init) =
+              stands_sym_regs c1 tls1_init r1_eq refl c1_pc refl refl in
+          let T1 = tls1_run vaddr in
+          prepares_sym_local f1 (shape_of host.image R {s = b1} (λ _. refl))
+            (empty_safe (tlsP vaddr) b1 refl refl refl refl refl)
+            38 (0x4103ac # 64) tls1_init T1.0 st1_init T1.1
+            (λ c2 st2.
+              let b2 : Model = lift host.image R c2 [] in
+              let mem2_eq : b2.mem ≡ b0.mem =
+                  ap (λ (z : Model). z.mem) (st2 []) ∙ ap (AArch64.Proofs.Sym.applyW b1) T1.6 ∙ mem1_eq in
+              let c2_pc : c2.registers.pc ≡ 0x4103ac # 64 =
+                  ap (λ (z : Model). z.pc) (st2 []) ∙ T1.2 in
+              let c2_x9 : c2.registers.regs (9 # 5) ≡ 0x442ff0 # 64 =
+                  ap (λ (z : Model). z.regs (9 # 5)) (st2 []) ∙ ap (AArch64.Proofs.Sym.val b1) T1.3 in
+              let c2_x7 : c2.registers.regs (7 # 5) ≡ 0x410028 # 64 =
+                  ap (λ (z : Model). z.regs (7 # 5)) (st2 []) ∙ ap (AArch64.Proofs.Sym.val b1) T1.4 in
+              let c2_sp : c2.registers.sp ≡ cpu.registers.sp =
+                  ap (λ (z : Model). z.sp) (st2 []) ∙ ap (AArch64.Proofs.Sym.val b1) T1.5 ∙ add0 c1.registers.sp ∙ c1_sp in
+              msr_step c2 (subst (λ m. AllCode m (0x410304 # 64) tlsWords) (sym mem2_eq) ac_tls) c2_pc c2_x9
+                (λ c3 c3_pc c3_tp c3_sp c3_x7 c3_mem.
+                  let b3 : Model = lift host.image R c3 [] in
+                  let mem3_eq : b3.mem ≡ b0.mem = c3_mem ∙ mem2_eq in
+                  let c3_sp0 : c3.registers.sp ≡ cpu.registers.sp = c3_sp ∙ c2_sp in
+                  let f3 : Fits (tlsP vaddr) b3 = record {
+                    aligned = subst (λ s. Bits.toNat s % 16 ≡ 0) (sym c3_sp0) hsp_al;
+                    base = omega;
+                    low_lt = omega;
+                    room = inr (omega (subst (λ s. 0x440478 ≤ Bits.toNat s) (sym c3_sp0) hsp_hi));
+                    roof = omega (X86.Std.BitVec.toNat_lt c3.registers.sp);
+                    frame = λ _ h0. absurd (omega h0);
+                    code = subst (λ m. AllCode m (0x410304 # 64) tlsWords) (sym mem3_eq) ac_tls;
+                    rws = tt;
+                    ros = (
+                      subst (λ m. Mem-allPerm m Option-r (0x440458 # 64) 8 ≡ true) (sym mem3_eq) rp0,
+                      (subst (λ m. Mem-allPerm m Option-r (0x440460 # 64) 8 ≡ true) (sym mem3_eq) rp1,
+                       (subst (λ m. Mem-allPerm m Option-r (0x440468 # 64) 8 ≡ true) (sym mem3_eq) rp2,
+                        (subst (λ m. Mem-allPerm m Option-r (0x440470 # 64) 8 ≡ true) (sym mem3_eq) rp3,
+                         tt))));
+                    known = (
+                      subst (λ m. Mem-readSized m X64 false (0x440458 # 64) ≡ vaddr) (sym mem3_eq) rv0,
+                      (subst (λ m. Mem-readSized m X64 false (0x440460 # 64) ≡ 0 # 64) (sym mem3_eq) rv1,
+                       (subst (λ m. Mem-readSized m X64 false (0x440468 # 64) ≡ 8 # 64) (sym mem3_eq) rv2,
+                        (subst (λ m. Mem-readSized m X64 false (0x440470 # 64) ≡ 8 # 64) (sym mem3_eq) rv3,
+                         tt))));
+                    tls_roof = omega (X86.Std.BitVec.toNat_lt c3.registers.tpidr);
+                    tls_base = λ h0. absurd (omega h0);
+                    tls_rw = λ _ h0. absurd (omega h0);
+                    tls_low = λ h0. absurd (omega h0);
+                    tls_frame = λ h0. absurd (omega h0);
+                    tls_out = λ h0. absurd (omega h0);
+                  } in
+                  let r3_eq : (i : Bits 5) → c3.registers.regs i ≡ AArch64.Proofs.Sym.val b3 (tls3a_init.regs i) =
+                      λ i. by_cases (i == 7 # 5)
+                        (λ e. rw e (ap c3.registers.regs (X86.Proofs.Basics.eq_of_beq i (7 # 5) e) ∙ c3_x7 ∙ c2_x7))
+                        (λ ne. rw ne refl) in
+                  let st3_init : Stands host.image R c3 (gam b3 tls3a_init) =
+                      stands_sym_regs c3 tls3a_init r3_eq refl c3_pc refl refl in
+                  let T3 = tls3a_run vaddr in
+                  prepares_sym_local f3 (shape_of host.image R {s = b3} (λ _. refl))
+                    (empty_safe (tlsP vaddr) b3 refl refl refl refl refl)
+                    2 (0x410028 # 64) tls3a_init T3.0 st3_init T3.1
+                    (λ c4 st4.
+                      let b4 : Model = lift host.image R c4 [] in
+                      let mem4_eq : b4.mem ≡ b0.mem =
+                          ap (λ (z : Model). z.mem) (st4 []) ∙ ap (AArch64.Proofs.Sym.applyW b3) T3.5 ∙ mem3_eq in
+                      let c4_pc : c4.registers.pc ≡ 0x410028 # 64 =
+                          ap (λ (z : Model). z.pc) (st4 []) ∙ T3.2 in
+                      let c4_sp : c4.registers.sp ≡ cpu.registers.sp =
+                          ap (λ (z : Model). z.sp) (st4 []) ∙ ap (AArch64.Proofs.Sym.val b3) T3.4
+                          ∙ add0 c3.registers.sp ∙ c3_sp0 in
+                      let c4_tp : c4.registers.tpidr ≡ 0x442ff0 # 64 =
+                          ap (λ (z : Model). z.tpidrEl0) (st4 []) ∙ c3_tp in
+                      let f4 : Fits callP b4 = record {
+                        aligned = subst (λ s. Bits.toNat s % 16 ≡ 0) (sym c4_sp) hsp_al;
+                        base = omega;
+                        low_lt = omega;
+                        room = inr (omega (subst (λ s. 0x440478 ≤ Bits.toNat s) (sym c4_sp) hsp_hi));
+                        roof = omega (X86.Std.BitVec.toNat_lt c4.registers.sp);
+                        frame = λ _ h0. absurd (omega h0);
+                        code = subst (λ m. AllCode m (0x410024 # 64) callWords) (sym mem4_eq) ac_call;
+                        rws = tt;
+                        ros = tt;
+                        known = tt;
+                        tls_roof = omega (X86.Std.BitVec.toNat_lt c4.registers.tpidr);
+                        tls_base = λ h0. absurd (omega h0);
+                        tls_rw = λ _ h0. absurd (omega h0);
+                        tls_low = λ h0. absurd (omega h0);
+                        tls_frame = λ h0. absurd (omega h0);
+                        tls_out = λ h0. absurd (omega h0);
+                      } in
+                      let st4_init : Stands host.image R c4 (gam b4 (symFresh (0x410028 # 64))) =
+                          stands_fresh c4 (0x410028 # 64) c4_pc in
+                      prepares_sym_local f4 (shape_of host.image R {s = b4} (λ _. refl))
+                        (empty_safe callP b4 refl refl refl refl refl)
+                        1 (0x41055c # 64) (symFresh (0x410028 # 64)) step3b_run.0 st4_init step3b_run.1
+                        (λ c5 st5.
+                          let c5_pc : c5.registers.pc ≡ 0x41055c # 64 =
+                              ap (λ (z : Model). z.pc) (st5 []) ∙ step3b_run.2 in
+                          let c5_x30 : c5.registers.regs (30 # 5) ≡ 0x41002c # 64 =
+                              ap (λ (z : Model). z.regs (30 # 5)) (st5 []) ∙ ap (AArch64.Proofs.Sym.val b4) step3b_run.3 in
+                          let c5_sp : c5.registers.sp ≡ cpu.registers.sp =
+                              ap (λ (z : Model). z.sp) (st5 []) ∙ ap (AArch64.Proofs.Sym.val b4) step3b_run.4
+                              ∙ add0 c4.registers.sp ∙ c4_sp in
+                          let c5_tp : c5.registers.tpidr ≡ 0x442ff0 # 64 =
+                              ap (λ (z : Model). z.tpidrEl0) (st5 []) ∙ c4_tp in
+                          let c5_mem : (lift host.image R c5 []).mem ≡ (lift host.image R cpu []).mem =
+                              ap (λ (z : Model). z.mem) (st5 []) ∙ ap (AArch64.Proofs.Sym.applyW b4) step3b_run.5 ∙ mem4_eq in
+                          rest c5 c5_pc c5_x30 c5_sp c5_tp c5_mem)))))
+
+  read64_same : (m1 m2 : Mem (Unit {0})) → MemSame m1 m2 → (a : Bits 64)
+      → Mem-readSized m1 X64 false a ≡ Mem-readSized m2 X64 false a
+  unfolding Mem-readSized AArch64.Memory.Mem-read64
+  read64_same m1 m2 ms a =
+      rw ((ms (a + 7 # 64)).1, (ms (a + 6 # 64)).1, (ms (a + 5 # 64)).1, (ms (a + 4 # 64)).1,
+          (ms (a + 3 # 64)).1, (ms (a + 2 # 64)).1, (ms (a + 1 # 64)).1, (ms (a + 0 # 64)).1) refl
+
+  -- Convenience bridge from `Mirrors host.image R s cpu` (the exact shape of `AtMainTls` in
+  -- `ArithPreLimit` and `HelloPreLimit`): takes `s.pc`, `s.sp`, and the four `__rt_tls` reads
+  -- directly on `s.mem`, lifts them across `Mirrors`, and runs `main_tls_prepares` to `0x41055c`.
+  pub main_tls_of_mirror : (vaddr : Bits 64) (s : LinuxState) (cpu : Cpu Registers)
+      → Mirrors host.image R s cpu
+      → AllCode (lift host.image R cpu []).mem (0x410024 # 64) callWords
+      → AllCode (lift host.image R cpu []).mem (0x410304 # 64) tlsWords
+      → s.pc ≡ 0x410024 # 64
+      → Bits.toNat s.sp % 16 ≡ 0
+      → 0x440478 ≤ Bits.toNat s.sp
+      → Mem-allPerm s.mem Option-r (0x440458 # 64) 8 ≡ true
+      → Mem-readSized s.mem X64 false (0x440458 # 64) ≡ vaddr
+      → Mem-allPerm s.mem Option-r (0x440460 # 64) 8 ≡ true
+      → Mem-readSized s.mem X64 false (0x440460 # 64) ≡ 0 # 64
+      → Mem-allPerm s.mem Option-r (0x440468 # 64) 8 ≡ true
+      → Mem-readSized s.mem X64 false (0x440468 # 64) ≡ 8 # 64
+      → Mem-allPerm s.mem Option-r (0x440470 # 64) 8 ≡ true
+      → Mem-readSized s.mem X64 false (0x440470 # 64) ≡ 8 # 64
+      → ((next : Cpu Registers)
+          → next.registers.pc ≡ 0x41055c # 64
+          → next.registers.regs (30 # 5) ≡ 0x41002c # 64
+          → next.registers.sp ≡ s.sp
+          → next.registers.tpidr ≡ 0x442ff0 # 64
+          → (lift host.image R next []).mem ≡ (lift host.image R cpu []).mem
+          → Prepares host Then none next)
+      → Prepares host Then none cpu
+  unfolding AArch64.Proofs.Footprint.reframe lift
+  main_tls_of_mirror vaddr s cpu mir ac_call ac_tls hpc hsp_al hsp_hi rp0 rv0 rp1 rv1 rp2 rv2 rp3 rv3 rest =
+      let m = (lift host.image R cpu []).mem in
+      let eq_pc : cpu.registers.pc ≡ s.pc = sym (ap (λ (z : Model). z.pc) mir.0) in
+      let eq_sp : cpu.registers.sp ≡ s.sp = sym (ap (λ (z : Model). z.sp) mir.0) in
+      let pm : (a : Bits 64) → AArch64.Memory.Mem-perm m a ≡ AArch64.Memory.Mem-perm s.mem a =
+          λ a. sym (mir.1 a).0 in
+      main_tls_prepares vaddr cpu ac_call ac_tls
+        (eq_pc ∙ hpc)
+        (subst (λ sp. Bits.toNat sp % 16 ≡ 0) (sym eq_sp) hsp_al)
+        (subst (λ sp. 0x440478 ≤ Bits.toNat sp) (sym eq_sp) hsp_hi)
+        (allPerm_same m s.mem Option-r (0x440458 # 64) 8 pm ∙ rp0)
+        (sym (read64_same s.mem m mir.1 (0x440458 # 64)) ∙ rv0)
+        (allPerm_same m s.mem Option-r (0x440460 # 64) 8 pm ∙ rp1)
+        (sym (read64_same s.mem m mir.1 (0x440460 # 64)) ∙ rv1)
+        (allPerm_same m s.mem Option-r (0x440468 # 64) 8 pm ∙ rp2)
+        (sym (read64_same s.mem m mir.1 (0x440468 # 64)) ∙ rv2)
+        (allPerm_same m s.mem Option-r (0x440470 # 64) 8 pm ∙ rp3)
+        (sym (read64_same s.mem m mir.1 (0x440470 # 64)) ∙ rv3)
+        (λ next npc nx30 nsp ntp nmem. rest next npc nx30 (nsp ∙ eq_sp) ntp nmem)
