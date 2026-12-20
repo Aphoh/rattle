@@ -1,0 +1,291 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Axiom-free AnTT mirror of the ARMv8 "other-multi-copy-atomic" axiomatic memory model
+-- (herd's `aarch64.cat`; Pulte et al., POPL 2018, "Simplifying ARM Concurrency: Multicopy-Atomic
+-- Axiomatic and Operational Models for ARMv8").
+--
+-- Kept separate from the sequential `AArch64.Semantics`: this module defines candidate executions
+-- over an arbitrary event type `E`, the derived relations (`fr`, `ca`, `rfi`/`rfe`, `coi`/`coe`,
+-- `fri`/`fre`, `obs`, `dob`, `aob`, `bob`, `ob`), and the three ARMv8 consistency axioms
+-- (`Internal`, `External`, `Atomic`).
+use AArch64.MemoryModel.Rel.{
+    Acyclic, Dom, EmptyRel, Inter, Inv, Irreflexive, Plus, Rel, Seq, Union, step, trans
+}
+use X86.Init.{Bool, Nat, Option, inl, inr, some, ◌≡◌, ◌⊎◌}
+use std.Path.{refl}
+
+pub data ReadKind : Type 0 where
+  PlainR : ReadKind
+  AcqPC  : ReadKind  -- Q (`LDAPR`)
+  Acq    : ReadKind  -- A (`LDAR`, `LDAXR`, `CASAL`/`SWPAL` read)
+
+pub data WriteKind : Type 0 where
+  PlainW : WriteKind
+  RelW   : WriteKind -- L (`STLR`, `STLXR`, `CASAL`/`SWPAL` write)
+
+pub data FenceKind : Type 0 where
+  DmbFull : FenceKind -- `dmb sy` / `dsb sy`
+  DmbLd   : FenceKind -- `dmb ld` / `dsb ld`
+  DmbSt   : FenceKind -- `dmb st` / `dsb st`
+  Isb     : FenceKind -- `isb`
+
+pub data EventKind : Type 0 where
+  Rd    : ReadKind → Bool → EventKind   -- ordering, exclusive flag
+  Wr    : WriteKind → Bool → EventKind  -- ordering, exclusive flag
+  Fence : FenceKind → EventKind
+
+pub record Event : Type 0 where
+  pub tid  : Option Nat  -- `none` for initial memory writes, `some t` for thread `t`
+  pub loc  : Option Nat  -- `some a` for reads/writes, `none` for barriers
+  pub kind : EventKind
+  pub val  : Nat         -- value read or written (0 for barriers)
+
+-- Event classification predicates.
+abbrev pub IsRead : Event → Type 0
+IsRead e = elim e.kind [ Rd _ _ ↦ Unit {0} | Wr _ _ ↦ ⊥ | Fence _ ↦ ⊥ ]
+
+abbrev pub IsWrite : Event → Type 0
+IsWrite e = elim e.kind [ Rd _ _ ↦ ⊥ | Wr _ _ ↦ Unit {0} | Fence _ ↦ ⊥ ]
+
+abbrev pub IsMem : Event → Type 0
+IsMem e = IsRead e ⊎ IsWrite e
+
+abbrev pub IsAcq : Event → Type 0
+IsAcq e = elim e.kind [
+    Rd k _ ↦ elim k [ PlainR ↦ ⊥ | AcqPC ↦ ⊥ | Acq ↦ Unit {0} ]
+  | Wr _ _ ↦ ⊥
+  | Fence _ ↦ ⊥ ]
+
+abbrev pub IsAcqPC : Event → Type 0
+IsAcqPC e = elim e.kind [
+    Rd k _ ↦ elim k [ PlainR ↦ ⊥ | AcqPC ↦ Unit {0} | Acq ↦ ⊥ ]
+  | Wr _ _ ↦ ⊥
+  | Fence _ ↦ ⊥ ]
+
+abbrev pub IsAcqOrPC : Event → Type 0
+IsAcqOrPC e = IsAcq e ⊎ IsAcqPC e
+
+abbrev pub IsRel : Event → Type 0
+IsRel e = elim e.kind [
+    Rd _ _ ↦ ⊥
+  | Wr k _ ↦ elim k [ PlainW ↦ ⊥ | RelW ↦ Unit {0} ]
+  | Fence _ ↦ ⊥ ]
+
+abbrev pub IsDmbFull : Event → Type 0
+IsDmbFull e = elim e.kind [
+    Rd _ _ ↦ ⊥
+  | Wr _ _ ↦ ⊥
+  | Fence f ↦ elim f [ DmbFull ↦ Unit {0} | DmbLd ↦ ⊥ | DmbSt ↦ ⊥ | Isb ↦ ⊥ ] ]
+
+abbrev pub IsDmbLd : Event → Type 0
+IsDmbLd e = elim e.kind [
+    Rd _ _ ↦ ⊥
+  | Wr _ _ ↦ ⊥
+  | Fence f ↦ elim f [ DmbFull ↦ ⊥ | DmbLd ↦ Unit {0} | DmbSt ↦ ⊥ | Isb ↦ ⊥ ] ]
+
+abbrev pub IsDmbSt : Event → Type 0
+IsDmbSt e = elim e.kind [
+    Rd _ _ ↦ ⊥
+  | Wr _ _ ↦ ⊥
+  | Fence f ↦ elim f [ DmbFull ↦ ⊥ | DmbLd ↦ ⊥ | DmbSt ↦ Unit {0} | Isb ↦ ⊥ ] ]
+
+abbrev pub IsIsb : Event → Type 0
+IsIsb e = elim e.kind [
+    Rd _ _ ↦ ⊥
+  | Wr _ _ ↦ ⊥
+  | Fence f ↦ elim f [ DmbFull ↦ ⊥ | DmbLd ↦ ⊥ | DmbSt ↦ ⊥ | Isb ↦ Unit {0} ] ]
+
+-- A candidate execution over event set `E`.
+pub record Execution (E : Type 0) : Type 1 where
+  pub ev   : E → Event
+  pub po   : Rel E  -- program order
+  pub rf   : Rel E  -- reads-from (write → read)
+  pub co   : Rel E  -- coherence / modification order (write → write)
+  pub addr    : Rel E  -- address dependency
+  pub dataDep : Rel E  -- data dependency
+  pub ctrl    : Rel E  -- control dependency
+  pub rmw  : Rel E  -- atomic read-modify-write pair (read → write, e.g. LDXR/STXR, CASAL, SWPAL)
+
+module _ {E : Type 0} (X : Execution E) where
+  -- Same memory location (both accessing some address `a`).
+  abbrev pub sameLoc : Rel E
+  sameLoc x y = (a : Nat) × ((X.ev x).loc ≡ some a) × ((X.ev y).loc ≡ some a)
+
+  -- Internal (`int`): same thread (both belonging to some thread `t`).
+  abbrev pub intRel : Rel E
+  intRel x y = (t : Nat) × ((X.ev x).tid ≡ some t) × ((X.ev y).tid ≡ some t)
+
+  -- External (`ext`): not on the same thread (different threads, or at least one is an init write).
+  abbrev pub extRel : Rel E
+  extRel x y = intRel x y → ⊥
+
+  -- Program order restricted to the same location (`po-loc`).
+  abbrev pub poLoc : Rel E
+  poLoc = Inter X.po sameLoc
+
+  -- From-reads (`fr = rf⁻¹ ; co`).
+  abbrev pub fr : Rel E
+  fr = Seq (Inv X.rf) X.co
+
+  -- Coherence-after (`ca = fr ∪ co`).
+  abbrev pub ca : Rel E
+  ca = Union fr X.co
+
+  -- Internal / external splits of `rf`, `co`, `fr`.
+  -- (`coe` is a reserved keyword in AnTT, so we use `coExt`, alongside `rfExt`/`frExt`.)
+  abbrev pub rfi : Rel E
+  rfi = Inter X.rf intRel
+
+  abbrev pub rfe : Rel E
+  rfe = Inter X.rf extRel
+
+  abbrev pub coi : Rel E
+  coi = Inter X.co intRel
+
+  abbrev pub coExt : Rel E
+  coExt = Inter X.co extRel
+
+  abbrev pub fri : Rel E
+  fri = Inter fr intRel
+
+  abbrev pub fre : Rel E
+  fre = Inter fr extRel
+
+  -- Event-set domain restrictions lifted to `E`.
+  abbrev pub R : Rel E
+  R = Dom (λ x. IsRead (X.ev x))
+
+  abbrev pub W : Rel E
+  W = Dom (λ x. IsWrite (X.ev x))
+
+  abbrev pub A : Rel E
+  A = Dom (λ x. IsAcq (X.ev x))
+
+  abbrev pub Q : Rel E
+  Q = Dom (λ x. IsAcqPC (X.ev x))
+
+  abbrev pub AQ : Rel E
+  AQ = Dom (λ x. IsAcqOrPC (X.ev x))
+
+  abbrev pub L : Rel E
+  L = Dom (λ x. IsRel (X.ev x))
+
+  abbrev pub DMBFULL : Rel E
+  DMBFULL = Dom (λ x. IsDmbFull (X.ev x))
+
+  abbrev pub DMBLD : Rel E
+  DMBLD = Dom (λ x. IsDmbLd (X.ev x))
+
+  abbrev pub DMBST : Rel E
+  DMBST = Dom (λ x. IsDmbSt (X.ev x))
+
+  abbrev pub ISB : Rel E
+  ISB = Dom (λ x. IsIsb (X.ev x))
+
+  abbrev pub RangeRmw : Rel E
+  RangeRmw = Dom (λ y. (x : E) × X.rmw x y)
+
+  -- Observed-by (`obs = rfe ∪ fre ∪ coe`).
+  abbrev pub obs : Rel E
+  obs = Union rfe (Union fre coExt)
+
+  -- Dependency-ordered-before (`dob`, exact `aarch64.cat`):
+  --   (addr ∪ data)
+  --   ∪ (ctrl ; [W])
+  --   ∪ ((ctrl ∪ (addr ; po)) ; [ISB] ; po ; [R])
+  --   ∪ (addr ; po ; [W])
+  --   ∪ ((addr ∪ data) ; rfi)
+  abbrev pub dob : Rel E
+  dob =
+    Union (Union X.addr X.dataDep)
+      (Union (Seq X.ctrl W)
+        (Union (Seq (Union X.ctrl (Seq X.addr X.po)) (Seq ISB (Seq X.po R)))
+          (Union (Seq X.addr (Seq X.po W))
+            (Seq (Union X.addr X.dataDep) rfi))))
+
+  -- Atomic-ordered-before (`aob = rmw ∪ ([range(rmw)] ; rfi ; [A ∪ Q])`).
+  abbrev pub aob : Rel E
+  aob = Union X.rmw (Seq RangeRmw (Seq rfi AQ))
+
+  -- Barrier-ordered-before (`bob`, exact `aarch64.cat`):
+  --   (po ; [DMB.FULL] ; po)
+  --   ∪ ([L] ; po ; [A])
+  --   ∪ ([R] ; po ; [DMB.LD] ; po)
+  --   ∪ ([A ∪ Q] ; po)
+  --   ∪ ([W] ; po ; [DMB.ST] ; po ; [W])
+  --   ∪ (po ; [L])
+  --   ∪ (po ; [L] ; coi)
+  abbrev pub bob : Rel E
+  bob =
+    Union (Seq X.po (Seq DMBFULL X.po))
+      (Union (Seq L (Seq X.po A))
+        (Union (Seq R (Seq X.po (Seq DMBLD X.po)))
+          (Union (Seq AQ X.po)
+            (Union (Seq W (Seq X.po (Seq DMBST (Seq X.po W))))
+              (Union (Seq X.po L)
+                (Seq X.po (Seq L coi)))))))
+
+  -- Single-step ordered-before and its transitive closure `ob = (obs ∪ dob ∪ aob ∪ bob)⁺`.
+  abbrev pub obBase : Rel E
+  obBase = Union obs (Union dob (Union aob bob))
+
+  abbrev pub ob : Rel E
+  ob = Plus obBase
+
+  -- Internal visibility (SC-per-location): `acyclic (po-loc ∪ ca ∪ rf)`.
+  abbrev pub internalRel : Rel E
+  internalRel = Union poLoc (Union ca X.rf)
+
+  abbrev pub Internal : Type 0
+  Internal = Acyclic internalRel
+
+  -- External visibility: `irreflexive ob` (equivalently `acyclic obBase`).
+  abbrev pub External : Type 0
+  External = Irreflexive ob
+
+  -- Atomicity: `empty (rmw ∩ (fre ; coe))`.
+  abbrev pub Atomic : Type 0
+  Atomic = EmptyRel (Inter X.rmw (Seq fre coExt))
+
+  -- Full ARMv8 consistency predicate.
+  abbrev pub Consistent : Type 0
+  Consistent = Internal × External × Atomic
+
+  -- General helper constructors for building `obBase` and `ob` edges.
+  pub frI : {w r w' : E} → X.rf w r → X.co w w' → fr r w'
+  frI {w = w} r c = (w, r, c)
+
+  pub ob_rfe : {x y : E} → rfe x y → obBase x y
+  ob_rfe e = inl (inl e)
+
+  pub ob_fre : {x y : E} → fre x y → obBase x y
+  ob_fre e = inl (inr (inl e))
+
+  pub ob_coe : {x y : E} → coExt x y → obBase x y
+  ob_coe e = inl (inr (inr e))
+
+  pub ob_rmw : {x y : E} → X.rmw x y → obBase x y
+  ob_rmw e = inr (inr (inl (inl e)))
+
+  pub ob_dmb_full : {x f y : E} → X.po x f → IsDmbFull (X.ev f) → X.po f y → obBase x y
+  ob_dmb_full {f = f} p1 df p2 = inr (inr (inr (inl (f, p1, (f, (refl, df), p2)))))
+
+  pub ob_rel_acq : {x y : E} → IsRel (X.ev x) → X.po x y → IsAcq (X.ev y) → obBase x y
+  ob_rel_acq {x = x} {y = y} rl p aq =
+    inr (inr (inr (inr (inl (x, (refl, rl), (y, p, (refl, aq)))))))
+
+  pub ob_acq_po : {x y : E} → IsAcqOrPC (X.ev x) → X.po x y → obBase x y
+  ob_acq_po {x = x} aq p =
+    inr (inr (inr (inr (inr (inr (inl (x, (refl, aq), p)))))))
+
+  pub ob_po_rel : {x y : E} → X.po x y → IsRel (X.ev y) → obBase x y
+  ob_po_rel {y = y} p rl =
+    inr (inr (inr (inr (inr (inr (inr (inr (inl (y, p, (refl, rl))))))))))
+
+  pub ob_step : {x y : E} → obBase x y → ob x y
+  ob_step = step
+
+  pub ob_trans : {x y z : E} → ob x y → ob y z → ob x z
+  ob_trans = trans
+
+  pub atomic_absurd : Atomic → {r w w' : E} → X.rmw r w → fre r w' → coExt w' w → ⊥
+  atomic_absurd at {w' = w'} rm fr1 co1 = at _ _ (rm, (w', fr1, co1))
