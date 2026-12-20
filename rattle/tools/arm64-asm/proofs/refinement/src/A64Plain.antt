@@ -20,7 +20,7 @@ use AArch64.Syntax.{Instr, system}
 from Arm64Refinement.A64Bridge use regs_of, ret_resumes
 from Arm64Refinement.A64Dispatch use IsLinux, Out, PlainSim, pc_room, reg_is, served
 from Arm64Refinement.A64Explain use Explains
-from Arm64Refinement.A64Steps use matched, yield_step
+from Arm64Refinement.A64Steps use matched, yield_step, write_step
 from Arm64Refinement.Processor use Abi, aarch64
 from RattleInstances.Behavior use Source
 from RattleThreads.Machine use Host, Label, Process
@@ -78,7 +78,12 @@ from AArch64.State use Running
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-from AArch64.Linux.Abi use SIGPIPE, SIG_IGN
+from AArch64.Linux.Abi use SIGPIPE, SIG_IGN, sys_write
+from Prim.Native.Nat use zero
+use std.Option
+from RattleThreads.Kernel use Transfer, transfers
+from Arm64Refinement.A64SysWrite use write_found, write_transfer
+from Arm64Refinement.A64SysDoes use write_call_row
 from AArch64.Memory use Mem-read64
 use X86.Std.BitVec
 
@@ -319,6 +324,16 @@ sig_quiet tid s s' k =
 pub of_toNat8 : (a : Bits 8) → toNat a # 8 ≡ a
 of_toNat8 a = BitVec.ext _ _ (grind (BitVec.toNat_ofNat 8 (toNat a), BitVec.toNat_lt a))
 
+pub write_nr : toNat sys_write ≡ 64
+unfolding sys_write X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+write_nr = refl
+
+-- A buffer whose bytes lie below 2^62 fits, and its size fits an `i64`.
+pub write_bounds : (a n : ℕ) → a < 2 ^ 64 → ((k : ℕ) → k < n → a + k < 2 ^ 62)
+    → (n < 2 ^ 63) × (a + n ≤ 2 ^ 64)
+write_bounds a zero h f = (grind, grind (h))
+write_bounds a (suc n) h f = let b = f n (grind) in (grind (b), grind (b))
+
 pub opt_byte : (o : Option ℕ) (v : ℕ) → elim o [ | some it ↦ eqb it v | none ↦ false ] ≡ true → o ≡ some v
 opt_byte none v h = absurd (false≢true h)
 opt_byte (some it) v h = ap some (grind (h))
@@ -514,18 +529,85 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
 
   -- A byte the kernel reads or fills for a call just entered is loaded or mapped.
   pub pinned_byte :
-      {m : Process (aarch64 abi)} {r : Registers} {s : Service} (i : ℕ) (before : List Label) (a : ℕ)
+      {m : Process (aarch64 abi)} {r : Registers} {s s' : Service} (i : ℕ) (before : List Label) (a : ℕ)
       → ProcessSteps host m0 before m → m.ended ≡ none → m.tasks i ≡ ready r
-      → host.kernel.service_at r ≡ some s → found_in (seen_by m.memory i) s ≡ s
-      → kernel_reads s a || kernel_writes s a ≡ true
+      → host.kernel.service_at r ≡ some s → found_in (seen_by m.memory i) s ≡ s'
+      → kernel_reads s' a || kernel_writes s' a ≡ true
       → host.is_loaded a || m.mapped a ≡ true
-  pinned_byte {m} {r} {s} i before a steps ended at svc fd h =
+  pinned_byte {m} {r} {s} {s'} i before a steps ended at svc fd h =
       let m1 = with_task m i (in_kernel r (found_in (seen_by m.memory i) s) entered) in
       let run1 = steps_append host steps (then_steps i ended (by_user at (enters svc)) stays) in
       let sound = follows.is_sound (before ++ [ advancing i ]) m1 run1 ended i in
       let w : is_pinned (m1.tasks i) a ≡ true =
           rw (assigned_own m.tasks i (in_kernel r (found_in (seen_by m.memory i) s) entered), fd) (grind (h)) in
       (sound.pins a w).is_mapped
+
+  -- The transfer the shared kernel finds at entry.
+  pub found_of :
+      {m : Process (aarch64 abi)} {r : Registers} {find : (ℕ → ℕ) → Option Transfer} (i : ℕ) (before : List Label)
+      → ProcessSteps host m0 before m → m.ended ≡ none → m.tasks i ≡ ready r
+      → host.kernel.service_at r ≡ some (finds_transfer find)
+      → (it : Transfer) × (find (seen_by m.memory i) ≡ some it)
+  found_of {m} {r} {find} i before steps ended at svc =
+      let m1 = with_task m i (in_kernel r (found_in (seen_by m.memory i) (finds_transfer find)) entered) in
+      let run1 = steps_append host steps (then_steps i ended (by_user at (enters svc)) stays) in
+      let sound = follows.is_sound (before ++ [ advancing i ]) m1 run1 ended i in
+      (_, sound.is_found r _ find (assigned_own m.tasks i _) svc (seen_by m.memory i) (λ _ _. refl))
+
+  -- A transfer only comes after the set-up.
+  pub set_up_of :
+      {m : Process (aarch64 abi)} {r : Registers} {find : (ℕ → ℕ) → Option Transfer} (i : ℕ) (before : List Label)
+      → ProcessSteps host m0 before m → m.ended ≡ none → m.tasks i ≡ ready r
+      → host.kernel.service_at r ≡ some (finds_transfer find)
+      → m.is_set_up ≡ true
+  set_up_of {m} {r} {find} i before steps ended at svc =
+      let m1 = with_task m i (in_kernel r (found_in (seen_by m.memory i) (finds_transfer find)) entered) in
+      let run1 = steps_append host steps (then_steps i ended (by_user at (enters svc)) stays) in
+      let sound = follows.is_sound (before ++ [ advancing i ]) m1 run1 ended i in
+      let it : Transfer = Option.get_or (find (seen_by m.memory i))
+          (record { name = ""; arguments = []; sent = []; unshown = 0; filled = []; lent = none }) in
+      sound.is_set_up it (rw (assigned_own m.tasks i (in_kernel r (found_in (seen_by m.memory i) (finds_transfer find)) entered)) refl)
+
+  -- What the thread may touch lies below 2^62.
+  pub lo_of : {p : ProcessState} {m : Process (aarch64 abi)}
+      → IsLinux host → Matches host p m → (a : ℕ) → host.is_loaded a || m.mapped a ≡ true → a < 2 ^ 62
+  lo_of {m = m} lk mt a h =
+      by_test (host.is_loaded a) (λ y. lk.loaded_low a y) (λ n. grind (mt.mapped_low a (rw (n) at h)))
+
+  -- `write`, in all its outcomes.
+  pub write_case :
+      {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
+      {raw : LinuxState} (i : ℕ) (before : List Label)
+      → IsLinux host → ProcessSteps host m0 before m
+      → Explains host p evs m → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → x (threadCpu p t) 8 ≡ sys_write → LinuxSvc (threadCpu p t) raw
+      → Out host p (applyCpu p i t (wrapSvcState (threadCpu p t) raw))
+          (svcEvent t.tid (threadCpu p t) (wrapSvcState (threadCpu p t) raw)) evs m (some i)
+  unfolding threadAt
+  write_case {p} {m = m} {t = t} {raw = raw} i before lk steps e st found wait fetch k step =
+      let mt = matched host e st in
+      let sv = served host follows i before lk.serves steps e st found wait fetch in
+      let w = reg (regs_of t) in
+      let c = write_call host.image (regs_of t) sv.0 sv.2 (reg_is t 8 sys_write (sym (x_tx p t 8) ∙ k) ∙ write_nr) in
+      let svc = sv.1 ∙ ap some c.0 in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready (regs_of t) = subst (λ v. TaskIs host v (regs_of t) (m.tasks i)) wait (mt.tasks i t found) in
+      let fo = found_of i before steps ended at svc in
+      let fw : find_transfer itself write_row w (seen_by m.memory i) ≡ some (write_transfer w) =
+          fo.1 ∙ ap some (write_found w (seen_by m.memory i) fo.0 fo.1) in
+      let ig = mt.pipe (set_up_of i before steps ended at svc) in
+      let fd : found_in (seen_by m.memory i) (finds_transfer (find_transfer itself write_row w))
+          ≡ transfers (write_transfer w) = rw (fw) refl in
+      let buf : (n : ℕ) → n < w 2 → host.is_loaded (w 1 + n) || m.mapped (w 1 + n) ≡ true = λ n lt.
+          pinned_byte i before (w 1 + n) steps ended at svc fd (grind (lt)) in
+      let w1 : w 1 < 2 ^ 64 = rw (reg_is t 1 (tx t 1) refl) (toNat_lt (tx t 1)) in
+      let bd = write_bounds (w 1) (w 2) w1 (λ n lt. lo_of lk mt (w 1 + n) (buf n lt)) in
+      let room = pc_room host t.pc mt fetch lk.low in
+      let r = write_step host i e st found wait k ig step svc fw bd.0 (lk.calls "write" ∙ write_call_row)
+          (λ v. lk.resumes _ _ _ (ret_resumes (regs_of t) v room)) c.1 bd.1 buf in
+      (r.0, r.1, r.2, r.4, (λ _. r.3, inl r.3))
 
   -- Linux reads the whole new action the shared kernel reads.
   pub sig_reads :
@@ -586,10 +668,14 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
       absurd (protect_none i before lk steps e st found wait fetch (sym (x_tx p t 8) ∙ k))
   plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (mprotect_invalid k a) =
       absurd (protect_none i before lk steps e st found wait fetch (sym (x_tx p t 8) ∙ k))
-  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (write n k le z cr) = ?write
-  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (write_failed n k w) = ?write_failed
-  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (write_broken k h) = ?write_broken
-  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (write_killed k h) = ?write_killed
+  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (write n k le z cr) =
+      write_case i before lk steps e st found wait fetch k (write n k le z cr)
+  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (write_failed n k w) =
+      write_case i before lk steps e st found wait fetch k (write_failed n k w)
+  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (write_broken k h) =
+      write_case i before lk steps e st found wait fetch k (write_broken k h)
+  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (write_killed k h) =
+      write_case i before lk steps e st found wait fetch k (write_killed k h)
   plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction k a b c d f) =
       sig_case i before lk steps e st found wait fetch k (handled_ret (threadCpu p t)).0 (handled_ret (threadCpu p t)).1
         (handled_pipe p t (sig_row i before lk steps e st found wait fetch k).0)
