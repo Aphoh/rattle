@@ -16,7 +16,12 @@ from AArch64.Linux.Load use Launch
 from AArch64.Ops use ConditionHolds, LS
 from Arm64.StackDefault use flgD, hB
 from Arm64Refinement.Processor use Registers, byte, is_code, lift
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, suc, ◌*◌
+from Rattle.runtime_theory.specs.Lemmas.Bounds use HoldsEach
+from Rattle.runtime_theory.specs.Lemmas.Environment use addresses_from
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.InputArrays use
+    Placed, bound_words, list_words, pointers_of, text
+from RattleBehavior.Proofs.Arrays use pointer_count
 from RattleFunction.Agreement use Agree, Encodes, has_byte
 from RattleFunction.Processor use Cpu, Image, Rights
 from RattleFunctionTests.Toy use no_cache
@@ -24,8 +29,8 @@ from RattleLanguage.Bytes use in_range, range
 from RattleMemory.Memory use Memory
 from RattleThreads.Machine use long_at, word_at
 from native.Bool use leb
-from native.List use get_elem?
-from std.List use []
+from native.List use get_elem?, length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -35,7 +40,68 @@ unfoldable pub SavedLr : Image → Option ℕ → Cpu Registers → Type 0
 SavedLr image none cpu = cpu.registers.regs (30 # 5) ≡ 0x41002c # 64
 SavedLr image (some p) cpu = (rights : Rights) → Mem-readSized (lift image rights cpu []).mem X64 false (p # 64) ≡ 0x41002c # 64
 
-pub record StartState (image : Image) (statics : Memory) (lr : Option ℕ) (cpu : Cpu Registers) : Type 0 where
+-- Where a launch's inputs lie: the strings above the argv/envp array, the bounds in `__rt_bounds`.
+pub record InPlace : Type 0 where
+  pub placed : Placed
+  pub strings_above : placed.lists_start ≤ placed.start
+  pub bounds_at : placed.bounds_start ≡ 0x440428
+
+-- The inputs' strings, pointers and bounds, as the runtime reads them.
+abbrev pub InputsHold : InPlace → (ℕ → ℕ) → Type 0
+InputsHold li ram =
+    HoldsEach 1 ram (text li.placed) li.placed.start
+    × HoldsEach 8 ram (list_words li.placed) li.placed.lists_start
+    × HoldsEach 8 ram (bound_words li.placed) li.placed.bounds_start
+
+holds_kept1 : (ram ram' : ℕ → ℕ) (words : List ℕ) (start : ℕ)
+    → ((a : ℕ) → start ≤ a → a < start + length words → ram' a ≡ ram a)
+    → HoldsEach 1 ram words start → HoldsEach 1 ram' words start
+holds_kept1 _ _ [] _ _ _ = tt
+holds_kept1 ram ram' (w ∷ ws) start keep (h0, h1) =
+    let e : length (w ∷ ws) ≡ suc (length ws) = refl in
+    (λ i hi. keep (start + i) omega (omega (hi, e)) ∙ h0 i hi,
+     holds_kept1 ram ram' ws (start + 1) (λ a lo hi. keep a (omega lo) (omega (hi, e))) h1)
+
+holds_kept8 : (ram ram' : ℕ → ℕ) (words : List ℕ) (start : ℕ)
+    → ((a : ℕ) → start ≤ a → a < start + 8 * length words → ram' a ≡ ram a)
+    → HoldsEach 8 ram words start → HoldsEach 8 ram' words start
+holds_kept8 _ _ [] _ _ _ = tt
+holds_kept8 ram ram' (w ∷ ws) start keep (h0, h1) =
+    let e : length (w ∷ ws) ≡ suc (length ws) = refl in
+    (λ i hi. keep (start + i) omega (omega (hi, e)) ∙ h0 i hi,
+     holds_kept8 ram ram' ws (start + 8) (λ a lo hi. keep a (omega lo) (omega (hi, e))) h1)
+
+pub address_count : (a : ℕ) (texts : List (List ℕ)) → length (addresses_from a texts) ≡ length texts + 1
+address_count _ [] = refl
+address_count a (first ∷ rest) = omega only (address_count (a + length first + 1) rest)
+
+pub list_count : (p : Placed) → length (list_words p) ≡ length (pointers_of p.inputs)
+list_count p =
+    let args = p.inputs.arguments in
+    let env = p.inputs.environment in
+    let mid = length (RattleLinuxInputs.Inputs.terminated args) in
+    omega only (length-append (addresses_from p.start args) (addresses_from (p.start + mid) env ++ []),
+      length-append (addresses_from (p.start + mid) env) [],
+      address_count p.start args, address_count (p.start + mid) env,
+      length-append (RattleLinuxInputs.Inputs.pointers_to 0 args) (RattleLinuxInputs.Inputs.pointers_to mid env),
+      pointer_count 0 args, pointer_count mid env)
+
+-- The inputs stay where the bytes below `0x445000` and from the pointer array up are kept.
+pub inputs_moved : (li : InPlace) (ram ram' : ℕ → ℕ) → InputsHold li ram
+    → ((a : ℕ) → a < 0x445000 → ram' a ≡ ram a)
+    → ((a : ℕ) → li.placed.lists_start ≤ a → a < 2 ^ 64 → ram' a ≡ ram a)
+    → InputsHold li ram'
+inputs_moved li ram ram' (hs, hl, hb) low high =
+    let P = li.placed in
+    let e6 : length (bound_words P) ≡ 6 = refl in
+    (holds_kept1 ram ram' (text P) P.start
+        (λ a lo hi. high a (omega (lo, li.strings_above)) (omega (hi, P.strings_low))) hs,
+     holds_kept8 ram ram' (list_words P) P.lists_start
+        (λ a lo hi. high a lo (omega (hi, P.lists_low, list_count P))) hl,
+     holds_kept8 ram ram' (bound_words P) P.bounds_start
+        (λ a lo hi. low a (omega (lo, hi, li.bounds_at, e6))) hb)
+
+pub record StartState (image : Image) (statics : Memory) (li : InPlace) (lr : Option ℕ) (cpu : Cpu Registers) : Type 0 where
   pub at_tp : cpu.registers.tpidr ≡ 0x442ff0 # 64
   pub saved_lr : SavedLr image lr cpu
   pub bytes_lt : (a : ℕ) → cpu.bytes a < 256
@@ -43,6 +109,7 @@ pub record StartState (image : Image) (statics : Memory) (lr : Option ℕ) (cpu 
   pub statics_agree : Agree ((no_cache image).Describes tt) statics cpu.bytes
   pub slots_zero : (a : ℕ) → in_range (range 0x440488 16) a ≡ true → cpu.bytes a ≡ 0
   pub locals_zero : (a : ℕ) → in_range (range 0x443000 4096) a ≡ true → cpu.bytes a ≡ 0
+  pub inputs_hold : InputsHold li cpu.bytes
 
 -- A byte the model reads the same, and that is not code (or is code and was not written), is kept.
 pub byte_kept : (image : Image) {R R' : Rights} (c c' : Cpu Registers)
@@ -158,16 +225,17 @@ mod _ (image : Image) (statics : Memory)
     (statics_low : (id : ℕ) (blk : RattleMemory.Memory.Block) (a : ℕ) → get_elem? statics id ≡ some blk
         → has_byte a blk ≡ true → a < 0x445000) where
   -- The record moves to a state with the same thread pointer whose bytes below `0x445000` are kept.
-  pub state_moves : {lr lr' : Option ℕ} {c c' : Cpu Registers}
-      → StartState image statics lr c
+  pub state_moves : {li : InPlace} {lr lr' : Option ℕ} {c c' : Cpu Registers}
+      → StartState image statics li lr c
       → c'.registers.tpidr ≡ c.registers.tpidr
       → SavedLr image lr' c'
       → ((k : ℕ) → c'.bytes k < 256)
       → ((a : ℕ) → a < 0x445000 → c'.bytes a ≡ c.bytes a)
-      → StartState image statics lr' c'
-  state_moves s tp lr lt kept = record {
+      → ((a : ℕ) → li.placed.lists_start ≤ a → a < 2 ^ 64 → c'.bytes a ≡ c.bytes a)
+      → StartState image statics li lr' c'
+  state_moves {li} {lr} {lr'} {c} {c'} s tp hlr lt kept high = record {
     at_tp = tp ∙ s.at_tp;
-    saved_lr = lr;
+    saved_lr = hlr;
     bytes_lt = lt;
     holds_image = λ a v hv. kept a (image_low a v hv) ∙ s.holds_image a v hv;
     statics_agree = λ id blk a hid ha.
@@ -175,35 +243,39 @@ mod _ (image : Image) (statics : Memory)
         (sym (kept a (statics_low id blk a hid ha))) (s.statics_agree id blk a hid ha);
     slots_zero = λ a ha. kept a (grind_qf only ha) ∙ s.slots_zero a ha;
     locals_zero = λ a ha. kept a (grind_qf only ha) ∙ s.locals_zero a ha;
+    inputs_hold = inputs_moved li c.bytes c'.bytes s.inputs_hold kept high;
   }
 
   -- The record moves across a run whose model memory is unchanged.
-  pub mem_moves : {p : ℕ} {R R' : Rights} {c c' : Cpu Registers}
-      → StartState image statics (some p) c
+  pub mem_moves : {li : InPlace} {p : ℕ} {R R' : Rights} {c c' : Cpu Registers}
+      → StartState image statics li (some p) c
       → c'.registers.tpidr ≡ c.registers.tpidr
       → (lift image R' c' []).mem ≡ (lift image R c []).mem
       → ((k : ℕ) → c'.bytes k < 256)
       → ((k : ℕ) → is_code image k ≡ true → c'.bytes k ≡ c.bytes k)
-      → StartState image statics (some p) c'
-  mem_moves {p} {R} {R'} {c} {c'} s tp e lt code =
+      → StartState image statics li (some p) c'
+  mem_moves {li} {p} {R} {R'} {c} {c'} s tp e lt code =
       state_moves s tp
         (lr_kept image p c c' s.saved_lr (λ i _. ap (λ m. Mem-read8 m (p # 64 + i # 64)) e))
         lt
         (λ a ha. byte_kept image c c' s.bytes_lt lt code a (omega ha) (ap (λ m. Mem-read8 m (a # 64)) e))
+        (λ a _ ha. byte_kept image c c' s.bytes_lt lt code a ha (ap (λ m. Mem-read8 m (a # 64)) e))
 
   -- The record moves across an answer written above the saved return address.
-  pub bytes_moves : {p : ℕ} {c c' : Cpu Registers}
-      → StartState image statics (some p) c
+  pub bytes_moves : {li : InPlace} {p : ℕ} {c c' : Cpu Registers}
+      → StartState image statics li (some p) c
       → c'.registers.tpidr ≡ c.registers.tpidr
       → p + 8 < 2 ^ 64 → 0x445000 ≤ p
       → ((k : ℕ) → c'.bytes k < 256)
       → ((a : ℕ) → a < p + 8 → c'.bytes a ≡ c.bytes a)
-      → StartState image statics (some p) c'
-  bytes_moves {p} {c} {c'} s tp hp hlo lt keep =
+      → ((a : ℕ) → li.placed.lists_start ≤ a → a < 2 ^ 64 → c'.bytes a ≡ c.bytes a)
+      → StartState image statics li (some p) c'
+  bytes_moves {li} {p} {c} {c'} s tp hp hlo lt keep high =
       state_moves s tp
         (lr_kept_bytes image p c c' s.saved_lr hp (λ i hi. keep (p + i) (omega hi)))
         lt
         (λ a ha. keep a (omega (ha, hlo)))
+        high
 
 -- `__rt_stack_default`'s `b.ls`: the soft limit is at most 4 GiB.
 pub hb_ls : (l : Launch) (sf hd : Bits 64)
