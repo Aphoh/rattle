@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Running AArch64 read-modify-write atomics (`casal`, `swpal`) through `Reaches.by_atomic`.
+use AArch64.Memory.{Mem, Mem-read32, Mem-read8}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{List, addBits, addNat, some, ◌#◌, ◌%◌, ◌+◌, ◌<◌, ◌^◌}
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌
+from RattleDenotation.Operations use atomic, compare_exchange, on_world, swap
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Operations use at_builtin, perform_atomic, resumed
+from RattleLanguage.Bytes use Bytes, read_digits, read_number
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Pointer, Provenance, byte, uninit
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, impossible, require, undefined, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from RattleMachine.World use needs_a_number
+from std.Option use Option, none
+from RattleFunction.Proofs.Moves use from_done
+from RattleFunction.Proofs.Blocks use by_test
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The little-endian number in `size` machine bytes.
+abbrev pub nat_digits : ℕ → (ℕ → ℕ) → ℕ
+nat_digits zero _ = 0
+nat_digits (suc size) bs = bs 0 + 256 * nat_digits size λ i. bs (suc i)
+
+-- MIR's bytes, when they read as a number, are the number in the machine bytes that encode them.
+pub read_digits_encoded : (Describes : Provenance → Type 0) (memory : Memory)
+    (size : ℕ) (bytes : Bytes) (bs : ℕ → ℕ) (n : ℕ)
+    → ((i : ℕ) → i < size → Encodes Describes memory (bytes i) (bs i))
+    → read_digits size bytes ≡ some n
+    → n ≡ nat_digits size bs
+read_digits_encoded D memory zero bytes bs n _ e = sym (std.Option.some-injective _ _ e)
+read_digits_encoded D memory (suc size) bytes bs n enc e =
+    elim (bytes 0) as (λ b.
+        Encodes D memory b (bs 0)
+        → RattleLanguage.Options.◌>>=◌ (RattleLanguage.Bytes.byte_number b) (λ low.
+            RattleLanguage.Options.◌>>=◌ (read_digits size λ i. bytes (suc i)) (λ high.
+              some (low + 256 * high))) ≡ some n
+        → n ≡ nat_digits (suc size) bs) [
+      | uninit ↦ λ _ e1. absurd (grind_qf only e1)
+      | byte m p ↦ λ en e1.
+          elim (read_digits size λ i. bytes (suc i)) as (λ r.
+              r ≡ read_digits size (λ i. bytes (suc i))
+              → RattleLanguage.Options.◌>>=◌ r (λ high. some (m + 256 * high)) ≡ some n
+              → n ≡ nat_digits (suc size) bs) [
+            | std.Option.none ↦ λ _ e2. absurd (grind_qf only e2)
+            | some h ↦ λ eh e2.
+                let rec = read_digits_encoded D memory size (λ i. bytes (suc i)) (λ i. bs (suc i)) h
+                    (λ i lt. enc (suc i) omega) (sym eh) in
+                let hn : n ≡ m + 256 * h = sym (std.Option.some-injective _ _ e2) in
+                hn ∙ rw (en.0, rec) refl
+          ] refl e1
+    ] (enc 0 omega) e
+
+-- Four model bytes read as one little-endian word.
+pub read32_bytes : (m : Mem (Unit {0})) (a : Bits 64) (bs : ℕ → ℕ)
+    → ((i : ℕ) → i < 4 → bs i < 256)
+    → ((i : ℕ) → i < 4 → Bits.toNat (Mem-read8 m (a + i # 64)) ≡ bs i)
+    → Bits.toNat (Mem-read32 m a) ≡ nat_digits 4 bs
+unfolding Mem-read32 BitVec.append BitVec.toNat BitVec.ofNat
+read32_bytes m a bs small at =
+    let h0 = at 0 omega in
+    let h1 = at 1 omega in
+    let h2 = at 2 omega in
+    let h3 = at 3 omega in
+    let s0 = small 0 omega in
+    let s1 = small 1 omega in
+    let s2 = small 2 omega in
+    let s3 = small 3 omega in
+    rw (h0, h1, h2, h3) (grind (s0, s1, s2, s3))
+
+pub bind_cases : {A B C : Type 0} {r : Result A} {f : A → Result B} {b : B}
+    → (r >>= f) ≡ done b → ((a : A) → r ≡ done a → f a ≡ done b → C) → C
+bind_cases {r = done a} e k = k a refl e
+bind_cases {r = undefined} e _ = absurd (grind_qf only e)
+bind_cases {r = impossible} e _ = absurd (grind_qf only e)
+
+require_done : {c : Bool} {u : Unit {0}} → require c ≡ done u → c ≡ true
+require_done {c = true} _ = refl
+require_done {c = false} e = absurd (grind_qf only e)
+
+some_cases : {A C : Type 0} {o : Option A} → is_some o ≡ true → ((a : A) → o ≡ some a → C) → C
+some_cases {o = some a} _ k = k a refl
+some_cases {o = none} e _ = absurd (grind_qf only e)
+
+-- MIR's compare-exchange of a 32-bit word: it reads a number, and stores `new` or the old bytes.
+pub cas_of_perform : {pointer : Pointer} {expected : ℕ} {new : Bytes} {next : Bytes → Computation}
+    {callers : List Caller} {memory after_mem : Memory} {thread : Thread} {C : Type 0}
+    → perform_atomic
+        (at_builtin (on_world (atomic acquire_release (compare_exchange expected new) pointer 4)) next callers)
+        memory
+      ≡ done (thread, after_mem)
+    → ((old : Bytes) (n : ℕ) → load_bytes memory pointer 4 4 ≡ done old
+        → read_number little_endian 4 old ≡ some n
+        → thread ≡ resumed (next old) callers
+        → store_bytes memory pointer 4 4 (cond (eqb n expected) new old) ≡ done after_mem
+        → C)
+    → C
+cas_of_perform {pointer} {expected} {new} {next} {callers} {memory} {after_mem} {thread} h k =
+    bind_cases h λ old loaded e1.
+    bind_cases e1 λ u req e2.
+    some_cases (require_done req) λ n rn.
+    let e3 = rw rn at e2 in
+    bind_cases e3 λ after st e4.
+    let pair = from_done _ _ e4 in
+    let same : after ≡ after_mem = ap (λ (p : Thread × Memory). p.1) pair in
+    let st2 : store_bytes memory pointer 4 4 (cond (eqb n expected) new old) ≡ done after_mem =
+        by_test (eqb n expected)
+          (λ y. rw y (rw y at st) ∙ ap done same)
+          (λ no. rw no (rw no at st) ∙ ap done same) in
+    k old n loaded rn (sym (ap (λ (p : Thread × Memory). p.0) pair)) st2
+
+-- MIR's swap of a 32-bit word.
+pub swap_of_perform : {pointer : Pointer} {new : Bytes} {next : Bytes → Computation}
+    {callers : List Caller} {memory after_mem : Memory} {thread : Thread} {C : Type 0}
+    → perform_atomic
+        (at_builtin (on_world (atomic acquire_release (swap new) pointer 4)) next callers)
+        memory
+      ≡ done (thread, after_mem)
+    → ((old : Bytes) → load_bytes memory pointer 4 4 ≡ done old
+        → thread ≡ resumed (next old) callers
+        → store_bytes memory pointer 4 4 new ≡ done after_mem
+        → C)
+    → C
+swap_of_perform {pointer} {new} {next} {callers} {memory} {after_mem} {thread} h k =
+    bind_cases h λ old loaded e1.
+    bind_cases {r = require (not (needs_a_number (swap new)) || is_some (read_number little_endian 4 old))} e1 λ u req e2.
+    bind_cases e2 λ after st e4.
+    let pair = from_done _ _ e4 in
+    k old loaded (sym (ap (λ (p : Thread × Memory). p.0) pair)) (st ∙ ap done (ap (λ (p : Thread × Memory). p.1) pair))
