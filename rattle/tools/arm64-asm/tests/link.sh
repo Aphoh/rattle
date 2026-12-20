@@ -89,7 +89,7 @@ printf bad > damaged.rtb
 reject 'damaged' "$driver" -c -o damaged.o damaged.rtb
 reject 'missing main' "$driver" --whole -o missing math.rtb
 reject 'multiple mains' "$driver" --whole -o duplicate hello.rtb arith.rtb
-reject 'usage:' "$driver" --whole -o wrong app.rtb math.o
+reject 'usage:' "$driver" --whole -o wrong app.rtb math.c
 reject 'usage:' "$driver" --whole --pie -o wrong app.rtb
 
 # Exercise the optimizing path independently of the zlib examples.

@@ -15,7 +15,8 @@ fi
 tests=$(cd "$(dirname "$0")" && pwd)
 library=$1
 out=$2
-rattle=${RATTLE:-rattle}
+# Each step sees the target as AArch64.
+rattle=("$tests/rattle-aarch64")
 cc=${CC:-aarch64-linux-gnu-gcc}
 driver=$tests/../arm64
 upstream=$tests/../../../tests/ffi
@@ -38,7 +39,7 @@ build() {
         objects+=("$out/$name.$(basename "$c" .c).o")
         "$cc" -O2 -c -o "${objects[-1]}" "$c"
     done
-    "$rattle" bodies "${args[@]}" --crate-name "$name" --output "$out/$name.rtb" "$source"
+    "${rattle[@]}" bodies "${args[@]}" --crate-name "$name" --output "$out/$name.rtb" "$source"
     "$driver" --whole -o "$out/$name" "$out/$name.rtb" "${bodies[@]}" "${objects[@]}"
 }
 
@@ -72,4 +73,24 @@ if [[ ${LARGE_VALUES-} == 1 ]]; then
     echo unlimited > "$out/large_values.ulimit"
     echo "its main stack can't grow past 128 MiB" > "$out/large_values.gvisor"
 fi
+# The Rust boundary: rustc builds a crate's shims, with the Rust code that
+# they call, into a static library.
+rust_target=${RUST_TARGET:-aarch64-unknown-linux-gnu}
+# NAME SOURCE RUST_CRATE RUST_SOURCE
+build_rust() {
+    local name=$1 source=$2 crate=$3 code=$4
+    rustc --edition 2024 --crate-type rlib --crate-name "$crate" --target "$rust_target" -O \
+        -o "$out/lib$crate.rlib" "$code"
+    "${rattle[@]}" shims "${args[@]}" --crate-name "$name" --output "$out/$name.shims.rs" "$source"
+    rustc --edition 2024 --crate-type staticlib --crate-name "${name}_shims" --target "$rust_target" -O \
+        --extern "$crate=$out/lib$crate.rlib" -o "$out/lib${name}_shims.a" "$out/$name.shims.rs"
+    "${rattle[@]}" bodies "${args[@]}" --crate-name "$name" --output "$out/$name.rtb" "$source"
+    "$driver" --whole -o "$out/$name" "$out/$name.rtb" "${bodies[@]}" "$out/lib${name}_shims.a"
+}
+build_rust rust "$upstream/rust/src/main.rt" helpers "$upstream/rust/helpers.rs"
+: > "$out/rust.expected"
+echo 0 > "$out/rust.status"
+build_rust handles "$upstream/rust/handles/src/main.rt" code "$upstream/rust/handles/code.rs"
+: > "$out/handles.expected"
+echo 42 > "$out/handles.status"
 cp "$tests/run-diff.sh" "$out/"

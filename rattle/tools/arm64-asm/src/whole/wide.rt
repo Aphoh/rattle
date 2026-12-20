@@ -3,9 +3,10 @@
 //! 128-bit integers, as pairs of words: the low word in x9 or x11 and the
 //! high word in x10 or x12. Their locals live in memory.
 
-use super::{Context, Frame, Slot};
+use super::{Context, Frame, Slot, floats};
 use crate::abi;
-use mir::{BinaryOp, Mode, Operand, Rvalue, Ty, UnaryOp};
+use layout::View;
+use mir::{BinaryOp, Mode, Operand, Rvalue, Ty, UnaryOp, WideOp};
 
 pub(crate) fn is_wide(ty: Ty) -> bool {
     matches!(ty, Ty::Int(t) if t.width() == 128)
@@ -39,6 +40,13 @@ impl<'a> Context<'a> {
     pub(crate) fn wide(&mut self, frame: &Frame, dest: Slot, value: &Rvalue<'_>) -> Result<bool, String> {
         let out = &mut self.code;
         match *value {
+            Rvalue::Cast(from, to, a) | Rvalue::RoundingCast(_, from, to, a)
+                if is_wide(from) && floats::format(to).is_some() =>
+            {
+                pair(out, frame, a, from, 9, 10)?;
+                to_float(out, abi::signed(from), abi::width(to)? == 64);
+                dest.save(out, 0, 9);
+            }
             Rvalue::Cast(from, to, a) | Rvalue::TruncatingCast(from, to, a)
                 if is_wide(from) || is_wide(to) =>
             {
@@ -62,14 +70,28 @@ impl<'a> Context<'a> {
                     UnaryOp::CountOnes => out.push_str(
                         "fmov d16,x9\nmov v16.d[1],x10\ncnt v16.16b,v16.16b\naddv b16,v16.16b\nfmov w9,s16\nmov x10,xzr\n",
                     ),
+                    UnaryOp::SwapBytes => out.push_str("rev x13,x9\nrev x9,x10\nmov x10,x13\n"),
+                    UnaryOp::ReverseBits => out.push_str("rbit x13,x9\nrbit x9,x10\nmov x10,x13\n"),
+                    UnaryOp::Abs(mode @ (Mode::Strict | Mode::Wrapping | Mode::Saturating)) if abi::signed(ty) => {
+                        out.push_str("asr x13,x10,#63\n");
+                        negate(out, 9, 10, 13);
+                        // Only the minimum stays negative, and becomes the maximum.
+                        if mode == Mode::Saturating {
+                            out.push_str("asr x13,x10,#63\neor x9,x9,x13\neor x10,x10,x13\n");
+                        }
+                    }
                     _ => return Err(format!("unsupported unary op {op:?} on {ty:?}")),
                 }
                 save(out, dest);
             }
             Rvalue::Binary(op, ty, a, b) if is_wide(ty) => {
                 pair(out, frame, a, ty, 9, 10)?;
-                let shift = matches!(op, BinaryOp::Shl(_) | BinaryOp::Shr(_));
-                if shift {
+                let shift =
+                    matches!(op, BinaryOp::Shl(_) | BinaryOp::Shr(_) | BinaryOp::RotateLeft | BinaryOp::RotateRight);
+                if shift && frame.arg(b)?.size > 8 {
+                    // A wide amount: only its low bits matter.
+                    frame.word(out, b, 0, 11)?;
+                } else if shift {
                     frame.load(out, b, 11)?;
                 } else {
                     pair(out, frame, b, ty, 11, 12)?;
@@ -110,6 +132,52 @@ impl<'a> Context<'a> {
                     BinaryOp::Ge => compare(out, false, if sign { "ge" } else { "hs" }),
                     BinaryOp::Gt => compare(out, true, if sign { "lt" } else { "lo" }),
                     BinaryOp::Le => compare(out, true, if sign { "ge" } else { "hs" }),
+                    BinaryOp::Add(Mode::Saturating) if !sign => {
+                        out.push_str("adds x9,x9,x11\nadcs x10,x10,x12\ncsinv x9,x9,xzr,lo\ncsinv x10,x10,xzr,lo\n")
+                    }
+                    BinaryOp::Sub(Mode::Saturating) if !sign => {
+                        out.push_str("subs x9,x9,x11\nsbcs x10,x10,x12\ncsel x9,x9,xzr,hs\ncsel x10,x10,xzr,hs\n")
+                    }
+                    // On overflow, the result takes the sign of the left operand.
+                    BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating) => {
+                        let (low, high) = if matches!(op, BinaryOp::Add(_)) { ("adds", "adcs") } else { ("subs", "sbcs") };
+                        out.push_str(&format!(
+                            "asr x13,x10,#63\n{low} x9,x9,x11\n{high} x10,x10,x12\n\
+                             mvn x14,x13\neor x13,x13,#0x7fffffffffffffff\ncsel x9,x14,x9,vs\ncsel x10,x13,x10,vs\n"
+                        ));
+                    }
+                    BinaryOp::Mul(Mode::Saturating) if !sign => {
+                        multiply(out);
+                        out.push_str("cmp x15,#0\ncsinv x9,x9,xzr,eq\ncsinv x10,x10,xzr,eq\n");
+                    }
+                    BinaryOp::Mul(Mode::Saturating) => {
+                        signed_multiply(out);
+                        out.push_str(
+                            "mvn x14,x13\neor x16,x13,#0x7fffffffffffffff\ncmp x15,#0\ncsel x9,x9,x14,eq\ncsel x10,x10,x16,eq\n",
+                        );
+                    }
+                    BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                        let less = if sign { "lt" } else { "lo" };
+                        compare_flags(out, matches!(op, BinaryOp::Max(_)));
+                        out.push_str(&format!("csel x9,x9,x11,{less}\ncsel x10,x10,x12,{less}\n"));
+                    }
+                    BinaryOp::ThreeWay => {
+                        let less = if sign { "lt" } else { "lo" };
+                        compare_flags(out, false);
+                        out.push_str(&format!(
+                            "cset x13,{less}\ncmp x9,x11\nccmp x10,x12,#0,eq\ncset x14,ne\nsub x9,x14,x13,lsl #1\n"
+                        ));
+                    }
+                    BinaryOp::RotateLeft | BinaryOp::RotateRight => {
+                        if op == BinaryOp::RotateRight {
+                            out.push_str("neg x11,x11\n");
+                        }
+                        out.push_str(
+                            "and x11,x11,#127\ntbz x11,#6,1f\nmov x13,x9\nmov x9,x10\nmov x10,x13\n\
+                             1:\nands x11,x11,#63\nb.eq 2f\nneg x14,x11\nlsr x13,x9,x14\nlsr x16,x10,x14\n\
+                             lsl x10,x10,x11\norr x10,x10,x13\nlsl x9,x9,x11\norr x9,x9,x16\n2:\n",
+                        );
+                    }
                     BinaryOp::Div(Mode::Strict | Mode::Wrapping) | BinaryOp::Rem(Mode::Strict | Mode::Wrapping) => {
                         divide(out, sign, matches!(op, BinaryOp::Rem(_)))
                     }
@@ -121,17 +189,118 @@ impl<'a> Context<'a> {
         }
         Ok(true)
     }
+
+    /// Lowers an overflowing operation on 128-bit integers, if it is one.
+    pub(crate) fn overflowing_wide(
+        &mut self,
+        frame: &Frame,
+        dest: Slot,
+        op: WideOp,
+        args: &[Operand],
+    ) -> Result<bool, String> {
+        let (off, product) = self.field(dest.ty, 0, 0)?;
+        let (flag, _) = self.field(dest.ty, 0, 1)?;
+        let View::Scalar(ty) = self.types.view(product) else {
+            return Ok(false);
+        };
+        if !is_wide(ty) {
+            return Ok(false);
+        }
+        if args.len() != 2 {
+            return Err(format!("unsupported {op:?} with a carry on {ty:?}"));
+        }
+        let out = &mut self.code;
+        pair(out, frame, args[0], ty, 9, 10)?;
+        pair(out, frame, args[1], ty, 11, 12)?;
+        let sign = abi::signed(ty);
+        match (op, sign) {
+            (WideOp::OverflowingAdd, _) => {
+                out.push_str("adds x9,x9,x11\nadcs x10,x10,x12\n");
+                out.push_str(if sign { "cset x15,vs\n" } else { "cset x15,hs\n" });
+            }
+            (WideOp::OverflowingSub, _) => {
+                out.push_str("subs x9,x9,x11\nsbcs x10,x10,x12\n");
+                out.push_str(if sign { "cset x15,vs\n" } else { "cset x15,lo\n" });
+            }
+            (WideOp::OverflowingMul, false) => multiply(out),
+            (WideOp::OverflowingMul, true) => signed_multiply(out),
+            _ => return Err(format!("unsupported {op:?} on {ty:?}")),
+        }
+        super::frame::address(out, 12, dest.offset + off);
+        out.push_str("stp x9,x10,[x12]\n");
+        super::frame::address(out, 12, dest.offset + flag);
+        out.push_str("strb w15,[x12]\n");
+        Ok(true)
+    }
+}
+
+/// Negates the pair in `lo` and `hi` where `s` is all ones, and keeps it where `s` is zero.
+fn negate(out: &mut String, lo: u32, hi: u32, s: u32) {
+    out.push_str(&format!(
+        "eor x{lo},x{lo},x{s}\neor x{hi},x{hi},x{s}\nsubs x{lo},x{lo},x{s}\nsbc x{hi},x{hi},x{s}\n"
+    ));
+}
+
+/// Sets the flags so that `lt` or `lo` holds if the left pair is less than the
+/// right one, or, swapped, greater.
+fn compare_flags(out: &mut String, swap: bool) {
+    out.push_str(if swap { "cmp x11,x9\nsbcs xzr,x12,x10\n" } else { "cmp x9,x11\nsbcs xzr,x10,x12\n" });
+}
+
+/// The low 128 bits of the unsigned product in x9 and x10, and in x15
+/// whether the whole product needs more.
+fn multiply(out: &mut String) {
+    out.push_str(
+        "cmp x10,#0\nccmp x12,#0,#4,ne\ncset x15,ne\n\
+         umulh x13,x10,x11\ncmp x13,#0\ncset x16,ne\norr x15,x15,x16\n\
+         umulh x13,x9,x12\ncmp x13,#0\ncset x16,ne\norr x15,x15,x16\n\
+         mul x13,x10,x11\nmul x14,x9,x12\numulh x16,x9,x11\n\
+         adds x16,x16,x13\ncset x17,hs\norr x15,x15,x17\n\
+         adds x16,x16,x14\ncset x17,hs\norr x15,x15,x17\n\
+         mul x9,x9,x11\nmov x10,x16\n",
+    );
+}
+
+/// As `multiply`, of the magnitudes, and then signed. x13 is all ones if
+/// the product is negative.
+fn signed_multiply(out: &mut String) {
+    out.push_str("asr x13,x10,#63\nasr x14,x12,#63\neor x15,x13,x14\nfmov d17,x15\n");
+    negate(out, 9, 10, 13);
+    negate(out, 11, 12, 14);
+    multiply(out);
+    // A magnitude of 2^127 or more overflows, unless it is exactly 2^127 and negative.
+    out.push_str(
+        "fmov x13,d17\nlsr x14,x10,#63\nmov x16,#0x8000000000000000\ncmp x10,x16\n\
+         ccmp x9,#0,#0,eq\nccmp x13,#0,#4,eq\ncset x16,ne\nbic x14,x14,x16\norr x15,x15,x14\n",
+    );
+    negate(out, 9, 10, 13);
+}
+
+/// Rounds the integer in x9 and x10 to the nearest float, into x9. Its
+/// magnitude shifts down to 64 bits, and a lost bit sets the lowest one, so
+/// that the conversion rounds the same way. Then the float scales back up.
+fn to_float(out: &mut String, signed: bool, double: bool) {
+    let (s, r, bias, fraction) = if double { ("d", "x", 1023 + 64, 52) } else { ("s", "w", 127 + 64, 23) };
+    if signed {
+        out.push_str("asr x15,x10,#63\n");
+        negate(out, 9, 10, 15);
+    }
+    out.push_str(&format!(
+        "cbnz x10,1f\nucvtf {s}0,x9\nb 2f\n\
+         1:\nclz x13,x10\nlsl x14,x10,x13\nlsr x16,x9,#1\nmov x17,#63\nsub x17,x17,x13\nlsr x16,x16,x17\n\
+         orr x14,x14,x16\nlsl x16,x9,x13\ncmp x16,#0\ncset x16,ne\norr x14,x14,x16\n\
+         ucvtf {s}0,x14\nmov x16,#{bias}\nsub x16,x16,x13\nlsl x16,x16,#{fraction}\nfmov {s}1,{r}16\nfmul {s}0,{s}0,{s}1\n2:\n"
+    ));
+    if signed {
+        out.push_str(&format!("fneg {s}1,{s}0\ncmp x15,#0\nfcsel {s}0,{s}1,{s}0,ne\n"));
+    }
+    out.push_str(&format!("fmov {r}9,{s}0\n"));
 }
 
 /// MIR has checked the divisor and the signed overflow. Signed operands
 /// divide as magnitudes: the quotient takes the sign of both, the remainder
 /// that of the dividend.
 fn divide(out: &mut String, sign: bool, remainder: bool) {
-    let negate = |out: &mut String, lo: u32, hi: u32, s: u32| {
-        out.push_str(&format!(
-            "eor x{lo},x{lo},x{s}\neor x{hi},x{hi},x{s}\nsubs x{lo},x{lo},x{s}\nsbc x{hi},x{hi},x{s}\n"
-        ));
-    };
     if sign {
         out.push_str("asr x15,x10,#63\nasr x16,x12,#63\neor x17,x15,x16\nfmov d17,x17\nfmov d18,x15\n");
         negate(out, 9, 10, 15);

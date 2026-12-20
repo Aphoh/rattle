@@ -166,11 +166,11 @@ Copy `build/arm64-diff` to AArch64 Linux and run `./run-diff.sh`.
 
 ## Current limits
 
-* The front end still assumes x86-64 Linux: `cfg(target_arch)` means
-  x86-64. A `std` built through `tests/rattle-aarch64` reports `aarch64`
-  as `std::env::consts::ARCH`. Avoid target-specific source and layout
-  assumptions. The example's AMD64 assembly codec is
-  outside the scope of this tool.
+* A crate built through `tests/rattle-aarch64` sees `aarch64` as
+  `cfg(target_arch)`, and its `std` reports it as
+  `std::env::consts::ARCH`. Avoid target-specific layout assumptions.
+  The zlib example's AMD64 assembly codec and the ray tracer's AVX2
+  kernel are outside the scope of this tool.
 * The runtime supplies argument and environment ranges, memory mapping,
   bulk memory helpers, futex operations, thread creation with per-thread
   local-exec TLS, and the system calls that the x86-64 runtime allows
@@ -181,8 +181,9 @@ Copy `build/arm64-diff` to AArch64 Linux and run `./run-diff.sh`.
   `pthread_create`, and a thread that C started drops its Rattle thread
   locals as it ends.
 * The whole-program ABI is internal. C calls in both directions follow
-  AAPCS64; Rust FFI is unsupported. Floating point, 128-bit arithmetic,
-  SIMD and intrinsics have partial coverage. The backend rejects
+  AAPCS64, and Rust FFI goes through the shims that `rattle shims`
+  writes. Floating point, 128-bit arithmetic, SIMD and intrinsics have
+  partial coverage. The backend rejects
   unsupported MIR forms. Passing the tests covers the programs and inputs
   exercised, without establishing AMD64 parity.
 
