@@ -21,27 +21,35 @@ __rt_tls:
     .zero 32
 .size __rt_tls,.-__rt_tls
 
-// Each thread's stack: the limit that functions check, and the limit and
-// top of the thread's own stack. A function whose frame would end below the
-// first stops the program with brk, as an overflow, before it writes the
+// Each thread's runtime words, which `words` addresses. At 0, the limit that
+// functions check, which x28 holds too; at 8 and 16 the limit and top of the
+// thread's own stack; at 24 whether C started the thread; at 32 and 40 the
+// thread's own limit and top while a call from C borrows a region; at 48 how
+// many such calls haven't returned. A function whose frame would end below
+// the limit stops the program with brk, as an overflow, before it writes the
 // frame. Code that C calls, or that a call to C returns to, may be on a stack
-// of C's own, where the first is zero, which never stops one. Threads that C
-// starts have only zeros.
+// of C's own, where the limit is zero, which never stops one. Threads that C
+// starts have only zeros. A thread that C started keeps its locals until its
+// calls have returned, as a coroutine may finish its call from one of C's
+// destructors.
+// Without C the words are the 64 bytes below the thread pointer, so that
+// .tbss holds only the program's thread locals. With C (__rt_hosted), libc
+// owns that memory, and they are thread locals.
+.ifdef __rt_hosted
 .section .tbss,"awT",%nobits
 .balign 8
-.globl __rt_stack
-.hidden __rt_stack
-.type __rt_stack,%tls_object
-__rt_stack:
-    .zero 48
-.size __rt_stack,.-__rt_stack
-
-// How many calls from C that borrowed a region haven't returned. A thread
-// that C started keeps its locals until they have, as a coroutine may finish
-// its call from one of C's destructors.
-.balign 8
-__rt_calls:
-    .zero 8
+__rt_words:
+    .zero 64
+.endif
+.macro words reg
+    mrs \reg,tpidr_el0
+.ifdef __rt_hosted
+    add \reg,\reg,#:tprel_hi12:__rt_words,lsl #12
+    add \reg,\reg,#:tprel_lo12_nc:__rt_words
+.else
+    sub \reg,\reg,#64
+.endif
+.endm
 
 // One more than the pthread key whose destructor ends threads that foreign
 // code started, or 0 without C.
@@ -115,11 +123,13 @@ _start:
 end _start
 
 function main
-    stp x29,x30,[sp,#-32]!
-    .cfi_def_cfa_offset 32
-    .cfi_offset 29,-32
-    .cfi_offset 30,-24
+    stp x29,x30,[sp,#-48]!
+    .cfi_def_cfa_offset 48
+    .cfi_offset 29,-48
+    .cfi_offset 30,-40
     mov x29,sp
+    str x28,[sp,#32]
+    .cfi_offset 28,-16
     stp x0,x1,[sp,#16]
     mov x10,x0
     mov x11,x1
@@ -153,7 +163,9 @@ function main
     bl __rt_ignore_pipes
     bl __rt_main
     and x0,x0,#255
-    ldp x29,x30,[sp],#32
+    ldr x28,[sp,#32]
+    ldp x29,x30,[sp],#48
+    .cfi_restore 28
     .cfi_restore 29
     .cfi_restore 30
     .cfi_def_cfa_offset 0
@@ -387,13 +399,16 @@ function __rt_main_tls
     .cfi_offset 29,-16
     .cfi_offset 30,-8
     mov x29,sp
+    // A page for the runtime's words, below whole pages of thread locals.
     bl __rt_tls_size
-    add x9,x10,x11
+    sub x9,x10,x12
+    add x9,x9,#0xfff
+    and x9,x9,#-4096
+    add x9,x9,#4096
     bl __rt_map
     cbz x9,1f
-    sub x13,x11,#1
-    add x9,x9,x13
-    bic x9,x9,x13
+    add x9,x9,#4096
+    sub x9,x9,x12
     bl __rt_tls_fill
     msr tpidr_el0,x9
     ldp x29,x30,[sp],#16
@@ -522,11 +537,10 @@ end __rt_ignore_pipes
 
 // Gives this thread a stack from limit x12 to top x13.
 function __rt_set_stack
-    mrs x11,tpidr_el0
-    add x11,x11,#:tprel_hi12:__rt_stack,lsl #12
-    add x11,x11,#:tprel_lo12_nc:__rt_stack
+    words x11
     stp x12,x13,[x11,#32]
     stp x12,x12,[x11]
+    mov x28,x12
     mov x12,#1
     stp x13,x12,[x11,#16]
     ret
@@ -537,9 +551,7 @@ end __rt_set_stack
 // part of that stack: a caller just below the limit is still on it, and has
 // overflowed. Changes only x9 to x11.
 function __rt_stack_enter
-    mrs x9,tpidr_el0
-    add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
-    add x9,x9,#:tprel_lo12_nc:__rt_stack
+    words x9
     ldr x10,[x9,#8]
     ldr x11,=__rt_reserve_bytes
     sub x10,x10,x11
@@ -551,8 +563,10 @@ function __rt_stack_enter
     b.hi 1f
     ldr x10,[x9,#8]
     str x10,[x9]
+    mov x28,x10
     ret
 1:  str xzr,[x9]
+    mov x28,xzr
     ret
 end __rt_stack_enter
 
@@ -666,10 +680,13 @@ function __rt_spawn
     add x11,x11,x12
     add x11,x11,#0x10000
     str x11,[sp,#32]
+    // Whole pages of thread locals end the region.
     bl __rt_tls_size
     ldr x13,[sp,#32]
-    add x14,x13,x11
-    add x14,x14,x10
+    sub x14,x10,x12
+    add x14,x14,#0xfff
+    and x14,x14,#-4096
+    add x14,x14,x13
     str x14,[sp,#40]
     mov x9,x14
     bl __rt_map
@@ -686,17 +703,16 @@ function __rt_spawn
 .Lspawn_unguarded:
     ldr x13,[sp,#32]
     add x9,x15,x13
-    sub x13,x11,#1
-    add x9,x9,x13
-    bic x9,x9,x13
+    sub x9,x9,x12
     bl __rt_tls_fill
     ldp x16,x17,[sp,#16]
     ldr x14,[sp,#40]
     // CLONE_VM, FS, FILES, SIGHAND, THREAD and SYSVSEM, as on x86-64. The
     // thread sets its own TPIDR_EL0, which needs no help from Linux.
+    // The stack starts below the runtime's words.
     mov x0,#0x0f00
     movk x0,#0x5,lsl #16
-    mov x1,x9
+    sub x1,x9,#64
     mov x2,xzr
     mov x3,x9
     mov x4,xzr
@@ -790,7 +806,7 @@ function __rt_spawn
     ldr x12,=__rt_reserve_bytes
     add x12,x12,x15
     add x12,x12,#0x10000
-    mrs x13,tpidr_el0
+    mov x13,sp
     bl __rt_set_stack
     mov x29,xzr
     mov x30,xzr
@@ -823,9 +839,7 @@ end __rt_spawn
 // names the thread's own stack again: if C switches between coroutines, calls
 // may return in any order.
 function __rt_from_c
-    mrs x9,tpidr_el0
-    add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
-    add x9,x9,#:tprel_lo12_nc:__rt_stack
+    words x9
     ldp x10,x11,[x9,#8]
     ldr x12,=__rt_reserve_bytes
     sub x10,x10,x12
@@ -885,9 +899,7 @@ function __rt_from_c
     ldr x12,=__rt_reserve_bytes
     add x12,x12,x9
     add x12,x12,#0x10000
-    mrs x14,tpidr_el0
-    add x14,x14,#:tprel_hi12:__rt_stack,lsl #12
-    add x14,x14,#:tprel_lo12_nc:__rt_stack
+    words x14
     stp x12,x12,[x14]
     str x13,[x14,#16]
     // C's stack arguments go to the top of the borrowed region.
@@ -903,12 +915,10 @@ function __rt_from_c
     str x10,[x15,x11]
     add x11,x11,#8
     b 4b
-5:  mrs x10,tpidr_el0
-    add x10,x10,#:tprel_hi12:__rt_calls,lsl #12
-    add x10,x10,#:tprel_lo12_nc:__rt_calls
-    ldr x11,[x10]
+5:  words x10
+    ldr x11,[x10,#48]
     add x11,x11,#1
-    str x11,[x10]
+    str x11,[x10,#48]
     ldp x0,x1,[x29,#16]
     ldp x2,x3,[x29,#32]
     ldp x4,x5,[x29,#48]
@@ -926,15 +936,11 @@ function __rt_from_c
     stp x0,x1,[x29,#16]
     stp d0,d1,[x29,#112]
     stp d2,d3,[x29,#128]
-    mrs x10,tpidr_el0
-    add x10,x10,#:tprel_hi12:__rt_calls,lsl #12
-    add x10,x10,#:tprel_lo12_nc:__rt_calls
-    ldr x11,[x10]
+    words x10
+    ldr x11,[x10,#48]
     sub x11,x11,#1
-    str x11,[x10]
-    mrs x9,tpidr_el0
-    add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
-    add x9,x9,#:tprel_lo12_nc:__rt_stack
+    str x11,[x10,#48]
+    words x9
     ldp x10,x11,[x9,#32]
     stp x10,x10,[x9]
     str x11,[x9,#16]
@@ -978,10 +984,8 @@ function __rt_end_thread
     .cfi_offset 30,-8
     mov x29,sp
     // A call is still out: ask libc to call this again, in its next round.
-    mrs x9,tpidr_el0
-    add x9,x9,#:tprel_hi12:__rt_calls,lsl #12
-    add x9,x9,#:tprel_lo12_nc:__rt_calls
-    ldr x10,[x9]
+    words x9
+    ldr x10,[x9,#48]
     cbz x10,0f
     adrp x10,__rt_key
     ldr x0,[x10,:lo12:__rt_key]
@@ -1007,9 +1011,7 @@ function __rt_end_thread
     b.hs 3f
     strb wzr,[x10],#1
     b 2b
-3:
-    add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
-    add x9,x9,#:tprel_lo12_nc:__rt_stack
+3:  words x9
     str xzr,[x9,#24]
     ldp x29,x30,[sp],#16
     .cfi_restore 29
@@ -1035,6 +1037,8 @@ function __rt_pthread_entry
     .cfi_offset 29,-48
     .cfi_offset 30,-40
     mov x29,sp
+    str x28,[sp,#40]
+    .cfi_offset 28,-8
     ldp x16,x17,[x0]
     ldr x12,[x0,#16]
     stp x16,x17,[sp,#16]
@@ -1047,7 +1051,9 @@ function __rt_pthread_entry
     ldp x16,x0,[sp,#16]
     blr x16
     mov x0,xzr
+    ldr x28,[sp,#40]
     ldp x29,x30,[sp],#48
+    .cfi_restore 28
     .cfi_restore 29
     .cfi_restore 30
     .cfi_def_cfa_offset 0
@@ -1104,7 +1110,9 @@ function __rt_make_room
     str x10,[sp,#16]
     bl __rt_tls_size
     ldr x13,[sp,#16]
-    add x13,x13,x11
+    sub x10,x10,x12
+    add x10,x10,#0xfff
+    and x10,x10,#-4096
     add x13,x13,x10
     str x13,[sp,#16]
     adrp x14,__rt_slots
