@@ -160,10 +160,13 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   blocking read at the new payload pointer plus 524,288 bytes and
   preserves the copied bytes at the syscall. This trace assumes empty
   cache controls, initialized headers, and disjoint buffers and frames.
-  A source trace follows the copy, old-buffer release, cache store and
-  new read for arbitrary input bytes at fixed source addresses. Joining
-  the allocation and the native continuation and relating the native
-  and source address choices remain open.
+  The composed trace begins at the full-vector loop. It preserves
+  the caller across the cache miss and follows an admitted kernel
+  mapping through the copy, cache store, and second read. EOF at that
+  read enters the decoder with the replacement pointer and a 512 KiB
+  length. A source trace follows the copy, old-buffer release, cache
+  store, and next read for arbitrary bytes at fixed source addresses.
+  Relating native and source address choices remains open.
 - `zip-write-call-check` checks the linked stdout request, the bytes
   offered to Linux, and the return from a modeled reply with SIGPIPE
   ignored. It records the bytes written on success and preserves the
@@ -208,6 +211,10 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   each executed `RET` targets a continuation of a certified direct call.
   The checked PC cover accounts for both ordinary and blocking syscall
   replies and the 64 KiB stack probe.
+- `zip-svc-check/src/History.antt` checks that the thread table size and
+  next TID never decrease. A trace between two single-thread endpoints
+  stays single-threaded at every intermediate state, including the
+  composed input-growth trace through decoder entry.
 - `zip-return-slot-syscalls-check` checks the saved link word across
   process steps, given the actual store, syscall buffer, or mapping
   exclusions. Its linked instruction inventory classifies 95 return

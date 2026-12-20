@@ -125,16 +125,16 @@ byte-specific proofs and rerun the native tests on the new file.
    native process and updates its accumulated length on a positive
    reply. The source trace states its memory replies explicitly.
    On a full first read, the linked program computes the growth size.
-   The zeroed allocator issues a modeled 64 KiB-page mapping and
-   returns its payload to the actual main continuation on success,
-   preserving the caller descriptor and the initialized input.
-   One trace follows allocation through the linked 512 KiB prefix
-   copy. Another follows the copy through cache slot 16 and the second
-   blocking read with the initialized prefix intact. The source machine checks the release,
-   cache store, descriptor installation and next read in one trace
-   for arbitrary bytes at two fixed source addresses. The full growth
-   theorem still needs to join the allocation to this continuation and
-   relate the source and native allocations.
+   The linked trace starts at the full-vector loop, follows the
+   zeroed allocator through an admitted 64 KiB-page mapping, copies
+   the initialized 512 KiB prefix, and inserts the old pointer into
+   slot 16. The second blocking read retains the original bytes.
+   EOF on that read reaches the decoder with the replacement
+   address and accumulated length. This trace assumes the caller
+   frame and runtime facts at the loop entry. The source machine
+   checks the release, cache store, descriptor installation and next
+   read for arbitrary bytes at two fixed source addresses. Relating
+   those source allocations to the native mappings remains open.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated
@@ -238,6 +238,12 @@ byte-specific proofs and rerun the native tests on the new file.
    The replay covers all 95 linked return forms and proves that a frame
    restores its original continuation when ordinary stores and kernel
    updates avoid the saved word.
+   A separate trace theorem checks that every intermediate state between
+   two single-thread process states has one table entry and next TID 2.
+   The model never removes entries, and a successful clone increments
+   the next TID. This covers the composed growth trace through decoder
+   entry. The whole-program reachability proof still has to establish the
+   syscall and return invariants on every path.
 7. **Compose and replay.** Connect the existing codec contract to the
    ELF theorem. Replay both AnTT kernels from a fresh cache. Run the same
    ELF on Grace and record the assumptions and results.

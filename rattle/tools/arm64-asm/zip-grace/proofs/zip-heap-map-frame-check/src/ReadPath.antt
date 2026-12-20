@@ -35,7 +35,7 @@ from ZipGraceReadArgs.Growth use GrowthRequest, full_vector_requests_growth, ini
 from ZipGraceReadArgs.Loop use can_read
 from ZipGraceReadArgs.Process use Returned, consumed_payload_survives, reading
 from ZipGraceReadArgs.ReadReply use CallerSnapshot, ReadBufferApart, ReadDescriptor, process_eof_from_snapshot,
-    next_read_uses_vector, process_resumes_input, resume_read_with_vector
+    ReadLoopFrame, next_read_uses_vector, process_resumes_input, resume_read_with_vector
 from ZipGraceReadArgs.Success use next_used, success_pc
 from ZipGraceReadCall use ReadTrap, read_reply_state
 
@@ -147,7 +147,8 @@ disjoint_in_reverse base word i small apart =
 pub first_read_payload :
     (l : Launch) → (trap reply out : LinuxState) → (base : Bits 64) → WaitingInput l trap base →
     evalSvcRel LinuxSvc trap reply → Returned trap reply out (0 # 64) →
-    ((bytes : List (Bits 8)) × (x reply 0 ≡ length bytes # 64) × (readBytes out.mem base (length bytes) ≡ bytes))
+    ((bytes : List (Bits 8)) × (x reply 0 ≡ length bytes # 64) × (readBytes out.mem base (length bytes) ≡ bytes)
+        × (length bytes ≤ 524288))
     ⊎ ((error : ℕ) × (0 < error) × (error < 4096) × (x reply 0 ≡ neg error))
 unfolding BitVec.toNat BitVec.ofNat
 first_read_payload l trap reply out base waiting answer returned =
@@ -167,12 +168,13 @@ first_read_payload l trap reply out base waiting answer returned =
     let exact = consumed_payload_survives trap reply out (0 # 64) returned (λ i small.
         let fit : i < 524288 = rw waiting.read.length at small in
         rw waiting.read.buffer (apart 96 i omega fit, apart 1400 i omega fit, apart 1464 i omega fit)) in
-    rw waiting.read.buffer at exact
+    rw (waiting.read.buffer, waiting.read.length) at exact
 
 pub record ReceivedInput (trap reply out : LinuxState) (base : Bits 64) : Type 0 where
     pub returned : Returned trap reply out (0 # 64)
     pub payload :
-        ((bytes : List (Bits 8)) × (x reply 0 ≡ length bytes # 64) × (readBytes out.mem base (length bytes) ≡ bytes))
+        ((bytes : List (Bits 8)) × (x reply 0 ≡ length bytes # 64) × (readBytes out.mem base (length bytes) ≡ bytes)
+            × (length bytes ≤ 524288))
         ⊎ ((error : ℕ) × (0 < error) × (error < 4096) × (x reply 0 ≡ neg error))
 
 pub launch_with_first_read_reply :
@@ -324,14 +326,22 @@ short_read_then_eof_enters_decoder l ok mask trap reply base waiting answer n po
         base (524288 # 64) (524288 # 64) (n # 64) second.5 second.6 (omega bounded) safe second.4 response.1 response.2 in
     (path.0, path.1, _, procSteps_trans second.3 path.3, path.4)
 
-pub full_first_reply_requests_growth :
+pub record FullInput (l : Launch) (s : LinuxState) (base : Bits 64) : Type 0 where
+    pub pc : s.pc ≡ 0x410fe8 # 64
+    pub frame : ReadLoopFrame l s base initial_capacity initial_capacity initial_capacity
+    pub bytes : List (Bits 8)
+    pub count : length bytes ≡ 524288
+    pub memory : readBytes s.mem base 524288 ≡ bytes
+
+pub full_first_reply_restores_vector :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
     (trap reply : LinuxState) → (base : Bits 64) → (waiting : WaitingInput l trap base) →
     evalSvcRel LinuxSvc trap reply → x reply 0 ≡ initial_capacity →
-    (loop out : LinuxState) × (events : List KernelEvent) ×
-        ProcSteps (reading mask trap) events (singleProcWith mask out) × GrowthRequest loop out
+    (loop : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (reading mask trap) events (singleProcWith mask loop) ×
+        Returned trap reply loop (0 # 64) × FullInput l loop base
 unfolding BitVec.toNat BitVec.ofNat neg success_pc BitVec.sub x
-full_first_reply_requests_growth l ok mask trap reply base waiting answer count =
+full_first_reply_restores_vector l ok mask trap reply base waiting answer count =
     let cap = initial_capacity in
     let resumed = resume_read_with_vector mask l ok waiting.call trap reply base cap base cap cap (0 # 64)
         waiting.caller waiting.descriptor waiting.separate waiting.read answer in
@@ -342,10 +352,27 @@ full_first_reply_requests_growth l ok mask trap reply base waiting answer count 
         let data_ : (len == 0 # 64) ≡ false = ap (λ v. v == 0 # 64) same in
         let zero : 0 # 64 + len ≡ len = BitVec.ext _ _ (grind (toNat_add (0 # 64) len, BitVec.toNat_lt len)) in
         let used : next_used (len == 0 # 64) (0 # 64) len ≡ cap = rw data_ (zero ∙ same) in
-        let frame = subst (ZipGraceReadArgs.ReadReply.ReadLoopFrame l resumed.0 base cap cap) used success.5 in
+        let frame = subst (ReadLoopFrame l resumed.0 base cap cap) used success.5 in
         let pc : resumed.0.pc ≡ 0x410fe8 # 64 = success.3 ∙ ap success_pc data_ in
-        let request = full_vector_requests_growth {svc = NoSvc} l ok resumed.0 pc resumed.3.running base frame in
-        let steps = lift_pure_running mask request.1 request.2.running in
-        (resumed.0, request.0, _, procSteps_trans resumed.2 steps.1, request.2)
+        let payload = first_read_payload l trap reply resumed.0 base waiting answer resumed.3 in
+        elim payload [
+          inl data_ ↦
+            let n : length data_.0 ≡ 524288 = grind (data_.3, ap toNat (sym data_.1 ∙ count)) in
+            (resumed.0, resumed.1, resumed.2, resumed.3,
+                record { pc = pc; frame = frame; bytes = data_.0; count = n; memory = subst (λ k. readBytes resumed.0.mem base k ≡ data_.0) n data_.2; })
+        | inr failed ↦ absurd (grind (failed.1, failed.2, ap toNat (sym failed.3 ∙ count)))
+        ]
     | inr failed ↦ absurd (grind (failed.1, failed.2, ap toNat (sym failed.3 ∙ count)))
     ]
+
+pub full_first_reply_requests_growth :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (trap reply : LinuxState) → (base : Bits 64) → (waiting : WaitingInput l trap base) →
+    evalSvcRel LinuxSvc trap reply → x reply 0 ≡ initial_capacity →
+    (loop out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (reading mask trap) events (singleProcWith mask out) × GrowthRequest loop out
+full_first_reply_requests_growth l ok mask trap reply base waiting answer count =
+    let first = full_first_reply_restores_vector l ok mask trap reply base waiting answer count in
+    let request = full_vector_requests_growth {svc = NoSvc} l ok first.0 first.4.pc first.3.running base first.4.frame in
+    let steps = lift_pure_running mask request.1 request.2.running in
+    (first.0, request.0, _, procSteps_trans first.2 steps.1, request.2)

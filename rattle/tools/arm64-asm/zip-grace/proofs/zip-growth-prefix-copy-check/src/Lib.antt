@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 pub mod CacheRead
+pub mod CacheMiss
+pub mod SizedGrowth
 -- Apply the existing linked copy-loop proof at main's growth call.
 from AArch64.Linux.Abi use k64
 from AArch64.Linux.Facts use read8_agree, read64_agree
@@ -181,25 +183,33 @@ copies_prefix_and_calls_cache {svc} l ok s pc running old new tag pointer frame 
         prepared.prefix_locals 120 omega ∙ keeps_word 120 omega ∙ copy.replacement_capacity,
         prepared.prefix_locals 96 omega ∙ keeps_word 96 omega ∙ copy.used)
 
-pub process_allocates_and_copies_prefix :
+pub record GrowthInput (l : Launch) (s : LinuxState) (map old : Bits 64) : Type 0 where
+    pub frame : ReadLoopFrame l s old initial_capacity initial_capacity initial_capacity
+    pub capacity_slot : Mem-read64 s.mem (s.sp + 112 # 64) ≡ initial_capacity
+    pub size_slot : Mem-read64 s.mem (s.sp + 120 # 64) ≡ grown_capacity
+    pub old_perms : (i : ℕ) → i < 524288 → Mem-perm s.mem (old + i # 64) ≡ some Perm-rw
+    pub old_outside : (i : ℕ) → i < 524288 → RequestOutside s (old + i # 64)
+    pub old_frame : (i : ℕ) → i < 524288 → Outside s.sp 1816 (old + i # 64)
+    pub separated : Apart (map + 64 # 64) 524288 old 524288
+
+pub record GrownInput (l : Launch) (s allocated : LinuxState) (map old : Bits 64) : Type 0 where
+    pub alloc : MainResult s allocated map
+    pub frame : ReadLoopFrame l allocated old initial_capacity initial_capacity initial_capacity
+    pub capacity_slot : Mem-read64 allocated.mem (allocated.sp + 112 # 64) ≡ initial_capacity
+    pub size_slot : Mem-read64 allocated.mem (allocated.sp + 120 # 64) ≡ grown_capacity
+    pub admissible : PrefixAdmission allocated old (map + 64 # 64)
+    pub old_bytes : readBytes allocated.mem old 524288 ≡ readBytes s.mem old 524288
+
+pub process_allocates_input :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
     (s : LinuxState) → ZeroedEntry s → AllocationFrame s → EmptyRuntime s → s.os.page ≡ k64 →
-    (map old : Bits 64) → 0 < toNat map → Free (gam s (at_mmap s)) map mapped_bytes →
-    ReadLoopFrame l s old initial_capacity initial_capacity initial_capacity →
-    Mem-read64 s.mem (s.sp + 112 # 64) ≡ initial_capacity →
-    Mem-read64 s.mem (s.sp + 120 # 64) ≡ grown_capacity →
-    ((i : ℕ) → i < 524288 → Mem-perm s.mem (old + i # 64) ≡ some Perm-rw) →
-    ((i : ℕ) → i < 524288 → RequestOutside s (old + i # 64)) →
-    ((i : ℕ) → i < 524288 → Outside s.sp 1816 (old + i # 64)) →
-    Apart (map + 64 # 64) 524288 old 524288 →
-    (allocated entry out : LinuxState) × (events : List KernelEvent) ×
-        ProcSteps (singleProcWith mask s) events (singleProcWith mask out) × MainResult s allocated map ×
-        PrefixCopied l allocated entry out old (map + 64 # 64) ×
-        (readBytes out.mem (map + 64 # 64) 524288 ≡ readBytes s.mem old 524288)
+    (map old : Bits 64) → 0 < toNat map → Free (gam s (at_mmap s)) map mapped_bytes → GrowthInput l s map old →
+    (allocated : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (singleProcWith mask allocated) × GrownInput l s allocated map old
 unfolding AArch64.Memory.Mem-readSized BitVec.toNat BitVec.ofNat BitVec.sub BitVec.add cellPerm Mem-perm
-process_allocates_and_copies_prefix l ok mask s request alloc_frame runtime page map old positive free
-        frame cap size old_perms old_outside old_frame disjoint =
-    let (allocated, _, mapping, grow, text) =
+process_allocates_input l ok mask s request alloc_frame runtime page map old positive free input =
+    let frame = input.frame in
+    let (allocated, events, mapping, grow, text) =
         process_growth_allocation_returns_to_main l ok mask s request frame.text alloc_frame runtime page map positive free in
     let v = frame.vector in
     let caller_cell = λ (i : ℕ) (h : i < 1816).
@@ -228,19 +238,39 @@ process_allocates_and_copies_prefix l ok mask s request alloc_frame runtime page
     } in
     let new = map + 64 # 64 in
     let old_cell = λ (i : ℕ) (h : i < 524288).
-        grow.old_cells (old + i # 64) (old_outside i h) (writable_was_used s (old + i # 64) (old_perms i h)) in
+        grow.old_cells (old + i # 64) (input.old_outside i h)
+            (writable_was_used s (old + i # 64) (input.old_perms i h)) in
     let admitted : PrefixAdmission allocated old new = record {
-        stack = rw grow.sp frame.high; roof = rw grow.sp v.roof; separated = disjoint;
-        source = λ i h. ap cellPerm (old_cell i h) ∙ old_perms i h;
+        stack = rw grow.sp frame.high; roof = rw grow.sp v.roof; separated = input.separated;
+        source = λ i h. ap cellPerm (old_cell i h) ∙ input.old_perms i h;
         destination = λ i h. grow.new_permissions (new + i # 64)
             (grind only (h, free.1)) (grind only (h, free.1));
-        outside_frame = λ i h. rw grow.sp (old_frame i h);
+        outside_frame = λ i h. rw grow.sp (input.old_frame i h);
     } in
+    (allocated, events, mapping, record {
+        alloc = grow; frame = grown_frame; admissible = admitted;
+        capacity_slot = caller_word 112 omega ∙ input.capacity_slot;
+        size_slot = caller_word 120 omega ∙ input.size_slot;
+        old_bytes = read_equal allocated.mem s.mem old old 524288 (λ i h.
+            read8_agree allocated.mem s.mem (old + i # 64) (old_cell i h));
+    })
+
+pub process_allocates_and_copies_prefix :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → ZeroedEntry s → AllocationFrame s → EmptyRuntime s → s.os.page ≡ k64 →
+    (map old : Bits 64) → 0 < toNat map → Free (gam s (at_mmap s)) map mapped_bytes → GrowthInput l s map old →
+    (allocated entry out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (singleProcWith mask out) × MainResult s allocated map ×
+        PrefixCopied l allocated entry out old (map + 64 # 64) ×
+        (readBytes out.mem (map + 64 # 64) 524288 ≡ readBytes s.mem old 524288)
+unfolding AArch64.Memory.Mem-readSized
+process_allocates_and_copies_prefix l ok mask s request alloc_frame runtime page map old positive free input =
+    let (allocated, _, mapping, facts) =
+        process_allocates_input l ok mask s request alloc_frame runtime page map old positive free input in
+    let grow = facts.alloc in let new = map + 64 # 64 in
     let (entry, prep, call) = successful_growth_calls_copy {svc = NoSvc} l ok allocated grow.pc grow.running
-        old new grow.status_word grow.pointer_word grown_frame
-        (caller_word 112 omega ∙ cap) (caller_word 120 omega ∙ size) in
-    let (out, transfer, result) = copies_initialized_prefix {svc = NoSvc} l ok allocated entry text old new call admitted in
-    let prefix = result.bytes ∙ read_equal allocated.mem s.mem old old 524288 (λ i h.
-        read8_agree allocated.mem s.mem (old + i # 64) (old_cell i h)) in
+        old new grow.status_word grow.pointer_word facts.frame facts.capacity_slot facts.size_slot in
+    let (out, transfer, result) =
+        copies_initialized_prefix {svc = NoSvc} l ok allocated entry facts.frame.text old new call facts.admissible in
     (allocated, entry, out, _, procSteps_trans mapping (lift_pure_running mask (steps_app prep transfer) result.running).1,
-        grow, result, prefix)
+        grow, result, result.bytes ∙ facts.old_bytes)

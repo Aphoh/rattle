@@ -86,7 +86,8 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-heap-map-frame-check zip-map-live-gate-check zip-deterministic-prefix-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check \
     zip-write-call-check zip-heap-map-refusal-scan-check zip-main-read-mir-check \
-    zip-growth-alloc-check zip-growth-map-body-check zip-nonnull-keep-check zip-growth-prefix-copy-check; do
+    zip-growth-alloc-check zip-growth-map-body-check zip-nonnull-keep-check zip-large-cache-take-check \
+    zip-growth-prefix-copy-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
@@ -106,6 +107,7 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceMainReadMir.Pair.first_requests_agree \
     --show ZipGraceMainReadMir.Success.receives_positive_read \
     --show ZipGraceHeapMapFrame.ReadPath.full_first_reply_requests_growth \
+    --show ZipGraceHeapMapFrame.ReadPath.full_first_reply_restores_vector \
     --show ZipGraceReadArgs.Growth.cache_miss_calls_zeroed \
     --show ZipGraceReadArgs.GrowthCopy.successful_growth_calls_copy \
     --show ZipGraceReadArgs.GrowthInstall.replacement_vector_requests_read \
@@ -117,6 +119,11 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceGrowthPrefixCopy.process_allocates_and_copies_prefix \
     --show ZipGraceNonnullKeep.Outer.process_returns_through_give_back \
     --show ZipGraceGrowthPrefixCopy.CacheRead.copies_releases_and_requests_second_read \
+    --show ZipGraceLargeCacheTake.Main.process_take_and_keep_return_to_miss \
+    --show ZipGraceGrowthPrefixCopy.CacheMiss.process_large_miss_enters_zeroed \
+    --show ZipGraceGrowthPrefixCopy.CacheRead.process_grows_and_requests_second_read \
+    --show ZipGraceGrowthPrefixCopy.CacheMiss.process_cache_miss_and_growth_enters_decoder \
+    --show ZipGraceGrowthPrefixCopy.SizedGrowth.process_full_vector_grows_into_decoder \
     --show ZipGraceReadArgs.GrowthRelease.releases_old_prefix_buffer \
     --show ZipGraceReadArgs.GrowthGiveBack.give_back_calls_keep \
     --show ZipGraceMainReadMir.Growth.Main.after_exact_full_reply \
@@ -133,6 +140,7 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceRunnerPrefix.launch_runner_first_iteration_without_retry \
     --show ZipGraceExit.exits_from_main \
     --show GraceZipWholeSvc.Single.single_from_launch \
+    --show GraceZipWholeSvc.History.one_thread_at_every_split \
     --show GraceZipReturnSlotSyscalls.Connect.returns_after_saved_pair \
     --show ZipGraceReadArgs.Process.process_eof_calls_decoder \
     --show ZipGraceReadArgs.AllocationAbort.allocation_failure_traps \

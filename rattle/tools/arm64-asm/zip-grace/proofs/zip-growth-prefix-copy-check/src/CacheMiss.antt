@@ -1,0 +1,226 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The large cache lookup follows the linked null path into the zeroed allocator.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use allPerm_agree, read8_agree, read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Free, LinuxState, LinuxSvc, readBytes, x
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-allPerm, Mem-canWrite, Mem-perm, Mem-read64, Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside
+from AArch64.Proofs.Sym use gam
+from AArch64.Semantics use evalSvcRel
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+from ZipGraceFirstHeapMap use heap_gate
+from ZipGraceGrowthAlloc use AllocationFrame, EmptyRuntime, ZeroedEntry, all_frames, at_mmap, mapped_bytes
+from ZipGraceGrowthPrefixCopy use GrowthInput, read_equal
+from ZipGraceGrowthPrefixCopy.CacheRead use CacheOutsideAllocator, GrowthReadFrame, WatchedWord, process_grows_and_enters_decoder_on_eof
+from ZipGraceLargeCacheTake use FrameOutside, TakeEntry
+from ZipGraceLargeCacheTake.Keep use ControlsOutside
+from ZipGraceLargeCacheTake.Main use CallerFrame, process_take_and_keep_return_to_miss
+from ZipGraceMainEntry use TextIntact
+from ZipGraceNonnullKeep use header, slot16
+from ZipGraceNullKeep use KeepStack, NullControls, first_control, frame_size, second_control
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+from ZipGraceReadArgs.Decode use DecoderEntry
+from ZipGraceReadArgs.Growth use CacheMissFrame, cache_miss_calls_zeroed, initial_capacity
+from ZipGraceReadArgs.ReadReply use ReadBufferApart
+
+pub record ZeroedSetup (l : Launch) (s q : LinuxState) : Type 0 where
+    pub entry : ZeroedEntry q
+    pub text : TextIntact l q
+    pub frame : AllocationFrame q
+    pub runtime : EmptyRuntime q
+    pub sp : q.sp ≡ s.sp
+    pub descriptor : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub stack_limit : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub thread : q.tpidrEl0 ≡ s.tpidrEl0
+    pub os : q.os ≡ s.os
+    pub perms : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub controls : NullControls q
+    pub cells : (a : Bits 64) → FrameOutside s frame_size a → ControlsOutside a →
+        Outside (s.sp + 128 # 64) 8 a → q.mem.cells a ≡ s.mem.cells a
+
+pub process_large_miss_enters_zeroed :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → TakeEntry s → TextIntact l s → AllocationFrame s →
+    toNat s.sp + 136 < 2 ^ 64 → ((i : ℕ) → i < 136 → Mem-perm s.mem (s.sp + i # 64) ≡ some Perm-rw) →
+    NullControls s → EmptyRuntime s →
+    (q : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × ZeroedSetup l s q
+unfolding AArch64.Memory.Mem-readSized Mem-canWrite BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+process_large_miss_enters_zeroed l ok mask s take text f roof caller_stack controls env =
+    let stack : KeepStack s = record {
+        aligned = f.aligned; room = omega f.space;
+        guard = grind only (f.limit, f.space, f.cap);
+        writable = λ i h.
+            let a : s.sp - frame_size # 64 + i # 64 ≡ s.sp - all_frames # 64 + (all_frames - frame_size + i) # 64 =
+                BitVec.ext _ _ (grind only (f.space, f.cap, h)) in
+            rw a (f.writable (all_frames - frame_size + i) (omega h));
+    } in
+    let caller : CallerFrame s = record {
+        aligned = f.aligned; room = omega f.space; roof = roof; writable = caller_stack; size_slot = f.size;
+    } in
+    let (miss, _, running, state, text') = process_take_and_keep_return_to_miss l ok mask s take text stack caller controls in
+    let before : CacheMissFrame miss = record {
+        aligned = rw state.sp f.aligned; high = rw state.sp (omega f.space); roof = rw state.sp roof;
+        stack = λ i h. rw state.sp (state.permissions (s.sp + i # 64) ∙ caller_stack i h);
+        size = state.saved_size; miss = state.saved_null;
+    } in
+    let (q, route, result) = cache_miss_calls_zeroed {svc = NoSvc} l ok miss text' state.pc state.running before in
+    let sp = result.sp ∙ state.sp in
+    let bound = result.stack_limit ∙ state.stack_limit in
+    let perms = λ (a : Bits 64). ap (λ m. Mem-perm m a) result.mem ∙ state.permissions a in
+    let cells = λ (a : Bits 64) (stack_away : FrameOutside s frame_size a) (control_away : ControlsOutside a)
+        (caller_away : Outside (s.sp + 128 # 64) 8 a).
+        ap (λ m. m.cells a) result.mem ∙ state.cells a stack_away control_away caller_away in
+    let global_cells = λ (a : Bits 64) (lo : 0x4600b8 ≤ toNat a) (hi : toNat a + 8 ≤ 0x47f010)
+        (side : (i : ℕ) → i < 8 → ControlsOutside (a + i # 64)) (i : ℕ) (small : i < 8).
+        cells (a + i # 64) (inl (grind only (hi, f.space, f.cap, small))) (side i small)
+            (grind only (hi, f.space, roof, small)) in
+    let tls = global_cells (0x47f008 # 64) omega omega (λ i h. inr (grind only h)) in
+    let gate = global_cells heap_gate omega omega (λ i h. inl (grind only h)) in
+    (q, _, procSteps_trans running (lift_pure_running mask route result.running).1,
+      record {
+        entry = record { pc = result.pc; running = result.running; size = result.size;
+            alignment = result.alignment; link = result.link; };
+        text = λ a lo hi. ap (λ m. m.cells a) result.mem ∙ text' a lo hi;
+        frame = record {
+            aligned = rw sp f.aligned; space = rw sp f.space; cap = rw sp f.cap;
+            limit = rw (sp, bound) f.limit;
+            writable = λ i h. rw sp (perms (s.sp - all_frames # 64 + i # 64) ∙ f.writable i h);
+            size = rw (result.mem, result.sp) state.saved_size;
+        };
+        runtime = record {
+            thread = result.thread ∙ state.thread ∙ env.thread;
+            tls_readable = allPerm_agree q.mem s.mem Option-r (0x47f008 # 64) 8 tls ∙ env.tls_readable;
+            no_handler = read64_agree q.mem s.mem (0x47f008 # 64) tls ∙ env.no_handler;
+            gate = read64_agree q.mem s.mem heap_gate gate ∙ env.gate;
+            gate_w = allPerm_agree q.mem s.mem (λ p. Option-w p && not (Option-x p)) heap_gate 8 gate ∙ env.gate_w;
+            gate_r = allPerm_agree q.mem s.mem Option-r heap_gate 8 gate ∙ env.gate_r;
+        };
+        sp = sp; descriptor = result.descriptor ∙ state.descriptor;
+        stack_limit = bound; thread = result.thread ∙ state.thread; os = result.os ∙ state.os;
+        perms = perms; cells = cells;
+        controls = record {
+            first = ap (λ m. Mem-read64 m first_control) result.mem ∙ state.controls.first;
+            second = ap (λ m. Mem-read64 m second_control) result.mem ∙ state.controls.second;
+            first_writable = ap (λ m. Mem-canWrite m first_control 8) result.mem ∙ state.controls.first_writable;
+            first_readable = ap (λ m. Mem-allPerm m Option-r first_control 8) result.mem ∙ state.controls.first_readable;
+            second_writable = ap (λ m. Mem-canWrite m second_control 8) result.mem ∙ state.controls.second_writable;
+            second_readable = ap (λ m. Mem-allPerm m Option-r second_control 8) result.mem ∙ state.controls.second_readable;
+        };
+      })
+
+pub record OldInputApart (s : LinuxState) (old : Bits 64) : Type 0 where
+    pub data_controls : (i : ℕ) → i < 524288 → ControlsOutside (old + i # 64)
+    pub data_scratch : (i : ℕ) → i < 524288 → Outside (s.sp + 128 # 64) 8 (old + i # 64)
+    pub header_controls : (i : ℕ) → i < 8 → ControlsOutside (header old + i # 64)
+    pub header_scratch : (i : ℕ) → i < 8 → Outside (s.sp + 128 # 64) 8 (header old + i # 64)
+
+pub process_cache_miss_and_growth_enters_decoder :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → TakeEntry s → AllocationFrame s → NullControls s → EmptyRuntime s → s.os.page ≡ k64 →
+    (map old : Bits 64) → GrowthInput l s map old → GrowthReadFrame s old (map + 64 # 64) →
+    CacheOutsideAllocator s old → OldInputApart s old →
+    ReadBufferApart s (map + 64 # 64 + initial_capacity) (268435456 # 64) →
+    ((trap : LinuxState) → (reply : LinuxState) × evalSvcRel LinuxSvc trap reply × (x reply 0 ≡ 0 # 64)) →
+    (zeroed : LinuxState) × ZeroedSetup l s zeroed ×
+    (0 < toNat map → Free (gam zeroed (at_mmap zeroed)) map mapped_bytes →
+        (trap entry out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (singleProcWith mask out) ×
+        DecoderEntry entry out (map + 64 # 64) initial_capacity ×
+        (readBytes trap.mem (map + 64 # 64) 524288 ≡ readBytes s.mem old 524288))
+unfolding AArch64.Memory.Mem-readSized BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+process_cache_miss_and_growth_enters_decoder l ok mask s take allocation controls env page map old input cache outside
+        apart read_apart eof =
+    let v = input.frame.vector in
+    let (q, _, first, setup) = process_large_miss_enters_zeroed l ok mask s take input.frame.text allocation
+        (omega v.roof) (λ i h. v.stack i (omega h)) controls env in
+    let new = map + 64 # 64 in
+    let g = setup.sp in
+    let word = λ (i : ℕ) (h : i + 8 ≤ 1816) (separate : (i + 8 ≤ 128) ⊎ (136 ≤ i)).
+        ap (λ a. Mem-read64 q.mem (a + i # 64)) g ∙
+        read64_agree q.mem s.mem (s.sp + i # 64) (λ k small.
+            let a = s.sp + i # 64 + k # 64 in
+            setup.cells a (inr (grind only (h, small, v.roof)))
+                (inr (grind only (h, small, v.roof, allocation.space)))
+                (elim separate [
+                    inl lo ↦ grind only (lo, h, small, v.roof, allocation.space)
+                  | inr hi ↦ grind only (hi, h, small, v.roof, allocation.space)
+                ])) in
+    let shape : GrowthInput l q map old = record {
+        frame = record {
+            text = setup.text; high = rw g input.frame.high;
+            vector = record {
+                aligned = rw g v.aligned; high = rw g v.high; roof = rw g v.roof;
+                stack = λ i h. rw g (setup.perms (s.sp + i # 64) ∙ v.stack i h);
+                descriptor = setup.descriptor ∙ v.descriptor ∙ ap (λ a. a + 1792 # 64) (sym g);
+                pointer = word 1792 omega (inr omega) ∙ v.pointer;
+                capacity_word = word 1808 omega (inr omega) ∙ v.capacity_word;
+                used = word 96 omega (inl omega) ∙ v.used;
+            };
+            reserved_slot = word 1800 omega (inr omega) ∙ input.frame.reserved_slot;
+            below = λ i h. rw g (setup.perms (s.sp - 16 # 64 + i # 64) ∙ input.frame.below i h);
+        };
+        capacity_slot = word 112 omega (inl omega) ∙ input.capacity_slot;
+        size_slot = setup.frame.size;
+        old_perms = λ i h. setup.perms _ ∙ input.old_perms i h;
+        old_outside = λ i h. rw g (input.old_outside i h);
+        old_frame = λ i h. rw g (input.old_frame i h);
+        separated = input.separated;
+    } in
+    let watch : (a value : Bits 64) → WatchedWord s new a value → Mem-read64 q.mem a ≡ value → WatchedWord q new a value =
+        λ a value before after. record {
+            word = after; rw_bytes = λ i h. setup.perms _ ∙ before.rw_bytes i h;
+            apart = λ i h. rw g (before.apart i h);
+        } in
+    let old_header = read64_agree q.mem s.mem (header old) (λ i h.
+        let a = header old + i # 64 in
+        let old_away : FrameOutside s frame_size a = elim (outside.header_bytes i h) [
+            inl lo ↦ inl (omega lo)
+          | inr hi ↦ inr hi
+        ] in
+        setup.cells a old_away (apart.header_controls i h) (apart.header_scratch i h)) ∙ cache.old_header.word in
+    let new_cache : GrowthReadFrame q old new = record {
+        room = rw g cache.room; guard = rw (g, setup.stack_limit) cache.guard;
+        below = λ i h. rw g (setup.perms (s.sp - 384 # 64 + i # 64) ∙ cache.below i h);
+        old_positive = cache.old_positive; old_aligned = cache.old_aligned; old_roof = cache.old_roof;
+        old_header = watch _ _ cache.old_header old_header;
+        old_header_apart = λ i h. rw g (cache.old_header_apart i h);
+        first = watch _ _ cache.first setup.controls.first;
+        second = watch _ _ cache.second setup.controls.second;
+        slot = watch _ _ cache.slot
+            (read64_agree q.mem s.mem slot16 (λ i h. setup.cells (slot16 + i # 64)
+                (inl (grind only (allocation.space, allocation.cap, h))) (inr (grind only h))
+                (grind only (allocation.space, v.roof, h))) ∙ cache.slot.word);
+        stack_apart = λ i h. rw g (cache.stack_apart i h);
+        new_apart = λ i h. rw g (cache.new_apart i h); new_slot = cache.new_slot;
+    } in
+    let outside' : CacheOutsideAllocator q old = record {
+        header_bytes = λ i h. rw g (outside.header_bytes i h);
+        first = λ i h. rw g (outside.first i h); second = λ i h. rw g (outside.second i h);
+        slot = λ i h. rw g (outside.slot i h);
+    } in
+    let read_apart' : ReadBufferApart q (new + initial_capacity) (268435456 # 64) = record {
+        text = read_apart.text; stack = λ i h. rw g (read_apart.stack i h);
+    } in
+    let bytes = read_equal q.mem s.mem old old 524288 (λ i h.
+        let a = old + i # 64 in
+        let old_away : FrameOutside s frame_size a = elim (input.old_outside i h) [
+            inl lo ↦ inl (omega lo)
+          | inr hi ↦ inr hi
+        ] in
+        read8_agree q.mem s.mem a (setup.cells a old_away (apart.data_controls i h) (apart.data_scratch i h))) in
+    (q, setup, λ positive admitted.
+        let done = process_grows_and_enters_decoder_on_eof l ok mask q setup.entry setup.frame setup.runtime
+            (rw setup.os page) map old positive admitted shape new_cache outside' read_apart' eof in
+        (done.0, done.1, done.2, _, procSteps_trans first done.4, done.5, done.6 ∙ bytes))
