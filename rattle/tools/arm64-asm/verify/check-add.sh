@@ -36,6 +36,7 @@ antt-core --kernel both -j 4 --allow-native-ext nat \
     --show Arm64.RuntimeProcess.hello_process --show Arm64.RuntimeProcess.arith_process \
     --show Arm64.TwoThreadProcess.two_thread_process --show Arm64.TwoThreadProcess.two_thread_sigpipe_ignored \
     --show Arm64.TwoThreadProcess.two_thread_interleaved --show Arm64.TwoThreadProcess.two_thread_sigkill \
+    --show Arm64.TwoThreadTheorems.two_thread_any_schedule_safe --show Arm64.TwoThreadTheorems.two_thread_fair_exits \
     --show Arm64.RtRun.wake_steps --show Arm64.RtRun.timed_steps --show Arm64.RtRun.yield_steps \
     --show Arm64.RtReturn.wake_runs --show Arm64.RtReturn.wake_end --show Arm64.RtReturn.timed_runs \
     --show Arm64.RtReturn.wait_end --show Arm64.RtReturn.yield_runs --show Arm64.RtReturn.yield_end "$ANTT_CACHE_DIR"
