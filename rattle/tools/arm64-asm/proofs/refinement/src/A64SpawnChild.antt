@@ -22,7 +22,13 @@ use AArch64.Eval.{execInstPure}
 use AArch64.Syntax.{gpr, sysReg}
 from RattleFunction.Processor use Image
 from Arm64Refinement.Run use Fixed, Model
-from Arm64.RtSpawnChild use inWin, inWinW
+from Arm64.RtSpawnChild use inWin, inWinW, childN, child_fits, cn_cbz, cn_msr
+from Arm64.RtSpawn use atB
+use AArch64.Proofs.Sym.{fetch_ok, fetchV, gam, jump}
+from Arm64Refinement.Run use Stands, advance, shape_of
+from Arm64Refinement.RunsSym use Unwritten, runs_step, step_unwritten
+from RattleThreads.Stubs use Condition, RunsTo, runs_one
+from std.Path use ap, sym, subst
 use AArch64.Ops.{MemWidth, MemWidth-bytes, B8, H16, M32}
 use AArch64.Memory.{Mem-read8}
 use AArch64.Proofs.Sym.{Wr, applyW, read8_ws_out}
@@ -141,3 +147,81 @@ win_out b [] c h tp o = refl
 win_out b (x ∷ ws) c h tp o =
     read8_ws_out (applyW b ws) x.w (val b x.a) (val b x.v) c (win_one b x.w x.a c (grind_qf only h) tp o)
       ∙ win_out b ws c (grind_qf only h) tp o
+
+mod _ {room : Routine → ℕ} (build : Build (arm64 room))
+    (spawn_code : (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+        → AllCode (lift build.host.image rights cpu fails).mem (0x4102fc # 64) spawnWords) where
+
+  safe_n : (b : Model) (rights : Rights) → SafePlan childN b build.host.image rights
+  unfolding AArch64.Proofs.Sym.permV childN AArch64.Proofs.Sym.inRws AArch64.Proofs.Sym.inTls
+      AArch64.Proofs.Sym.inFrame
+  safe_n b rights (AArch64.Proofs.Sym.lit y) n h c fc = absurd (grind_qf only h)
+  safe_n b rights (AArch64.Proofs.Sym.rel d) n h c fc = grind_qf only h
+  safe_n b rights (AArch64.Proofs.Sym.tls d) n h c fc = absurd (grind_qf only h)
+  safe_n b rights (AArch64.Proofs.Sym.arg i) n h c fc = absurd (grind_qf only h)
+
+  pub st_b : (rights : Rights) (cpu : Cpu Registers) (pc0 : Bits 64) → cpu.registers.pc ≡ pc0
+      → Stands build.host.image rights cpu (gam (lift build.host.image rights cpu []) (atB cpu.registers.regs pc0))
+  unfolding lift gam atB val AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.applyW BitVec.toNat BitVec.add BitVec.ofNat
+  st_b rights cpu pc0 pc = λ fails.
+      let sp_z : cpu.registers.sp ≡ cpu.registers.sp + 0 # 64 =
+          BitVec.ext _ _ (omega (BitVec.toNat_lt cpu.registers.sp)) in
+      λ i. record (lift build.host.image rights cpu fails) { pc = pc i; sp = sp_z i }
+
+  -- Back from clone with x0 = 0, `cbz x0` takes the child to 0x4107e8.
+  pub cbz_runs : {Then : Condition build} (readable writable : ℕ → Bool) (cpu : Cpu Registers)
+      → cpu.registers.pc ≡ 0x4106fc # 64 → Bits.toNat cpu.registers.sp % 16 ≡ 0
+      → cpu.registers.regs (0 # 5) ≡ 0 # 64
+      → ((next : Cpu Registers)
+          → next.registers.pc ≡ 0x4107e8 # 64
+          → next.registers.regs ≡ cpu.registers.regs
+          → next.registers.sp ≡ cpu.registers.sp
+          → Unwritten (plain readable writable) cpu next
+          → RunsTo build (plain readable writable) Then next)
+      → RunsTo build (plain readable writable) Then cpu
+  unfolding lift gam val atB jump BitVec.toNat BitVec.ofNat BitVec.add
+  cbz_runs readable writable cpu pc al x0 k =
+      let image = build.host.image in
+      let rights = plain readable writable in
+      let r = cpu.registers.regs in
+      let b = lift image rights cpu [] in
+      let σ = atB r (0x4106fc # 64) in
+      let st0 = st_b rights cpu (0x4106fc # 64) pc in
+      let e = cn_cbz r ∙ rw x0 refl in
+      runs_step build readable writable (child_fits b al (spawn_code rights cpu [])) (shape_of image rights {s = b} (λ _. refl))
+        (safe_n b rights) σ (jump σ (0x4107e8 # 64)) st0 e
+        λ next st u.
+          let m = st [] in
+          k next (ap (λ (z : Model). z.pc) m) (ap (λ (z : Model). z.regs) m)
+            (ap (λ (z : Model). z.sp) m ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt cpu.registers.sp))) u
+
+  -- `msr tpidr_el0, x3`.
+  pub msr_runs : {Then : Condition build} (readable writable : ℕ → Bool) (cpu : Cpu Registers)
+      → cpu.registers.pc ≡ 0x4107e8 # 64 → Bits.toNat cpu.registers.sp % 16 ≡ 0
+      → ((next : Cpu Registers)
+          → next.registers.pc ≡ cpu.registers.pc + 4 # 64
+          → next.registers.regs ≡ cpu.registers.regs
+          → next.registers.sp ≡ cpu.registers.sp
+          → next.registers.tpidr ≡ cpu.registers.regs (3 # 5)
+          → Unwritten (plain readable writable) cpu next
+          → RunsTo build (plain readable writable) Then next)
+      → RunsTo build (plain readable writable) Then cpu
+  unfolding lift AArch64.Proofs.Sym.applyW AArch64.Semantics.isSvc0 Arm64Refinement.Processor.byte
+  msr_runs readable writable cpu pc al k =
+      let image = build.host.image in
+      let rights = plain readable writable in
+      let cpu2 : Cpu Registers = record cpu { registers = record cpu.registers {
+          tpidr = cpu.registers.regs (3 # 5); pc = cpu.registers.pc + 4 # 64 } } in
+      let s = lift image rights cpu [] in
+      let t = lift image rights cpu2 [] in
+      let i = sysReg false (0x5e82 # 15) (gpr (3 # 5)) in
+      let f = child_fits s al (spawn_code rights cpu []) in
+      let fe = fetch_ok f [] s.pc i (subst (λ p. fetchV childN [] p ≡ some i) (sym pc) cn_msr) in
+      let a = advance image rights cpu s t i tt (λ fails. refl) fe refl
+          (λ fails. msr_lift image rights cpu fails) refl
+          (shape_of image rights {cpu = cpu2} {s = t} (λ _. refl))
+          (λ c h. refl) in
+      runs_one a.0 λ next step.
+        let m = (a.1 next step).1 [] in
+        k next (ap (λ (z : Model). z.pc) m) (ap (λ (z : Model). z.regs) m) (ap (λ (z : Model). z.sp) m)
+          (ap (λ (z : Model). z.tpidrEl0) m) (step_unwritten image rights cpu next step)
