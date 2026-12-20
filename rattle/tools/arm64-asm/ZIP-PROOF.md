@@ -195,9 +195,15 @@ byte-specific proofs and rerun the native tests on the new file.
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
    stack pointer. The proof assumes a writable stack and an input slice
-   with read/write permissions outside the frame. The native proof still
-   needs to connect all nine copies, the outer checksum loop, and decoder
-   return.
+   with read/write permissions outside the frame. The linked outer Adler loop
+   checks from its first chunk decision to the trailer entry for an
+   arbitrary admitted byte slice. The final sums
+   match the checksum crate's list-based Adler specification. The proof
+   takes the initial Adler state, the output slice, and writable stack space
+   for the decoder and its checksum callee as premises. It preserves the
+   stack pointer, stack limit, memory permissions, and cells outside the
+   combined frame. The native proof still needs to connect all nine copies
+   to this checksum path and through trailer validation and decoder return.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -306,6 +312,7 @@ byte-specific proofs and rerun the native tests on the new file.
 | Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
 | Optimized decoder match dispatch | Checked end-of-block and reserved length-symbol classification, shared lookup and table loads with layout and memory premises, invalid-distance rejection, inline and far copies, and near-match helper calls through the join. |
 | Stored blocks of the 512 KiB fixture | Launch through the second copy return. All 98,304 output bytes match the two original input slices, under the fixture header, placement, and runtime premises. |
+| Adler checksum | Native checksum block through return and outer loop through exhaustion for an admitted output slice. Initialization from final decoder cursors and trailer validation remain open. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

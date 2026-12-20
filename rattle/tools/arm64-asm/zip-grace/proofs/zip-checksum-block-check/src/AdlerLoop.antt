@@ -1,0 +1,180 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The linked decoder's complete loop over Adler checksum chunks.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_add
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, min, zero, suc, ◌%◌, ◌/◌, ◌^◌
+from Rattle.checksum.crate.proofs.Sums use sums
+from Rattle.checksum.specs use byte
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, eqBits, mulNat, subBits, subNat, ◌#◌, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from native.List use drop, get_or-drop, length, length-drop
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.AdlerGuard use GuardFrame, Guarded, selects_checksum_chunk
+from ZipGraceChecksumBlock.AdlerIteration use AdlerFrame, adler_iteration
+from ZipGraceChecksumBlock.AdlerSpec use chunk_sums
+from ZipGraceChecksumBlock.EnterBlock use block_base
+from ZipGraceChecksumBlock.Math use byte_at
+from ZipGraceDecoderStoredSetup use frame_bytes
+from ZipGraceMainEntry use TextIntact
+
+pub record Slice (s : LinuxState) (pointer : Bits 64) (bytes : List ℕ) : Type 0 where
+    pub permissions : (i : ℕ) → i < length bytes → Mem-perm s.mem (pointer + i # 64) ≡ some Perm-rw
+    pub separate : (i : ℕ) → i < length bytes → Outside (block_base s) (128 + frame_bytes) (pointer + i # 64)
+    pub contents : (i : ℕ) → i < length bytes → byte_at s.mem pointer i ≡ byte bytes i
+
+pub record LoopExit (s q : LinuxState) (expected : ℕ × ℕ) : Type 0 where
+    pub pc : q.pc ≡ 0x41bed0 # 64
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub limit : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub first : Mem-read64 q.mem (q.sp + 2752 # 64) ≡ expected.0 # 64
+    pub second : Mem-read64 q.mem (q.sp + 2760 # 64) ≡ expected.1 # 64
+    pub exhausted : Mem-read64 q.mem (q.sp + 2776 # 64) ≡ 0 # 64
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → Outside (block_base s) (128 + frame_bytes) a → q.mem.cells a ≡ s.mem.cells a
+
+guard_frame : (s : LinuxState) → (a b pointer remaining : Bits 64) →
+    AdlerFrame s a b pointer remaining → GuardFrame s remaining
+guard_frame s a b pointer remaining frame = record {
+    aligned = frame.aligned; room = omega frame.room; roof = frame.roof;
+    writable = λ i small. frame.above i (omega small); remaining_word = frame.remaining_word;
+}
+
+guard_keeps_frame : (s q : LinuxState) → (a b pointer remaining : Bits 64) →
+    Guarded s q remaining → AdlerFrame s a b pointer remaining → AdlerFrame q a b pointer remaining
+guard_keeps_frame s q a b pointer remaining g f = record {
+    aligned = rw g.sp f.aligned; room = rw g.sp f.room; roof = rw g.sp f.roof;
+    guard = rw (g.sp, g.limit) f.guard;
+    below = λ i small. rw (g.sp, g.memory) (f.below i small);
+    above = λ i small. rw (g.sp, g.memory) (f.above i small);
+    bytes = λ i small. rw g.memory (f.bytes i small);
+    separate = λ i small. rw g.sp (f.separate i small);
+    first_word = rw (g.sp, g.memory) f.first_word; second_word = rw (g.sp, g.memory) f.second_word;
+    pointer_word = rw (g.sp, g.memory) f.pointer_word; remaining_word = rw (g.sp, g.memory) f.remaining_word;
+}
+
+empty_sums : (bytes : List ℕ) → (a b : ℕ) → length bytes ≡ 0 → sums a b bytes ≡ (a, b)
+unfolding sums
+empty_sums [] a b h = refl
+empty_sums (x ∷ xs) a b h = absurd (omega h)
+
+word_of_value : (w : Bits 64) → toNat w # 64 ≡ w
+unfolding BitVec.toNat BitVec.ofNat
+word_of_value w = BitVec.ext _ _ (grind (BitVec.toNat_lt w))
+
+finish : (s q : LinuxState) → (a b pointer remaining : Bits 64) → (bytes : List ℕ) →
+    toNat remaining ≡ length bytes → remaining == 0 # 64 ≡ true →
+    AdlerFrame s a b pointer remaining → Guarded s q remaining → LoopExit s q (sums (toNat a) (toNat b) bytes)
+finish s q a b pointer remaining bytes span empty frame g =
+    let word = eq_of_beq remaining (0 # 64) empty in
+    let no_bytes : length bytes ≡ 0 = sym span ∙ ap toNat word ∙ (unfold BitVec.toNat BitVec.ofNat in refl) in
+    let expected = empty_sums bytes (toNat a) (toNat b) no_bytes in
+    let same = guard_keeps_frame s q a b pointer remaining g frame in
+    record {
+        pc = g.pc ∙ (rw empty refl); running = g.running; sp = g.sp; limit = g.limit;
+        first = same.first_word ∙ sym (word_of_value a) ∙ sym (ap (λ pair. pair.0 # 64) expected);
+        second = same.second_word ∙ sym (word_of_value b) ∙ sym (ap (λ pair. pair.1 # 64) expected);
+        exhausted = same.remaining_word ∙ word;
+        permissions = λ address. rw g.memory refl;
+        cells = λ address away. rw g.memory refl;
+    }
+
+pub adler_loop :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (fuel : ℕ) → (s : LinuxState) →
+    TextIntact l s → s.pc ≡ 0x41bda0 # 64 → s.status ≡ Running →
+    (a b pointer remaining : Bits 64) → (bytes : List ℕ) →
+    AdlerFrame s a b pointer remaining → Slice s pointer bytes →
+    toNat remaining ≡ length bytes → length bytes ≤ fuel → toNat a < 65521 → toNat b < 65521 →
+    (q : LinuxState) × Steps svc s q × LoopExit s q (sums (toNat a) (toNat b) bytes)
+unfolding BitVec.ofNat BitVec.toNat BitVec.sub
+adler_loop {svc} l ok zero s text pc active a b pointer remaining bytes frame slice span fuel_ok a_ok b_ok =
+    let (q, path, g) = selects_checksum_chunk {svc = svc} l ok s text pc active remaining (guard_frame s a b pointer remaining frame) in
+    let none : remaining == 0 # 64 ≡ true = grind only (span, fuel_ok) in
+    (q, path, finish s q a b pointer remaining bytes span none frame g)
+adler_loop {svc} l ok (suc fuel) s text pc active a b pointer remaining bytes frame slice span fuel_ok a_ok b_ok =
+    let (t, prefix, g) = selects_checksum_chunk {svc = svc} l ok s text pc active remaining (guard_frame s a b pointer remaining frame) in
+    by_cases (remaining == 0 # 64)
+        (λ empty. (t, prefix, finish s t a b pointer remaining bytes span empty frame g))
+        (λ nonempty.
+            let n = min (toNat remaining) 4096 in
+            let n_max : n ≤ 4096 = omega in
+            let n_fits : n ≤ length bytes = omega span in
+            let positive : 0 < toNat remaining = grind only nonempty in
+            let cut : 0 < n = omega positive in
+            let text_t : TextIntact l t = λ address low high. rw g.memory (text address low high) in
+            let tf = guard_keeps_frame s t a b pointer remaining g frame in
+            let (u, packed, path, exact, updated) = adler_iteration {svc = svc} l ok t text_t
+                (g.pc ∙ (rw nonempty refl)) g.running a b pointer remaining tf a_ok b_ok in
+            let next_a = ((toNat a + toNat packed % 2 ^ 32) % 65521) # 64 in
+            let next_b = ((toNat b + n * toNat a + toNat packed / 2 ^ 32) % 65521) # 64 in
+            let next_pointer = pointer + n # 64 in
+            let next_remaining = remaining - n # 64 in
+            let next_bytes = drop n bytes in
+            let smaller : u.sp ≡ s.sp = updated.sp ∙ g.sp in
+            let stack_limit = updated.stack_limit ∙ g.limit in
+            let length_left : toNat next_remaining ≡ length next_bytes =
+                grind only (span, length-drop n bytes, n_fits, n_max, BitVec.toNat_lt remaining) in
+            let keeps = λ (addr : Bits 64) (away : Outside (block_base s) (128 + frame_bytes) addr).
+                updated.cells addr (rw g.sp away) ∙ ap (λ m. m.cells addr) g.memory in
+            let perms = λ (addr : Bits 64). updated.permissions addr ∙ ap (λ m. Mem-perm m addr) g.memory in
+            let read_bound = λ (i : ℕ) (within : i < length next_bytes).
+                let bound : n + i < length bytes = omega (within, length-drop n bytes, n_fits) in bound in
+            let next_slice : Slice u next_pointer next_bytes = record {
+                permissions = λ i within.
+                    perms (next_pointer + i # 64) ∙ ap (Mem-perm s.mem) (add_add pointer n i)
+                        ∙ slice.permissions (n + i) (read_bound i within);
+                separate = λ i within.
+                    subst (λ address. Outside (block_base u) (128 + frame_bytes) address) (sym (add_add pointer n i))
+                        (rw smaller (slice.separate (n + i) (read_bound i within)));
+                contents = λ i within.
+                    let base = next_pointer + i # 64 in
+                    let address = add_add pointer n i in
+                    let original = slice.separate (n + i) (read_bound i within) in
+                    let away = subst (Outside (block_base s) (128 + frame_bytes)) (sym address) original in
+                    ap toNat (read8_agree u.mem s.mem base (keeps base away)) ∙
+                    ap (λ at. toNat (Mem-read8 s.mem at)) address ∙ slice.contents (n + i) (read_bound i within)
+                        ∙ sym (get_or-drop n bytes i 0);
+            } in
+            let new_frame : AdlerFrame u next_a next_b next_pointer next_remaining = record {
+                aligned = rw smaller frame.aligned; room = rw smaller frame.room; roof = rw smaller frame.roof;
+                guard = rw (smaller, stack_limit) frame.guard;
+                below = λ i small. perms (block_base u + i # 64) ∙ (rw smaller (frame.below i small));
+                above = λ i small. perms (u.sp + i # 64) ∙ (rw smaller (frame.above i small));
+                bytes = λ i small. next_slice.permissions i (omega (small, length_left));
+                separate = λ i small. next_slice.separate i (omega (small, length_left));
+                first_word = updated.first_word; second_word = updated.second_word;
+                pointer_word = updated.pointer_word; remaining_word = updated.remaining_word;
+            } in
+            let text_u : TextIntact l u = λ address low high.
+                keeps address (grind only (high, frame.room, frame.roof, BitVec.toNat_lt address)) ∙ text address low high in
+            let next_fuel : length next_bytes ≤ fuel = omega (length-drop n bytes, fuel_ok, cut, n_fits) in
+            let (q, tail, result) = adler_loop {svc = svc} l ok fuel u text_u updated.pc updated.running
+                next_a next_b next_pointer next_remaining next_bytes new_frame next_slice length_left next_fuel omega omega in
+            let same : sums (toNat next_a) (toNat next_b) next_bytes ≡ sums (toNat a) (toNat b) bytes =
+                let first_eq : toNat next_a ≡ (toNat a + toNat packed % 2 ^ 32) % 65521 = omega in
+                let second_eq : toNat next_b ≡ (toNat b + n * toNat a + toNat packed / 2 ^ 32) % 65521 = omega in
+                (λ k. sums (first_eq k) (second_eq k) next_bytes) ∙
+                chunk_sums t.mem pointer bytes (toNat a) (toNat b) n (toNat packed)
+                    a_ok b_ok n_max n_fits (λ i within. rw g.memory (slice.contents i (omega (within, n_fits)))) exact in
+            (q, steps_app prefix (steps_app path tail), record {
+                pc = result.pc; running = result.running; sp = result.sp ∙ smaller; limit = result.limit ∙ stack_limit;
+                first = result.first ∙ ap (λ x. x.0 # 64) same;
+                second = result.second ∙ ap (λ x. x.1 # 64) same;
+                exhausted = result.exhausted;
+                permissions = λ address. result.permissions address ∙ perms address;
+                cells = λ address away. result.cells address (rw smaller away) ∙ keeps address away;
+            }))

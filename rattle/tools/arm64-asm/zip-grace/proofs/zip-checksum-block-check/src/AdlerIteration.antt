@@ -1,0 +1,140 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The caller's actual BL, checksum block return, and Adler state update.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree, read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, min, ◌%◌, ◌^◌, ◌/◌
+from Rattle.checksum.specs use first as first_sum, second as second_sum
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, mulNat, subBits, subNat, ◌#◌, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use true
+from std.Option use some
+from std.Path use ap, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.Block use BlockInput, checksum_block_correct, first_agrees, second_agrees
+from ZipGraceChecksumBlock.CallBlock use ChunkFrame, calls_checksum_block
+from ZipGraceChecksumBlock.EnterBlock use BlockStack, block_base, caller_words
+from ZipGraceChecksumBlock.Math use byte_at
+from ZipGraceChecksumBlock.UpdateAdler use UpdateFrame, Updated, updates_adler_and_slice
+from ZipGraceDecoderStoredSetup use frame_bytes
+from ZipGraceMainEntry use TextIntact
+from ZipGraceMainLimit use sub_zero
+
+pub record AdlerFrame (s : LinuxState) (first second pointer remaining : Bits 64) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 + 128 ≤ toNat s.sp
+    pub roof : toNat s.sp + frame_bytes < 2 ^ 64
+    pub guard : toNat (s.regs (28 # 5)) ≤ toNat (block_base s)
+    pub below : (i : ℕ) → i < 128 → Mem-perm s.mem (block_base s + i # 64) ≡ some Perm-rw
+    pub above : (i : ℕ) → i < 2840 → Mem-perm s.mem (s.sp + i # 64) ≡ some Perm-rw
+    pub bytes : (i : ℕ) → i < min (toNat remaining) 4096 → Mem-perm s.mem (pointer + i # 64) ≡ some Perm-rw
+    pub separate : (i : ℕ) → i < min (toNat remaining) 4096 → Outside (block_base s) (128 + frame_bytes) (pointer + i # 64)
+    pub first_word : Mem-read64 s.mem (s.sp + 2752 # 64) ≡ first
+    pub second_word : Mem-read64 s.mem (s.sp + 2760 # 64) ≡ second
+    pub pointer_word : Mem-read64 s.mem (s.sp + 2768 # 64) ≡ pointer
+    pub remaining_word : Mem-read64 s.mem (s.sp + 2776 # 64) ≡ remaining
+
+pub adler_iteration :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41bddc # 64 → s.status ≡ Running →
+    (first second pointer remaining : Bits 64) → AdlerFrame s first second pointer remaining →
+    toNat first < 65521 → toNat second < 65521 →
+    let n = min (toNat remaining) 4096 in
+    let bytes = byte_at s.mem pointer in
+    (q : LinuxState) × (packed : Bits 64) × Steps svc s q ×
+    (toNat packed ≡ second_sum bytes n * 2 ^ 32 + first_sum bytes n) ×
+    Updated s q 128 (((toNat first + toNat packed % 2 ^ 32) % 65521) # 64)
+        (((toNat second + n * toNat first + toNat packed / 2 ^ 32) % 65521) # 64)
+        (pointer + n # 64) (remaining - n # 64)
+unfolding caller_words BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub
+adler_iteration {svc} l ok s text pc running first second pointer remaining frame first_fit second_fit =
+    let cf : ChunkFrame s pointer remaining = record {
+        aligned = frame.aligned; room = omega frame.room; roof = frame.roof;
+        writable = λ i small. frame.above i (omega small);
+        pointer_word = frame.pointer_word; remaining_word = frame.remaining_word;
+    } in
+    let n = min (toNat remaining) 4096 in
+    let n_short : n ≤ 4096 = omega in
+    let (call, leading, invoked) = calls_checksum_block {svc = svc} l ok s text pc running pointer remaining cf in
+    let code_call : TextIntact l call = λ address low high.
+        invoked.cells address (grind only (high, frame.room, frame.roof, BitVec.toNat_lt address)) ∙ text address low high in
+    let stack : BlockStack call = record {
+        aligned = rw invoked.sp frame.aligned; room = rw invoked.sp frame.room;
+        limit = rw (invoked.limit, invoked.sp) frame.guard;
+        writable = λ i small. invoked.permissions (block_base call + i # 64) ∙ (rw invoked.sp (frame.below i small));
+    } in
+    let buffer : BlockInput call n = record {
+        roof = grind only (ap toNat invoked.sp, frame.room, frame.roof, BitVec.toNat_lt s.sp);
+        readable = λ i small. rw invoked.buffer
+            (invoked.permissions (pointer + i # 64) ∙ frame.bytes i small);
+        separate = λ i small. rw (invoked.sp, invoked.buffer) (omega (frame.separate i small));
+    } in
+    let (ret, body, return_pc, active, returned_sp, _, packed, keeps, perms, ret_limit) =
+        checksum_block_correct {svc = svc} l ok call code_call invoked.pc invoked.running n n_short invoked.count stack buffer in
+    let ret_sp = returned_sp ∙ invoked.sp in
+    let above_call = λ (a : Bits 64) (high : toNat s.sp ≤ toNat a).
+        let fact : Outside (block_base call) 128 a =
+            grind only (high, ap toNat invoked.sp, frame.room, frame.roof, BitVec.toNat_lt a) in fact in
+    let saved = λ (i : ℕ) (small : i + 8 ≤ 2840).
+        ap (λ at. Mem-read64 ret.mem (at + i # 64)) returned_sp ∙
+        read64_agree ret.mem call.mem (call.sp + i # 64) (λ j bounded.
+            let a = call.sp + i # 64 + j # 64 in
+            keeps a (above_call a (grind only (small, bounded, frame.roof, ap toNat invoked.sp)))) in
+    let old = λ (i : ℕ) (small : i + 8 ≤ 2784).
+        ap (λ at. Mem-read64 call.mem (at + i # 64)) invoked.sp ∙
+        read64_agree call.mem s.mem (s.sp + i # 64) (λ j bounded.
+            let a = s.sp + i # 64 + j # 64 in
+            invoked.cells a (grind only (small, bounded, frame.roof, BitVec.toNat_lt a))) in
+    let update : UpdateFrame ret first second pointer remaining (n # 64) = record {
+        aligned = rw ret_sp frame.aligned; room = rw ret_sp (omega frame.room); roof = rw ret_sp frame.roof;
+        writable = λ i small. perms (ret.sp + i # 64) ∙ invoked.permissions (ret.sp + i # 64)
+            ∙ rw ret_sp (frame.above i small);
+        first_word = saved 2752 omega ∙ old 2752 omega ∙ frame.first_word;
+        second_word = saved 2760 omega ∙ old 2760 omega ∙ frame.second_word;
+        pointer_word = saved 2768 omega ∙ old 2768 omega ∙ frame.pointer_word;
+        remaining_word = saved 2776 omega ∙ old 2776 omega ∙ frame.remaining_word;
+        count_word = saved 2784 omega ∙ invoked.count_word;
+    } in
+    let code_at_ret : TextIntact l ret = λ a low high.
+        let no_stack : Outside (block_base call) 128 a =
+            grind only (high, ap toNat invoked.sp, frame.room, frame.roof, BitVec.toNat_lt a) in
+        keeps a no_stack ∙ code_call a low high in
+    let (q, continued, effects) = updates_adler_and_slice {svc = svc} l ok ret code_at_ret (return_pc ∙ invoked.link) active
+        first second pointer remaining (n # 64) (ret.regs (0 # 5)) update (λ k. ret.regs (0 # 5))
+        first_fit second_fit (grind only n_short) in
+    let same = λ (i : ℕ) (small : i < n).
+        let a = pointer + i # 64 in
+        let away : Outside (s.sp + 2784 # 64) 24 a =
+            grind only (frame.separate i small, frame.room, frame.roof, BitVec.toNat_lt s.sp, BitVec.toNat_lt a) in
+        let addr = ap (λ base. toNat (Mem-read8 call.mem (base + i # 64))) invoked.buffer in
+        addr ∙ ap toNat (read8_agree call.mem s.mem a (invoked.cells a away)) in
+    let low = first_agrees (byte_at call.mem (call.regs (0 # 5))) (byte_at s.mem pointer) n same in
+    let high = second_agrees (byte_at call.mem (call.regs (0 # 5))) (byte_at s.mem pointer) n same in
+    let sizes : toNat (n # 64) ≡ n = grind only n_short in
+    let exact = subst (λ k. Updated ret q 0 (((toNat first + toNat (ret.regs (0 # 5)) % 2 ^ 32) % 65521) # 64)
+        (((toNat second + k * toNat first + toNat (ret.regs (0 # 5)) / 2 ^ 32) % 65521) # 64)
+        (pointer + n # 64) (remaining - n # 64)) sizes effects in
+    (q, ret.regs (0 # 5), steps_app leading (steps_app body continued),
+        packed ∙ (λ k. high k * 2 ^ 32 + low k), record {
+        pc = exact.pc; running = exact.running; sp = exact.sp ∙ ret_sp;
+        stack_limit = exact.stack_limit ∙ ret_limit ∙ invoked.limit;
+        first_word = exact.first_word; second_word = exact.second_word;
+        pointer_word = exact.pointer_word; remaining_word = exact.remaining_word;
+        permissions = λ a. exact.permissions a ∙ perms a ∙ invoked.permissions a;
+        cells = λ a away.
+            let no_stack : Outside (block_base call) 128 a =
+                grind only (away, frame.room, frame.roof, ap toNat invoked.sp, BitVec.toNat_lt a) in
+            let no_slots : Outside (s.sp + 2784 # 64) 24 a =
+                grind only (away, frame.room, frame.roof, BitVec.toNat_lt a) in
+            let no_frame : Outside s.sp frame_bytes a =
+                grind only (away, frame.room, frame.roof, BitVec.toNat_lt a, BitVec.toNat_lt s.sp) in
+            exact.cells a (subst (λ base. Outside base frame_bytes a) (sym ret_sp ∙ sym (sub_zero ret.sp)) no_frame) ∙ keeps a no_stack ∙ invoked.cells a no_slots;
+    })
