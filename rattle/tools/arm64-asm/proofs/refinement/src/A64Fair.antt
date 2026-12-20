@@ -1,25 +1,31 @@
 -- A fair Linux/AArch64 run that no signal kills gives a fair run of the shared machine, so MIR
 -- allows what it shows.
 
-from AArch64.Linux.Threads use Dead, FutexWait, KernelEvent, ProcStep, ProcessState, Ready, WaitState, nthThread, threadAt
-from Arm64Refinement.A64Bridge use Matches, TaskIs, regs_of, steps_append
+from AArch64.Linux.Threads use
+    Dead, FutexWait, KernelEvent, ProcStep, ProcessState, Ready, ThreadState, WaitState, Wakes, nthThread,
+    p_clone, p_clone_invalid, p_clone_refused, p_exec, p_exit_group, p_exit_thread, p_futex_again,
+    p_futex_eintr, p_futex_fault, p_futex_invalid, p_futex_timeout, p_futex_wait, p_futex_wake,
+    p_halt_unmapped, p_signal_fatal, p_signal_ignore, p_signal_kill, p_sigprocmask, p_svc_plain,
+    setThread, threadAt, updateThread, applyCpu, wakes_nil, wakes_skip, wakes_wake
+from Arm64Refinement.A64Bridge use Matches, TaskIs, nth_set_other, regs_of, steps_append
 from Arm64Refinement.A64ExecStep use opt_cases
 from Arm64Refinement.A64Explain use Explains, app_nil_k, looks_of, step_running
 from AArch64.State use Running
 from Arm64Refinement.MultiLinux use is_running, MultiRun, RunStep, actor, history, is_runnable, may_step, moves, multi_snapshot, was_killed_by_signal
 from Arm64Refinement.Processor use Abi, Registers, aarch64
-from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
 from RattleBehavior.Behavior use HangingCalls
 from RattleInstances.Behavior use Allows, Source
 from RattleLanguage.Options use any, is_some
 from RattleThreads.Machine use Host, Label, Process, Task
+from X86.Base.Bits use Bits
 from RattleThreads.Runs use FairRun, FollowsSource, ProcessSteps, is_advance_of, is_landing_of, may_stay, stays
-from native.Bool use eqb
+from native.Bool use eqb, eqb-eq-true_iff
 from native.List use length
 from std.Bool use Bool, false, false≢true, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, none-ne-some, some
+from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub first_true : (a b c : Bool) → a ≡ true → (a || b || c) ≡ true
@@ -39,11 +45,88 @@ pub none_of : {A : Type 0} (o : Option A) → is_some o ≡ false → o ≡ none
 none_of none _ = refl
 none_of (some a) h = absurd (false≢true (sym h))
 
+pub dec_bool : {A B : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → B) → A ⊎ B
+dec_bool true f _ = inl (f refl)
+dec_bool false _ g = inr (g refl)
+
+pub decide_label : (l : Option ℕ) (i : ℕ) → (l ≡ some i) ⊎ (l ≡ some i → ⊥)
+decide_label none i = inr (λ q. none-ne-some i q)
+decide_label (some j) i = dec_bool (eqb j i)
+    (λ y. ap some ((eqb-eq-true_iff j i).0 y))
+    (λ n q. false≢true (sym n ∙ (eqb-eq-true_iff j i).1 (some-injective _ _ q)))
+
+-- Thread `i` exists and is ready.
+abbrev pub ReadyAt : ProcessState → ℕ → Type 0
+ReadyAt p i = (u : ThreadState) × (threadAt p i ≡ some u) × (u.wait ≡ Ready)
+
+pub nth_app_some : (xs ys : List ThreadState) (i : ℕ) {u : ThreadState}
+    → nthThread xs i ≡ some u → nthThread (xs ++ ys) i ≡ some u
+unfolding nthThread
+nth_app_some [] ys i {u} q = absurd (none-ne-some u q)
+nth_app_some (x ∷ xs) ys zero q = q
+nth_app_some (x ∷ xs) ys (suc i) q = nth_app_some xs ys i q
+
+pub wakes_ready : {a : Bits 64} {n k : ℕ} {ts ts' : List ThreadState} → Wakes a n ts ts' k
+    → (i : ℕ) {u : ThreadState} → nthThread ts i ≡ some u → u.wait ≡ Ready → nthThread ts' i ≡ some u
+unfolding nthThread
+wakes_ready wakes_nil i {u} q _ = absurd (none-ne-some u q)
+wakes_ready (wakes_wake w _) zero q r =
+    let bad = sym r ∙ sym (ap (λ v. v.wait) (some-injective _ _ q)) ∙ w in
+    absurd (grind_qf only bad)
+wakes_ready (wakes_wake _ rest) (suc i) q r = wakes_ready rest i q r
+wakes_ready (wakes_skip _) zero q r = q
+wakes_ready (wakes_skip rest) (suc i) q r = wakes_ready rest i q r
+
+pub set_ready : (ts : List ThreadState) (j i : ℕ) (u : ThreadState) {v : ThreadState}
+    → (some j ≡ some i → ⊥) → nthThread ts i ≡ some v → nthThread (setThread ts j u) i ≡ some v
+set_ready ts j i u ne q = nth_set_other ts j i u (λ y. ne (ap some y)) ∙ q
+
+-- A step of another thread leaves a ready thread ready, unless the process ends.
+pub ready_kept : {p q : ProcessState} {ev : KernelEvent} (h : ProcStep p ev q) (i : ℕ)
+    → (actor h ≡ some i → ⊥) → ReadyAt p i → ReadyAt q i ⊎ (is_running q.status ≡ false)
+unfolding threadAt applyCpu updateThread
+ready_kept {p} (p_exec j _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept (p_halt_unmapped _ _ _ _ _) _ _ _ = inr refl
+ready_kept {p} (p_svc_plain j _ _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept (p_exit_group _ _ _ _ _ _) _ _ _ = inr refl
+ready_kept {p} (p_exit_thread j _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept {p} (p_clone j _ _ _ _ _ _) i ne r =
+    inl (r.0, nth_app_some _ _ i (set_ready p.threads j i _ ne r.1), r.2)
+ready_kept {p} (p_clone_refused j _ _ _ _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept {p} (p_clone_invalid j _ _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept {p} (p_futex_wait j _ _ _ _ _ _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept {p} (p_futex_again j _ _ _ _ _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept {p} (p_futex_fault j _ _ _ _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept {p} (p_futex_invalid j _ _ _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept {p} (p_futex_wake j _ _ _ _ _ _ _ w _) i ne r =
+    inl (r.0, wakes_ready w i (set_ready p.threads j i _ ne r.1) r.2, r.2)
+ready_kept {p} (p_futex_timeout j _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept {p} (p_futex_eintr j _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept {p} (p_sigprocmask j _ _ _ _ _ _ _ _ _) i ne r = inl (r.0, set_ready p.threads j i _ ne r.1, r.2)
+ready_kept (p_signal_kill _) _ _ _ = inr refl
+ready_kept (p_signal_ignore _ _ _ _) _ _ r = inl r
+ready_kept (p_signal_fatal _ _ _ _ _ _) _ _ _ = inr refl
+
+pub run_kept : {p q : ProcessState} {evs : List KernelEvent} {l : Option ℕ} (s : RunStep p evs l q) (i : ℕ)
+    → (l ≡ some i → ⊥) → ReadyAt p i → ReadyAt q i ⊎ (is_running q.status ≡ false)
+run_kept (Arm64Refinement.MultiLinux.stays _) _ _ r = inl r
+run_kept (moves h) i ne r = ready_kept h i ne r
+
+-- An ended process takes no more steps.
+pub run_down : {p q : ProcessState} {evs : List KernelEvent} {l : Option ℕ} → RunStep p evs l q
+    → is_running p.status ≡ false → is_running q.status ≡ false
+run_down (Arm64Refinement.MultiLinux.stays _) d = d
+run_down {p} (moves h) d =
+    let up : is_running p.status ≡ true = rw (step_running h) refl in
+    absurd (false≢true (sym d ∙ up))
+
 mod _ {abi : Abi} (host : Host (aarch64 abi)) where
-  -- The labels show thread `i` advancing, when the Linux step is `i`'s.
-  abbrev pub Advances : Option ℕ → List Label → Type 0
-  Advances none _ = zero ≡ zero
-  Advances (some i) labels = any (is_advance_of i) labels ≡ true
+  -- When thread `i` takes the Linux step: from ready, the shared steps advance it; and either
+  -- they advance it or it is ready afterwards (a sleep that ends).
+  abbrev pub Advances : ProcessState → ProcessState → Option ℕ → List Label → Type 0
+  Advances _ _ none _ = zero ≡ zero
+  Advances p q (some i) labels = (ReadyAt p i → any (is_advance_of i) labels ≡ true)
+      × ((any (is_advance_of i) labels ≡ true) ⊎ ReadyAt q i)
 
   -- `StepSim`, where the shared steps also advance the Linux step's thread.
   abbrev pub FairSim : Process (aarch64 abi) → Type 0
@@ -51,13 +134,14 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       → (before : List Label) → ProcessSteps host m0 before m → Explains host p evs m → p.status ≡ Running
       → (h : ProcStep p ev q)
       → (labels : List Label) × (next : Process (aarch64 abi))
-        × ProcessSteps host m labels next × Explains host q (evs ++ [ ev ]) next × Advances (actor h) labels
+        × ProcessSteps host m labels next × Explains host q (evs ++ [ ev ]) next
+        × Advances p q (actor h) labels
 
   pub next_chunk : {m0 : Process (aarch64 abi)} → FairSim m0
       → {p q : ProcessState} {pre evs : List KernelEvent} {l : Option ℕ} {m : Process (aarch64 abi)}
       → (before : List Label) → ProcessSteps host m0 before m → Explains host p pre m → RunStep p evs l q
       → (labels : List Label) × (next : Process (aarch64 abi))
-        × ProcessSteps host m labels next × Explains host q (pre ++ evs) next × Advances l labels
+        × ProcessSteps host m labels next × Explains host q (pre ++ evs) next × Advances p q l labels
   next_chunk sim {p = p} {pre = pre} {m = m} _ _ e (Arm64Refinement.MultiLinux.stays _) =
       ([], m, stays, subst (λ xs. Explains host p xs m) (sym (app_nil_k pre)) e, refl)
   next_chunk sim {p = p} {q = q} {pre = pre} {m = m} before sofar e (moves {ev = ev} h) =
@@ -75,6 +159,16 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       let c = chunk sim e run t in
       let n = next_chunk sim c.0 c.2 c.3 (run.steps t) in
       (c.0 ++ n.0, n.1, steps_append host c.2 n.2, n.3)
+
+  -- The shared steps for the Linux run's step at time `t`.
+  pub step_at : {m0 : Process (aarch64 abi)} (sim : FairSim m0) {first : ProcessState}
+      (e : Explains host first [] m0) (run : MultiRun first) (t : ℕ)
+      → (labels : List Label) × (next : Process (aarch64 abi))
+        × ProcessSteps host (chunk sim e run t).1 labels next
+        × Explains host (run.state (suc t)) (history run.events t ++ run.events t) next
+        × Advances (run.state t) (run.state (suc t)) (run.label t) labels
+  step_at sim e run t =
+      next_chunk sim (chunk sim e run t).0 (chunk sim e run t).2 (chunk sim e run t).3 (run.steps t)
 
   pub task_idle : (may_hang : HangingCalls) (w : WaitState) (r : Registers) (task : Task (aarch64 abi))
       → TaskIs host w r task → may_step w ≡ false → may_stay may_hang task ≡ true
@@ -119,29 +213,120 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       ]
     ]
 
+  abbrev pub AdvIn : {m0 : Process (aarch64 abi)} → FairSim m0 → {first : ProcessState}
+      → Explains host first [] m0 → MultiRun first → (i s : ℕ) → Type 0
+  AdvIn sim e run i s = (u : ℕ) × (s ≤ u) × (any (is_advance_of i) (step_at sim e run u).0 ≡ true)
+
+  -- From a time when thread `i` is ready: until Linux steps it, it stays ready (or the process
+  -- ends), and Linux's step of a ready thread advances it on the shared side.
+  pub window : {m0 : Process (aarch64 abi)} (sim : FairSim m0) {first : ProcessState}
+      (e : Explains host first [] m0) (run : MultiRun first) (i s : ℕ)
+      → ReadyAt (run.state s) i → (k t : ℕ) → t ≡ s + k
+      → AdvIn sim e run i s ⊎ (ReadyAt (run.state t) i ⊎ (is_running (run.state t).status ≡ false))
+  window sim e run i s r zero t eq =
+      let z : t ≡ s = eq ∙ grind in
+      inr (inl (subst (λ x. ReadyAt (run.state x) i) (sym z) r))
+  window sim e run i s r (suc k) t eq =
+      let t0 = s + k in
+      let back : t ≡ suc t0 = eq ∙ grind in
+      let later : s ≤ t0 = grind in
+      elim (window sim e run i s r k t0 refl) [
+          inl a ↦ inl a
+        | inr d ↦ elim d [
+            inr down ↦ inr (inr (subst (λ x. is_running (run.state x).status ≡ false) (sym back)
+                (run_down (run.steps t0) down)))
+          | inl ready ↦ elim (decide_label (run.label t0) i) [
+              inl lab ↦
+                let adv = subst (λ l. Advances (run.state t0) (run.state (suc t0)) l (step_at sim e run t0).0)
+                    lab (step_at sim e run t0).4 in
+                inl (t0, later, adv.0 ready)
+            | inr ne ↦ elim (run_kept (run.steps t0) i ne ready) [
+                inl r2 ↦ inr (inl (subst (λ x. ReadyAt (run.state x) i) (sym back) r2))
+              | inr dn ↦ inr (inr (subst (λ x. is_running (run.state x).status ≡ false) (sym back) dn))
+              ]
+            ]
+          ]
+        ]
+
+  abbrev pub Goal : {m0 : Process (aarch64 abi)} → FairSim m0 → {first : ProcessState}
+      → Explains host first [] m0 → MultiRun first → HangingCalls → (id u : ℕ) → Type 0
+  Goal sim e run may_hang id u =
+      (is_some (chunk sim e run u).1.ended || any (is_advance_of id) (step_at sim e run u).0
+        || may_stay may_hang ((chunk sim e run u).1.tasks id)) ≡ true
+
+  pub idle_goal : {m0 : Process (aarch64 abi)} (sim : FairSim m0) {first : ProcessState}
+      (e : Explains host first [] m0) (may_hang : HangingCalls) (run : MultiRun first)
+      → ((time : ℕ) → was_killed_by_signal (history run.events time) ≡ false)
+      → (id u : ℕ) → is_runnable (run.state u) id ≡ false → Goal sim e run may_hang id u
+  idle_goal sim e may_hang run alive id u nr =
+      let a = is_some (chunk sim e run u).1.ended in
+      let b = any (is_advance_of id) (step_at sim e run u).0 in
+      let c = may_stay may_hang ((chunk sim e run u).1.tasks id) in
+      elim (idle_ok may_hang id (chunk sim e run u).3 (alive u) nr) [
+          inl h ↦ first_true a b c h
+        | inr h ↦ last_true a b c h
+        ]
+
+  pub adv_goal : {m0 : Process (aarch64 abi)} (sim : FairSim m0) {first : ProcessState}
+      (e : Explains host first [] m0) (may_hang : HangingCalls) (run : MultiRun first)
+      → (id u : ℕ) → any (is_advance_of id) (step_at sim e run u).0 ≡ true → Goal sim e run may_hang id u
+  adv_goal sim e may_hang run id u y =
+      mid_true (is_some (chunk sim e run u).1.ended) (any (is_advance_of id) (step_at sim e run u).0)
+        (may_stay may_hang ((chunk sim e run u).1.tasks id)) y
+
+  pub fair_threads : {m0 : Process (aarch64 abi)} (sim : FairSim m0) {first : ProcessState}
+      (e : Explains host first [] m0) (may_hang : HangingCalls) (run : MultiRun first)
+      → ((time : ℕ) → was_killed_by_signal (history run.events time) ≡ false)
+      → (id now : ℕ) → (later : ℕ) × (now ≤ later) × Goal sim e run may_hang id later
+  fair_threads sim e may_hang run alive id now =
+      let f = run.is_fair id now in
+      let l1 : now ≤ f.0 = f.1 in
+      elim f.2 [
+          inr nr ↦ (f.0, l1, idle_goal sim e may_hang run alive id f.0 nr)
+        | inl lab ↦
+            let adv = subst (λ l. Advances (run.state f.0) (run.state (suc f.0)) l (step_at sim e run f.0).0)
+                lab (step_at sim e run f.0).4 in
+            elim adv.1 [
+                inl y ↦ (f.0, l1, adv_goal sim e may_hang run id f.0 y)
+              | inr ready ↦
+                  let g = run.is_fair id (suc f.0) in
+                  let l2 : suc f.0 ≤ g.0 = g.1 in
+                  let l3 : now ≤ g.0 = grind in
+                  elim g.2 [
+                      inr nr ↦ (g.0, l3, idle_goal sim e may_hang run alive id g.0 nr)
+                    | inl lab2 ↦
+                        let split : g.0 ≡ suc f.0 + (g.0 - suc f.0) = grind in
+                        elim (window sim e run id (suc f.0) ready (g.0 - suc f.0) g.0 split) [
+                          inl w ↦
+                            let l4 : suc f.0 ≤ w.0 = w.1 in
+                            let l5 : now ≤ w.0 = grind in
+                            (w.0, l5, adv_goal sim e may_hang run id w.0 w.2)
+                        | inr d ↦ elim d [
+                            inl r2 ↦
+                              let adv2 = subst (λ l. Advances (run.state g.0) (run.state (suc g.0)) l
+                                  (step_at sim e run g.0).0) lab2 (step_at sim e run g.0).4 in
+                              (g.0, l3, adv_goal sim e may_hang run id g.0 (adv2.0 r2))
+                          | inr dn ↦
+                              let nr : is_runnable (run.state g.0) id ≡ false = rw (dn) refl in
+                              (g.0, l3, idle_goal sim e may_hang run alive id g.0 nr)
+                          ]
+                        ]
+                    ]
+              ]
+        ]
+
   pub fair_run : {m0 : Process (aarch64 abi)} → FairSim m0 → {first : ProcessState}
       → Explains host first [] m0 → (may_hang : HangingCalls) (run : MultiRun first)
       → ((time : ℕ) → was_killed_by_signal (history run.events time) ≡ false)
       → FairRun host may_hang
-  unfolding chunk
+  unfolding chunk step_at
   fair_run sim e may_hang run alive =
-      let c = λ (t : ℕ). chunk sim e run t in
-      let n = λ (t : ℕ). next_chunk sim (c t).0 (c t).2 (c t).3 (run.steps t) in
       record {
-        state = λ t. (c t).1;
-        labels = λ t. (n t).0;
-        steps = λ t. (n t).2;
-        to_threads = λ id now.
-            let f = run.is_fair id now in
-            (f.0, f.1, elim f.2 [
-                inl lab ↦ mid_true (is_some (c f.0).1.ended) (any (is_advance_of id) (n f.0).0) (may_stay may_hang ((c f.0).1.tasks id))
-                  (subst (λ l. Advances l (n f.0).0) lab (n f.0).4)
-              | inr nr ↦ elim (idle_ok may_hang id (c f.0).3 (alive f.0) nr) [
-                    inl h ↦ first_true (is_some (c f.0).1.ended) (any (is_advance_of id) (n f.0).0) (may_stay may_hang ((c f.0).1.tasks id)) h
-                  | inr h ↦ last_true (is_some (c f.0).1.ended) (any (is_advance_of id) (n f.0).0) (may_stay may_hang ((c f.0).1.tasks id)) h
-                  ]
-              ]);
-        to_stores = λ id now. (now, grind, stores_ok id (n now).0 (c now).3 (alive now));
+        state = λ t. (chunk sim e run t).1;
+        labels = λ t. (step_at sim e run t).0;
+        steps = λ t. (step_at sim e run t).2;
+        to_threads = λ id now. fair_threads sim e may_hang run alive id now;
+        to_stores = λ id now. (now, grind, stores_ok id (step_at sim e run now).0 (chunk sim e run now).3 (alive now));
       }
 
   -- Every fair Linux/AArch64 run that no signal kills shows what MIR allows (stated for the
@@ -152,7 +337,7 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       → (may_hang : HangingCalls) (run : MultiRun first)
       → ((time : ℕ) → was_killed_by_signal (history run.events time) ≡ false)
       → Allows source may_hang (λ time. multi_snapshot (run.state time) (history run.events time))
-  unfolding chunk fair_run
+  unfolding chunk fair_run step_at
   fair_allowed sim follows e may_hang run alive =
       follows.is_allowed may_hang (fair_run sim e may_hang run alive)
         (λ time. multi_snapshot (run.state time) (history run.events time)) refl
