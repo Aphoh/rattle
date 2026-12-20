@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+use AArch64.Eval.{execInstPure}
+use AArch64.Linux.Ends.{svc_not_plain}
+use AArch64.Memory.{vmMetaUnit}
+use AArch64.Ops.{CondCode, ConditionHolds, RegWidth}
+use AArch64.Semantics.{Step, SvcRel, exec, exec_svc, fetchMem, halt_unmapped, isSvc0}
+use AArch64.State.{Running, readReg, readReg64}
+use AArch64.Syntax.{Instr, Reg, b, bCond, bl, cbz, gpr, ret, tbz}
+use GraceZipNoThread.Execute.{Cpu}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, Nat, addBits, eqBits, eqBool, false, if◌then◌else◌, some, true,
+    ◌!=◌, ◌#◌, ◌+◌, ◌==◌, ◌≡◌
+}
+use std.Path.{ap, refl, subst, sym, ◌∙◌}
+
+-- This expresses the actual forced transition, independently of the
+-- relation used for supervisor calls.
+pub plain_result : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} (i : Instr) →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some i → isSvc0 i ≡ false →
+    Step svc s t → t ≡ execInstPure i s
+plain_result i f normal (exec _ g _) = ap (λ j. execInstPure j _) (cc (sym g ∙ f))
+plain_result i f normal (exec_svc _ g _) = absurd (svc_not_plain (subst (λ j. isSvc0 j ≡ false) (cc (sym f ∙ g)) normal))
+plain_result i f normal (halt_unmapped _ g) = absurd (cc (sym g ∙ f))
+
+abbrev pub Link : {Os : Type 0} → Cpu Os → Bits 64
+Link s = s.regs (30 # 5)
+
+abbrev pub Fallthrough : {Os : Type 0} → Cpu Os → Bits 64
+Fallthrough s = s.pc + (4 # 64)
+
+abbrev pub CallEffect : {Os : Type 0} → Cpu Os → Cpu Os → Bits 64 → Type 0
+CallEffect s t destination =
+  (t.pc ≡ destination) × (Link t ≡ Fallthrough s)
+  × (t.mem ≡ s.mem) × (t.sp ≡ s.sp) × (t.status ≡ s.status) × (t.pstate ≡ s.pstate)
+  × ((r : Bits 5) → (r == 30 # 5) ≡ false → t.regs r ≡ s.regs r)
+
+call_effect : {Os : Type 0} (s : Cpu Os) (delta : Bits 64) →
+    CallEffect s (execInstPure (bl delta) s) (s.pc + delta)
+unfolding AArch64.Unfold.all
+call_effect s delta = (refl, refl, refl, refl, refl, refl, λ r other. rw other refl)
+
+pub call_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} (delta : Bits 64) →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some (bl delta) → Step svc s t →
+    CallEffect s t (s.pc + delta)
+unfolding isSvc0
+call_step {s} delta fetched stepped =
+  subst (λ q. CallEffect s q (s.pc + delta))
+    (sym (plain_result (bl delta) fetched refl stepped))
+    (call_effect s delta)
+
+pub call_exists : {Os : Type 0} (svc : SvcRel Os (Unit {0})) (s : Cpu Os) (delta : Bits 64) →
+    s.status ≡ Running → fetchMem {OsExt = Os} s.mem s.pc ≡ some (bl delta) →
+    (t : Cpu Os) × Step svc s t × CallEffect s t (s.pc + delta)
+unfolding isSvc0
+call_exists svc s delta run fetched =
+  (execInstPure (bl delta) s, exec run fetched refl, call_effect s delta)
+
+abbrev pub ReturnEffect : {Os : Type 0} → Cpu Os → Cpu Os → Bits 64 → Type 0
+ReturnEffect s t destination =
+  (t.pc ≡ destination) × (Link t ≡ Link s) × (t.mem ≡ s.mem) × (t.sp ≡ s.sp) × (t.status ≡ s.status)
+  × (t.pstate ≡ s.pstate) × (t.regs ≡ s.regs)
+
+return_effect : {Os : Type 0} (s : Cpu Os) →
+    ReturnEffect s (execInstPure (ret (gpr (30 # 5))) s) (Link s)
+unfolding AArch64.Unfold.all
+return_effect s = (refl, refl, refl, refl, refl, refl, refl)
+
+pub return_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} (expected : Bits 64) →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some (ret (gpr (30 # 5))) → Link s ≡ expected →
+    Step svc s t → ReturnEffect s t expected
+unfolding isSvc0
+return_step {s} {t} expected fetched saved stepped =
+  subst (λ addr. ReturnEffect s t addr) saved
+    (subst (λ q. ReturnEffect s q (Link s))
+      (sym (plain_result (ret (gpr (30 # 5))) fetched refl stepped))
+      (return_effect s))
+
+pub return_exists : {Os : Type 0} (svc : SvcRel Os (Unit {0})) (s : Cpu Os) (expected : Bits 64) →
+    s.status ≡ Running → fetchMem {OsExt = Os} s.mem s.pc ≡ some (ret (gpr (30 # 5))) →
+    Link s ≡ expected → (t : Cpu Os) × Step svc s t × ReturnEffect s t expected
+unfolding isSvc0
+return_exists svc s expected run fetched saved =
+    let t = execInstPure (ret (gpr (30 # 5))) s in
+    (t, exec run fetched refl, subst (λ addr. ReturnEffect s t addr) saved (return_effect s))
+
+abbrev pub NoLinkEffect : {Os : Type 0} → Cpu Os → Cpu Os → Bits 64 → Type 0
+NoLinkEffect s t expected =
+    (t.pc ≡ expected) × (Link t ≡ Link s) × (t.mem ≡ s.mem) × (t.sp ≡ s.sp) × (t.status ≡ s.status)
+
+pub branch_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} (delta : Bits 64) →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some (b delta) → Step svc s t →
+    NoLinkEffect s t (s.pc + delta)
+unfolding AArch64.Unfold.all
+branch_step {s} delta fetched stepped =
+    subst (λ q. NoLinkEffect s q (s.pc + delta))
+      (sym (plain_result (b delta) fetched refl stepped)) (refl, refl, refl, refl, refl)
+
+abbrev pub selected : {Os : Type 0} → Cpu Os → Bool → Bits 64 → Bits 64
+selected s take delta = if take then s.pc + delta else Fallthrough s
+
+abbrev pub CompareTaken : {Os : Type 0} → Cpu Os → RegWidth → Bool → Reg → Bool
+CompareTaken s w positive reg =
+    let zero = readReg s w reg == 0 # 64 in
+    if positive then zero != true else zero
+
+pub condition_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os}
+    (cond : CondCode) (delta : Bits 64) →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some (bCond cond delta) → Step svc s t →
+    NoLinkEffect s t (selected s (ConditionHolds cond s.pstate) delta)
+unfolding AArch64.Unfold.all
+condition_step {s} cond delta fetched stepped =
+  subst (λ q. NoLinkEffect s q (selected s (ConditionHolds cond s.pstate) delta))
+    (sym (plain_result (bCond cond delta) fetched refl stepped))
+    grind_qf
+
+pub compare_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os}
+    (w : RegWidth) (positive : Bool) (reg : Reg) (delta : Bits 64) →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some (cbz w positive reg delta) → Step svc s t →
+    NoLinkEffect s t (selected s (CompareTaken s w positive reg) delta)
+unfolding AArch64.Unfold.all
+compare_step {s} w positive reg delta fetched stepped =
+  subst (λ q. NoLinkEffect s q (selected s (CompareTaken s w positive reg) delta))
+    (sym (plain_result (cbz w positive reg delta) fetched refl stepped))
+    grind_qf
+
+pub test_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os}
+    (positive : Bool) (w : RegWidth) (reg : Reg) (pos : Nat) (delta : Bits 64) →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some (tbz w positive reg pos delta) → Step svc s t →
+    NoLinkEffect s t (selected s (Bits.bit (readReg64 s reg) pos == positive) delta)
+unfolding AArch64.Unfold.all
+test_step {s} positive w reg pos delta fetched stepped =
+  subst (λ q. NoLinkEffect s q (selected s (Bits.bit (readReg64 s reg) pos == positive) delta))
+    (sym (plain_result (tbz w positive reg pos delta) fetched refl stepped))
+    grind_qf

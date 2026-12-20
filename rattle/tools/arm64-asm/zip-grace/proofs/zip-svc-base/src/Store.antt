@@ -1,0 +1,437 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+use AArch64.Eval.{
+    MemWidth-regWidth, applyWb, casExpected, checkAddrSPAligned, checkRegSPAligned, evalAddrMode,
+    execAtomicRmw, execCas, execCasp, execInstPure, execLdarStlr, execLdapurStlur,
+    execStp, execStpSimd, execStr, execStrSimd, execStxp, execStxr, fault
+}
+use AArch64.Memory.{
+    Mem-allPerm, Mem-canRead, Mem-canWrite, Mem-perm, Mem-readSized, Mem-write8, Mem-write16, Mem-write32, Mem-write64, Mem-write128, Mem-writeSimdSized,
+    Mem-writeSized, Option-frozen, vmMetaUnit
+}
+use AArch64.Ops.{AtomicOp, evalAtomicOp, B8, H16, M32, MemWidth, MemWidth-bytes, MemWidth-isAligned, SB8, SH16, S32, D64, Q128, SimdMemSize, SimdMemSize-bytes, SimdMemSize-step, RegWidth, RegWidth-toMemWidth, W32, W64, X64}
+use AArch64.Proofs.Mem.{add_add, add_zero, add_one_add, perm_write8}
+use AArch64.State.{advancePC, exclWillFail, readReg, readReg64, readVReg128, stepExclOracle, setMem, setPC, setStatus, writeReg, writeReg32, writeReg64}
+use AArch64.Syntax.{AddrMode, Reg, atomicRmw, cas, casp, ldarStlr, ldapurStlur, stp, stpSimd, str, strSimd, stxp, stxr}
+use GraceZipNoThread.Execute.{Cpu}
+use GraceZipNoThread.Frozen.{KeepsFrozen, Memory, byte_write_frozen, checked_write_prefix, inherits, writable}
+use GraceZipNoThread.Segment.{Intact}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{List, Bool, Nat, Option, [], addBits, addNat, eqBits, mulNat, subBits, false, none, some, suc, true, zero, ◌#◌, ◌&&◌, ◌&&&◌, ◌+◌, ◌-◌, ◌*◌, ◌==◌, ◌!=◌, ◌≡◌, ◌∷◌}
+use X86.Proofs.Basics.{and_left, and_right, by_cases}
+use X86.Std.List.{length}
+use std.Path.{ap, refl, sym, ◌∙◌}
+
+-- Form the same sequence as the modeled fixed-width stores, with one
+-- explicit modular address per byte.
+write_lanes : Memory → Bits 64 → Nat → List (Bits 8) → Memory
+write_lanes m a j [] = m
+write_lanes m a j (v ∷ vs) = write_lanes (Mem-write8 m (a + j # 64) v) a (suc j) vs
+
+lanes_frozen : (m : Memory) (a : Bits 64) (j : Nat) (bytes : List (Bits 8)) →
+    Mem-canWrite m (a + j # 64) (length bytes) ≡ true →
+    KeepsFrozen m (write_lanes m a j bytes)
+unfolding write_lanes Mem-canWrite Mem-allPerm
+lanes_frozen m a j [] _ p frozen = refl
+lanes_frozen m a j (v ∷ vs) can p frozen =
+  let here = a + j # 64 in
+  let next = here + 1 # 64 in
+  let there = a + suc j # 64 in
+  let index : next ≡ there = add_add a j 1 ∙ ap (λ k. a + k # 64) (let e : j + 1 ≡ suc j = omega in e) in
+  let first = and_left (writable (Mem-perm m here)) (Mem-allPerm m writable next (length vs)) can in
+  let rest = and_right (writable (Mem-perm m here)) (Mem-allPerm m writable next (length vs)) can in
+  let m1 = Mem-write8 m here v in
+  let stripped : Mem-allPerm m1 writable next (length vs) ≡ true =
+      checked_write_prefix m here next v (length vs) ∙ rest in
+  let new_can : Mem-allPerm m1 writable there (length vs) ≡ true =
+      sym (ap (λ b. Mem-allPerm m1 writable b (length vs)) index) ∙ stripped in
+  let new_frozen : Option-frozen (Mem-perm m1 p) ≡ true = rw (perm_write8 m here p v) frozen in
+  lanes_frozen m1 a (suc j) vs new_can p new_frozen ∙ byte_write_frozen m here v first p frozen
+
+pub store_bytes : (m : Memory) (sz : MemWidth) (a v : Bits 64) →
+    Mem-canWrite m a (MemWidth-bytes sz) ≡ true → KeepsFrozen m (Mem-writeSized m sz a v)
+unfolding write_lanes Mem-writeSized Mem-write16 Mem-write32 Mem-write64 MemWidth-bytes Mem-canWrite Mem-allPerm
+store_bytes m B8 a v can p frozen =
+    byte_write_frozen m a (Bits.zext 8 v) (and_left _ true can) p frozen
+store_bytes m H16 a v can p frozen =
+    lanes_frozen m a 0 [ Bits.slice (Bits.zext 16 v) 0 8, Bits.slice (Bits.zext 16 v) 8 8 ]
+      (rw (add_zero a) can) p frozen
+store_bytes m M32 a v can p frozen =
+    lanes_frozen m a 0 [ Bits.slice (Bits.zext 32 v) 0 8, Bits.slice (Bits.zext 32 v) 8 8,
+        Bits.slice (Bits.zext 32 v) 16 8, Bits.slice (Bits.zext 32 v) 24 8 ]
+      (rw (add_zero a) can) p frozen
+store_bytes m X64 a v can p frozen =
+    lanes_frozen m a 0 [ Bits.slice v 0 8, Bits.slice v 8 8, Bits.slice v 16 8,
+        Bits.slice v 24 8, Bits.slice v 32 8, Bits.slice v 40 8,
+        Bits.slice v 48 8, Bits.slice v 56 8 ]
+      (rw (add_zero a) can) p frozen
+
+pub writeback_keeps_mem : {Os : Type 0} (s : Cpu Os) (wb : Option (Reg × Bits 64)) →
+    (applyWb s wb).mem ≡ s.mem
+unfolding applyWb writeReg64
+writeback_keeps_mem s none = refl
+writeback_keeps_mem s (some x) = refl
+
+pub str_frozen : {Os : Type 0} (s : Cpu Os) (sz : MemWidth) (rt : Reg) (addr : AddrMode) →
+    KeepsFrozen s.mem (execInstPure (str sz rt addr) s).mem
+unfolding execInstPure execStr fault advancePC setPC setStatus setMem
+str_frozen s sz rt addr p frozen =
+  let aligned = checkAddrSPAligned s addr in
+  let fields = evalAddrMode s addr in
+  let can = Mem-canWrite s.mem fields.0 (MemWidth-bytes sz) in
+  let m = Mem-writeSized s.mem sz fields.0 (readReg64 s rt) in
+  by_cases aligned
+    (λ yes. by_cases can
+      (λ writable. rw (yes, writable, writeback_keeps_mem (setMem s m) fields.1)
+          (store_bytes s.mem sz fields.0 (readReg64 s rt) writable p frozen))
+      (λ denied. rw (yes, denied) refl))
+    (λ no. rw no refl)
+
+pub str_intact : {Os : Type 0} (s : Cpu Os) (sz : MemWidth) (rt : Reg) (addr : AddrMode) →
+    Intact s.mem → Intact (execInstPure (str sz rt addr) s).mem
+str_intact s sz rt addr = inherits s.mem (execInstPure (str sz rt addr) s).mem (str_frozen s sz rt addr)
+
+pub sized_perm : (m : Memory) (sz : MemWidth) (a v p : Bits 64) →
+    Mem-perm (Mem-writeSized m sz a v) p ≡ Mem-perm m p
+unfolding Mem-writeSized Mem-write16 Mem-write32 Mem-write64
+sized_perm m B8 a v p = perm_write8 m a p (Bits.zext 8 v)
+sized_perm m H16 a v p = simp perm_write8 refl
+sized_perm m M32 a v p = simp perm_write8 refl
+sized_perm m X64 a v p = simp perm_write8 refl
+
+pub sized_preserves_write_check : (m : Memory) (sz : MemWidth) (a v p : Bits 64) (n : Nat) →
+    Mem-canWrite (Mem-writeSized m sz a v) p n ≡ Mem-canWrite m p n
+unfolding Mem-canWrite Mem-allPerm
+sized_preserves_write_check m sz a v p zero = refl
+sized_preserves_write_check m sz a v p (suc n) =
+    rw (sized_perm m sz a v p, sized_preserves_write_check m sz a v (p + 1 # 64) n) refl
+
+pub pair_frozen : (m : Memory) (sz : MemWidth) (a a' v v' : Bits 64) →
+    Mem-canWrite m a (MemWidth-bytes sz) ≡ true → Mem-canWrite m a' (MemWidth-bytes sz) ≡ true →
+    KeepsFrozen m (Mem-writeSized (Mem-writeSized m sz a v) sz a' v')
+pair_frozen m sz a a' v v' first second p frozen =
+  let m1 = Mem-writeSized m sz a v in
+  let still_can = sized_preserves_write_check m sz a v a' (MemWidth-bytes sz) ∙ second in
+  let still_frozen : Option-frozen (Mem-perm m1 p) ≡ true = rw (sized_perm m sz a v p) frozen in
+  store_bytes m1 sz a' v' still_can p still_frozen ∙ store_bytes m sz a v first p frozen
+
+pub stp_frozen : {Os : Type 0} (s : Cpu Os) (width : RegWidth) (rt1 rt2 : Reg) (addr : AddrMode) →
+    KeepsFrozen s.mem (execInstPure (stp width rt1 rt2 addr) s).mem
+unfolding execInstPure execStp fault advancePC setPC setStatus setMem
+stp_frozen s width rt1 rt2 addr p frozen =
+  let aligned = checkAddrSPAligned s addr in
+  let fields = evalAddrMode s addr in
+  let sz = RegWidth-toMemWidth width in
+  let n = MemWidth-bytes sz in
+  let at = fields.0 in
+  let next = at + n # 64 in
+  let can1 = Mem-canWrite s.mem at n in
+  let can2 = Mem-canWrite s.mem next n in
+  let v1 = readReg64 s rt1 in
+  let v2 = readReg64 s rt2 in
+  let m = Mem-writeSized (Mem-writeSized s.mem sz at v1) sz next v2 in
+  by_cases aligned
+    (λ yes. by_cases (can1 && can2)
+      (λ writable. rw (yes, writable, writeback_keeps_mem (setMem s m) fields.1)
+          (pair_frozen s.mem sz at next v1 v2
+            (and_left can1 can2 writable) (and_right can1 can2 writable) p frozen))
+      (λ denied. rw (yes, denied) refl))
+    (λ no. rw no refl)
+
+pub store_release_frozen : {Os : Type 0} (s : Cpu Os) (sz : MemWidth) (rn rt : Reg) →
+    KeepsFrozen s.mem (execInstPure (ldarStlr sz false rn rt) s).mem
+unfolding execInstPure execLdarStlr fault advancePC setPC setStatus setMem
+store_release_frozen s sz rn rt p frozen =
+  let sp_ok = checkRegSPAligned s rn in
+  let a = readReg64 s rn in
+  let aligned = MemWidth-isAligned sz a in
+  let can = Mem-canWrite s.mem a (MemWidth-bytes sz) in
+  by_cases sp_ok
+    (λ good_sp. by_cases aligned
+      (λ good_align. by_cases can
+        (λ write. rw (good_sp, good_align, write) (store_bytes s.mem sz a (readReg64 s rt) write p frozen))
+        (λ denied. rw (good_sp, good_align, denied) refl))
+      (λ unaligned. rw (good_sp, unaligned) refl))
+    (λ bad_sp. rw bad_sp refl)
+
+
+pub reg_write_keeps_mem : {Os : Type 0} (s : Cpu Os) (width : RegWidth) (r : Reg) (v : Bits 64) →
+    (writeReg s width r v).mem ≡ s.mem
+unfolding writeReg writeReg32 writeReg64
+reg_write_keeps_mem s W32 r v = refl
+reg_write_keeps_mem s W64 r v = refl
+
+pub cas_frozen : {Os : Type 0} (s : Cpu Os) (sz : MemWidth) (acq rel : Bool) (rs rn rt : Reg) →
+    KeepsFrozen s.mem (execInstPure (cas sz acq rel rs rn rt) s).mem
+unfolding execInstPure execCas fault advancePC setPC setStatus setMem
+cas_frozen {Os} s sz acq rel rs rn rt p frozen =
+  let sp_ok = checkRegSPAligned s rn in
+  let a = readReg64 s rn in
+  let aligned = MemWidth-isAligned sz a in
+  let can_read = Mem-canRead s.mem a (MemWidth-bytes sz) in
+  let can_write = Mem-canWrite s.mem a (MemWidth-bytes sz) in
+  let old = Mem-readSized s.mem sz false a in
+  let new = readReg64 s rt in
+  let w = MemWidth-regWidth sz in
+  let m = Mem-writeSized s.mem sz a new in
+  let matches = old == casExpected {OsExt = Os} {VmExt = Unit {0}} sz (readReg64 s rs) in
+  by_cases sp_ok
+    (λ good_sp. by_cases aligned
+      (λ good_align. by_cases (can_read && can_write)
+        (λ access. by_cases matches
+          (λ yes. rw (good_sp, good_align, access, yes, reg_write_keeps_mem (setMem s m) w rs old)
+            (store_bytes s.mem sz a new (and_right can_read can_write access) p frozen))
+          (λ no. rw (good_sp, good_align, access, no, reg_write_keeps_mem s w rs old) refl))
+        (λ denied. rw (good_sp, good_align, denied) refl))
+      (λ unaligned. rw (good_sp, unaligned) refl))
+    (λ bad_sp. rw bad_sp refl)
+
+pub atomic_rmw_frozen : {Os : Type 0} (s : Cpu Os) (op : AtomicOp) (sz : MemWidth)
+    (acq rel : Bool) (rs rn rt : Reg) →
+    KeepsFrozen s.mem (execInstPure (atomicRmw op sz acq rel rs rn rt) s).mem
+unfolding execInstPure execAtomicRmw fault advancePC setPC setStatus setMem
+atomic_rmw_frozen s op sz acq rel rs rn rt p frozen =
+  let sp_ok = checkRegSPAligned s rn in
+  let a = readReg64 s rn in
+  let aligned = MemWidth-isAligned sz a in
+  let can_read = Mem-canRead s.mem a (MemWidth-bytes sz) in
+  let can_write = Mem-canWrite s.mem a (MemWidth-bytes sz) in
+  let old = Mem-readSized s.mem sz false a in
+  let new = evalAtomicOp op sz old (readReg64 s rs) in
+  let w = MemWidth-regWidth sz in
+  let m = Mem-writeSized s.mem sz a new in
+  by_cases sp_ok
+    (λ good_sp. by_cases aligned
+      (λ good_align. by_cases (can_read && can_write)
+        (λ access. rw (good_sp, good_align, access, reg_write_keeps_mem (setMem s m) w rt old)
+            (store_bytes s.mem sz a new (and_right can_read can_write access) p frozen))
+        (λ denied. rw (good_sp, good_align, denied) refl))
+      (λ unaligned. rw (good_sp, unaligned) refl))
+    (λ bad_sp. rw bad_sp refl)
+
+pub writable_split : (m : Memory) (a : Bits 64) (n k : Nat) →
+    Mem-canWrite m a (n + k) ≡ (Mem-canWrite m a n && Mem-canWrite m (a + n # 64) k)
+unfolding Mem-canWrite Mem-allPerm
+writable_split m a zero k = rw (let e : zero + k ≡ k = omega in e, add_zero a) refl
+writable_split m a (suc n) k =
+  let split = writable_split m (a + 1 # 64) n k in
+  let size : suc n + k ≡ suc (n + k) = omega in
+  rw (size, split, add_one_add a n) grind_qf
+
+pub quad_store_bytes : (m : Memory) (a : Bits 64) (v : Bits 128) →
+    Mem-canWrite m a 16 ≡ true → KeepsFrozen m (Mem-write128 m a v)
+unfolding Mem-write128 Mem-writeSized MemWidth-bytes
+quad_store_bytes m a v many =
+  let a' = a + 8 # 64 in
+  let p = Mem-canWrite m a 8 in
+  let q = Mem-canWrite m a' 8 in
+  let two = sym (writable_split m a 8 8) ∙ many in
+  pair_frozen m X64 a a' (Bits.slice v 0 64) (Bits.slice v 64 64)
+    (and_left p q two) (and_right p q two)
+
+pub str_q_frozen : {Os : Type 0} (s : Cpu Os) (vt : Bits 5) (addr : AddrMode) →
+    KeepsFrozen s.mem (execInstPure (strSimd Q128 vt addr) s).mem
+unfolding execInstPure execStrSimd fault advancePC setPC setStatus setMem
+  Mem-writeSimdSized SimdMemSize-bytes
+str_q_frozen s vt addr p frozen =
+  let aligned = checkAddrSPAligned s addr in
+  let fields = evalAddrMode s addr in
+  let can = Mem-canWrite s.mem fields.0 16 in
+  let v = readVReg128 s vt in
+  let m = Mem-write128 s.mem fields.0 v in
+  by_cases aligned
+    (λ yes. by_cases can
+      (λ writable. rw (yes, writable, writeback_keeps_mem (setMem s m) fields.1)
+          (quad_store_bytes s.mem fields.0 v writable p frozen))
+      (λ denied. rw (yes, denied) refl))
+    (λ no. rw no refl)
+
+
+simd_store_bytes : (m : Memory) (sz : SimdMemSize) (a : Bits 64) (v : Bits 128) →
+    Mem-canWrite m a (SimdMemSize-bytes sz) ≡ true → KeepsFrozen m (Mem-writeSimdSized m sz a v)
+unfolding Mem-writeSimdSized SimdMemSize-bytes Mem-canWrite Mem-allPerm
+  write_lanes Mem-write16 Mem-write32 Mem-write64
+simd_store_bytes m SB8 a v can p frozen =
+    byte_write_frozen m a (Bits.zext 8 v) (and_left _ true can) p frozen
+simd_store_bytes m SH16 a v can p frozen =
+    lanes_frozen m a 0 [ Bits.slice (Bits.zext 16 v) 0 8, Bits.slice (Bits.zext 16 v) 8 8 ]
+      (rw (add_zero a) can) p frozen
+simd_store_bytes m S32 a v can p frozen =
+    lanes_frozen m a 0 [ Bits.slice (Bits.zext 32 v) 0 8, Bits.slice (Bits.zext 32 v) 8 8,
+        Bits.slice (Bits.zext 32 v) 16 8, Bits.slice (Bits.zext 32 v) 24 8 ]
+      (rw (add_zero a) can) p frozen
+simd_store_bytes m D64 a v can p frozen =
+    let z = Bits.zext 64 v in
+    lanes_frozen m a 0 [ Bits.slice z 0 8, Bits.slice z 8 8, Bits.slice z 16 8,
+        Bits.slice z 24 8, Bits.slice z 32 8, Bits.slice z 40 8, Bits.slice z 48 8, Bits.slice z 56 8 ]
+      (rw (add_zero a) can) p frozen
+simd_store_bytes m Q128 a v can p frozen = quad_store_bytes m a v can p frozen
+
+simd_perm : (m : Memory) (sz : SimdMemSize) (a : Bits 64) (v : Bits 128) (p : Bits 64) →
+    Mem-perm (Mem-writeSimdSized m sz a v) p ≡ Mem-perm m p
+unfolding Mem-writeSimdSized Mem-write16 Mem-write32 Mem-write64 Mem-write128
+simd_perm m SB8 a v p = perm_write8 m a p (Bits.zext 8 v)
+simd_perm m SH16 a v p = simp perm_write8 refl
+simd_perm m S32 a v p = simp perm_write8 refl
+simd_perm m D64 a v p = simp perm_write8 refl
+simd_perm m Q128 a v p = simp perm_write8 refl
+
+simd_preserves_write_check : (m : Memory) (sz : SimdMemSize) (a : Bits 64) (v : Bits 128)
+    (p : Bits 64) (n : Nat) → Mem-canWrite (Mem-writeSimdSized m sz a v) p n ≡ Mem-canWrite m p n
+unfolding Mem-canWrite Mem-allPerm
+simd_preserves_write_check m sz a v p zero = refl
+simd_preserves_write_check m sz a v p (suc n) =
+    rw (simd_perm m sz a v p, simd_preserves_write_check m sz a v (p + 1 # 64) n) refl
+
+pub str_simd_frozen : {Os : Type 0} (s : Cpu Os) (sz : SimdMemSize) (vt : Bits 5) (addr : AddrMode) →
+    KeepsFrozen s.mem (execInstPure (strSimd sz vt addr) s).mem
+unfolding execInstPure execStrSimd fault advancePC setPC setStatus setMem
+str_simd_frozen s sz vt addr p frozen =
+  let aligned = checkAddrSPAligned s addr in
+  let fields = evalAddrMode s addr in
+  let can = Mem-canWrite s.mem fields.0 (SimdMemSize-bytes sz) in
+  let v = readVReg128 s vt in
+  let m = Mem-writeSimdSized s.mem sz fields.0 v in
+  by_cases aligned
+    (λ yes. by_cases can
+      (λ writable. rw (yes, writable, writeback_keeps_mem (setMem s m) fields.1)
+          (simd_store_bytes s.mem sz fields.0 v writable p frozen))
+      (λ denied. rw (yes, denied) refl))
+    (λ no. rw no refl)
+
+pub stp_simd_frozen : {Os : Type 0} (s : Cpu Os) (sz : SimdMemSize) (vt1 vt2 : Bits 5) (addr : AddrMode) →
+    KeepsFrozen s.mem (execInstPure (stpSimd sz vt1 vt2 addr) s).mem
+unfolding execInstPure execStpSimd fault advancePC setPC setStatus setMem
+stp_simd_frozen s sz vt1 vt2 addr p frozen =
+  let aligned = checkAddrSPAligned s addr in
+  let fields = evalAddrMode s addr in
+  let n = SimdMemSize-bytes sz in
+  let at = fields.0 in
+  let next = at + SimdMemSize-step sz in
+  let can1 = Mem-canWrite s.mem at n in
+  let can2 = Mem-canWrite s.mem next n in
+  let v1 = readVReg128 s vt1 in
+  let v2 = readVReg128 s vt2 in
+  let m1 = Mem-writeSimdSized s.mem sz at v1 in
+  let m2 = Mem-writeSimdSized m1 sz next v2 in
+  by_cases aligned
+    (λ yes. by_cases (can1 && can2)
+      (λ writable.
+        let first = and_left can1 can2 writable in
+        let second = simd_preserves_write_check s.mem sz at v1 next n ∙ and_right can1 can2 writable in
+        let still_frozen : Option-frozen (Mem-perm m1 p) ≡ true = rw (simd_perm s.mem sz at v1 p) frozen in
+        rw (yes, writable, writeback_keeps_mem (setMem s m2) fields.1)
+          (simd_store_bytes m1 sz next v2 second p still_frozen ∙
+             simd_store_bytes s.mem sz at v1 first p frozen))
+      (λ denied. rw (yes, denied) refl))
+    (λ no. rw no refl)
+
+pub stxr_frozen : {Os : Type 0} (s : Cpu Os) (sz : MemWidth) (rel : Bool) (rs rn rt : Reg) →
+    KeepsFrozen s.mem (execInstPure (stxr sz rel rs rn rt) s).mem
+unfolding execInstPure execStxr fault advancePC setPC setStatus setMem writeReg writeReg32 writeReg64 stepExclOracle
+stxr_frozen s sz rel rs rn rt p frozen =
+  let sp_ok = checkRegSPAligned s rn in
+  let a = readReg64 s rn in
+  let aligned = MemWidth-isAligned sz a in
+  let can = Mem-canWrite s.mem a (MemWidth-bytes sz) in
+  by_cases sp_ok
+    (λ good_sp. by_cases aligned
+      (λ good_align. by_cases can
+        (λ write. by_cases (exclWillFail s)
+          (λ fail. rw (good_sp, good_align, write, fail) refl)
+          (λ pass. rw (good_sp, good_align, write, pass)
+            (store_bytes s.mem sz a (readReg64 s rt) write p frozen)))
+        (λ denied. rw (good_sp, good_align, denied) refl))
+      (λ unaligned. rw (good_sp, unaligned) refl))
+    (λ bad_sp. rw bad_sp refl)
+
+pair_by_size : (m : Memory) (sz : MemWidth) (a v v' : Bits 64) →
+    Mem-canWrite m a (2 * MemWidth-bytes sz) ≡ true →
+    KeepsFrozen m (Mem-writeSized (Mem-writeSized m sz a v) sz (a + MemWidth-bytes sz # 64) v')
+pair_by_size m sz a v v' permit =
+  let n = MemWidth-bytes sz in
+  let size : n + n ≡ 2 * n = omega in
+  let a' = a + n # 64 in
+  let p = Mem-canWrite m a n in
+  let q = Mem-canWrite m a' n in
+  let both = sym (writable_split m a n n) ∙ ap (λ k. Mem-canWrite m a k) size ∙ permit in
+  pair_frozen m sz a a' v v' (and_left p q both) (and_right p q both)
+
+pub stxp_frozen : {Os : Type 0} (s : Cpu Os) (sz : MemWidth) (rel : Bool) (rs rn rt rt2 : Reg) →
+    KeepsFrozen s.mem (execInstPure (stxp sz rel rs rn rt rt2) s).mem
+unfolding execInstPure execStxp fault advancePC setPC setStatus setMem writeReg writeReg32 writeReg64 stepExclOracle
+stxp_frozen s sz rel rs rn rt rt2 p frozen =
+  let sp_ok = checkRegSPAligned s rn in
+  let a = readReg64 s rn in
+  let n = MemWidth-bytes sz in
+  let step = n # 64 in
+  let unaligned = (a &&& (step + step - 1 # 64)) != 0 # 64 in
+  let can = Mem-canWrite s.mem a (2 * n) in
+  by_cases sp_ok
+    (λ good_sp. by_cases unaligned
+      (λ bad_align. rw (good_sp, bad_align) refl)
+      (λ good_align. by_cases can
+        (λ write. by_cases (exclWillFail s)
+          (λ fail. rw (good_sp, good_align, write, fail) refl)
+          (λ pass. rw (good_sp, good_align, write, pass)
+            (pair_by_size s.mem sz a (readReg64 s rt) (readReg64 s rt2) write p frozen)))
+        (λ denied. rw (good_sp, good_align, denied) refl)))
+    (λ bad_sp. rw bad_sp refl)
+
+pub casp_frozen : {Os : Type 0} (s : Cpu Os) (sz : MemWidth) (acq rel : Bool)
+    (rs rs2 rn rt rt2 : Reg) → KeepsFrozen s.mem (execInstPure (casp sz acq rel rs rs2 rn rt rt2) s).mem
+unfolding execInstPure execCasp fault advancePC setPC setStatus setMem
+casp_frozen s sz acq rel rs rs2 rn rt rt2 p frozen =
+  let sp_ok = checkRegSPAligned s rn in
+  let a = readReg64 s rn in
+  let n = MemWidth-bytes sz in
+  let step = n # 64 in
+  let unaligned = (a &&& (step + step - 1 # 64)) != 0 # 64 in
+  let can_read = Mem-canRead s.mem a (2 * n) in
+  let can_write = Mem-canWrite s.mem a (2 * n) in
+  let w = MemWidth-regWidth sz in
+  let old1 = Mem-readSized s.mem sz false a in
+  let old2 = Mem-readSized s.mem sz false (a + step) in
+  let v1 = readReg64 s rt in
+  let v2 = readReg64 s rt2 in
+  let m = Mem-writeSized (Mem-writeSized s.mem sz a v1) sz (a + step) v2 in
+  let write = setMem s m in
+  let matches = (old1 == readReg s w rs) && (old2 == readReg s w rs2) in
+  by_cases sp_ok
+    (λ good_sp. by_cases unaligned
+      (λ bad_align. rw (good_sp, bad_align) refl)
+      (λ good_align. by_cases (can_read && can_write)
+        (λ access. by_cases matches
+          (λ yes. rw (good_sp, good_align, access, yes,
+              reg_write_keeps_mem (writeReg write w rs old1) w rs2 old2,
+              reg_write_keeps_mem write w rs old1)
+            (pair_by_size s.mem sz a v1 v2 (and_right can_read can_write access) p frozen))
+          (λ no. rw (good_sp, good_align, access, no,
+              reg_write_keeps_mem (writeReg s w rs old1) w rs2 old2,
+              reg_write_keeps_mem s w rs old1) refl))
+        (λ denied. rw (good_sp, good_align, denied) refl)))
+    (λ bad_sp. rw bad_sp refl)
+
+pub release_unscaled_frozen : {Os : Type 0} (s : Cpu Os) (sz : MemWidth) (opc : Bits 2)
+    (rn rt : Reg) (offset : Bits 64) →
+    KeepsFrozen s.mem (execInstPure (ldapurStlur sz opc rn rt offset) s).mem
+unfolding execInstPure execLdapurStlur fault advancePC setPC setStatus setMem
+release_unscaled_frozen s sz opc rn rt offset p frozen =
+  let sp_ok = checkRegSPAligned s rn in
+  let a = readReg64 s rn + offset in
+  let aligned = MemWidth-isAligned sz a in
+  let can = Mem-canWrite s.mem a (MemWidth-bytes sz) in
+  by_cases sp_ok
+    (λ good_sp. by_cases aligned
+      (λ good_align. by_cases (opc == 0 # 2)
+        (λ is_store. by_cases can
+          (λ write. rw (good_sp, good_align, is_store, write)
+             (store_bytes s.mem sz a (readReg64 s rt) write p frozen))
+          (λ denied. rw (good_sp, good_align, is_store, denied) refl))
+        (λ load. by_cases (Mem-canRead s.mem a (MemWidth-bytes sz))
+          (λ can_read. rw (good_sp, good_align, load, can_read)
+              (grind (reg_write_keeps_mem)))
+          (λ denied. rw (good_sp, good_align, load, denied) refl)))
+      (λ unaligned. rw (good_sp, unaligned) refl))
+    (λ bad_sp. rw bad_sp refl)

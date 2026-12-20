@@ -1,0 +1,96 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Decode use decode
+from AArch64.Eval use execInstPure
+from AArch64.Linux.Abi use sys_clone
+from AArch64.Memory use vmMetaUnit
+from AArch64.Ops use W64
+from AArch64.Semantics use Step, SvcRel, exec, exec_svc, fetchMem, halt_unmapped
+from AArch64.State use Exception, udfFault
+from AArch64.Syntax use Instr, MOVZ, gpr, moveWide, udf
+from GraceZipNoThread.Execute use Cpu
+from GraceZipNoThread.Sites use call
+from GraceZipWholeSvc.Classify use listed_svc, setup_decode, slot, spawn_barrier, svc_predecessor_numbers
+from GraceZipWholeSvc.Mapping use MappingIntact, fetch_at
+from GraceZipWholeSvc.Preserve use cpu_step
+from GraceZipWholeSvc.Scan use address, listed, setup_number, word
+from Prim.Native.Nat use ◌-◌
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Init use ◌#◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from native.Nat use mod-mod, mul-one
+from native.Bool use eqb, eqb-eq-false_iff
+from std.Bool use false
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+-- One CPU step with a fetched, nonsyscall instruction has a unique result.
+pub exact_instruction_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os}
+    (i : Instr) → i ≢ call → fetchMem {OsExt = Os} s.mem s.pc ≡ some i → Step svc s t →
+    t ≡ execInstPure i s
+exact_instruction_step i ordinary fetch (exec _ actual _) =
+    ap (λ j. execInstPure j _) (cc (sym actual ∙ fetch))
+exact_instruction_step i ordinary fetch (exec_svc _ actual _) = absurd (ordinary (cc (sym fetch ∙ actual)))
+exact_instruction_step i ordinary fetch (halt_unmapped _ actual) = absurd (cc (sym fetch ∙ actual))
+
+pub spawn_barrier_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} →
+    s.pc ≡ 0x41065c # 64 → MappingIntact s.mem → Step svc s t →
+    (t.pc ≡ s.pc) × (t.status ≡ Exception udfFault)
+unfolding AArch64.Unfold.all
+spawn_barrier_step {Os} {s} {t} pc keep step =
+    let found = ap (fetchMem {OsExt = Os} s.mem) pc ∙ spawn_barrier {Os = Os} s.mem keep in
+    let same = exact_instruction_step (udf (0x1551 # 16)) (λ e. absurd (cc e)) found step in
+    (ap (λ f. f.pc) same, ap (λ f. f.status) same)
+
+set_number : {Os : Type 0} (s : Cpu Os) (n : Bits 16) →
+    (execInstPure (moveWide W64 MOVZ (gpr (8 # 5)) n 0) s).regs (8 # 5) ≡ zext 64 n
+unfolding AArch64.Unfold.all
+set_number s n = BitVec.ext _ _ (rw (mul-one, mod-mod))
+
+-- When a CPU step enters a syscall by advancing one word, the range
+-- certificate identifies its predecessor and proves that x8 is safe.
+-- The only excluded SVC address is the clone inside __rt_spawn.
+pub fallthrough_svc_number : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} →
+    Step svc s t → MappingIntact s.mem →
+    0x410000 ≤ toNat t.pc → toNat t.pc < 0x440000 →
+    toNat s.pc ≡ toNat t.pc - 4 →
+    fetchMem {OsExt = Os} t.mem t.pc ≡ some call →
+    (n : Bits 16) × (setup_number (decode (word (toNat t.pc - 4))) ≡ some n)
+      × (eqb (toNat n) 220 ≡ eqb (toNat t.pc) 0x410720) × (toNat n ≢ 435)
+      × (toNat (t.regs (8 # 5)) ≡ toNat n)
+unfolding BitVec.toNat BitVec.ofNat zext BitVec.setWidth sys_clone listed
+fallthrough_svc_number {Os} {s} {t} step keep lo hi prev f =
+    let after_keep = cpu_step step keep in
+    let current = slot {Os = Os} t.mem t.pc call lo hi f in
+    let i = current.0 in
+    let ready = listed_svc {Os = Os} t.mem t.pc after_keep lo hi f in
+    let nonzero : i ≢ 0 = λ at.
+        let at_entry : listed (toNat t.pc) ≡ false = ap listed (sym current.2 ∙ ap address at) ∙ refl in
+        absurd (cc (sym at_entry ∙ ready)) in
+    let positive : 0 < i = grind nonzero in
+    let old_address : address (i - 1) ≡ toNat t.pc - 4 = omega (current.2, positive) in
+    let old_pc : address (i - 1) # 64 ≡ s.pc = BitVec.ext _ _ (grind (old_address, prev, hi)) in
+    let loaded = svc_predecessor_numbers {Os = Os} t.mem t.pc after_keep lo hi f in
+    let n = loaded.0 in
+    let instr = moveWide W64 MOVZ (gpr (8 # 5)) n 0 in
+    let fetch_start = ap (fetchMem {OsExt = Os} s.mem) (sym old_pc) ∙ fetch_at {Os = Os} s.mem (i - 1) (omega current.1) keep in
+    let fetch_mov = fetch_start ∙ ap (λ a. decode (word a)) old_address
+        ∙ setup_decode (decode (word (toNat t.pc - 4))) n loaded.1 in
+    let step_is_mov = exact_instruction_step instr (λ e. absurd (cc e)) fetch_mov step in
+    let nr = ap (λ f. f.regs (8 # 5)) step_is_mov ∙ set_number s n in
+    let native : toNat (t.regs (8 # 5)) ≡ toNat n = ap toNat nr ∙ grind (BitVec.toNat_lt n) in
+    (n, loaded.1, loaded.2, loaded.3, native)
+
+pub fallthrough_svc_nonclone : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} →
+    Step svc s t → MappingIntact s.mem →
+    0x410000 ≤ toNat t.pc → toNat t.pc < 0x440000 →
+    toNat s.pc ≡ toNat t.pc - 4 →
+    fetchMem {OsExt = Os} t.mem t.pc ≡ some call → toNat t.pc ≢ 0x410720 →
+    (t.regs (8 # 5) ≢ sys_clone) × (t.regs (8 # 5) ≢ (435 # 64))
+unfolding sys_clone BitVec.toNat BitVec.ofNat
+fallthrough_svc_nonclone step keep lo hi prev f excluded =
+    let result = fallthrough_svc_number step keep lo hi prev f in
+    let not_at = (eqb-eq-false_iff _ 0x410720).1 excluded in
+    let not_nr = (eqb-eq-false_iff (toNat result.0) 220).0 (result.2 ∙ not_at) in
+    (λ hits. not_nr (sym result.4 ∙ ap toNat hits), λ hits. result.3 (sym result.4 ∙ ap toNat hits))
+

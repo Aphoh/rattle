@@ -6,6 +6,7 @@ import os
 import signal
 import struct
 import sys
+from pathlib import Path
 
 PTRACE_TRACEME = 0
 PTRACE_PEEKDATA = 2
@@ -45,6 +46,15 @@ def tls_pointer(pid):
     return value.value
 
 
+def stack_mapping(pid):
+    for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
+        fields = line.split()
+        if fields[-1] == "[stack]":
+            first, end = fields[0].split("-")
+            return int(first, 16), int(end, 16)
+    raise AssertionError("missing process stack mapping")
+
+
 def expected_stack_top(pid, sp):
     argc = ptrace(PTRACE_PEEKDATA, pid, sp)
     assert 0 <= argc <= 256, argc
@@ -80,6 +90,9 @@ def trace(exe, stream, output, populated):
     argc = envc = argv = envp = sp = None
     selected = None
     tls = None
+    sizing_buffer = soft = expected_probe = None
+    before_probe = None
+    probe_answered = False
     pid = os.fork()
     if pid == 0:
         try:
@@ -110,6 +123,7 @@ def trace(exe, stream, output, populated):
             assert envp == sp + 8 * (argc + 2), (envp, sp, argc)
             assert (argc, envc) == ((4, 2) if populated else (1, 0)), (argc, envc)
             assert tls == 0x47eff0, tls
+            assert probe_answered and expected_probe is not None
             print(f"argc={argc} envc={envc} stack-top={selected:#x} argv={argv:#x} envp={envp:#x} tls={tls:#x} exit={os.WEXITSTATUS(status)}")
             return os.WEXITSTATUS(status)
         if os.WIFSIGNALED(status):
@@ -134,6 +148,9 @@ def trace(exe, stream, output, populated):
                 sp = _sp + 16
                 argc, envc, expected = expected_stack_top(pid, sp)
             if pc - 4 == 0x410578 and number == 261:
+                sizing_buffer = _sp + 16
+                assert _sp + 128 == sp
+                assert args[:4] == [0, 3, 0, sizing_buffer]
                 selected = ptrace(PTRACE_PEEKDATA, pid, 0x4600a8)
                 argv = ptrace(PTRACE_PEEKDATA, pid, 0x460050)
                 envp = ptrace(PTRACE_PEEKDATA, pid, 0x460058)
@@ -141,10 +158,33 @@ def trace(exe, stream, output, populated):
                 tls = tls_pointer(pid)
                 for address in range(tls - 64, tls + 80, 8):
                     assert ptrace(PTRACE_PEEKDATA, pid, address) == 0, hex(address)
+            if pc - 4 == 0x410594 and number == 179:
+                assert soft is not None and args[0] == sizing_buffer
+                assert _sp + 128 == sp
+            if pc - 4 == 0x410618 and number == 135:
+                assert args[:4] == [3, expected_probe, 0, 8], (args, expected_probe)
+                before_probe = stack_mapping(pid)
         elif op == PTRACE_SYSCALL_INFO_EXIT:
             result, is_error = struct.unpack_from("=qB", info, 24)
             if pc - 4 == 0x4103e4 and pending == 261:
                 assert result == 0 and not is_error, (result, is_error)
+            if pc - 4 == 0x410578 and pending == 261:
+                assert result == 0 and not is_error, (result, is_error)
+                soft = ptrace(PTRACE_PEEKDATA, pid, sizing_buffer) % (1 << 64)
+            if pc - 4 == 0x410594 and pending == 179:
+                assert result == 0 and not is_error, (result, is_error)
+                ram = ptrace(PTRACE_PEEKDATA, pid, sizing_buffer + 32)
+                swap = ptrace(PTRACE_PEEKDATA, pid, sizing_buffer + 64)
+                available = (ram + swap) % (1 << 64)
+                limit = min(soft, max(available, 0x800000), 0x1551154542aa)
+                expected_probe = max(selected, sp) - (limit & ~0xfff)
+            if pc - 4 == 0x410618 and pending == 135:
+                assert result == -22 and is_error, (result, is_error)
+                after_probe = stack_mapping(pid)
+                start = min(before_probe[0], expected_probe & -65536)
+                assert after_probe == (start, before_probe[1]), (before_probe, after_probe, expected_probe)
+                probe_answered = True
+                print(f"prlimit={soft} clamp={limit} probe={expected_probe:#x} result={result} stack={before_probe[0]:#x}->{start:#x}")
             pending = None
         else:
             raise ValueError(f"unexpected syscall trace operation {op}")

@@ -1,0 +1,119 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+use AArch64.Memory.{
+    Mem, Mem-allPerm, Mem-canWrite, Mem-perm, Mem-write8, Option-frozen, Option-w, Option-x,
+    Perm, Perm-frozen, Perm-rx, cellPerm, vmMetaUnit
+}
+use AArch64.Proofs.Mem.{perm_write8}
+use AArch64.Semantics.{Step, SvcRel, evalSvcRel, wrapSvcState}
+use GraceZipElf.Fresh.{launch, launch_ok, text_byte}
+use GraceZipNoThread.Execute.{Cpu, every_site_step_nonclone, fetch_number, preserves_mem, unique_move}
+use GraceZipNoThread.Segment.{Intact, initial}
+use GraceZipNoThread.Sites.{Site, first}
+use AArch64.Linux.Abi.{sys_clone}
+use AArch64.State.{Running}
+use std.Logic.{◌≢◌}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, List, Nat, Option, [], addBits, eqBits, false, none, some, suc, true, zero,
+    !◌, ◌#◌, ◌&&◌, ◌+◌, ◌<◌, ◌==◌, ◌≤◌, ◌≡◌, ◌∷◌
+}
+use X86.Proofs.Basics.{and_left, and_right, by_cases, eq_of_beq}
+use X86.Std.List.{length}
+use AArch64.Linux.Process.{writeBytes}
+use std.Bool.{false≢true}
+use std.Path.{ap, refl, subst, sym, ◌∙◌}
+
+abbrev pub Memory : Type 0
+Memory = Mem (Unit {0})
+
+abbrev pub KeepsFrozen : Memory → Memory → Type 0
+KeepsFrozen m n = (a : Bits 64) → Option-frozen (Mem-perm m a) ≡ true → n.cells a ≡ m.cells a
+
+pub initial_rx : (a : Bits 64) → 0x410000 ≤ Bits.toNat a → Bits.toNat a < 0x4383f0 →
+    Mem-perm initial a ≡ some Perm-rx
+unfolding AArch64.Linux.Load.start Mem-perm cellPerm
+initial_rx a lo hi = rw (text_byte launch (Bits.toNat a) launch_ok lo hi) refl
+
+pub intact_rx : (m : Memory) → Intact m → (a : Bits 64) →
+    0x410000 ≤ Bits.toNat a → Bits.toNat a < 0x4383f0 →
+    Mem-perm m a ≡ some Perm-rx
+unfolding Mem-perm
+intact_rx m kept a lo hi = rw (kept a lo hi) (initial_rx a lo hi)
+
+pub inherits : (m n : Memory) → KeepsFrozen m n → Intact m → Intact n
+unfolding Option-frozen Perm-frozen Perm-rx
+inherits m n keep before a lo hi =
+    keep a (rw (intact_rx m before a lo hi) refl) ∙ before a lo hi
+
+pub wrap_frozen : {Os : Type 0} (s raw : Cpu Os) →
+    KeepsFrozen s.mem (wrapSvcState s raw).mem
+unfolding wrapSvcState
+wrap_frozen s raw a frozen = rw frozen refl
+
+pub svc_frozen : {Os : Type 0} {svc : SvcRel Os (Unit {0})} (s t : Cpu Os) →
+    evalSvcRel svc s t → KeepsFrozen s.mem t.mem
+svc_frozen s t e a frozen =
+  ap (λ q. q.mem.cells a) e.2 ∙ wrap_frozen s e.0 a frozen
+
+pub syscall_intact : {Os : Type 0} {svc : SvcRel Os (Unit {0})} (s t : Cpu Os) →
+    evalSvcRel svc s t → Intact s.mem → Intact t.mem
+syscall_intact {svc} s t action before = inherits s.mem t.mem (svc_frozen {svc = svc} s t action) before
+
+abbrev pub writable : Option Perm → Bool
+writable p = Option-w p && ! Option-x p
+
+pub frozen_not_writable : (p : Option Perm) → Option-frozen p ≡ true → writable p ≡ false
+unfolding Option-frozen Perm-frozen Option-w Option-x
+frozen_not_writable none frozen = refl
+frozen_not_writable (some p) frozen = grind_qf
+
+pub byte_write_frozen : (m : Memory) (a : Bits 64) (v : Bits 8) →
+    writable (Mem-perm m a) ≡ true → KeepsFrozen m (Mem-write8 m a v)
+unfolding Mem-write8
+byte_write_frozen m a v can p frozen =
+  by_cases (p == a)
+    (λ same.
+      let eq = eq_of_beq p a same in
+      let cannot = frozen_not_writable (Mem-perm m a) (rw (← eq) frozen) in
+      absurd (false≢true (sym cannot ∙ can)))
+    (λ different. rw different refl)
+
+pub checked_write_prefix : (m : Memory) (a p : Bits 64) (v : Bits 8) (n : Nat) →
+    Mem-allPerm (Mem-write8 m a v) writable p n ≡ Mem-allPerm m writable p n
+unfolding Mem-allPerm
+checked_write_prefix m a p v zero = refl
+checked_write_prefix m a p v (suc n) =
+    rw (perm_write8 m a p v, checked_write_prefix m a (p + 1 # 64) v n) refl
+
+pub bytes_write_frozen : (m : Memory) (a : Bits 64) (values : List (Bits 8)) →
+    Mem-canWrite m a (length values) ≡ true → KeepsFrozen m (writeBytes m a values)
+unfolding writeBytes Mem-canWrite Mem-allPerm
+bytes_write_frozen m a [] can p frozen = refl
+bytes_write_frozen m a (v ∷ vs) can p frozen =
+  let h = writable (Mem-perm m a) in
+  let tail = Mem-allPerm m writable (a + 1 # 64) (length vs) in
+  let first = and_left h tail can in
+  let rest = and_right h tail can in
+  let next = Mem-write8 m a v in
+  let next_rest : Mem-allPerm next writable (a + 1 # 64) (length vs) ≡ true =
+    checked_write_prefix m a (a + 1 # 64) v (length vs) ∙ rest in
+  let next_frozen : Option-frozen (Mem-perm next p) ≡ true = rw (perm_write8 m a p v) frozen in
+  bytes_write_frozen next (a + 1 # 64) vs next_rest p next_frozen ∙
+    byte_write_frozen m a v first p frozen
+
+-- A certified load of x8 followed by a modeled SVC answer keeps the
+-- launch-text invariant for the next instruction. The intermediate state
+-- cannot request either AArch64 clone number.
+pub site_then_answer : {Os : Type 0} {svc : SvcRel Os (Unit {0})}
+    (k : Site) (s ready t : Cpu Os) →
+    s.pc ≡ first k → s.status ≡ Running → Intact s.mem →
+    Step svc s ready → evalSvcRel svc ready t →
+    (ready.regs (8 # 5) ≢ sys_clone) × (ready.regs (8 # 5) ≢ (435 # 64)) × Intact t.mem
+site_then_answer {Os} {svc} k s ready t pc run kept step answer =
+  let certificate = every_site_step_nonclone k s ready pc run kept step in
+  let same = ap (λ q. q.mem) (unique_move k (fetch_number k s pc kept) step) ∙
+        preserves_mem k s in
+  let before_answer = subst Intact (sym same) kept in
+  (certificate.3, certificate.4, syscall_intact {svc = svc} ready t answer before_answer)

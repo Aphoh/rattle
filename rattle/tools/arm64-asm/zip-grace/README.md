@@ -43,6 +43,17 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   that walks the loader's auxiliary vector, finds the pinned ELF's TLS header,
   and installs `TPIDR_EL0 = 0x47eff0`. Its final PC is `0x410028`, where `_start`
   calls the main stack-limit routine.
+- `zip-limit-main-check` continues that path through the second `prlimit64`,
+  `sysinfo`, and the relocated stack sizing code to the probe loop at
+  `0x4105dc`. It proves the saved-frame values, the unmapped gap, and a bound
+  on the computed stack reservation. It covers every modeled 112-byte
+  `sysinfo` reply. When the checked stack-size comparison takes the probe
+  branch, `reaches_probe` follows the actual instructions to the syscall.
+- `zip-svc-check` checks all 49,152 aligned words in the executable mapping
+  and proves that a finite modeled process trace stays single threaded if
+  each executed `RET` targets a continuation of a certified direct call.
+  The checked PC cover accounts for both ordinary and blocking syscall
+  replies and the 64 KiB stack probe.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer
@@ -58,8 +69,9 @@ inputs. To rerun those and the stdin and stdout error cases on Grace, use
 `python3 fixture/stdin-grace.py /path/to/decompress`.
 
 The native startup trace also checks the stored auxiliary-vector address,
-the thread pointer at `0x47eff0`, and its zeroed TLS region before the main
-stack-limit query. Given a valid compressed file, run
+the thread pointer at `0x47eff0`, its zeroed TLS region, and the probe and
+stack mapping derived from the native `prlimit64` and `sysinfo` replies.
+Given a valid compressed file, run
 `python3 fixture/trace-arguments.py /path/to/decompress /path/to/zlib-stream /tmp/decoded empty`.
 Pass `populated` in place of `empty` for the populated argument and
 environment case.

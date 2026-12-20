@@ -30,7 +30,7 @@ cache=$(mktemp -d)
 trap 'rm -rf "$cache"' EXIT
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
-for project in refinement zip-argv-memory-check zip-tls-connect-check; do
+for project in refinement zip-argv-memory-check zip-limit-main-check zip-svc-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src

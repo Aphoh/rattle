@@ -14,6 +14,8 @@ model. See the [program contract](../../examples/zlib/decompress/src/main.rt).
 | ARM64 compiler and runtime from [PR 27](https://github.com/Aphoh/rattle/pull/27) | `b3806850475bd52761ae1f4e90bbd15cf5a31f4a` |
 | Model and refinement from [PR 30](https://github.com/Aphoh/rattle/pull/30) | `f644f3109dd059de8dd965918546791756263133` |
 | Exact ELF, SHA-256 | `3fd7c2daf0bfa247db0a6507f3d36dc71f3064c8dc75b565eb44dedf96d2a866` |
+| Serialized decompressor `decompress.rtb`, SHA-256 | `e5134a9ed15d751552c4af5ebaadb96bffbae17c3f5ed0ee1d9d1a0a7ec2ba7e` |
+| Captured MIR `decompress.mir.gz`, SHA-256 | `08b95392a26a450f40f5c6f2f34880722a06570ad5d06d1a69766240ecd708b2` |
 | Target | AArch64 Linux on NVIDIA Grace with 64 KiB pages |
 
 If a runtime change changes the ELF, record a new hash. Recheck the
@@ -39,6 +41,9 @@ byte-specific proofs and rerun the native tests on the new file.
    `__rt_find_tls` at `0x410258`. The launch path continues through the
    auxiliary vector, program-header lookup, and main thread-pointer write.
    It returns to `_start` at `0x410028` with `TPIDR_EL0 = 0x47eff0`.
+   The same launch path then reaches the stack probe loop at `0x4105dc`
+   after the second `prlimit64`, `sysinfo`, and the size and address clamps.
+   It preserves the saved return words and the gap below the launch stack.
    An exact launch has a matching initial
    shared-machine state, including its memory rights. The page-aware
    `mmap`, `munmap`, and `mremap` simulations are checked against the same
@@ -74,11 +79,12 @@ byte-specific proofs and rerun the native tests on the new file.
    CPU steps. Both kernels also checked all 49,152 aligned words in the
    executable mapping and identified exactly 27 syscall instructions. The
    only setup that selects `clone` precedes `0x410720` in `__rt_spawn`.
-   No direct branch from outside that routine enters it. The remaining
-   invariant must track reachable PCs, return addresses, and how execution
-   enters the syscall setups.
-   A kernel-checked lemma gives unchanged thread IDs if the proof
-   establishes the no-clone condition for every reachable state.
+   No direct branch from outside that routine enters it. The process proof
+   establishes one thread with TID 1 and next TID 2, provided each executed
+   `RET` targets a checked direct-call continuation. It checks ordinary and
+   blocking syscall replies and stack probes. The remaining obligation is
+   to prove that the emitted code preserves those return targets across
+   every execution, including returns that reload a saved link register.
 7. **Compose and replay.** Connect the existing codec contract to the
    ELF theorem. Replay both AnTT kernels from a fresh cache. Run the same
    ELF on Grace and record the assumptions and results.
