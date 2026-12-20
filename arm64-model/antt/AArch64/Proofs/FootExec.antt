@@ -1,0 +1,540 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The footprint theorems for every form `execInstPure` handles, as the base of a simulation of one
+-- AArch64 step by middle-machine actions: the step is a function of registers and its `reads`
+-- bytes, changes only its `stores` bytes (to values fixed by the same), keeps every permission, and
+-- runs only if its `reads` are readable and its `writes` writable.
+use AArch64.Eval.{MemWidth-regWidth, execInstPure}
+use AArch64.Memory.{Mem, Mem-perm, Mem-read8, VmMeta}
+use AArch64.Proofs.Area.{Away, Each, Readable, SameRead, SameWrite, Writable, canRead_at, canWrite_at}
+use AArch64.Proofs.FootMem.{
+    atomicRmw_frame, atomicRmw_ok, atomicRmw_perm, atomicRmw_reads, atomicRmw_stores, cas_frame, cas_ok, cas_perm, cas_reads, cas_stores, casp_frame, casp_ok, casp_perm, casp_reads, casp_stores, ldapr_mem, ldapr_ok, ldapr_reads, ldapur_mem, ldapur_ok, ldapur_reads, ldar_mem, ldar_ok, ldar_reads, ldpSimd_mem, ldpSimd_ok, ldpSimd_reads, ldp_mem, ldp_ok, ldp_reads, ldrLit_mem, ldrLit_ok, ldrLit_reads, ldrSimd_mem, ldrSimd_ok, ldrSimd_reads, ldr_mem, ldr_ok, ldr_reads, ldxp_mem, ldxp_ok, ldxp_reads, ldxr_mem, ldxr_ok, ldxr_reads, stlr_frame, stlr_ok, stlr_perm, stlr_reads, stlr_stores, stlur_frame, stlur_ok, stlur_perm, stlur_reads, stlur_stores, stpSimd_frame, stpSimd_ok, stpSimd_perm, stpSimd_reads, stpSimd_stores, stp_frame, stp_ok, stp_perm, stp_reads, stp_stores, strSimd_frame, strSimd_ok, strSimd_perm, strSimd_reads, strSimd_stores, str_frame, str_ok, str_perm, str_reads, str_stores, stxp_frame, stxp_keep, stxp_ok, stxp_perm, stxp_reads, stxp_stores, stxr_frame, stxr_keep, stxr_ok, stxr_perm, stxr_reads, stxr_stores
+}
+use AArch64.Proofs.FootPure.{
+    addSubCarry_mem, addSubCarry_reads, addSubExt_mem, addSubExt_reads, addSubImm_mem, addSubImm_reads, addSubShift_mem, addSubShift_reads, adr_mem, adr_reads, bCond_mem, bCond_reads, b_mem, b_reads, barrier_mem, barrier_reads, bitfield_mem, bitfield_reads, bl_mem, bl_reads, blr_mem, blr_reads, br_mem, br_reads, cbz_mem, cbz_reads, condCompareImm_mem, condCompareImm_reads, condCompareReg_mem, condCompareReg_reads, condSelect_mem, condSelect_reads, dataProc1_mem, dataProc1_reads, dataProc2_mem, dataProc2_reads, dataProc3_mem, dataProc3_reads, extr_mem, extr_reads, fmovGprVec_mem, fmovGprVec_reads, fpCompare_mem, fpCompare_reads, fpCondCompare_mem, fpCondCompare_reads, fpCondSelect_mem, fpCondSelect_reads, fpDataProc1_mem, fpDataProc1_reads, fpDataProc2_mem, fpDataProc2_reads, fpDataProc3_mem, fpDataProc3_reads, fpImm_mem, fpImm_reads, hint_mem, hint_reads, logicalImm_mem, logicalImm_reads, logicalShift_mem, logicalShift_reads, moveWide_mem, moveWide_reads, msrDitImm_mem, msrDitImm_reads, nop_mem, nop_reads, prfmLit_mem, prfmLit_reads, prfm_mem, prfm_reads, ret_mem, ret_reads, simdImmShift_mem, simdImmShift_reads, simdInsDup_mem, simdInsDup_reads, simdThreeSame_mem, simdThreeSame_reads, simdTwoRegMisc_mem, simdTwoRegMisc_reads, sysReg_mem, sysReg_reads, system_mem, system_reads, tbz_mem, tbz_reads, udf_mem, udf_reads, unmodelled_mem, unmodelled_reads
+}
+use AArch64.Proofs.Footprint.{footprint, reframe}
+use AArch64.State.{CpuState, Running, exclWillFail}
+use AArch64.Syntax.{Instr, Offset, adr, addSubImm, logicalImm, moveWide, bitfield, extr, b, bl, bCond, cbz, tbz, br, blr, ret, nop, hint, barrier, sysReg, msrDitImm, system, udf, logicalShift, addSubShift, addSubExt, addSubCarry, condCompareReg, condCompareImm, condSelect, dataProc1, dataProc2, dataProc3, ldr, ldrLit, str, ldp, stp, ldnp, stnp, ldarStlr, ldxr, stxr, ldxp, stxp, cas, casp, atomicRmw, ldapr, ldapurStlur, prfm, prfmLit, ldpSimd, stpSimd, ldrSimd, strSimd, fmovGprVec, simdImmShift, simdInsDup, simdThreeSame, simdTwoRegMisc, fpDataProc1, fpDataProc2, fpCompare, fpImm, fpCondCompare, fpCondSelect, fpDataProc3, unmodelled}
+use X86.Base.Bits.{Bits}
+use X86.Init.{eqBits, false, refl, true, ◌#◌, ◌==◌, ◌≡◌}
+use X86.Proofs.Basics.{and_left, and_right, by_cases}
+use std.Path.{ap}
+
+module _ {O V : Type 0} ⦃vm : VmMeta V⦄ where
+  -- (1) Reads: the step looks at memory only through its footprint. Swap in any memory that agrees
+  -- on the values and read permissions of the `reads` bytes and on the write permissions of the
+  -- `writes` bytes (and any OS part): everything but the memory comes out the same.
+  pub exec_reads : {O' : Type 0} (i : Instr) (s : CpuState O V) (m : Mem V) (o : O')
+      → Each (footprint i s).reads (SameRead s.mem m) → Each (footprint i s).writes (SameWrite s.mem m)
+      → execInstPure i (reframe s m o) ≡ reframe (execInstPure i s) (execInstPure i (reframe s m o)).mem o
+  unfolding footprint AArch64.Eval.execInstPure
+  exec_reads (adr page rd offset) s m o sr sw = adr_reads page rd offset s m o
+  exec_reads (addSubImm w op rd rn imm12 shift12) s m o sr sw = addSubImm_reads w op rd rn imm12 shift12 s m o
+  exec_reads (logicalImm w op rd rn mask) s m o sr sw = logicalImm_reads w op rd rn mask s m o
+  exec_reads (moveWide w op rd imm16 hw) s m o sr sw = moveWide_reads w op rd imm16 hw s m o
+  exec_reads (bitfield w op rd rn immr imms) s m o sr sw = bitfield_reads w op rd rn immr imms s m o
+  exec_reads (extr w rd rn rm lsb) s m o sr sw = extr_reads w rd rn rm lsb s m o
+  exec_reads (b offset) s m o sr sw = b_reads offset s m o
+  exec_reads (bl offset) s m o sr sw = bl_reads offset s m o
+  exec_reads (bCond cond offset) s m o sr sw = bCond_reads cond offset s m o
+  exec_reads (cbz w isNonZero rt offset) s m o sr sw = cbz_reads w isNonZero rt offset s m o
+  exec_reads (tbz w isNonZero rt bitPos offset) s m o sr sw = tbz_reads w isNonZero rt bitPos offset s m o
+  exec_reads (br rn) s m o sr sw = br_reads rn s m o
+  exec_reads (blr rn) s m o sr sw = blr_reads rn s m o
+  exec_reads (ret rn) s m o sr sw = ret_reads rn s m o
+  exec_reads nop s m o sr sw = nop_reads s m o
+  exec_reads (hint imm) s m o sr sw = hint_reads imm s m o
+  exec_reads (barrier crm op2) s m o sr sw = barrier_reads crm op2 s m o
+  exec_reads (sysReg isRead sysreg rt) s m o sr sw = sysReg_reads isRead sysreg rt s m o
+  exec_reads (msrDitImm imm4) s m o sr sw = msrDitImm_reads imm4 s m o
+  exec_reads (system isHalt imm) s m o sr sw = system_reads isHalt imm s m o
+  exec_reads (udf imm) s m o sr sw = udf_reads imm s m o
+  exec_reads (logicalShift w op rd rn rm shift amount) s m o sr sw = logicalShift_reads w op rd rn rm shift amount s m o
+  exec_reads (addSubShift w op rd rn rm shift amount) s m o sr sw = addSubShift_reads w op rd rn rm shift amount s m o
+  exec_reads (addSubExt w op rd rn rm ext amount) s m o sr sw = addSubExt_reads w op rd rn rm ext amount s m o
+  exec_reads (addSubCarry w op rd rn rm) s m o sr sw = addSubCarry_reads w op rd rn rm s m o
+  exec_reads (condCompareReg w isSub rn rm nzcv cond) s m o sr sw = condCompareReg_reads w isSub rn rm nzcv cond s m o
+  exec_reads (condCompareImm w isSub rn imm5 nzcv cond) s m o sr sw = condCompareImm_reads w isSub rn imm5 nzcv cond s m o
+  exec_reads (condSelect w op rd rn rm cond) s m o sr sw = condSelect_reads w op rd rn rm cond s m o
+  exec_reads (dataProc1 w op rd rn) s m o sr sw = dataProc1_reads w op rd rn s m o
+  exec_reads (dataProc2 w op rd rn rm) s m o sr sw = dataProc2_reads w op rd rn rm s m o
+  exec_reads (dataProc3 w op rd rn rm ra) s m o sr sw = dataProc3_reads w op rd rn rm ra s m o
+  exec_reads (prfm prfop addr) s m o sr sw = prfm_reads prfop addr s m o
+  exec_reads (prfmLit prfop offset) s m o sr sw = prfmLit_reads prfop offset s m o
+  exec_reads (fmovGprVec sf ftype rmode opcode rn rd) s m o sr sw = fmovGprVec_reads sf ftype rmode opcode rn rd s m o
+  exec_reads (simdImmShift q op immh immb opcode rn rd) s m o sr sw = simdImmShift_reads q op immh immb opcode rn rd s m o
+  exec_reads (simdInsDup q op imm5 imm4 rn rd) s m o sr sw = simdInsDup_reads q op imm5 imm4 rn rd s m o
+  exec_reads (simdThreeSame q u size rm opcode rn rd) s m o sr sw = simdThreeSame_reads q u size rm opcode rn rd s m o
+  exec_reads (simdTwoRegMisc q u size opcode rn rd) s m o sr sw = simdTwoRegMisc_reads q u size opcode rn rd s m o
+  exec_reads (fpDataProc1 ftype opcode rn rd) s m o sr sw = fpDataProc1_reads ftype opcode rn rd s m o
+  exec_reads (fpDataProc2 ftype rm opcode rn rd) s m o sr sw = fpDataProc2_reads ftype rm opcode rn rd s m o
+  exec_reads (fpCompare ftype rm op rn opcode2) s m o sr sw = fpCompare_reads ftype rm op rn opcode2 s m o
+  exec_reads (fpImm ftype imm8 rd) s m o sr sw = fpImm_reads ftype imm8 rd s m o
+  exec_reads (fpCondCompare ftype rm cond rn op nzcv) s m o sr sw = fpCondCompare_reads ftype rm cond rn op nzcv s m o
+  exec_reads (fpCondSelect ftype rm cond rn rd) s m o sr sw = fpCondSelect_reads ftype rm cond rn rd s m o
+  exec_reads (fpDataProc3 ftype o1 rm o0 ra rn rd) s m o sr sw = fpDataProc3_reads ftype o1 rm o0 ra rn rd s m o
+  exec_reads (unmodelled word) s m o sr sw = unmodelled_reads word s m o
+  exec_reads (ldr w sz signed rt addr) s m o sr sw = ldr_reads w sz signed rt addr s m o sr.0
+  exec_reads (ldrLit w signed rt offset) s m o sr sw = ldrLit_reads w signed rt offset s m o sr.0
+  exec_reads (ldp w signed rt1 rt2 addr) s m o sr sw = ldp_reads w signed rt1 rt2 addr s m o sr.0 sr.1.0
+  exec_reads (ldnp sz rn rt rt2 offset) s m o sr sw = ldp_reads (MemWidth-regWidth sz) false rt rt2 (Offset rn offset) s m o sr.0 sr.1.0
+  exec_reads (ldarStlr sz true rn rt) s m o sr sw = ldar_reads sz rn rt s m o sr.0
+  exec_reads (ldxr sz acq rn rt) s m o sr sw = ldxr_reads sz acq rn rt s m o sr.0
+  exec_reads (ldapr sz rn rt) s m o sr sw = ldapr_reads sz rn rt s m o sr.0
+  exec_reads (ldxp sz acq rn rt rt2) s m o sr sw = ldxp_reads sz acq rn rt rt2 s m o sr.0
+  exec_reads (ldrSimd sz vt addr) s m o sr sw = ldrSimd_reads sz vt addr s m o sr.0
+  exec_reads (ldpSimd sz vt1 vt2 addr) s m o sr sw = ldpSimd_reads sz vt1 vt2 addr s m o sr.0 sr.1.0
+  exec_reads (str sz rt addr) s m o sr sw = str_reads sz rt addr s m o sw.0
+  exec_reads (stp w rt1 rt2 addr) s m o sr sw = stp_reads w rt1 rt2 addr s m o sw.0 sw.1.0
+  exec_reads (stnp sz rn rt rt2 offset) s m o sr sw = stp_reads (MemWidth-regWidth sz) rt rt2 (Offset rn offset) s m o sw.0 sw.1.0
+  exec_reads (ldarStlr sz false rn rt) s m o sr sw = stlr_reads sz rn rt s m o sw.0
+  exec_reads (strSimd sz vt addr) s m o sr sw = strSimd_reads sz vt addr s m o sw.0
+  exec_reads (stpSimd sz vt1 vt2 addr) s m o sr sw = stpSimd_reads sz vt1 vt2 addr s m o sw.0 sw.1.0
+  exec_reads (cas sz acq rel rs rn rt) s m o sr sw = cas_reads sz acq rel rs rn rt s m o sr.0 sw.0
+  exec_reads (casp sz acq rel rs rs2 rn rt rt2) s m o sr sw = casp_reads sz acq rel rs rs2 rn rt rt2 s m o sr.0 sw.0
+  exec_reads (atomicRmw op sz acq rel rs rn rt) s m o sr sw = atomicRmw_reads op sz acq rel rs rn rt s m o sr.0 sw.0
+  exec_reads (stxr sz rel rs rn rt) s m o sr sw = stxr_reads sz rel rs rn rt s m o sw.0
+  exec_reads (stxp sz rel rs rn rt rt2) s m o sr sw = stxp_reads sz rel rs rn rt rt2 s m o sw.0
+  exec_reads (ldapurStlur sz opc rn rt offset) s m o sr sw = by_cases (opc == 0 # 2) (λ e. stlur_reads sz opc rn rt offset s m o e (rw e at sw).0) (λ e. ldapur_reads sz opc rn rt offset s m o e (rw e at sr).0)
+
+  -- (2a) Writes: on the same assumptions, a running step writes the same `stores` bytes.
+  pub exec_stores : {O' : Type 0} (i : Instr) (s : CpuState O V) (m : Mem V) (o : O')
+      → Each (footprint i s).reads (SameRead s.mem m) → Each (footprint i s).writes (SameWrite s.mem m)
+      → (execInstPure i s).status ≡ Running
+      → Each (footprint i s).stores
+          (λ b. Mem-read8 (execInstPure i s).mem b ≡ Mem-read8 (execInstPure i (reframe s m o)).mem b)
+  unfolding footprint AArch64.Eval.execInstPure
+  exec_stores (adr page rd offset) s m o sr sw run = tt
+  exec_stores (addSubImm w op rd rn imm12 shift12) s m o sr sw run = tt
+  exec_stores (logicalImm w op rd rn mask) s m o sr sw run = tt
+  exec_stores (moveWide w op rd imm16 hw) s m o sr sw run = tt
+  exec_stores (bitfield w op rd rn immr imms) s m o sr sw run = tt
+  exec_stores (extr w rd rn rm lsb) s m o sr sw run = tt
+  exec_stores (b offset) s m o sr sw run = tt
+  exec_stores (bl offset) s m o sr sw run = tt
+  exec_stores (bCond cond offset) s m o sr sw run = tt
+  exec_stores (cbz w isNonZero rt offset) s m o sr sw run = tt
+  exec_stores (tbz w isNonZero rt bitPos offset) s m o sr sw run = tt
+  exec_stores (br rn) s m o sr sw run = tt
+  exec_stores (blr rn) s m o sr sw run = tt
+  exec_stores (ret rn) s m o sr sw run = tt
+  exec_stores nop s m o sr sw run = tt
+  exec_stores (hint imm) s m o sr sw run = tt
+  exec_stores (barrier crm op2) s m o sr sw run = tt
+  exec_stores (sysReg isRead sysreg rt) s m o sr sw run = tt
+  exec_stores (msrDitImm imm4) s m o sr sw run = tt
+  exec_stores (system isHalt imm) s m o sr sw run = tt
+  exec_stores (udf imm) s m o sr sw run = tt
+  exec_stores (logicalShift w op rd rn rm shift amount) s m o sr sw run = tt
+  exec_stores (addSubShift w op rd rn rm shift amount) s m o sr sw run = tt
+  exec_stores (addSubExt w op rd rn rm ext amount) s m o sr sw run = tt
+  exec_stores (addSubCarry w op rd rn rm) s m o sr sw run = tt
+  exec_stores (condCompareReg w isSub rn rm nzcv cond) s m o sr sw run = tt
+  exec_stores (condCompareImm w isSub rn imm5 nzcv cond) s m o sr sw run = tt
+  exec_stores (condSelect w op rd rn rm cond) s m o sr sw run = tt
+  exec_stores (dataProc1 w op rd rn) s m o sr sw run = tt
+  exec_stores (dataProc2 w op rd rn rm) s m o sr sw run = tt
+  exec_stores (dataProc3 w op rd rn rm ra) s m o sr sw run = tt
+  exec_stores (prfm prfop addr) s m o sr sw run = tt
+  exec_stores (prfmLit prfop offset) s m o sr sw run = tt
+  exec_stores (fmovGprVec sf ftype rmode opcode rn rd) s m o sr sw run = tt
+  exec_stores (simdImmShift q op immh immb opcode rn rd) s m o sr sw run = tt
+  exec_stores (simdInsDup q op imm5 imm4 rn rd) s m o sr sw run = tt
+  exec_stores (simdThreeSame q u size rm opcode rn rd) s m o sr sw run = tt
+  exec_stores (simdTwoRegMisc q u size opcode rn rd) s m o sr sw run = tt
+  exec_stores (fpDataProc1 ftype opcode rn rd) s m o sr sw run = tt
+  exec_stores (fpDataProc2 ftype rm opcode rn rd) s m o sr sw run = tt
+  exec_stores (fpCompare ftype rm op rn opcode2) s m o sr sw run = tt
+  exec_stores (fpImm ftype imm8 rd) s m o sr sw run = tt
+  exec_stores (fpCondCompare ftype rm cond rn op nzcv) s m o sr sw run = tt
+  exec_stores (fpCondSelect ftype rm cond rn rd) s m o sr sw run = tt
+  exec_stores (fpDataProc3 ftype o1 rm o0 ra rn rd) s m o sr sw run = tt
+  exec_stores (unmodelled word) s m o sr sw run = tt
+  exec_stores (ldr w sz signed rt addr) s m o sr sw run = tt
+  exec_stores (ldrLit w signed rt offset) s m o sr sw run = tt
+  exec_stores (ldp w signed rt1 rt2 addr) s m o sr sw run = tt
+  exec_stores (ldnp sz rn rt rt2 offset) s m o sr sw run = tt
+  exec_stores (ldarStlr sz true rn rt) s m o sr sw run = tt
+  exec_stores (ldxr sz acq rn rt) s m o sr sw run = tt
+  exec_stores (ldapr sz rn rt) s m o sr sw run = tt
+  exec_stores (ldxp sz acq rn rt rt2) s m o sr sw run = tt
+  exec_stores (ldrSimd sz vt addr) s m o sr sw run = tt
+  exec_stores (ldpSimd sz vt1 vt2 addr) s m o sr sw run = tt
+  exec_stores (str sz rt addr) s m o sr sw run = (str_stores sz rt addr s m o sw.0 run, tt)
+  exec_stores (stp w rt1 rt2 addr) s m o sr sw run = let k = stp_stores w rt1 rt2 addr s m o sw.0 sw.1.0 run in (k.0, (k.1, tt))
+  exec_stores (stnp sz rn rt rt2 offset) s m o sr sw run = let k = stp_stores (MemWidth-regWidth sz) rt rt2 (Offset rn offset) s m o sw.0 sw.1.0 run in (k.0, (k.1, tt))
+  exec_stores (ldarStlr sz false rn rt) s m o sr sw run = (stlr_stores sz rn rt s m o sw.0 run, tt)
+  exec_stores (strSimd sz vt addr) s m o sr sw run = (strSimd_stores sz vt addr s m o sw.0 run, tt)
+  exec_stores (stpSimd sz vt1 vt2 addr) s m o sr sw run = let k = stpSimd_stores sz vt1 vt2 addr s m o sw.0 sw.1.0 run in (k.0, (k.1, tt))
+  exec_stores (cas sz acq rel rs rn rt) s m o sr sw run = (cas_stores sz acq rel rs rn rt s m o sr.0 sw.0 run, tt)
+  exec_stores (casp sz acq rel rs rs2 rn rt rt2) s m o sr sw run = (casp_stores sz acq rel rs rs2 rn rt rt2 s m o sr.0 sw.0 run, tt)
+  exec_stores (atomicRmw op sz acq rel rs rn rt) s m o sr sw run = (atomicRmw_stores op sz acq rel rs rn rt s m o sr.0 sw.0 run, tt)
+  exec_stores (stxr sz rel rs rn rt) s m o sr sw run = by_cases (exclWillFail s) (λ e. rw (e) tt) (λ e. rw (e) (stxr_stores sz rel rs rn rt s m o sw.0 e run, tt))
+  exec_stores (stxp sz rel rs rn rt rt2) s m o sr sw run = by_cases (exclWillFail s) (λ e. rw (e) tt) (λ e. rw (e) (stxp_stores sz rel rs rn rt rt2 s m o sw.0 e run, tt))
+  exec_stores (ldapurStlur sz opc rn rt offset) s m o sr sw run = by_cases (opc == 0 # 2) (λ e. rw (e) (stlur_stores sz opc rn rt offset s m o e (rw e at sw).0 run, tt)) (λ e. rw (e) tt)
+
+  -- (2b) Frame: every byte outside `stores` keeps its cell (value, permission and metadata).
+  pub exec_frame : (i : Instr) (s : CpuState O V) (b : Bits 64)
+      → Away (footprint i s).stores b → (execInstPure i s).mem.cells b ≡ s.mem.cells b
+  unfolding footprint AArch64.Eval.execInstPure
+  exec_frame (adr page rd offset) s x hx = ap (λ mm. mm.cells x) (adr_mem page rd offset s)
+  exec_frame (addSubImm w op rd rn imm12 shift12) s x hx = ap (λ mm. mm.cells x) (addSubImm_mem w op rd rn imm12 shift12 s)
+  exec_frame (logicalImm w op rd rn mask) s x hx = ap (λ mm. mm.cells x) (logicalImm_mem w op rd rn mask s)
+  exec_frame (moveWide w op rd imm16 hw) s x hx = ap (λ mm. mm.cells x) (moveWide_mem w op rd imm16 hw s)
+  exec_frame (bitfield w op rd rn immr imms) s x hx = ap (λ mm. mm.cells x) (bitfield_mem w op rd rn immr imms s)
+  exec_frame (extr w rd rn rm lsb) s x hx = ap (λ mm. mm.cells x) (extr_mem w rd rn rm lsb s)
+  exec_frame (b offset) s x hx = ap (λ mm. mm.cells x) (b_mem offset s)
+  exec_frame (bl offset) s x hx = ap (λ mm. mm.cells x) (bl_mem offset s)
+  exec_frame (bCond cond offset) s x hx = ap (λ mm. mm.cells x) (bCond_mem cond offset s)
+  exec_frame (cbz w isNonZero rt offset) s x hx = ap (λ mm. mm.cells x) (cbz_mem w isNonZero rt offset s)
+  exec_frame (tbz w isNonZero rt bitPos offset) s x hx = ap (λ mm. mm.cells x) (tbz_mem w isNonZero rt bitPos offset s)
+  exec_frame (br rn) s x hx = ap (λ mm. mm.cells x) (br_mem rn s)
+  exec_frame (blr rn) s x hx = ap (λ mm. mm.cells x) (blr_mem rn s)
+  exec_frame (ret rn) s x hx = ap (λ mm. mm.cells x) (ret_mem rn s)
+  exec_frame nop s x hx = ap (λ mm. mm.cells x) (nop_mem s)
+  exec_frame (hint imm) s x hx = ap (λ mm. mm.cells x) (hint_mem imm s)
+  exec_frame (barrier crm op2) s x hx = ap (λ mm. mm.cells x) (barrier_mem crm op2 s)
+  exec_frame (sysReg isRead sysreg rt) s x hx = ap (λ mm. mm.cells x) (sysReg_mem isRead sysreg rt s)
+  exec_frame (msrDitImm imm4) s x hx = ap (λ mm. mm.cells x) (msrDitImm_mem imm4 s)
+  exec_frame (system isHalt imm) s x hx = ap (λ mm. mm.cells x) (system_mem isHalt imm s)
+  exec_frame (udf imm) s x hx = ap (λ mm. mm.cells x) (udf_mem imm s)
+  exec_frame (logicalShift w op rd rn rm shift amount) s x hx = ap (λ mm. mm.cells x) (logicalShift_mem w op rd rn rm shift amount s)
+  exec_frame (addSubShift w op rd rn rm shift amount) s x hx = ap (λ mm. mm.cells x) (addSubShift_mem w op rd rn rm shift amount s)
+  exec_frame (addSubExt w op rd rn rm ext amount) s x hx = ap (λ mm. mm.cells x) (addSubExt_mem w op rd rn rm ext amount s)
+  exec_frame (addSubCarry w op rd rn rm) s x hx = ap (λ mm. mm.cells x) (addSubCarry_mem w op rd rn rm s)
+  exec_frame (condCompareReg w isSub rn rm nzcv cond) s x hx = ap (λ mm. mm.cells x) (condCompareReg_mem w isSub rn rm nzcv cond s)
+  exec_frame (condCompareImm w isSub rn imm5 nzcv cond) s x hx = ap (λ mm. mm.cells x) (condCompareImm_mem w isSub rn imm5 nzcv cond s)
+  exec_frame (condSelect w op rd rn rm cond) s x hx = ap (λ mm. mm.cells x) (condSelect_mem w op rd rn rm cond s)
+  exec_frame (dataProc1 w op rd rn) s x hx = ap (λ mm. mm.cells x) (dataProc1_mem w op rd rn s)
+  exec_frame (dataProc2 w op rd rn rm) s x hx = ap (λ mm. mm.cells x) (dataProc2_mem w op rd rn rm s)
+  exec_frame (dataProc3 w op rd rn rm ra) s x hx = ap (λ mm. mm.cells x) (dataProc3_mem w op rd rn rm ra s)
+  exec_frame (prfm prfop addr) s x hx = ap (λ mm. mm.cells x) (prfm_mem prfop addr s)
+  exec_frame (prfmLit prfop offset) s x hx = ap (λ mm. mm.cells x) (prfmLit_mem prfop offset s)
+  exec_frame (fmovGprVec sf ftype rmode opcode rn rd) s x hx = ap (λ mm. mm.cells x) (fmovGprVec_mem sf ftype rmode opcode rn rd s)
+  exec_frame (simdImmShift q op immh immb opcode rn rd) s x hx = ap (λ mm. mm.cells x) (simdImmShift_mem q op immh immb opcode rn rd s)
+  exec_frame (simdInsDup q op imm5 imm4 rn rd) s x hx = ap (λ mm. mm.cells x) (simdInsDup_mem q op imm5 imm4 rn rd s)
+  exec_frame (simdThreeSame q u size rm opcode rn rd) s x hx = ap (λ mm. mm.cells x) (simdThreeSame_mem q u size rm opcode rn rd s)
+  exec_frame (simdTwoRegMisc q u size opcode rn rd) s x hx = ap (λ mm. mm.cells x) (simdTwoRegMisc_mem q u size opcode rn rd s)
+  exec_frame (fpDataProc1 ftype opcode rn rd) s x hx = ap (λ mm. mm.cells x) (fpDataProc1_mem ftype opcode rn rd s)
+  exec_frame (fpDataProc2 ftype rm opcode rn rd) s x hx = ap (λ mm. mm.cells x) (fpDataProc2_mem ftype rm opcode rn rd s)
+  exec_frame (fpCompare ftype rm op rn opcode2) s x hx = ap (λ mm. mm.cells x) (fpCompare_mem ftype rm op rn opcode2 s)
+  exec_frame (fpImm ftype imm8 rd) s x hx = ap (λ mm. mm.cells x) (fpImm_mem ftype imm8 rd s)
+  exec_frame (fpCondCompare ftype rm cond rn op nzcv) s x hx = ap (λ mm. mm.cells x) (fpCondCompare_mem ftype rm cond rn op nzcv s)
+  exec_frame (fpCondSelect ftype rm cond rn rd) s x hx = ap (λ mm. mm.cells x) (fpCondSelect_mem ftype rm cond rn rd s)
+  exec_frame (fpDataProc3 ftype o1 rm o0 ra rn rd) s x hx = ap (λ mm. mm.cells x) (fpDataProc3_mem ftype o1 rm o0 ra rn rd s)
+  exec_frame (unmodelled word) s x hx = ap (λ mm. mm.cells x) (unmodelled_mem word s)
+  exec_frame (ldr w sz signed rt addr) s x hx = ap (λ mm. mm.cells x) (ldr_mem w sz signed rt addr s)
+  exec_frame (ldrLit w signed rt offset) s x hx = ap (λ mm. mm.cells x) (ldrLit_mem w signed rt offset s)
+  exec_frame (ldp w signed rt1 rt2 addr) s x hx = ap (λ mm. mm.cells x) (ldp_mem w signed rt1 rt2 addr s)
+  exec_frame (ldnp sz rn rt rt2 offset) s x hx = ap (λ mm. mm.cells x) (ldp_mem (MemWidth-regWidth sz) false rt rt2 (Offset rn offset) s)
+  exec_frame (ldarStlr sz true rn rt) s x hx = ap (λ mm. mm.cells x) (ldar_mem sz rn rt s)
+  exec_frame (ldxr sz acq rn rt) s x hx = ap (λ mm. mm.cells x) (ldxr_mem sz acq rn rt s)
+  exec_frame (ldapr sz rn rt) s x hx = ap (λ mm. mm.cells x) (ldapr_mem sz rn rt s)
+  exec_frame (ldxp sz acq rn rt rt2) s x hx = ap (λ mm. mm.cells x) (ldxp_mem sz acq rn rt rt2 s)
+  exec_frame (ldrSimd sz vt addr) s x hx = ap (λ mm. mm.cells x) (ldrSimd_mem sz vt addr s)
+  exec_frame (ldpSimd sz vt1 vt2 addr) s x hx = ap (λ mm. mm.cells x) (ldpSimd_mem sz vt1 vt2 addr s)
+  exec_frame (str sz rt addr) s x hx = str_frame sz rt addr s x hx.0
+  exec_frame (stp w rt1 rt2 addr) s x hx = stp_frame w rt1 rt2 addr s x hx.0 hx.1.0
+  exec_frame (stnp sz rn rt rt2 offset) s x hx = stp_frame (MemWidth-regWidth sz) rt rt2 (Offset rn offset) s x hx.0 hx.1.0
+  exec_frame (ldarStlr sz false rn rt) s x hx = stlr_frame sz rn rt s x hx.0
+  exec_frame (strSimd sz vt addr) s x hx = strSimd_frame sz vt addr s x hx.0
+  exec_frame (stpSimd sz vt1 vt2 addr) s x hx = stpSimd_frame sz vt1 vt2 addr s x hx.0 hx.1.0
+  exec_frame (cas sz acq rel rs rn rt) s x hx = cas_frame sz acq rel rs rn rt s x hx.0
+  exec_frame (casp sz acq rel rs rs2 rn rt rt2) s x hx = casp_frame sz acq rel rs rs2 rn rt rt2 s x hx.0
+  exec_frame (atomicRmw op sz acq rel rs rn rt) s x hx = atomicRmw_frame op sz acq rel rs rn rt s x hx.0
+  exec_frame (stxr sz rel rs rn rt) s x hx = by_cases (exclWillFail s) (λ e. ap (λ mm. mm.cells x) (stxr_keep sz rel rs rn rt s e)) (λ e. stxr_frame sz rel rs rn rt s x (rw e at hx).0)
+  exec_frame (stxp sz rel rs rn rt rt2) s x hx = by_cases (exclWillFail s) (λ e. ap (λ mm. mm.cells x) (stxp_keep sz rel rs rn rt rt2 s e)) (λ e. stxp_frame sz rel rs rn rt rt2 s x (rw e at hx).0)
+  exec_frame (ldapurStlur sz opc rn rt offset) s x hx = by_cases (opc == 0 # 2) (λ e. stlur_frame sz opc rn rt offset s x e (rw e at hx).0) (λ e. ap (λ mm. mm.cells x) (ldapur_mem sz opc rn rt offset s e))
+
+  -- (2c) No step changes a permission.
+  pub exec_perm : (i : Instr) (s : CpuState O V) (b : Bits 64)
+      → Mem-perm (execInstPure i s).mem b ≡ Mem-perm s.mem b
+  unfolding footprint AArch64.Eval.execInstPure
+  exec_perm (adr page rd offset) s x = ap (λ mm. Mem-perm mm x) (adr_mem page rd offset s)
+  exec_perm (addSubImm w op rd rn imm12 shift12) s x = ap (λ mm. Mem-perm mm x) (addSubImm_mem w op rd rn imm12 shift12 s)
+  exec_perm (logicalImm w op rd rn mask) s x = ap (λ mm. Mem-perm mm x) (logicalImm_mem w op rd rn mask s)
+  exec_perm (moveWide w op rd imm16 hw) s x = ap (λ mm. Mem-perm mm x) (moveWide_mem w op rd imm16 hw s)
+  exec_perm (bitfield w op rd rn immr imms) s x = ap (λ mm. Mem-perm mm x) (bitfield_mem w op rd rn immr imms s)
+  exec_perm (extr w rd rn rm lsb) s x = ap (λ mm. Mem-perm mm x) (extr_mem w rd rn rm lsb s)
+  exec_perm (b offset) s x = ap (λ mm. Mem-perm mm x) (b_mem offset s)
+  exec_perm (bl offset) s x = ap (λ mm. Mem-perm mm x) (bl_mem offset s)
+  exec_perm (bCond cond offset) s x = ap (λ mm. Mem-perm mm x) (bCond_mem cond offset s)
+  exec_perm (cbz w isNonZero rt offset) s x = ap (λ mm. Mem-perm mm x) (cbz_mem w isNonZero rt offset s)
+  exec_perm (tbz w isNonZero rt bitPos offset) s x = ap (λ mm. Mem-perm mm x) (tbz_mem w isNonZero rt bitPos offset s)
+  exec_perm (br rn) s x = ap (λ mm. Mem-perm mm x) (br_mem rn s)
+  exec_perm (blr rn) s x = ap (λ mm. Mem-perm mm x) (blr_mem rn s)
+  exec_perm (ret rn) s x = ap (λ mm. Mem-perm mm x) (ret_mem rn s)
+  exec_perm nop s x = ap (λ mm. Mem-perm mm x) (nop_mem s)
+  exec_perm (hint imm) s x = ap (λ mm. Mem-perm mm x) (hint_mem imm s)
+  exec_perm (barrier crm op2) s x = ap (λ mm. Mem-perm mm x) (barrier_mem crm op2 s)
+  exec_perm (sysReg isRead sysreg rt) s x = ap (λ mm. Mem-perm mm x) (sysReg_mem isRead sysreg rt s)
+  exec_perm (msrDitImm imm4) s x = ap (λ mm. Mem-perm mm x) (msrDitImm_mem imm4 s)
+  exec_perm (system isHalt imm) s x = ap (λ mm. Mem-perm mm x) (system_mem isHalt imm s)
+  exec_perm (udf imm) s x = ap (λ mm. Mem-perm mm x) (udf_mem imm s)
+  exec_perm (logicalShift w op rd rn rm shift amount) s x = ap (λ mm. Mem-perm mm x) (logicalShift_mem w op rd rn rm shift amount s)
+  exec_perm (addSubShift w op rd rn rm shift amount) s x = ap (λ mm. Mem-perm mm x) (addSubShift_mem w op rd rn rm shift amount s)
+  exec_perm (addSubExt w op rd rn rm ext amount) s x = ap (λ mm. Mem-perm mm x) (addSubExt_mem w op rd rn rm ext amount s)
+  exec_perm (addSubCarry w op rd rn rm) s x = ap (λ mm. Mem-perm mm x) (addSubCarry_mem w op rd rn rm s)
+  exec_perm (condCompareReg w isSub rn rm nzcv cond) s x = ap (λ mm. Mem-perm mm x) (condCompareReg_mem w isSub rn rm nzcv cond s)
+  exec_perm (condCompareImm w isSub rn imm5 nzcv cond) s x = ap (λ mm. Mem-perm mm x) (condCompareImm_mem w isSub rn imm5 nzcv cond s)
+  exec_perm (condSelect w op rd rn rm cond) s x = ap (λ mm. Mem-perm mm x) (condSelect_mem w op rd rn rm cond s)
+  exec_perm (dataProc1 w op rd rn) s x = ap (λ mm. Mem-perm mm x) (dataProc1_mem w op rd rn s)
+  exec_perm (dataProc2 w op rd rn rm) s x = ap (λ mm. Mem-perm mm x) (dataProc2_mem w op rd rn rm s)
+  exec_perm (dataProc3 w op rd rn rm ra) s x = ap (λ mm. Mem-perm mm x) (dataProc3_mem w op rd rn rm ra s)
+  exec_perm (prfm prfop addr) s x = ap (λ mm. Mem-perm mm x) (prfm_mem prfop addr s)
+  exec_perm (prfmLit prfop offset) s x = ap (λ mm. Mem-perm mm x) (prfmLit_mem prfop offset s)
+  exec_perm (fmovGprVec sf ftype rmode opcode rn rd) s x = ap (λ mm. Mem-perm mm x) (fmovGprVec_mem sf ftype rmode opcode rn rd s)
+  exec_perm (simdImmShift q op immh immb opcode rn rd) s x = ap (λ mm. Mem-perm mm x) (simdImmShift_mem q op immh immb opcode rn rd s)
+  exec_perm (simdInsDup q op imm5 imm4 rn rd) s x = ap (λ mm. Mem-perm mm x) (simdInsDup_mem q op imm5 imm4 rn rd s)
+  exec_perm (simdThreeSame q u size rm opcode rn rd) s x = ap (λ mm. Mem-perm mm x) (simdThreeSame_mem q u size rm opcode rn rd s)
+  exec_perm (simdTwoRegMisc q u size opcode rn rd) s x = ap (λ mm. Mem-perm mm x) (simdTwoRegMisc_mem q u size opcode rn rd s)
+  exec_perm (fpDataProc1 ftype opcode rn rd) s x = ap (λ mm. Mem-perm mm x) (fpDataProc1_mem ftype opcode rn rd s)
+  exec_perm (fpDataProc2 ftype rm opcode rn rd) s x = ap (λ mm. Mem-perm mm x) (fpDataProc2_mem ftype rm opcode rn rd s)
+  exec_perm (fpCompare ftype rm op rn opcode2) s x = ap (λ mm. Mem-perm mm x) (fpCompare_mem ftype rm op rn opcode2 s)
+  exec_perm (fpImm ftype imm8 rd) s x = ap (λ mm. Mem-perm mm x) (fpImm_mem ftype imm8 rd s)
+  exec_perm (fpCondCompare ftype rm cond rn op nzcv) s x = ap (λ mm. Mem-perm mm x) (fpCondCompare_mem ftype rm cond rn op nzcv s)
+  exec_perm (fpCondSelect ftype rm cond rn rd) s x = ap (λ mm. Mem-perm mm x) (fpCondSelect_mem ftype rm cond rn rd s)
+  exec_perm (fpDataProc3 ftype o1 rm o0 ra rn rd) s x = ap (λ mm. Mem-perm mm x) (fpDataProc3_mem ftype o1 rm o0 ra rn rd s)
+  exec_perm (unmodelled word) s x = ap (λ mm. Mem-perm mm x) (unmodelled_mem word s)
+  exec_perm (ldr w sz signed rt addr) s x = ap (λ mm. Mem-perm mm x) (ldr_mem w sz signed rt addr s)
+  exec_perm (ldrLit w signed rt offset) s x = ap (λ mm. Mem-perm mm x) (ldrLit_mem w signed rt offset s)
+  exec_perm (ldp w signed rt1 rt2 addr) s x = ap (λ mm. Mem-perm mm x) (ldp_mem w signed rt1 rt2 addr s)
+  exec_perm (ldnp sz rn rt rt2 offset) s x = ap (λ mm. Mem-perm mm x) (ldp_mem (MemWidth-regWidth sz) false rt rt2 (Offset rn offset) s)
+  exec_perm (ldarStlr sz true rn rt) s x = ap (λ mm. Mem-perm mm x) (ldar_mem sz rn rt s)
+  exec_perm (ldxr sz acq rn rt) s x = ap (λ mm. Mem-perm mm x) (ldxr_mem sz acq rn rt s)
+  exec_perm (ldapr sz rn rt) s x = ap (λ mm. Mem-perm mm x) (ldapr_mem sz rn rt s)
+  exec_perm (ldxp sz acq rn rt rt2) s x = ap (λ mm. Mem-perm mm x) (ldxp_mem sz acq rn rt rt2 s)
+  exec_perm (ldrSimd sz vt addr) s x = ap (λ mm. Mem-perm mm x) (ldrSimd_mem sz vt addr s)
+  exec_perm (ldpSimd sz vt1 vt2 addr) s x = ap (λ mm. Mem-perm mm x) (ldpSimd_mem sz vt1 vt2 addr s)
+  exec_perm (str sz rt addr) s x = str_perm sz rt addr s x
+  exec_perm (stp w rt1 rt2 addr) s x = stp_perm w rt1 rt2 addr s x
+  exec_perm (stnp sz rn rt rt2 offset) s x = stp_perm (MemWidth-regWidth sz) rt rt2 (Offset rn offset) s x
+  exec_perm (ldarStlr sz false rn rt) s x = stlr_perm sz rn rt s x
+  exec_perm (strSimd sz vt addr) s x = strSimd_perm sz vt addr s x
+  exec_perm (stpSimd sz vt1 vt2 addr) s x = stpSimd_perm sz vt1 vt2 addr s x
+  exec_perm (cas sz acq rel rs rn rt) s x = cas_perm sz acq rel rs rn rt s x
+  exec_perm (casp sz acq rel rs rs2 rn rt rt2) s x = casp_perm sz acq rel rs rs2 rn rt rt2 s x
+  exec_perm (atomicRmw op sz acq rel rs rn rt) s x = atomicRmw_perm op sz acq rel rs rn rt s x
+  exec_perm (stxr sz rel rs rn rt) s x = stxr_perm sz rel rs rn rt s x
+  exec_perm (stxp sz rel rs rn rt rt2) s x = stxp_perm sz rel rs rn rt rt2 s x
+  exec_perm (ldapurStlur sz opc rn rt offset) s x = stlur_perm sz opc rn rt offset s x
+
+  -- (3) Permissions: a step that keeps running may read its `reads` and write its `writes`.
+  pub exec_rights : (i : Instr) (s : CpuState O V)
+      → (execInstPure i s).status ≡ Running
+      → Each (footprint i s).reads (Readable s.mem) × Each (footprint i s).writes (Writable s.mem)
+  unfolding footprint AArch64.Eval.execInstPure
+  exec_rights (adr page rd offset) s run = (tt, tt)
+  exec_rights (addSubImm w op rd rn imm12 shift12) s run = (tt, tt)
+  exec_rights (logicalImm w op rd rn mask) s run = (tt, tt)
+  exec_rights (moveWide w op rd imm16 hw) s run = (tt, tt)
+  exec_rights (bitfield w op rd rn immr imms) s run = (tt, tt)
+  exec_rights (extr w rd rn rm lsb) s run = (tt, tt)
+  exec_rights (b offset) s run = (tt, tt)
+  exec_rights (bl offset) s run = (tt, tt)
+  exec_rights (bCond cond offset) s run = (tt, tt)
+  exec_rights (cbz w isNonZero rt offset) s run = (tt, tt)
+  exec_rights (tbz w isNonZero rt bitPos offset) s run = (tt, tt)
+  exec_rights (br rn) s run = (tt, tt)
+  exec_rights (blr rn) s run = (tt, tt)
+  exec_rights (ret rn) s run = (tt, tt)
+  exec_rights nop s run = (tt, tt)
+  exec_rights (hint imm) s run = (tt, tt)
+  exec_rights (barrier crm op2) s run = (tt, tt)
+  exec_rights (sysReg isRead sysreg rt) s run = (tt, tt)
+  exec_rights (msrDitImm imm4) s run = (tt, tt)
+  exec_rights (system isHalt imm) s run = (tt, tt)
+  exec_rights (udf imm) s run = (tt, tt)
+  exec_rights (logicalShift w op rd rn rm shift amount) s run = (tt, tt)
+  exec_rights (addSubShift w op rd rn rm shift amount) s run = (tt, tt)
+  exec_rights (addSubExt w op rd rn rm ext amount) s run = (tt, tt)
+  exec_rights (addSubCarry w op rd rn rm) s run = (tt, tt)
+  exec_rights (condCompareReg w isSub rn rm nzcv cond) s run = (tt, tt)
+  exec_rights (condCompareImm w isSub rn imm5 nzcv cond) s run = (tt, tt)
+  exec_rights (condSelect w op rd rn rm cond) s run = (tt, tt)
+  exec_rights (dataProc1 w op rd rn) s run = (tt, tt)
+  exec_rights (dataProc2 w op rd rn rm) s run = (tt, tt)
+  exec_rights (dataProc3 w op rd rn rm ra) s run = (tt, tt)
+  exec_rights (prfm prfop addr) s run = (tt, tt)
+  exec_rights (prfmLit prfop offset) s run = (tt, tt)
+  exec_rights (fmovGprVec sf ftype rmode opcode rn rd) s run = (tt, tt)
+  exec_rights (simdImmShift q op immh immb opcode rn rd) s run = (tt, tt)
+  exec_rights (simdInsDup q op imm5 imm4 rn rd) s run = (tt, tt)
+  exec_rights (simdThreeSame q u size rm opcode rn rd) s run = (tt, tt)
+  exec_rights (simdTwoRegMisc q u size opcode rn rd) s run = (tt, tt)
+  exec_rights (fpDataProc1 ftype opcode rn rd) s run = (tt, tt)
+  exec_rights (fpDataProc2 ftype rm opcode rn rd) s run = (tt, tt)
+  exec_rights (fpCompare ftype rm op rn opcode2) s run = (tt, tt)
+  exec_rights (fpImm ftype imm8 rd) s run = (tt, tt)
+  exec_rights (fpCondCompare ftype rm cond rn op nzcv) s run = (tt, tt)
+  exec_rights (fpCondSelect ftype rm cond rn rd) s run = (tt, tt)
+  exec_rights (fpDataProc3 ftype o1 rm o0 ra rn rd) s run = (tt, tt)
+  exec_rights (unmodelled word) s run = (tt, tt)
+  exec_rights (ldr w sz signed rt addr) s run = ((canRead_at s.mem _ _ (ldr_ok w sz signed rt addr s run), tt), tt)
+  exec_rights (ldrLit w signed rt offset) s run = ((canRead_at s.mem _ _ (ldrLit_ok w signed rt offset s run), tt), tt)
+  exec_rights (ldp w signed rt1 rt2 addr) s run = let k = ldp_ok w signed rt1 rt2 addr s run in ((canRead_at s.mem _ _ (and_left _ _ k), (canRead_at s.mem _ _ (and_right _ _ k), tt)), tt)
+  exec_rights (ldnp sz rn rt rt2 offset) s run = let k = ldp_ok (MemWidth-regWidth sz) false rt rt2 (Offset rn offset) s run in ((canRead_at s.mem _ _ (and_left _ _ k), (canRead_at s.mem _ _ (and_right _ _ k), tt)), tt)
+  exec_rights (ldarStlr sz true rn rt) s run = ((canRead_at s.mem _ _ (ldar_ok sz rn rt s run), tt), tt)
+  exec_rights (ldxr sz acq rn rt) s run = ((canRead_at s.mem _ _ (ldxr_ok sz acq rn rt s run), tt), tt)
+  exec_rights (ldapr sz rn rt) s run = ((canRead_at s.mem _ _ (ldapr_ok sz rn rt s run), tt), tt)
+  exec_rights (ldxp sz acq rn rt rt2) s run = ((canRead_at s.mem _ _ (ldxp_ok sz acq rn rt rt2 s run), tt), tt)
+  exec_rights (ldrSimd sz vt addr) s run = ((canRead_at s.mem _ _ (ldrSimd_ok sz vt addr s run), tt), tt)
+  exec_rights (ldpSimd sz vt1 vt2 addr) s run = let k = ldpSimd_ok sz vt1 vt2 addr s run in ((canRead_at s.mem _ _ (and_left _ _ k), (canRead_at s.mem _ _ (and_right _ _ k), tt)), tt)
+  exec_rights (str sz rt addr) s run = (tt, (canWrite_at s.mem _ _ (str_ok sz rt addr s run), tt))
+  exec_rights (stp w rt1 rt2 addr) s run = let k = stp_ok w rt1 rt2 addr s run in (tt, (canWrite_at s.mem _ _ (and_left _ _ k), (canWrite_at s.mem _ _ (and_right _ _ k), tt)))
+  exec_rights (stnp sz rn rt rt2 offset) s run = let k = stp_ok (MemWidth-regWidth sz) rt rt2 (Offset rn offset) s run in (tt, (canWrite_at s.mem _ _ (and_left _ _ k), (canWrite_at s.mem _ _ (and_right _ _ k), tt)))
+  exec_rights (ldarStlr sz false rn rt) s run = (tt, (canWrite_at s.mem _ _ (stlr_ok sz rn rt s run), tt))
+  exec_rights (strSimd sz vt addr) s run = (tt, (canWrite_at s.mem _ _ (strSimd_ok sz vt addr s run), tt))
+  exec_rights (stpSimd sz vt1 vt2 addr) s run = let k = stpSimd_ok sz vt1 vt2 addr s run in (tt, (canWrite_at s.mem _ _ (and_left _ _ k), (canWrite_at s.mem _ _ (and_right _ _ k), tt)))
+  exec_rights (cas sz acq rel rs rn rt) s run = let k = cas_ok sz acq rel rs rn rt s run in ((canRead_at s.mem _ _ (and_left _ _ k), tt), (canWrite_at s.mem _ _ (and_right _ _ k), tt))
+  exec_rights (casp sz acq rel rs rs2 rn rt rt2) s run = let k = casp_ok sz acq rel rs rs2 rn rt rt2 s run in ((canRead_at s.mem _ _ (and_left _ _ k), tt), (canWrite_at s.mem _ _ (and_right _ _ k), tt))
+  exec_rights (atomicRmw op sz acq rel rs rn rt) s run = let k = atomicRmw_ok op sz acq rel rs rn rt s run in ((canRead_at s.mem _ _ (and_left _ _ k), tt), (canWrite_at s.mem _ _ (and_right _ _ k), tt))
+  exec_rights (stxr sz rel rs rn rt) s run = (tt, (canWrite_at s.mem _ _ (stxr_ok sz rel rs rn rt s run), tt))
+  exec_rights (stxp sz rel rs rn rt rt2) s run = (tt, (canWrite_at s.mem _ _ (stxp_ok sz rel rs rn rt rt2 s run), tt))
+  exec_rights (ldapurStlur sz opc rn rt offset) s run = by_cases (opc == 0 # 2) (λ e. rw (e) (tt, (canWrite_at s.mem _ _ (stlur_ok sz opc rn rt offset s e run), tt))) (λ e. rw (e) ((canRead_at s.mem _ _ (ldapur_ok sz opc rn rt offset s e run), tt), tt))
+
+  -- The bytes stored are among the bytes that may be written.
+  pub stores_within : (i : Instr) (s : CpuState O V) (Q : Bits 64 → Type 0)
+      → Each (footprint i s).writes Q → Each (footprint i s).stores Q
+  unfolding footprint AArch64.Eval.execInstPure
+  stores_within (adr page rd offset) s Q h = tt
+  stores_within (addSubImm w op rd rn imm12 shift12) s Q h = tt
+  stores_within (logicalImm w op rd rn mask) s Q h = tt
+  stores_within (moveWide w op rd imm16 hw) s Q h = tt
+  stores_within (bitfield w op rd rn immr imms) s Q h = tt
+  stores_within (extr w rd rn rm lsb) s Q h = tt
+  stores_within (b offset) s Q h = tt
+  stores_within (bl offset) s Q h = tt
+  stores_within (bCond cond offset) s Q h = tt
+  stores_within (cbz w isNonZero rt offset) s Q h = tt
+  stores_within (tbz w isNonZero rt bitPos offset) s Q h = tt
+  stores_within (br rn) s Q h = tt
+  stores_within (blr rn) s Q h = tt
+  stores_within (ret rn) s Q h = tt
+  stores_within nop s Q h = tt
+  stores_within (hint imm) s Q h = tt
+  stores_within (barrier crm op2) s Q h = tt
+  stores_within (sysReg isRead sysreg rt) s Q h = tt
+  stores_within (msrDitImm imm4) s Q h = tt
+  stores_within (system isHalt imm) s Q h = tt
+  stores_within (udf imm) s Q h = tt
+  stores_within (logicalShift w op rd rn rm shift amount) s Q h = tt
+  stores_within (addSubShift w op rd rn rm shift amount) s Q h = tt
+  stores_within (addSubExt w op rd rn rm ext amount) s Q h = tt
+  stores_within (addSubCarry w op rd rn rm) s Q h = tt
+  stores_within (condCompareReg w isSub rn rm nzcv cond) s Q h = tt
+  stores_within (condCompareImm w isSub rn imm5 nzcv cond) s Q h = tt
+  stores_within (condSelect w op rd rn rm cond) s Q h = tt
+  stores_within (dataProc1 w op rd rn) s Q h = tt
+  stores_within (dataProc2 w op rd rn rm) s Q h = tt
+  stores_within (dataProc3 w op rd rn rm ra) s Q h = tt
+  stores_within (prfm prfop addr) s Q h = tt
+  stores_within (prfmLit prfop offset) s Q h = tt
+  stores_within (fmovGprVec sf ftype rmode opcode rn rd) s Q h = tt
+  stores_within (simdImmShift q op immh immb opcode rn rd) s Q h = tt
+  stores_within (simdInsDup q op imm5 imm4 rn rd) s Q h = tt
+  stores_within (simdThreeSame q u size rm opcode rn rd) s Q h = tt
+  stores_within (simdTwoRegMisc q u size opcode rn rd) s Q h = tt
+  stores_within (fpDataProc1 ftype opcode rn rd) s Q h = tt
+  stores_within (fpDataProc2 ftype rm opcode rn rd) s Q h = tt
+  stores_within (fpCompare ftype rm op rn opcode2) s Q h = tt
+  stores_within (fpImm ftype imm8 rd) s Q h = tt
+  stores_within (fpCondCompare ftype rm cond rn op nzcv) s Q h = tt
+  stores_within (fpCondSelect ftype rm cond rn rd) s Q h = tt
+  stores_within (fpDataProc3 ftype o1 rm o0 ra rn rd) s Q h = tt
+  stores_within (unmodelled word) s Q h = tt
+  stores_within (ldr w sz signed rt addr) s Q h = tt
+  stores_within (ldrLit w signed rt offset) s Q h = tt
+  stores_within (ldp w signed rt1 rt2 addr) s Q h = tt
+  stores_within (ldnp sz rn rt rt2 offset) s Q h = tt
+  stores_within (ldarStlr sz true rn rt) s Q h = tt
+  stores_within (ldxr sz acq rn rt) s Q h = tt
+  stores_within (ldapr sz rn rt) s Q h = tt
+  stores_within (ldxp sz acq rn rt rt2) s Q h = tt
+  stores_within (ldrSimd sz vt addr) s Q h = tt
+  stores_within (ldpSimd sz vt1 vt2 addr) s Q h = tt
+  stores_within (str sz rt addr) s Q h = h
+  stores_within (stp w rt1 rt2 addr) s Q h = h
+  stores_within (stnp sz rn rt rt2 offset) s Q h = h
+  stores_within (ldarStlr sz false rn rt) s Q h = h
+  stores_within (strSimd sz vt addr) s Q h = h
+  stores_within (stpSimd sz vt1 vt2 addr) s Q h = h
+  stores_within (cas sz acq rel rs rn rt) s Q h = h
+  stores_within (casp sz acq rel rs rs2 rn rt rt2) s Q h = h
+  stores_within (atomicRmw op sz acq rel rs rn rt) s Q h = h
+  stores_within (stxr sz rel rs rn rt) s Q h = by_cases (exclWillFail s) (λ e. rw (e) tt) (λ e. rw (e) h)
+  stores_within (stxp sz rel rs rn rt rt2) s Q h = by_cases (exclWillFail s) (λ e. rw (e) tt) (λ e. rw (e) h)
+  stores_within (ldapurStlur sz opc rn rt offset) s Q h = by_cases (opc == 0 # 2) (λ e. rw (e) (rw e at h)) (λ e. rw (e) tt)
+
+  -- The footprint depends on registers (and the exclusive oracle) only.
+  pub footprint_reframe : {O' : Type 0} (i : Instr) (s : CpuState O V) (m : Mem V) (o : O')
+      → footprint i (reframe s m o) ≡ footprint i s
+  unfolding footprint reframe AArch64.Eval.evalAddrMode AArch64.State.readReg64 AArch64.State.exclWillFail
+  footprint_reframe (adr page rd offset) s m o = refl
+  footprint_reframe (addSubImm w op rd rn imm12 shift12) s m o = refl
+  footprint_reframe (logicalImm w op rd rn mask) s m o = refl
+  footprint_reframe (moveWide w op rd imm16 hw) s m o = refl
+  footprint_reframe (bitfield w op rd rn immr imms) s m o = refl
+  footprint_reframe (extr w rd rn rm lsb) s m o = refl
+  footprint_reframe (b offset) s m o = refl
+  footprint_reframe (bl offset) s m o = refl
+  footprint_reframe (bCond cond offset) s m o = refl
+  footprint_reframe (cbz w isNonZero rt offset) s m o = refl
+  footprint_reframe (tbz w isNonZero rt bitPos offset) s m o = refl
+  footprint_reframe (br rn) s m o = refl
+  footprint_reframe (blr rn) s m o = refl
+  footprint_reframe (ret rn) s m o = refl
+  footprint_reframe nop s m o = refl
+  footprint_reframe (hint imm) s m o = refl
+  footprint_reframe (barrier crm op2) s m o = refl
+  footprint_reframe (sysReg isRead sysreg rt) s m o = refl
+  footprint_reframe (msrDitImm imm4) s m o = refl
+  footprint_reframe (system isHalt imm) s m o = refl
+  footprint_reframe (udf imm) s m o = refl
+  footprint_reframe (logicalShift w op rd rn rm shift amount) s m o = refl
+  footprint_reframe (addSubShift w op rd rn rm shift amount) s m o = refl
+  footprint_reframe (addSubExt w op rd rn rm ext amount) s m o = refl
+  footprint_reframe (addSubCarry w op rd rn rm) s m o = refl
+  footprint_reframe (condCompareReg w isSub rn rm nzcv cond) s m o = refl
+  footprint_reframe (condCompareImm w isSub rn imm5 nzcv cond) s m o = refl
+  footprint_reframe (condSelect w op rd rn rm cond) s m o = refl
+  footprint_reframe (dataProc1 w op rd rn) s m o = refl
+  footprint_reframe (dataProc2 w op rd rn rm) s m o = refl
+  footprint_reframe (dataProc3 w op rd rn rm ra) s m o = refl
+  footprint_reframe (ldr w sz signed rt addr) s m o = refl
+  footprint_reframe (ldrLit w signed rt offset) s m o = refl
+  footprint_reframe (str sz rt addr) s m o = refl
+  footprint_reframe (ldp w signed rt1 rt2 addr) s m o = refl
+  footprint_reframe (stp w rt1 rt2 addr) s m o = refl
+  footprint_reframe (ldnp sz rn rt rt2 offset) s m o = refl
+  footprint_reframe (stnp sz rn rt rt2 offset) s m o = refl
+  footprint_reframe (ldxr sz acq rn rt) s m o = refl
+  footprint_reframe (stxr sz rel rs rn rt) s m o = refl
+  footprint_reframe (ldxp sz acq rn rt rt2) s m o = refl
+  footprint_reframe (stxp sz rel rs rn rt rt2) s m o = refl
+  footprint_reframe (cas sz acq rel rs rn rt) s m o = refl
+  footprint_reframe (casp sz acq rel rs rs2 rn rt rt2) s m o = refl
+  footprint_reframe (atomicRmw op sz acq rel rs rn rt) s m o = refl
+  footprint_reframe (ldapr sz rn rt) s m o = refl
+  footprint_reframe (ldapurStlur sz opc rn rt offset) s m o = refl
+  footprint_reframe (prfm prfop addr) s m o = refl
+  footprint_reframe (prfmLit prfop offset) s m o = refl
+  footprint_reframe (ldpSimd sz vt1 vt2 addr) s m o = refl
+  footprint_reframe (stpSimd sz vt1 vt2 addr) s m o = refl
+  footprint_reframe (ldrSimd sz vt addr) s m o = refl
+  footprint_reframe (strSimd sz vt addr) s m o = refl
+  footprint_reframe (fmovGprVec sf ftype rmode opcode rn rd) s m o = refl
+  footprint_reframe (simdImmShift q op immh immb opcode rn rd) s m o = refl
+  footprint_reframe (simdInsDup q op imm5 imm4 rn rd) s m o = refl
+  footprint_reframe (simdThreeSame q u size rm opcode rn rd) s m o = refl
+  footprint_reframe (simdTwoRegMisc q u size opcode rn rd) s m o = refl
+  footprint_reframe (fpDataProc1 ftype opcode rn rd) s m o = refl
+  footprint_reframe (fpDataProc2 ftype rm opcode rn rd) s m o = refl
+  footprint_reframe (fpCompare ftype rm op rn opcode2) s m o = refl
+  footprint_reframe (fpImm ftype imm8 rd) s m o = refl
+  footprint_reframe (fpCondCompare ftype rm cond rn op nzcv) s m o = refl
+  footprint_reframe (fpCondSelect ftype rm cond rn rd) s m o = refl
+  footprint_reframe (fpDataProc3 ftype o1 rm o0 ra rn rd) s m o = refl
+  footprint_reframe (unmodelled word) s m o = refl
+  footprint_reframe (ldarStlr sz true rn rt) s m o = refl
+  footprint_reframe (ldarStlr sz false rn rt) s m o = refl

@@ -1,0 +1,241 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Areas of memory, as lists of (base, length) chunks that wrap modulo 2^64, and what the memory
+-- operations of `execInstPure` see of them: a check or a read depends only on the bytes it names,
+-- and a write changes only those, keeping every permission.
+use AArch64.Memory.{
+    Mem, Mem-allMetaReadable, Mem-allPerm, Mem-canRead, Mem-canWrite, Mem-metaReadable, Mem-perm, Mem-read8,
+    Mem-read16, Mem-read32, Mem-read64, Mem-read128, Mem-readSized, Mem-readSimdSized, Mem-write8, Mem-write16,
+    Mem-write32, Mem-write64, Mem-write128, Mem-writeSized, Mem-writeSimdSized, Option-r, Option-w, Option-x, Perm, VmMeta
+}
+use AArch64.Ops.{B8, H16, M32, X64, MemWidth, MemWidth-bytes, SB8, SH16, S32, D64, Q128, SimdMemSize, SimdMemSize-bytes}
+use AArch64.Proofs.Mem.{add_add, add_beq, add_one_add, add_zero, perm_write8, read8_write8}
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Base.Prelude.{compareNat, ltb_iff, ◌<ᵇ◌}
+use X86.Proofs.Basics.{by_cases}
+use std.Bool.{false≢true}
+use X86.Init.{
+    Bool, List, Nat, Option, [], addBits, addNat, mulNat, subNat, ◌*◌, ◌-◌, eqBits, eqNat, false, if◌then◌else◌, modNat, refl, suc, true, zero,
+    !◌, ◌#◌, ◌%◌, ◌&&◌, ◌+◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌
+}
+use std.Path.{ap, subst, sym}
+
+-- Chunks of `len` bytes from `base`, modulo 2^64.
+abbrev pub Area : Type 0
+Area = List (Bits 64 × Nat)
+
+-- `P` holds at every byte of the area.
+abbrev pub Each : Area → (Bits 64 → Type 0) → Type 0
+Each [] P = Unit {0}
+Each (c ∷ rest) P = ((i : Nat) → i < c.1 → P (c.0 + i # 64)) × Each rest P
+
+-- `b` is no byte of the area.
+abbrev pub Away : Area → Bits 64 → Type 0
+Away area b = Each area (λ c. (b == c) ≡ false)
+
+module _ {V : Type 0} ⦃vm : VmMeta V⦄ where
+  -- The byte may be read: what `Mem-canRead` asks of each byte.
+  abbrev pub Readable : Mem V → Bits 64 → Type 0
+  Readable m b = (Option-r (Mem-perm m b) && Mem-metaReadable m b) ≡ true
+
+  -- The byte may be written: what `Mem-canWrite` asks of each byte.
+  abbrev pub Writable : Mem V → Bits 64 → Type 0
+  Writable m b = (Option-w (Mem-perm m b) && ! Option-x (Mem-perm m b)) ≡ true
+
+  -- Two memories that a read of the byte can't tell apart: its value, and the read check.
+  abbrev pub SameRead : Mem V → Mem V → Bits 64 → Type 0
+  SameRead m m' b =
+      (Mem-read8 m b ≡ Mem-read8 m' b) × (Option-r (Mem-perm m b) ≡ Option-r (Mem-perm m' b))
+      × (Mem-metaReadable m b ≡ Mem-metaReadable m' b)
+
+  -- Two memories that a write check of the byte can't tell apart.
+  abbrev pub SameWrite : Mem V → Mem V → Bits 64 → Type 0
+  SameWrite m m' b =
+      (Option-w (Mem-perm m b) && ! Option-x (Mem-perm m b)) ≡ (Option-w (Mem-perm m' b) && ! Option-x (Mem-perm m' b))
+
+module _ {V : Type 0} where
+  pub allPerm_same : (m m' : Mem V) (p : Option Perm → Bool) (a : Bits 64) (n : Nat)
+      → ((i : Nat) → i < n → p (Mem-perm m (a + i # 64)) ≡ p (Mem-perm m' (a + i # 64)))
+      → Mem-allPerm m p a n ≡ Mem-allPerm m' p a n
+  unfolding Mem-allPerm
+  allPerm_same m m' p a zero h = refl
+  allPerm_same m m' p a (suc n) h =
+      let first = subst (λ x. p (Mem-perm m x) ≡ p (Mem-perm m' x)) (add_zero a) (h 0 omega) in
+      let rest = allPerm_same m m' p (a + 1 # 64) n (λ i lt. rw (add_one_add a i) (h (suc i) omega)) in
+      rw (first, rest) refl
+
+  pub allPerm_at : (m : Mem V) (p : Option Perm → Bool) (a : Bits 64) (n : Nat) → Mem-allPerm m p a n ≡ true
+      → (i : Nat) → i < n → p (Mem-perm m (a + i # 64)) ≡ true
+  unfolding Mem-allPerm
+  allPerm_at m p a zero h i lt = absurd (omega lt)
+  allPerm_at m p a (suc n) h zero lt = rw (add_zero a) (grind_qf (h))
+  allPerm_at m p a (suc n) h (suc i) lt =
+      rw (sym (add_one_add a i)) (allPerm_at m p (a + 1 # 64) n (grind_qf (h)) i omega)
+
+module _ {V : Type 0} ⦃vm : VmMeta V⦄ where
+  pub allMeta_same : (m m' : Mem V) (a : Bits 64) (n : Nat)
+      → ((i : Nat) → i < n → Mem-metaReadable m (a + i # 64) ≡ Mem-metaReadable m' (a + i # 64))
+      → Mem-allMetaReadable m a n ≡ Mem-allMetaReadable m' a n
+  unfolding Mem-allMetaReadable
+  allMeta_same m m' a zero h = refl
+  allMeta_same m m' a (suc n) h =
+      let first = subst (λ x. Mem-metaReadable m x ≡ Mem-metaReadable m' x) (add_zero a) (h 0 omega) in
+      let rest = allMeta_same m m' (a + 1 # 64) n (λ i lt. rw (add_one_add a i) (h (suc i) omega)) in
+      rw (first, rest) refl
+
+  pub allMeta_at : (m : Mem V) (a : Bits 64) (n : Nat) → Mem-allMetaReadable m a n ≡ true
+      → (i : Nat) → i < n → Mem-metaReadable m (a + i # 64) ≡ true
+  unfolding Mem-allMetaReadable
+  allMeta_at m a zero h i lt = absurd (omega lt)
+  allMeta_at m a (suc n) h zero lt = rw (add_zero a) (grind_qf (h))
+  allMeta_at m a (suc n) h (suc i) lt =
+      rw (sym (add_one_add a i)) (allMeta_at m (a + 1 # 64) n (grind_qf (h)) i omega)
+
+  pub canRead_same : (m m' : Mem V) (a : Bits 64) (n : Nat)
+      → ((i : Nat) → i < n → SameRead m m' (a + i # 64))
+      → Mem-canRead m a n ≡ Mem-canRead m' a n
+  unfolding Mem-canRead
+  canRead_same m m' a n h =
+      rw (allPerm_same m m' Option-r a n (λ i lt. (h i lt).1), allMeta_same m m' a n (λ i lt. (h i lt).2)) refl
+
+  pub canWrite_same : (m m' : Mem V) (a : Bits 64) (n : Nat)
+      → ((i : Nat) → i < n → SameWrite m m' (a + i # 64))
+      → Mem-canWrite m a n ≡ Mem-canWrite m' a n
+  unfolding Mem-canWrite
+  canWrite_same m m' a n h = allPerm_same m m' _ a n h
+
+  pub canRead_at : (m : Mem V) (a : Bits 64) (n : Nat) → Mem-canRead m a n ≡ true
+      → (i : Nat) → i < n → Readable m (a + i # 64)
+  unfolding Mem-canRead
+  canRead_at m a n h i lt =
+      grind_qf (allPerm_at m Option-r a n (grind_qf (h)) i lt, allMeta_at m a n (grind_qf (h)) i lt)
+
+  pub canWrite_at : (m : Mem V) (a : Bits 64) (n : Nat) → Mem-canWrite m a n ≡ true
+      → (i : Nat) → i < n → Writable m (a + i # 64)
+  unfolding Mem-canWrite
+  canWrite_at m a n h i lt = allPerm_at m _ a n h i lt
+
+pub beq_self : (a : Bits 64) → (a == a) ≡ true
+unfolding BitVec.toNat BitVec.add BitVec.ofNat
+beq_self a = rw (sym (add_zero a)) (rw (add_beq a 0 0) refl)
+
+pub each_shift : (P : Bits 64 → Type 0) (a : Bits 64) (j n : Nat)
+    → ((i : Nat) → i < j + n → P (a + i # 64)) → (i : Nat) → i < n → P (a + j # 64 + i # 64)
+each_shift P a j n h i lt = rw (add_add a j i) (h (j + i) omega)
+
+-- An area of `2 * n` bytes is its first `n` and the `n` after.
+pub each_split : (P : Bits 64 → Type 0) (a : Bits 64) (n : Nat)
+    → ((i : Nat) → i < n → P (a + i # 64)) → ((i : Nat) → i < n → P (a + n # 64 + i # 64))
+    → (i : Nat) → i < 2 * n → P (a + i # 64)
+each_split P a n h1 h2 i lt =
+    by_cases (i <ᵇ n) (λ e. h1 i ((ltb_iff i n).0 e))
+      (λ e.
+        let nlt : (i < n) → ⊥ = λ l. let t = (ltb_iff i n).1 l in false≢true (rw e at t) in
+        let back : n + (i - n) ≡ i = omega (nlt) in
+        subst (λ k. P (a + k # 64)) back (rw (sym (add_add a n (i - n))) (h2 (i - n) (omega (nlt, lt)))))
+
+module _ {V : Type 0} where
+  pub readSized_same : (m m' : Mem V) (sz : MemWidth) (sg : Bool) (a : Bits 64)
+      → ((i : Nat) → i < MemWidth-bytes sz → Mem-read8 m (a + i # 64) ≡ Mem-read8 m' (a + i # 64))
+      → Mem-readSized m sz sg a ≡ Mem-readSized m' sz sg a
+  unfolding Mem-readSized Mem-read16 Mem-read32 Mem-read64 MemWidth-bytes
+  readSized_same m m' B8 sg a h = rw (subst (λ x. Mem-read8 m x ≡ Mem-read8 m' x) (add_zero a) (h 0 omega)) refl
+  readSized_same m m' H16 sg a h = rw (h 0 omega, h 1 omega) refl
+  readSized_same m m' M32 sg a h = rw (h 0 omega, h 1 omega, h 2 omega, h 3 omega) refl
+  readSized_same m m' X64 sg a h =
+      rw (h 0 omega, h 1 omega, h 2 omega, h 3 omega, h 4 omega, h 5 omega, h 6 omega, h 7 omega) refl
+
+  pub readSimdSized_same : (m m' : Mem V) (sz : SimdMemSize) (a : Bits 64)
+      → ((i : Nat) → i < SimdMemSize-bytes sz → Mem-read8 m (a + i # 64) ≡ Mem-read8 m' (a + i # 64))
+      → Mem-readSimdSized m sz a ≡ Mem-readSimdSized m' sz a
+  unfolding Mem-readSimdSized Mem-read16 Mem-read32 Mem-read64 Mem-read128 SimdMemSize-bytes
+  readSimdSized_same m m' SB8 a h = rw (subst (λ x. Mem-read8 m x ≡ Mem-read8 m' x) (add_zero a) (h 0 omega)) refl
+  readSimdSized_same m m' SH16 a h = rw (h 0 omega, h 1 omega) refl
+  readSimdSized_same m m' S32 a h = rw (h 0 omega, h 1 omega, h 2 omega, h 3 omega) refl
+  readSimdSized_same m m' D64 a h =
+      rw (h 0 omega, h 1 omega, h 2 omega, h 3 omega, h 4 omega, h 5 omega, h 6 omega, h 7 omega) refl
+  readSimdSized_same m m' Q128 a h =
+      let g = each_shift (λ x. Mem-read8 m x ≡ Mem-read8 m' x) a 8 8 h in
+      rw (h 0 omega, h 1 omega, h 2 omega, h 3 omega, h 4 omega, h 5 omega, h 6 omega, h 7 omega,
+        g 0 omega, g 1 omega, g 2 omega, g 3 omega, g 4 omega, g 5 omega, g 6 omega, g 7 omega) refl
+
+module _ {V : Type 0} ⦃vm : VmMeta V⦄ where
+  pub perm_writeSized : (m : Mem V) (sz : MemWidth) (a v b : Bits 64)
+      → Mem-perm (Mem-writeSized m sz a v) b ≡ Mem-perm m b
+  unfolding Mem-writeSized Mem-write16 Mem-write32 Mem-write64
+  perm_writeSized m B8 a v b = simp (perm_write8) refl
+  perm_writeSized m H16 a v b = simp (perm_write8) refl
+  perm_writeSized m M32 a v b = simp (perm_write8) refl
+  perm_writeSized m X64 a v b = simp (perm_write8) refl
+
+  pub perm_writeSimdSized : (m : Mem V) (sz : SimdMemSize) (a : Bits 64) (v : Bits 128) (b : Bits 64)
+      → Mem-perm (Mem-writeSimdSized m sz a v) b ≡ Mem-perm m b
+  unfolding Mem-writeSimdSized Mem-write16 Mem-write32 Mem-write64 Mem-write128
+  perm_writeSimdSized m SB8 a v b = simp (perm_write8) refl
+  perm_writeSimdSized m SH16 a v b = simp (perm_write8) refl
+  perm_writeSimdSized m S32 a v b = simp (perm_write8) refl
+  perm_writeSimdSized m D64 a v b = simp (perm_write8) refl
+  perm_writeSimdSized m Q128 a v b = simp (perm_write8) refl
+
+  pub cells_writeSized_away : (m : Mem V) (sz : MemWidth) (a v b : Bits 64)
+      → ((i : Nat) → i < MemWidth-bytes sz → (b == a + i # 64) ≡ false)
+      → (Mem-writeSized m sz a v).cells b ≡ m.cells b
+  unfolding Mem-writeSized Mem-write8 Mem-write16 Mem-write32 Mem-write64 MemWidth-bytes
+  cells_writeSized_away m B8 a v b h = grind_qf (subst (λ x. (b == x) ≡ false) (add_zero a) (h 0 omega))
+  cells_writeSized_away m H16 a v b h = grind_qf (h 0 omega, h 1 omega)
+  cells_writeSized_away m M32 a v b h = grind_qf (h 0 omega, h 1 omega, h 2 omega, h 3 omega)
+  cells_writeSized_away m X64 a v b h =
+      grind_qf (h 0 omega, h 1 omega, h 2 omega, h 3 omega, h 4 omega, h 5 omega, h 6 omega, h 7 omega)
+
+  pub cells_writeSimdSized_away : (m : Mem V) (sz : SimdMemSize) (a : Bits 64) (v : Bits 128) (b : Bits 64)
+      → ((i : Nat) → i < SimdMemSize-bytes sz → (b == a + i # 64) ≡ false)
+      → (Mem-writeSimdSized m sz a v).cells b ≡ m.cells b
+  unfolding Mem-writeSimdSized Mem-write8 Mem-write16 Mem-write32 Mem-write64 Mem-write128 SimdMemSize-bytes
+  cells_writeSimdSized_away m SB8 a v b h = grind_qf (subst (λ x. (b == x) ≡ false) (add_zero a) (h 0 omega))
+  cells_writeSimdSized_away m SH16 a v b h = grind_qf (h 0 omega, h 1 omega)
+  cells_writeSimdSized_away m S32 a v b h = grind_qf (h 0 omega, h 1 omega, h 2 omega, h 3 omega)
+  cells_writeSimdSized_away m D64 a v b h =
+      grind_qf (h 0 omega, h 1 omega, h 2 omega, h 3 omega, h 4 omega, h 5 omega, h 6 omega, h 7 omega)
+  cells_writeSimdSized_away m Q128 a v b h =
+      let g = each_shift (λ x. (b == x) ≡ false) a 8 8 h in
+      grind_qf (h 0 omega, h 1 omega, h 2 omega, h 3 omega, h 4 omega, h 5 omega, h 6 omega, h 7 omega,
+        g 0 omega, g 1 omega, g 2 omega, g 3 omega, g 4 omega, g 5 omega, g 6 omega, g 7 omega)
+
+  pub read8_writeSized_same : (m m' : Mem V) (sz : MemWidth) (a v b : Bits 64)
+      → Mem-read8 m b ≡ Mem-read8 m' b
+      → Mem-read8 (Mem-writeSized m sz a v) b ≡ Mem-read8 (Mem-writeSized m' sz a v) b
+  unfolding Mem-writeSized Mem-write16 Mem-write32 Mem-write64
+  read8_writeSized_same m m' B8 a v b h = simp (read8_write8, h) refl
+  read8_writeSized_same m m' H16 a v b h = simp (read8_write8, h) refl
+  read8_writeSized_same m m' M32 a v b h = simp (read8_write8, h) refl
+  read8_writeSized_same m m' X64 a v b h = simp (read8_write8, h) refl
+
+  pub read8_writeSimdSized_same : (m m' : Mem V) (sz : SimdMemSize) (a : Bits 64) (v : Bits 128) (b : Bits 64)
+      → Mem-read8 m b ≡ Mem-read8 m' b
+      → Mem-read8 (Mem-writeSimdSized m sz a v) b ≡ Mem-read8 (Mem-writeSimdSized m' sz a v) b
+  unfolding Mem-writeSimdSized Mem-write16 Mem-write32 Mem-write64 Mem-write128
+  read8_writeSimdSized_same m m' SB8 a v b h = simp (read8_write8, h) refl
+  read8_writeSimdSized_same m m' SH16 a v b h = simp (read8_write8, h) refl
+  read8_writeSimdSized_same m m' S32 a v b h = simp (read8_write8, h) refl
+  read8_writeSimdSized_same m m' D64 a v b h = simp (read8_write8, h) refl
+  read8_writeSimdSized_same m m' Q128 a v b h = simp (read8_write8, h) refl
+
+  pub read8_writeSized_in : (m m' : Mem V) (sz : MemWidth) (a v : Bits 64) (i : Nat) → i < MemWidth-bytes sz
+      → Mem-read8 (Mem-writeSized m sz a v) (a + i # 64) ≡ Mem-read8 (Mem-writeSized m' sz a v) (a + i # 64)
+  unfolding Mem-writeSized Mem-write16 Mem-write32 Mem-write64 MemWidth-bytes
+  read8_writeSized_in m m' B8 a v zero lt = rw (add_zero a) (simp (read8_write8, beq_self a) refl)
+  read8_writeSized_in m m' B8 a v (suc i) lt = absurd (omega lt)
+  read8_writeSized_in m m' H16 a v i lt = simp (read8_write8, add_beq a) (grind (lt))
+  read8_writeSized_in m m' M32 a v i lt = simp (read8_write8, add_beq a) (grind (lt))
+  read8_writeSized_in m m' X64 a v i lt = simp (read8_write8, add_beq a) (grind (lt))
+
+  pub read8_writeSimdSized_in : (m m' : Mem V) (sz : SimdMemSize) (a : Bits 64) (v : Bits 128) (i : Nat)
+      → i < SimdMemSize-bytes sz
+      → Mem-read8 (Mem-writeSimdSized m sz a v) (a + i # 64) ≡ Mem-read8 (Mem-writeSimdSized m' sz a v) (a + i # 64)
+  unfolding Mem-writeSimdSized Mem-write16 Mem-write32 Mem-write64 Mem-write128 SimdMemSize-bytes
+  read8_writeSimdSized_in m m' SB8 a v zero lt = rw (add_zero a) (simp (read8_write8, beq_self a) refl)
+  read8_writeSimdSized_in m m' SB8 a v (suc i) lt = absurd (omega lt)
+  read8_writeSimdSized_in m m' SH16 a v i lt = simp (read8_write8, add_beq a) (grind (lt))
+  read8_writeSimdSized_in m m' S32 a v i lt = simp (read8_write8, add_beq a) (grind (lt))
+  read8_writeSimdSized_in m m' D64 a v i lt = simp (read8_write8, add_beq a) (grind (lt))
+  read8_writeSimdSized_in m m' Q128 a v i lt = simp (read8_write8, add_add a, add_beq a) (grind (lt))

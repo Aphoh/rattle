@@ -1,0 +1,705 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One `p_exec` step of the Linux/AArch64 model (`AArch64.Linux.Threads`) as steps of the shared
+-- machine (`RattleThreads.Machine`), by the footprint theorems of `AArch64.Proofs.FootExec`. The
+-- instruction is one action: `loads` of its reads, `stores` of its stores, or `locks` of both
+-- (`act_of`), which `retires` right after `begins`; a store then `flushes`, so no buffer holds
+-- anything again (`exec_sim`).
+from AArch64.Eval use execInstPure
+from AArch64.Linux.Process use Proc
+from AArch64.Linux.Threads use ProcessState, Ready, ThreadState, applyCpu, fromCpu, nthThread, threadCpu
+from AArch64.Memory use Mem, Mem-allPerm, Mem-canExec, Mem-perm, Mem-read32, Mem-read8, Option-x, cellPerm, vmMetaUnit
+from AArch64.Proofs.Area use Area, Away, Each, Readable, SameRead, SameWrite, Writable, allPerm_at, allPerm_same
+from AArch64.Proofs.FootExec use exec_frame, exec_perm, exec_reads, exec_rights, exec_stores, footprint_reframe, stores_within
+from AArch64.Proofs.Footprint use Footprint, footprint, reframe
+from AArch64.Proofs.Mem use Outside, ne_of_outside, toNat_add
+from AArch64.Semantics use fetchMem, isSvc0
+from AArch64.State use Running
+use AArch64.Syntax.{Instr, adr, addSubImm, logicalImm, moveWide, bitfield, extr, b, bl, bCond, cbz, tbz, br, blr, ret, nop, hint, barrier, sysReg, msrDitImm, system, udf, logicalShift, addSubShift, addSubExt, addSubCarry, condCompareReg, condCompareImm, condSelect, dataProc1, dataProc2, dataProc3, ldr, ldrLit, str, ldp, stp, ldnp, stnp, ldarStlr, ldxr, stxr, ldxp, stxp, cas, casp, atomicRmw, ldapr, ldapurStlur, prfm, prfmLit, ldpSimd, stpSimd, ldrSimd, strSimd, fmovGprVec, simdImmShift, simdInsDup, simdThreeSame, simdTwoRegMisc, fpDataProc1, fpDataProc2, fpCompare, fpImm, fpCondCompare, fpCondSelect, fpDataProc3, unmodelled}
+from Arm64Refinement.A64Bridge use Answers, Matches, TaskIs, assigned_own, regs_of, thread_updated
+from Arm64Refinement.A64Footprint use Agrees, Room, access_footprint, access_room, area_of, each_map, lift_rights, lift_writable, ofNat_toNat
+from Arm64Refinement.Processor use Abi, Fits, Registers, Step, aarch64, access_of, after, byte, fetched, grants_write, is_code, lift, lower, perm
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Covers, Holds, Patch, Permits, assigned, loads, locks, patched, read_by, stores, through, written_by
+from RattleThreads.Machine use
+    Host, Label, MayBeAlone, MayRetire, Process, advancing, begins, by_user, code_bytes, executing, flushes, landing, other_step,
+    ready, retires, with_action, with_task
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from X86.Base.Bits use Bits, toNat
+use X86.Std.BitVec
+from X86.Std.BitVec use ext, toNat_lt, toNat_ofNat
+from X86.Init use addBits, addNat, eqBits, subBits, subNat, modNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌^◌, ◌≤◌, ◌%◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from Prim.Native.Nat use ℕ
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An area as a test of addresses, and the patch of an area's bytes.
+abbrev pub in_area : Area → Bits 64 → Bool
+in_area [] a = false
+in_area (c ∷ rest) a = ltb (toNat (a - c.0)) c.1 || in_area rest a
+
+abbrev pub in_nat : Area → ℕ → Bool
+in_nat area n = in_area area (n # 64) && ltb n (2 ^ 64)
+
+abbrev pub patch_of : Area → (ℕ → ℕ) → Patch
+patch_of area v n = cond (in_nat area n) (some (v n)) none
+
+abbrev pub is_nil : Area → Bool
+is_nil [] = true
+is_nil (_ ∷ _) = false
+
+-- The one action of an instruction that reads `R` and stores `S`.
+abbrev pub act_of : (R S : Area) (old new : Patch) → Action
+act_of R S old new =
+    cond (is_nil S) (loads old) (cond (is_nil R) (stores (record { patch = new; is_unordered = false })) (locks old new))
+
+pub toNat_sub : (x y : Bits 64) → toNat (x - y) ≡ (2 ^ 64 - toNat y + toNat x) % 2 ^ 64
+unfolding BitVec.sub
+toNat_sub x y = toNat_ofNat 64 (2 ^ 64 - toNat y + toNat x)
+
+pub tn_of : (n : ℕ) → ltb n (2 ^ 64) ≡ true → toNat (n # 64) ≡ n
+tn_of n lt = grind (toNat_ofNat 64 n, lt)
+
+pub sub_add : (x y : Bits 64) → toNat (x + y - x) ≡ toNat y
+sub_add x y = grind (toNat_sub (x + y) x, toNat_add x y, toNat_lt x, toNat_lt y)
+
+pub add_back : (x y : Bits 64) → x + toNat (y - x) # 64 ≡ y
+add_back x y =
+    ext _ _ (grind (toNat_add x (toNat (y - x) # 64), toNat_ofNat 64 (toNat (y - x)), toNat_sub y x, toNat_lt x,
+      toNat_lt y))
+
+pub ofNat_toNat8 : (v : Bits 8) → toNat v # 8 ≡ v
+ofNat_toNat8 v = ext _ _ (grind (toNat_ofNat 8 (toNat v), toNat_lt v))
+
+pub each_in : (area : Area) → Each area (λ a. in_area area a ≡ true)
+each_in [] = tt
+each_in (c ∷ rest) =
+    (λ i lt. grind (sub_add c.0 (i # 64), toNat_ofNat 64 i, lt),
+      each_map rest _ _ (λ a h. grind_qf (h)) (each_in rest))
+
+pub each_at : (area : Area) (Q : Bits 64 → Type 0) (a : Bits 64) → Each area Q → in_area area a ≡ true → Q a
+each_at [] Q a h e = absurd (grind_qf only (e))
+each_at (c ∷ rest) Q a h e = by_test (ltb (toNat (a - c.0)) c.1)
+    (λ y. subst Q (add_back c.0 a) (h.0 (toNat (a - c.0)) (grind (y))))
+    (λ nf. each_at rest Q a h.1 (grind_qf (e, nf)))
+
+pub away_of : (area : Area) (a : Bits 64) → in_area area a ≡ false → Away area a
+away_of [] a e = tt
+away_of (c ∷ rest) a e =
+    let out : Outside c.0 c.1 a = grind (e, toNat_sub a c.0, toNat_lt a, toNat_lt c.0) in
+    (λ i lt. ne_of_outside c.0 a c.1 i out lt, away_of rest a (grind_qf (e)))
+
+pub nat_in : (area : Area) (a : Bits 64) → in_area area a ≡ true → in_nat area (toNat a) ≡ true
+nat_in area a h =
+    subst (λ y. (in_area area y && ltb (toNat a) (2 ^ 64)) ≡ true) (sym (ofNat_toNat a)) (grind (h, toNat_lt a))
+
+pub nat_out : (area : Area) (a : Bits 64) → in_area area a ≡ false → in_nat area (toNat a) ≡ false
+nat_out area a h = subst (λ y. (in_area area y && ltb (toNat a) (2 ^ 64)) ≡ false) (sym (ofNat_toNat a)) (grind_qf (h))
+
+pub in_nat_range : (r : Range) → r.start + r.size ≤ 2 ^ 64 → (n : ℕ) → in_nat (area_of r) n ≡ in_range r n
+in_nat_range r room n = by_test (ltb n (2 ^ 64))
+    (λ y. grind (y, room, toNat_sub (n # 64) (r.start # 64), toNat_ofNat 64 n, toNat_ofNat 64 r.start))
+    (λ nf. grind (nf, room))
+
+pub is_some_patch : (area : Area) (v : ℕ → ℕ) (n : ℕ) → is_some (patch_of area v n) ≡ in_nat area n
+is_some_patch area v n = by_test (in_nat area n) (λ y. rw (y) refl) (λ nf. rw (nf) refl)
+
+pub patch_in : (area : Area) (v : ℕ → ℕ) (n : ℕ) → in_nat area n ≡ true → patch_of area v n ≡ some (v n)
+patch_in area v n y = rw (y) refl
+
+pub patch_out : (area : Area) (v : ℕ → ℕ) (n : ℕ) → in_nat area n ≡ false → patch_of area v n ≡ none
+patch_out area v n nf = rw (nf) refl
+
+pub patch_value : (area : Area) (v : ℕ → ℕ) (n k : ℕ) → patch_of area v n ≡ some k → v n ≡ k
+patch_value area v n k e = by_test (in_nat area n)
+    (λ y. some-injective _ _ (sym (patch_in area v n y) ∙ e))
+    (λ nf. absurd (none-ne-some k (sym (patch_out area v n nf) ∙ e)))
+
+pub patched_some : (q : Patch) (old : ℕ → ℕ) (n k : ℕ) → q n ≡ some k → patched q old n ≡ k
+patched_some q old n k e = rw (e) refl
+
+pub patched_none : (q : Patch) (old : ℕ → ℕ) (n : ℕ) → q n ≡ none → patched q old n ≡ old n
+patched_none q old n e = rw (e) refl
+
+pub nil_of : (area : Area) → is_nil area ≡ true → area ≡ []
+nil_of [] e = refl
+nil_of (_ ∷ _) e = absurd (grind_qf only (e))
+
+pub read_act : (R S : Area) (v w : ℕ → ℕ) (n : ℕ)
+    → read_by (act_of R S (patch_of R v) (patch_of S w)) n ≡ patch_of R v n
+read_act R S v w n = by_test (is_nil S) (λ y. rw (y) refl) (λ ns. by_test (is_nil R)
+    (λ y. subst (λ A. read_by (act_of A S (patch_of A v) (patch_of S w)) n ≡ patch_of A v n) (sym (nil_of R y))
+      (rw (ns) refl))
+    (λ nr. rw (ns, nr) refl))
+
+pub written_act : (R S : Area) (old : Patch) (w : ℕ → ℕ) (n : ℕ)
+    → written_by (act_of R S old (patch_of S w)) n ≡ patch_of S w n
+written_act R S old w n = by_test (is_nil S)
+    (λ y. subst (λ B. written_by (act_of R B old (patch_of B w)) n ≡ patch_of B w n) (sym (nil_of S y)) refl)
+    (λ ns. by_test (is_nil R) (λ y. rw (ns, y) refl) (λ nr. rw (ns, nr) refl))
+
+pub covers : (r : Range) (v : ℕ → ℕ) → r.start + r.size ≤ 2 ^ 64 → Covers (patch_of (area_of r) v) r
+covers r v room = λ n. is_some_patch (area_of r) v n ∙ in_nat_range r room n
+
+-- An atomic instruction's action is the one its rights allow.
+pub permits_atomic : (access : Access) (f : Footprint) (v w : ℕ → ℕ)
+    → Agrees (some access) f → Room (some access)
+    → Permits (atomic access) (act_of f.reads f.stores (patch_of f.reads v) (patch_of f.stores w))
+permits_atomic (reads r) f v w ag room =
+    let G : Area → Area → Type 0 = λ A B. Permits (atomic (reads r)) (act_of A B (patch_of A v) (patch_of B w)) in
+    subst (λ A. G A f.stores) (sym ag.0) (subst (λ B. G (area_of r) B) (sym ag.2) (covers r v room))
+permits_atomic (writes r) f v w ag room =
+    let G : Area → Area → Type 0 = λ A B. Permits (atomic (writes r)) (act_of A B (patch_of A v) (patch_of B w)) in
+    subst (λ A. G A f.stores) (sym ag.0) (subst (λ B. G [] B) (sym ag.2) (covers r w room, refl))
+permits_atomic (updates r) f v w ag room =
+    let G : Area → Area → Type 0 = λ A B. Permits (atomic (updates r)) (act_of A B (patch_of A v) (patch_of B w)) in
+    subst (λ A. G A f.stores) (sym ag.0) (subst (λ B. G (area_of r) B) (sym ag.2) (covers r v room, covers r w room))
+
+pub code_some : (image : Image) (n : ℕ) → is_code image n ≡ true → is_some (code_bytes image n) ≡ true
+code_some image n h =
+    let ir : in_range image.code n ≡ true = grind_qf (h) in
+    rw (ir) (grind_qf (h))
+
+pub readable_of : (image : Image) (rd wr : ℕ → Bool) (n : ℕ)
+    → (wr n || is_code image n || rd n) ≡ true
+    → ((wr n || is_some (code_bytes image n)) ≡ true → rd n ≡ true)
+    → rd n ≡ true
+readable_of image rd wr n h k = by_test (rd n) (λ y. y) (λ nf. by_test (wr n)
+    (λ yw. k (rw (yw) refl))
+    (λ nw. k (rw (nw, code_some image n (grind_qf (h, nf, nw))) refl)))
+
+-- The model's bytes: code comes from the image, and the rest from the table.
+pub opt_same : (o : Option ℕ) (u u' : ℕ) → is_some o ≡ true
+    → elim o [ some k ↦ k | none ↦ u ] ≡ elim o [ some k ↦ k | none ↦ u' ]
+opt_same (some k) u u' e = refl
+opt_same none u u' e = absurd (grind_qf only (e))
+
+pub opt_hold : (o : Option ℕ) (u : ℕ) → ((k : ℕ) → o ≡ some k → u ≡ k) → elim o [ some k ↦ k | none ↦ u ] ≡ u
+opt_hold (some k) u h = sym (h k refl)
+opt_hold none u h = refl
+
+pub byte_code : (image : Image) (cpu cpu' : Cpu Registers) (n : ℕ) → is_code image n ≡ true
+    → byte image cpu n ≡ byte image cpu' n
+unfolding byte
+byte_code image cpu cpu' n h =
+    let ir : in_range image.code n ≡ true = grind_qf (h) in
+    rw (ir) (opt_same (image.bytes n) (cpu.bytes n) (cpu'.bytes n) (grind_qf (h)))
+
+pub byte_bytes : (image : Image) (cpu : Cpu Registers) (n : ℕ) → Holds cpu.bytes (code_bytes image)
+    → byte image cpu n ≡ cpu.bytes n
+unfolding byte
+byte_bytes image cpu n hold = opt_hold (code_bytes image n) (cpu.bytes n) (λ k e. hold n k e)
+
+pub x_lift : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool) (a : Bits 64)
+    → Option-x (Mem-perm (lift image rights cpu fails).mem a) ≡ is_code image (toNat a)
+unfolding lift Mem-perm cellPerm perm Option-x
+x_lift image rights cpu fails a = grind_qf
+
+pub read8_lift : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool) (a : Bits 64)
+    → Mem-read8 (lift image rights cpu fails).mem a ≡ byte image cpu (toNat a) # 8
+unfolding lift Mem-read8
+read8_lift image rights cpu fails a = refl
+
+pub read8_cells : (m m' : Mem (Unit {0})) (a : Bits 64) → m.cells a ≡ m'.cells a → Mem-read8 m a ≡ Mem-read8 m' a
+unfolding Mem-read8
+read8_cells m m' a e = rw (e) refl
+
+pub lift_byte_at : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool) (n : ℕ)
+    → ltb n (2 ^ 64) ≡ true → Holds cpu.bytes (code_bytes image) → cpu.bytes n < 256
+    → toNat (Mem-read8 (lift image rights cpu fails).mem (n # 64)) ≡ cpu.bytes n
+lift_byte_at image rights cpu fails n lt hold small =
+    let e1 = byte_bytes image cpu (toNat (n # 64)) hold in
+    let e2 = tn_of n lt in
+    rw (read8_lift image rights cpu fails (n # 64))
+      (grind (e1, e2, toNat_ofNat 8 (byte image cpu (toNat (n # 64))), small))
+
+-- The instruction fetched is the image's, whatever the rights and bytes.
+pub canExec_same : (image : Image) (rights rights' : Rights) (cpu cpu' : Cpu Registers) (fails fails' : List Bool)
+    (pc : Bits 64)
+    → Mem-canExec (lift image rights cpu fails).mem pc 4 ≡ Mem-canExec (lift image rights' cpu' fails').mem pc 4
+unfolding Mem-canExec
+canExec_same image rights rights' cpu cpu' fails fails' pc =
+    allPerm_same _ _ Option-x pc 4
+      (λ i lt. x_lift image rights cpu fails (pc + i # 64) ∙ sym (x_lift image rights' cpu' fails' (pc + i # 64)))
+
+pub read8_code : (image : Image) (rights rights' : Rights) (cpu cpu' : Cpu Registers) (fails fails' : List Bool)
+    (a : Bits 64) → Option-x (Mem-perm (lift image rights cpu fails).mem a) ≡ true
+    → Mem-read8 (lift image rights cpu fails).mem a ≡ Mem-read8 (lift image rights' cpu' fails').mem a
+read8_code image rights rights' cpu cpu' fails fails' a h =
+    read8_lift image rights cpu fails a
+      ∙ ap (λ k. k # 8) (byte_code image cpu cpu' (toNat a) (sym (x_lift image rights cpu fails a) ∙ h))
+      ∙ sym (read8_lift image rights' cpu' fails' a)
+
+pub read32_same : (image : Image) (rights rights' : Rights) (cpu cpu' : Cpu Registers) (fails fails' : List Bool)
+    (pc : Bits 64) → Mem-canExec (lift image rights cpu fails).mem pc 4 ≡ true
+    → Mem-read32 (lift image rights cpu fails).mem pc ≡ Mem-read32 (lift image rights' cpu' fails').mem pc
+unfolding Mem-canExec Mem-read32
+read32_same image rights rights' cpu cpu' fails fails' pc h =
+    let at = λ (k : ℕ) (lt : k < 4).
+        read8_code image rights rights' cpu cpu' fails fails' (pc + k # 64)
+          (allPerm_at (lift image rights cpu fails).mem Option-x pc 4 h k lt) in
+    rw (at 0 (grind), at 1 (grind), at 2 (grind), at 3 (grind)) refl
+
+pub fetched_same : (image : Image) (rights rights' : Rights) (r : Registers) (u u' : ℕ → ℕ)
+    → fetched image rights (record { registers = r; bytes = u }) ≡ fetched image rights' (record { registers = r; bytes = u' })
+unfolding fetched fetchMem
+fetched_same image rights rights' r u u' =
+    let c : Cpu Registers = record { registers = r; bytes = u } in
+    let c' : Cpu Registers = record { registers = r; bytes = u' } in
+    let ce = canExec_same image rights rights' c c' [] [] r.pc in
+    by_test (Mem-canExec (lift image rights c []).mem r.pc 4)
+      (λ y. rw (read32_same image rights rights' c c' [] [] r.pc y, y, sym ce ∙ y) refl)
+      (λ nf. rw (nf, sym ce ∙ nf) refl)
+
+-- `access_of` reads only registers.
+pub access_fails : (i : Instr) (image : Image) (rights : Rights) (cpu : Cpu Registers) (fs fs' : List Bool)
+    → access_of i (lift image rights cpu fs) ≡ access_of i (lift image rights cpu fs')
+unfolding lift AArch64.State.readReg64 AArch64.State.readReg
+access_fails (adr page rd offset) img rts cp fs fs' = refl
+access_fails (addSubImm w op rd rn imm12 shift12) img rts cp fs fs' = refl
+access_fails (logicalImm w op rd rn mask) img rts cp fs fs' = refl
+access_fails (moveWide w op rd imm16 hw) img rts cp fs fs' = refl
+access_fails (bitfield w op rd rn immr imms) img rts cp fs fs' = refl
+access_fails (extr w rd rn rm lsb) img rts cp fs fs' = refl
+access_fails (b offset) img rts cp fs fs' = refl
+access_fails (bl offset) img rts cp fs fs' = refl
+access_fails (bCond cond offset) img rts cp fs fs' = refl
+access_fails (cbz w isNonZero rt offset) img rts cp fs fs' = refl
+access_fails (tbz w isNonZero rt bitPos offset) img rts cp fs fs' = refl
+access_fails (br rn) img rts cp fs fs' = refl
+access_fails (blr rn) img rts cp fs fs' = refl
+access_fails (ret rn) img rts cp fs fs' = refl
+access_fails nop img rts cp fs fs' = refl
+access_fails (hint imm) img rts cp fs fs' = refl
+access_fails (barrier crm op2) img rts cp fs fs' = refl
+access_fails (sysReg isRead sysreg rt) img rts cp fs fs' = refl
+access_fails (msrDitImm imm4) img rts cp fs fs' = refl
+access_fails (system isHalt imm) img rts cp fs fs' = refl
+access_fails (udf imm) img rts cp fs fs' = refl
+access_fails (logicalShift w op rd rn rm shift amount) img rts cp fs fs' = refl
+access_fails (addSubShift w op rd rn rm shift amount) img rts cp fs fs' = refl
+access_fails (addSubExt w op rd rn rm ext amount) img rts cp fs fs' = refl
+access_fails (addSubCarry w op rd rn rm) img rts cp fs fs' = refl
+access_fails (condCompareReg w isSub rn rm nzcv cond) img rts cp fs fs' = refl
+access_fails (condCompareImm w isSub rn imm5 nzcv cond) img rts cp fs fs' = refl
+access_fails (condSelect w op rd rn rm cond) img rts cp fs fs' = refl
+access_fails (dataProc1 w op rd rn) img rts cp fs fs' = refl
+access_fails (dataProc2 w op rd rn rm) img rts cp fs fs' = refl
+access_fails (dataProc3 w op rd rn rm ra) img rts cp fs fs' = refl
+access_fails (ldr w sz signed rt addr) img rts cp fs fs' = refl
+access_fails (ldrLit w signed rt offset) img rts cp fs fs' = refl
+access_fails (str sz rt addr) img rts cp fs fs' = refl
+access_fails (ldp w signed rt1 rt2 addr) img rts cp fs fs' = refl
+access_fails (stp w rt1 rt2 addr) img rts cp fs fs' = refl
+access_fails (ldnp sz rn rt rt2 offset) img rts cp fs fs' = refl
+access_fails (stnp sz rn rt rt2 offset) img rts cp fs fs' = refl
+access_fails (ldarStlr sz true rn rt) img rts cp fs fs' = refl
+access_fails (ldarStlr sz false rn rt) img rts cp fs fs' = refl
+access_fails (ldxr sz acq rn rt) img rts cp fs fs' = refl
+access_fails (stxr sz rel rs rn rt) img rts cp fs fs' = refl
+access_fails (ldxp sz acq rn rt rt2) img rts cp fs fs' = refl
+access_fails (stxp sz rel rs rn rt rt2) img rts cp fs fs' = refl
+access_fails (cas sz acq rel rs rn rt) img rts cp fs fs' = refl
+access_fails (casp sz acq rel rs rs2 rn rt rt2) img rts cp fs fs' = refl
+access_fails (atomicRmw op sz acq rel rs rn rt) img rts cp fs fs' = refl
+access_fails (ldapr sz rn rt) img rts cp fs fs' = refl
+access_fails (ldapurStlur sz opc rn rt offset) img rts cp fs fs' = refl
+access_fails (prfm prfop addr) img rts cp fs fs' = refl
+access_fails (prfmLit prfop offset) img rts cp fs fs' = refl
+access_fails (ldpSimd sz vt1 vt2 addr) img rts cp fs fs' = refl
+access_fails (stpSimd sz vt1 vt2 addr) img rts cp fs fs' = refl
+access_fails (ldrSimd sz vt addr) img rts cp fs fs' = refl
+access_fails (strSimd sz vt addr) img rts cp fs fs' = refl
+access_fails (fmovGprVec sf ftype rmode opcode rn rd) img rts cp fs fs' = refl
+access_fails (simdImmShift q op immh immb opcode rn rd) img rts cp fs fs' = refl
+access_fails (simdInsDup q op imm5 imm4 rn rd) img rts cp fs fs' = refl
+access_fails (simdThreeSame q u size rm opcode rn rd) img rts cp fs fs' = refl
+access_fails (simdTwoRegMisc q u size opcode rn rd) img rts cp fs fs' = refl
+access_fails (fpDataProc1 ftype opcode rn rd) img rts cp fs fs' = refl
+access_fails (fpDataProc2 ftype rm opcode rn rd) img rts cp fs fs' = refl
+access_fails (fpCompare ftype rm op rn opcode2) img rts cp fs fs' = refl
+access_fails (fpImm ftype imm8 rd) img rts cp fs fs' = refl
+access_fails (fpCondCompare ftype rm cond rn op nzcv) img rts cp fs fs' = refl
+access_fails (fpCondSelect ftype rm cond rn rd) img rts cp fs fs' = refl
+access_fails (fpDataProc3 ftype o1 rm o0 ra rn rd) img rts cp fs fs' = refl
+access_fails (unmodelled word) img rts cp fs fs' = refl
+
+abbrev pub cpu_of : ThreadState → (ℕ → ℕ) → Cpu Registers
+cpu_of t bytes = record { registers = regs_of t; bytes = bytes }
+
+-- What a fault-free step of the thread stores, byte by byte.
+abbrev pub stored : ProcessState → ThreadState → Instr → ℕ → ℕ
+stored p t inst n = toNat (Mem-read8 (execInstPure inst (threadCpu p t)).mem (n # 64))
+
+pub stored_small : (p : ProcessState) (t : ThreadState) (inst : Instr) (n : ℕ) → stored p t inst n < 256
+stored_small p t inst n = grind (toNat_lt (Mem-read8 (execInstPure inst (threadCpu p t)).mem (n # 64)))
+
+-- The instruction's action on the shared machine, given the shared machine's bytes.
+abbrev pub last_of : ProcessState → ThreadState → Instr → (ℕ → ℕ) → Action
+last_of p t inst ram =
+    act_of (footprint inst (threadCpu p t)).reads (footprint inst (threadCpu p t)).stores
+      (patch_of (footprint inst (threadCpu p t)).reads ram) (patch_of (footprint inst (threadCpu p t)).stores (stored p t inst))
+
+-- The instruction that the image has at these registers' `pc`.
+pub byte_image : (image : Image) (cpu : Cpu Registers) (n k : ℕ) → is_code image n ≡ true
+    → image.bytes n ≡ some k → byte image cpu n ≡ k
+unfolding byte
+byte_image image cpu n k h e =
+    let ir : in_range image.code n ≡ true = grind_qf (h) in
+    rw (ir, e) refl
+
+-- No executable byte is writable, so no store reaches one.
+pub away_exec : (A : Area) (m : Mem (Unit {0})) (x0 : Bits 64) → Each A (Writable m)
+    → Option-x (Mem-perm m x0) ≡ true → Away A x0
+away_exec [] m x0 h hx = tt
+away_exec (c ∷ rest) m x0 h hx =
+    (λ i lt. by_test (x0 == c.0 + i # 64)
+        (λ e.
+          let be : x0 ≡ c.0 + i # 64 = ext _ _ (grind (e)) in
+          let wb : Writable m x0 = subst (λ a. Writable m a) (sym be) (h.0 i lt) in
+          absurd (grind_qf (wb, hx)))
+        (λ nf. nf),
+     away_exec rest m x0 h.1 hx)
+
+abbrev pub image_inst : Image → Registers → Option Instr
+image_inst image r = fetched image (plain (λ _. false) (λ _. false)) (record { registers = r; bytes = λ _. 0 })
+
+pub lift_thread : (image : Image) (rights : Rights) (bytes : ℕ → ℕ) (p : ProcessState) (t : ThreadState)
+    → p.status ≡ Running
+    → lift image rights (cpu_of t bytes) t.exclFails
+      ≡ reframe (threadCpu p t) (lift image rights (cpu_of t bytes) t.exclFails).mem tt
+unfolding lift reframe threadCpu
+lift_thread image rights bytes p t st = rw (st) refl
+
+pub same_read : (m m' : Mem (Unit {0})) (a : Bits 64) → Readable m a → Readable m' a → Mem-read8 m a ≡ Mem-read8 m' a
+    → SameRead m m' a
+same_read m m' a h h' e = (e, grind_qf (h, h'), grind_qf (h, h'))
+
+pub same_write : (m m' : Mem (Unit {0})) (a : Bits 64) → Writable m a → Writable m' a → SameWrite m m' a
+same_write m m' a h h' = grind_qf (h, h')
+
+-- The shared machine's bytes after the action are the model's.
+pub ram_ok : {p : ProcessState} {t : ThreadState} {inst : Instr} (ram : ℕ → ℕ)
+    → ((a : Bits 64) → ram (toNat a) ≡ toNat (Mem-read8 p.mem a))
+    → (a : Bits 64)
+    → patched (written_by (last_of p t inst ram)) ram (toNat a) ≡ toNat (Mem-read8 (execInstPure inst (threadCpu p t)).mem a)
+unfolding threadCpu
+ram_ok {p} {t} {inst} ram eq a =
+    let s0 = threadCpu p t in
+    let f = footprint inst s0 in
+    let q = written_by (last_of p t inst ram) in
+    let wa = written_act f.reads f.stores (patch_of f.reads ram) (stored p t inst) (toNat a) in
+    by_test (in_area f.stores a)
+      (λ y. patched_some q ram (toNat a) (stored p t inst (toNat a))
+              (wa ∙ patch_in f.stores (stored p t inst) (toNat a) (nat_in f.stores a y))
+            ∙ ap (λ c. toNat (Mem-read8 (execInstPure inst s0).mem c)) (ofNat_toNat a))
+      (λ nf. patched_none q ram (toNat a) (wa ∙ patch_out f.stores (stored p t inst) (toNat a) (nat_out f.stores a nf))
+            ∙ eq a ∙ ap toNat (read8_cells s0.mem (execInstPure inst s0).mem a (sym (exec_frame inst s0 a (away_of f.stores a nf)))))
+
+pub can_act : (memory : Buffered) (i : ℕ) (R S : Area) (w : ℕ → ℕ)
+    → memory.buffers i ≡ [] → ((n : ℕ) → w n < 256)
+    → CanAct memory i (act_of R S (patch_of R memory.ram) (patch_of S w))
+can_act memory i R S w drained small = record {
+  finds = λ n k e. ap (λ l. through l memory.ram n) drained
+      ∙ patch_value R memory.ram n k (sym (read_act R S memory.ram w n) ∙ e);
+  writes_bytes = λ n k e.
+      subst (λ y. y < 256) (patch_value S w n k (sym (written_act R S (patch_of R memory.ram) w n) ∙ e)) (small n);
+  is_drained = λ _. drained;
+}
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- What `MayBeAlone` says of the instruction: it is the image's, and runs.
+  pub alone_runs : {t : ThreadState} {inst : Instr} (stable : ℕ → Bool) (rights : Rights) (bytes : ℕ → ℕ)
+      → image_inst host.image (regs_of t) ≡ some inst
+      → MayBeAlone host stable (regs_of t) [] rights bytes
+      → (fetched host.image rights (cpu_of t bytes) ≡ some inst)
+        × ((fails : List Bool) → (execInstPure inst (lift host.image rights (cpu_of t bytes) fails)).status ≡ Running)
+        × Fits rights inst (lift host.image rights (cpu_of t bytes) [])
+  alone_runs {t} {inst} stable rights bytes code alone =
+      let run = alone.may_run in
+      let fe = fetched_same host.image rights (plain (λ _. false) (λ _. false)) (regs_of t) bytes (λ _. 0) ∙ code in
+      let ie : run.0 ≡ inst = some-injective _ _ (sym run.1 ∙ fe) in
+      (fe,
+        λ fs. subst (λ k. (execInstPure k (lift host.image rights (cpu_of t bytes) fs)).status ≡ Running) ie (run.3 fs),
+        subst (λ k. Fits rights k (lift host.image rights (cpu_of t bytes) [])) ie run.4)
+
+  -- The rights allow the action.
+  pub permits_ok : {p : ProcessState} {t : ThreadState} {inst : Instr} (ram : ℕ → ℕ) (stable : ℕ → Bool)
+      (rights : Rights) (bytes : ℕ → ℕ)
+      → p.status ≡ Running → image_inst host.image (regs_of t) ≡ some inst
+      → MayBeAlone host stable (regs_of t) [] rights bytes
+      → Permits rights (last_of p t inst ram)
+  permits_ok {p} {t} {inst} ram stable (plain rd wr) bytes st code alone =
+      let cpu = cpu_of t bytes in
+      let L = lift host.image (plain rd wr) cpu t.exclFails in
+      let s0 = threadCpu p t in
+      let f = footprint inst s0 in
+      let al = alone_runs {t = t} {inst = inst} stable (plain rd wr) bytes code alone in
+      let fl : footprint inst L ≡ f =
+          ap (footprint inst) (lift_thread host.image (plain rd wr) bytes p t st) ∙ footprint_reframe inst s0 L.mem tt in
+      let lr = lift_rights host.image (plain rd wr) cpu bytes t.exclFails inst (al.1 t.exclFails) in
+      let lr0 : Each f.reads (λ a. (wr (toNat a) || is_code host.image (toNat a) || rd (toNat a)) ≡ true) =
+          subst (λ F. Each F.reads (λ a. (wr (toNat a) || is_code host.image (toNat a) || rd (toNat a)) ≡ true)) fl lr.0 in
+      let lr1 : Each f.stores (λ a. wr (toNat a) ≡ true) =
+          stores_within inst s0 _ (subst (λ F. Each F.writes (λ a. wr (toNat a) ≡ true)) fl lr.1) in
+      (λ n h.
+        let inn : in_nat f.reads n ≡ true =
+            sym (is_some_patch f.reads ram n) ∙ ap is_some (sym (read_act f.reads f.stores ram (stored p t inst) n)) ∙ h in
+        let lt : ltb n (2 ^ 64) ≡ true = grind_qf (inn) in
+        let q = each_at f.reads _ (n # 64) lr0 (grind_qf (inn)) in
+        readable_of host.image rd wr n (subst (λ k. (wr k || is_code host.image k || rd k) ≡ true) (tn_of n lt) q)
+          (λ h'. alone.reads_enough n tt h'),
+       λ n h.
+        let inn : in_nat f.stores n ≡ true =
+            sym (is_some_patch f.stores (stored p t inst) n)
+              ∙ ap is_some (sym (written_act f.reads f.stores (patch_of f.reads ram) (stored p t inst) n)) ∙ h in
+        let lt : ltb n (2 ^ 64) ≡ true = grind_qf (inn) in
+        subst (λ k. wr k ≡ true) (tn_of n lt) (each_at f.stores _ (n # 64) lr1 (grind_qf (inn))))
+  permits_ok {p} {t} {inst} ram stable (atomic access) bytes st code alone =
+      let cpu = cpu_of t bytes in
+      let L = lift host.image (atomic access) cpu t.exclFails in
+      let s0 = threadCpu p t in
+      let f = footprint inst s0 in
+      let al = alone_runs {t = t} {inst = inst} stable (atomic access) bytes code alone in
+      let fl : footprint inst L ≡ f =
+          ap (footprint inst) (lift_thread host.image (atomic access) bytes p t st) ∙ footprint_reframe inst s0 L.mem tt in
+      let fit : access_of inst L ≡ some access = access_fails inst host.image (atomic access) cpu t.exclFails [] ∙ al.2 in
+      let ag : Agrees (some access) f =
+          subst (λ F. Agrees (some access) F) fl (subst (λ o. Agrees o (footprint inst L)) fit (access_footprint inst L)) in
+      let room : Room (some access) = subst Room fit (access_room inst L (al.1 t.exclFails)) in
+      permits_atomic access f ram (stored p t inst) ag room
+
+  -- With the bytes that the action read, the step is the model's.
+  pub step_ok : {p : ProcessState} {t : ThreadState} {inst : Instr} (ram : ℕ → ℕ) (stable : ℕ → Bool)
+      (rights : Rights) (bytes : ℕ → ℕ)
+      → p.status ≡ Running
+      → ((a : Bits 64) → ram (toNat a) ≡ toNat (Mem-read8 p.mem a))
+      → image_inst host.image (regs_of t) ≡ some inst → isSvc0 inst ≡ false
+      → (execInstPure inst (threadCpu p t)).status ≡ Running
+      → MayBeAlone host stable (regs_of t) [] rights bytes
+      → Holds bytes (read_by (last_of p t inst ram))
+      → Step host.image rights (cpu_of t bytes)
+          (record {
+            registers = regs_of (fromCpu t (execInstPure inst (threadCpu p t)));
+            bytes = patched (written_by (last_of p t inst ram)) bytes;
+          })
+  unfolding lower reframe fromCpu threadCpu
+  step_ok {p = p} {t = t} {inst = inst} ram stable rights bytes st eq code svc0 run1 alone hold =
+      let cpu = cpu_of t bytes in
+      let L = lift host.image rights cpu t.exclFails in
+      let EL = execInstPure inst L in
+      let s0 = threadCpu p t in
+      let s1 = execInstPure inst s0 in
+      let f = footprint inst s0 in
+      let al = alone_runs {t = t} {inst = inst} stable rights bytes code alone in
+      let lrun = al.1 t.exclFails in
+      let le = lift_thread host.image rights bytes p t st in
+      let fl : footprint inst L ≡ f = ap (footprint inst) le ∙ footprint_reframe inst s0 L.mem tt in
+      let rl = exec_rights inst L lrun in
+      let rl0 : Each f.reads (Readable L.mem) = subst (λ F. Each F.reads (Readable L.mem)) fl rl.0 in
+      let rl1 : Each f.writes (Writable L.mem) = subst (λ F. Each F.writes (Writable L.mem)) fl rl.1 in
+      let r0 = exec_rights inst s0 run1 in
+      let read_eq : (a : Bits 64) → in_area f.reads a ≡ true → Mem-read8 s0.mem a ≡ Mem-read8 L.mem a =
+          λ a inA.
+            let hit : read_by (last_of p t inst ram) (toNat a) ≡ some (ram (toNat a)) =
+                read_act f.reads f.stores ram (stored p t inst) (toNat a) ∙ patch_in f.reads ram (toNat a) (nat_in f.reads a inA) in
+            sym (ofNat_toNat8 (Mem-read8 p.mem a))
+              ∙ ap (λ k. k # 8)
+                  (sym (eq a) ∙ sym (hold (toNat a) (ram (toNat a)) hit)
+                    ∙ sym (byte_bytes host.image cpu (toNat a) alone.has_image))
+              ∙ sym (read8_lift host.image rights cpu t.exclFails a) in
+      let sr : Each f.reads (SameRead s0.mem L.mem) =
+          each_map f.reads _ _
+            (λ a inA. same_read s0.mem L.mem a (each_at f.reads _ a r0.0 inA) (each_at f.reads _ a rl0 inA) (read_eq a inA))
+            (each_in f.reads) in
+      let sw : Each f.writes (SameWrite s0.mem L.mem) =
+          each_map f.writes _ _
+            (λ a inA. same_write s0.mem L.mem a (each_at f.writes _ a r0.1 inA) (each_at f.writes _ a rl1 inA))
+            (each_in f.writes) in
+      let er = exec_reads inst s0 L.mem tt sr sw in
+      let es = exec_stores inst s0 L.mem tt sr sw run1 in
+      let erL : EL ≡ reframe s1 EL.mem tt =
+          subst (λ y. execInstPure inst y ≡ reframe s1 (execInstPure inst y).mem tt) (sym le) er in
+      let esL : Each f.stores (λ a. Mem-read8 s1.mem a ≡ Mem-read8 EL.mem a) =
+          subst (λ y. Each f.stores (λ a. Mem-read8 s1.mem a ≡ Mem-read8 (execInstPure inst y).mem a)) (sym le) es in
+      let ws : Each f.stores (Writable L.mem) = stores_within inst s0 (Writable L.mem) rl1 in
+      let q = written_by (last_of p t inst ram) in
+      let bytes_at : (n : ℕ) → patched q bytes n ≡ (lower rights cpu EL).bytes n = λ n.
+          let wa = written_act f.reads f.stores (patch_of f.reads ram) (stored p t inst) n in
+          by_test (in_nat f.stores n)
+            (λ y.
+              let inS : in_area f.stores (n # 64) ≡ true = grind_qf (y) in
+              let lt : ltb n (2 ^ 64) ≡ true = grind_qf (y) in
+              let gw : grants_write rights n ≡ true =
+                  subst (λ k. grants_write rights k ≡ true) (tn_of n lt)
+                    (lift_writable host.image rights cpu bytes t.exclFails (n # 64) (each_at f.stores _ (n # 64) ws inS)) in
+              let c : cond (grants_write rights n && ltb n (2 ^ 64)) (toNat (Mem-read8 EL.mem (n # 64))) (bytes n)
+                  ≡ toNat (Mem-read8 EL.mem (n # 64)) = rw (gw, lt) refl in
+              patched_some q bytes n (stored p t inst n) (wa ∙ patch_in f.stores (stored p t inst) n y)
+                ∙ ap toNat (each_at f.stores _ (n # 64) esL inS)
+                ∙ sym c)
+            (λ nf.
+              let pn : patched q bytes n ≡ bytes n = patched_none q bytes n (wa ∙ patch_out f.stores (stored p t inst) n nf) in
+              by_test (grants_write rights n && ltb n (2 ^ 64))
+                (λ y2.
+                  let lt : ltb n (2 ^ 64) ≡ true = grind_qf (y2) in
+                  let outS : in_area f.stores (n # 64) ≡ false = grind_qf (nf, lt) in
+                  let away : Away (footprint inst L).stores (n # 64) =
+                      subst (λ F. Away F.stores (n # 64)) (sym fl) (away_of f.stores (n # 64) outS) in
+                  let c : cond (grants_write rights n && ltb n (2 ^ 64)) (toNat (Mem-read8 EL.mem (n # 64))) (bytes n)
+                      ≡ toNat (Mem-read8 EL.mem (n # 64)) = rw (y2) refl in
+                  pn ∙ sym (lift_byte_at host.image rights cpu t.exclFails n lt alone.has_image (alone.has_bytes n))
+                    ∙ ap toNat (read8_cells L.mem EL.mem (n # 64) (sym (exec_frame inst L (n # 64) away)))
+                    ∙ sym c)
+                (λ n2.
+                  let c : cond (grants_write rights n && ltb n (2 ^ 64)) (toNat (Mem-read8 EL.mem (n # 64))) (bytes n)
+                      ≡ bytes n = rw (n2) refl in
+                  pn ∙ sym c)) in
+      let rp : regs_of (fromCpu t s1) ≡ (lower rights cpu EL).registers =
+          sym (ap (λ e. (lower rights cpu e).registers) erL) in
+      let next : Cpu Registers = record { registers = regs_of (fromCpu t s1); bytes = patched q bytes } in
+      let next_eq : next ≡ after host.image rights cpu inst t.exclFails =
+          λ k. record { registers = rp k; bytes = fun_ext bytes_at k } in
+      (inst, al.0, svc0, t.exclFails, lrun, next_eq)
+
+  pub retire_ok : {p : ProcessState} {t : ThreadState} {inst : Instr} (ram : ℕ → ℕ) (stable : ℕ → Bool)
+      → p.status ≡ Running
+      → ((a : Bits 64) → ram (toNat a) ≡ toNat (Mem-read8 p.mem a))
+      → image_inst host.image (regs_of t) ≡ some inst → isSvc0 inst ≡ false
+      → (execInstPure inst (threadCpu p t)).status ≡ Running
+      → MayRetire host stable (regs_of t) [] (last_of p t inst ram)
+          (regs_of (fromCpu t (execInstPure inst (threadCpu p t))))
+  retire_ok {p} {t} {inst} ram stable st eq code svc0 run1 =
+      λ rights bytes alone.
+        (permits_ok {p = p} {t = t} {inst = inst} ram stable rights bytes st code alone,
+          λ rep. step_ok {p = p} {t = t} {inst = inst} ram stable rights bytes st eq code svc0 run1 alone rep.0)
+
+  -- `begins`, `retires`, and a store's `flushes`.
+  pub retire_steps : {m : Process (aarch64 abi)} {r r' : Registers} (i : ℕ) (a : Action)
+      → m.ended ≡ none → m.tasks i ≡ ready r → ((id : ℕ) → m.memory.buffers id ≡ [])
+      → host.kernel.service_at r ≡ none
+      → CanAct m.memory i a
+      → MayRetire host (assigned m.stable i m.mapped i) r [] a r'
+      → (labels : List Label) × (last : Process (aarch64 abi)) × ProcessSteps host m labels last
+        × ((j : ℕ) → last.tasks j ≡ assigned m.tasks i (ready r') j)
+        × ((n : ℕ) → last.memory.ram n ≡ patched (written_by a) m.memory.ram n)
+        × ((id : ℕ) → last.memory.buffers id ≡ [])
+        × (last.ended ≡ m.ended) × (last.task_count ≡ m.task_count)
+  retire_steps {m} {r} {r'} i (loads old) ended at drained svc can may =
+      let m1 = record (with_task m i (executing r [])) { stable = assigned m.stable i m.mapped } in
+      let m2 = with_task (with_action m1 i (loads old)) i (ready r') in
+      let s1 = by_user at (begins svc) in
+      let s2 = by_user (assigned_own m.tasks i _) (retires (loads old) r' can may) in
+      ([ other_step, advancing i ], m2, then_steps i ended s1 (then_steps i ended s2 stays),
+        λ j. grind_qf, λ n. refl, drained, refl, refl)
+  retire_steps {m} {r} {r'} i (locks old new) ended at drained svc can may =
+      let m1 = record (with_task m i (executing r [])) { stable = assigned m.stable i m.mapped } in
+      let m2 = with_task (with_action m1 i (locks old new)) i (ready r') in
+      let s1 = by_user at (begins svc) in
+      let s2 = by_user (assigned_own m.tasks i _) (retires (locks old new) r' can may) in
+      ([ other_step, advancing i ], m2, then_steps i ended s1 (then_steps i ended s2 stays),
+        λ j. grind_qf, λ n. refl, drained, refl, refl)
+  retire_steps {m} {r} {r'} i (stores it) ended at drained svc can may =
+      let m1 = record (with_task m i (executing r [])) { stable = assigned m.stable i m.mapped } in
+      let m2 = with_task (with_action m1 i (stores it)) i (ready r') in
+      let m3 = record m2 {
+        memory = record {
+          ram = patched it.patch m2.memory.ram;
+          buffers = assigned m2.memory.buffers i [];
+        };
+      } in
+      let s1 = by_user at (begins svc) in
+      let s2 = by_user (assigned_own m.tasks i _) (retires (stores it) r' can may) in
+      let one : m2.memory.buffers i ≡ it ∷ [] =
+          assigned_own m.memory.buffers i _ ∙ ap (λ l. l ++ [ it ]) (drained i) in
+      let s3 = flushes it [] one in
+      ([ other_step, advancing i, landing i ], m3,
+        then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3 stays)),
+        λ j. grind_qf, λ n. refl,
+        λ id. by_test (eqb id i) (λ y. rw (y) refl) (λ nf. rw (nf) (drained id)),
+        refl, refl)
+
+  pub read8_image : {p : ProcessState} {m : Process (aarch64 abi)} (cpu : Cpu Registers) (rights : Rights) (a : Bits 64)
+      → Matches host p m → Option-x (Mem-perm p.mem a) ≡ true
+      → Mem-read8 p.mem a ≡ Mem-read8 (lift host.image rights cpu []).mem a
+  read8_image {p} {m} cpu rights a mt hx =
+      let ic : is_code host.image (toNat a) ≡ true = sym (mt.code a) ∙ hx in
+      sym (ofNat_toNat8 (Mem-read8 p.mem a))
+        ∙ ap (λ k. k # 8) (sym (byte_image host.image cpu (toNat a) (toNat (Mem-read8 p.mem a)) ic (mt.code_bytes a ic)))
+        ∙ sym (read8_lift host.image rights cpu [] a)
+
+  -- Linux fetches what the image holds.
+  pub fetch_image : {p : ProcessState} {m : Process (aarch64 abi)} (r : Registers)
+      → Matches host p m → fetchMem {OsExt = Proc} p.mem r.pc ≡ image_inst host.image r
+  unfolding fetched fetchMem Mem-canExec Mem-read32
+  fetch_image {p} {m} r mt =
+      let c : Cpu Registers = record { registers = r; bytes = λ _. 0 } in
+      let rt : Rights = plain (λ _. false) (λ _. false) in
+      let L = (lift host.image rt c []).mem in
+      let ce : Mem-allPerm p.mem Option-x r.pc 4 ≡ Mem-allPerm L Option-x r.pc 4 =
+          allPerm_same p.mem L Option-x r.pc 4
+            (λ k lt. mt.code (r.pc + k # 64) ∙ sym (x_lift host.image rt c [] (r.pc + k # 64))) in
+      by_test (Mem-allPerm p.mem Option-x r.pc 4)
+        (λ y.
+          let at = λ (k : ℕ) (lt : k < 4).
+              read8_image {p = p} {m = m} c rt (r.pc + k # 64) mt (allPerm_at p.mem Option-x r.pc 4 y k lt) in
+          rw (at 0 (grind), at 1 (grind), at 2 (grind), at 3 (grind), y, sym ce ∙ y) refl)
+        (λ nf. rw (nf, sym ce ∙ nf) refl)
+
+  -- `p_exec` on the shared machine.
+  pub exec_sim : {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {inst : Instr} (i : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some inst → isSvc0 inst ≡ false
+      → host.kernel.service_at (regs_of t) ≡ none
+      → (execInstPure inst (threadCpu p t)).status ≡ Running
+      → (labels : List Label) × (last : Process (aarch64 abi)) × ProcessSteps host m labels last
+        × Matches host (applyCpu p i t (execInstPure inst (threadCpu p t))) last
+  unfolding applyCpu threadCpu
+  exec_sim {p} {m} {t} {inst} i matched st found wait fetch svc0 svc run1 =
+      let code = sym (fetch_image {p = p} {m = m} (regs_of t) matched) ∙ fetch in
+      let s1 = execInstPure inst (threadCpu p t) in
+      let r' = regs_of (fromCpu t s1) in
+      let ended : m.ended ≡ none = matched.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready (regs_of t) =
+          subst (λ w. TaskIs host w (regs_of t) (m.tasks i)) wait (matched.tasks i t found) in
+      let f = footprint inst (threadCpu p t) in
+      let can = can_act m.memory i f.reads f.stores (stored p t inst) (matched.drained i) (stored_small p t inst) in
+      let may = retire_ok {p = p} {t = t} {inst = inst} m.memory.ram (assigned m.stable i m.mapped i) st matched.ram code svc0 run1 in
+      let run = retire_steps {m = m} {r = regs_of t} {r' = r'} i (last_of p t inst m.memory.ram) ended at matched.drained svc can may in
+      let last = run.1 in
+      let p' = record p { mem = s1.mem } in
+      let m' = record m { memory = last.memory } in
+      let mp : Matches host p' m' = record {
+        tasks = matched.tasks;
+        beyond = matched.beyond;
+        tid_is = matched.tid_is;
+        next_tid = matched.next_tid;
+        task_count = matched.task_count;
+        drained = run.5;
+        ram = λ a. run.4 (toNat a) ∙ ram_ok {p = p} {t = t} {inst = inst} m.memory.ram matched.ram a;
+        code = λ b. ap Option-x (exec_perm inst (threadCpu p t) b) ∙ matched.code b;
+        code_bytes = λ b ic.
+            let wr = stores_within inst (threadCpu p t) (Writable p.mem) (exec_rights inst (threadCpu p t) run1).1 in
+            let aw = away_exec f.stores p.mem b wr (matched.code b ∙ ic) in
+            matched.code_bytes b ic
+              ∙ ap (λ k. some (toNat k)) (sym (read8_cells s1.mem p.mem b (exec_frame inst (threadCpu p t) b aw)));
+        running = matched.running;
+        ended = matched.ended;
+        shows = λ status e. absurd (none-ne-some status (sym ended ∙ e));
+      } in
+      let ans : Answers host m' i r' last.trace last = record {
+        tasks = run.3;
+        traced = refl;
+        memory = refl;
+        ends_as = run.6;
+        counts = run.7;
+      } in
+      (run.0, last, run.2, thread_updated host i mp st found wait refl (run1 ∙ sym st) refl ans)
+
