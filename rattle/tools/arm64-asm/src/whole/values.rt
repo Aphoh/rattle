@@ -200,24 +200,60 @@ impl<'a> Context<'a> {
             }
             Intrinsic::Wait if args.len() == 2 => self.code.push_str("bl __rt_wait\n"),
             Intrinsic::Wait if args.len() == 3 => self.code.push_str("bl __rt_timed_wait\n"),
-            Intrinsic::Wide(WideOp::OverflowingMul, _) => {
+            Intrinsic::Wide(
+                wide @ (WideOp::OverflowingAdd | WideOp::OverflowingSub | WideOp::OverflowingMul),
+                _,
+            ) => {
                 let (off, product) = self.field(dest.ty, 0, 0)?;
                 let (flag, _) = self.field(dest.ty, 0, 1)?;
                 let kind = self.types.view(product);
                 let View::Scalar(t) = kind else {
-                    return Err(format!("expected integer product, got {kind:?}"));
+                    return Err(format!("expected integer result, got {kind:?}"));
                 };
                 let bits = abi::width(t)?;
-                if abi::signed(t) {
-                    return Err("unsupported signed checked multiply".to_string());
-                }
+                let sign = abi::signed(t);
+                // Inputs are extended, so a narrow result is exact in 64 bits.
                 if bits == 64 {
-                    self.code.push_str("umulh x11,x9,x10\nmul x9,x9,x10\n");
+                    let (op, cond) = match (wide, sign) {
+                        (WideOp::OverflowingAdd, false) => ("adds", "hs"),
+                        (WideOp::OverflowingAdd, true) => ("adds", "vs"),
+                        (WideOp::OverflowingSub, false) => ("subs", "lo"),
+                        (WideOp::OverflowingSub, true) => ("subs", "vs"),
+                        (_, false) => ("umulh", "ne"),
+                        (_, true) => ("smulh", "ne"),
+                    };
+                    if wide == WideOp::OverflowingMul {
+                        let high = if sign { "cmp x11,x9,asr #63" } else { "cmp x11,#0" };
+                        self.code.push_str(&format!("{op} x11,x9,x10\nmul x9,x9,x10\n{high}\n"));
+                    } else if args.len() == 3 {
+                        // C holds the carry in, or the inverse of the borrow in.
+                        let (setup, op) = if wide == WideOp::OverflowingAdd {
+                            ("cmp x11,#1", "adcs")
+                        } else {
+                            ("cmp xzr,x11", "sbcs")
+                        };
+                        self.code.push_str(&format!("{setup}\n{op} x9,x9,x10\n"));
+                    } else {
+                        self.code.push_str(&format!("{op} x9,x9,x10\n"));
+                    }
+                    self.code.push_str(&format!("cset x10,{cond}\n"));
                 } else {
-                    self.code
-                        .push_str(&format!("mul x9,x9,x10\nlsr x11,x9,#{bits}\n"));
+                    let op = match wide {
+                        WideOp::OverflowingAdd => "add",
+                        WideOp::OverflowingSub => "sub",
+                        _ => "mul",
+                    };
+                    self.code.push_str(&format!("{op} x9,x9,x10\n"));
+                    if args.len() == 3 {
+                        self.code.push_str(&format!("{op} x9,x9,x11\n"));
+                    }
+                    if sign {
+                        self.code.push_str(&format!("sbfx x11,x9,#0,#{bits}\n"));
+                    } else {
+                        self.code.push_str(&format!("ubfx x11,x9,#0,#{bits}\n"));
+                    }
+                    self.code.push_str("cmp x11,x9\ncset x10,ne\n");
                 }
-                self.code.push_str("cmp x11,#0\ncset x10,ne\n");
                 super::frame::address(&mut self.code, 12, dest.offset + off);
                 memory::access(&mut self.code, "str", 9, 12, bits as u64 / 8)?;
                 super::frame::address(&mut self.code, 12, dest.offset + flag);

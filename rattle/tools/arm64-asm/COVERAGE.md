@@ -7,13 +7,14 @@ Each row names the mode that it covers.
 
 ## Progress
 
-**9 of 18 cases (50%) have a regression.** Each row counts once.
+**10 of 18 cases (56%) have a regression.** Each row counts once.
 This percentage measures the checklist below. It does not measure the share of
 all MIR that the backend can compile, or the share that has a formal proof.
 A gap can have some code and still need a test for the full case.
 
-A regression needs a test in the repo, a result from Grace, and a reference
-result. A reference can come from the MIR interpreter, independent code, or
+A regression needs a test in the repo, a result from AArch64 hardware, and a
+reference result. Rows tested on Modal arm64 (Neoverse V2 under gVisor, 4 KiB
+pages) say so; the other rows were run on Grace. A reference can come from the MIR interpreter, independent code, or
 an expected result written in the test. For an ELF-only case, the host checks
 the file format and Grace runs the resulting file.
 
@@ -28,7 +29,7 @@ the file format and Grace runs the resulting file.
 | ARM-07 | Tested | Static ELF, PIE, and long calls in separate-object mode | [Link tests](tests/link.sh) check layout, relative relocations, veneers, and relocation overflow. The [native suite](tests/run.sh) runs the valid files. |
 | ARM-08 | Tested | Whole-program startup and basic I/O | [Hello fixture](tests/hello.rt) prints the expected line. The [zlib tests](tests/zlib-run.sh) cover arguments and I/O errors in two programs. |
 | ARM-09 | Tested | Whole-program zlib on 64 KiB pages | [Zlib tests](tests/zlib-run.sh) run both codecs at levels 0–10. [Interop tests](tests/zlib-interop.py) check streams with independent zlib. |
-| ARM-10 | Gap | Whole-program integer widths and traps | Compare signed and unsigned operations with MIR. Cover wide values, overflow, shifts, division, and traps in each supported width. |
+| ARM-10 | Tested | Whole-program integer widths and traps | The [integer program](tests/diff/ints.rt) prints wrapping, checked, overflowing, carrying and saturating arithmetic, shifts, rotates, division, comparisons and bit counts for every width up to 64 bits. Its 11,817 lines match the MIR interpreter. Six [trap programs](tests/diff) abort as the interpreter does. See [run-diff.sh](tests/run-diff.sh). Modal arm64. |
 | ARM-11 | Gap | Whole-program memory and layouts | Compare field offsets, enum tags, and memory writes with MIR. Include alignment and overlapping copies. |
 | ARM-12 | Gap | Whole-program floating point and NEON | Add tests for rounding, NaNs, lane order, and scalar fallback. Record the supported instructions. |
 | ARM-13 | Gap | Whole-program generic calls and dynamic traits | Add tests for generic instances and dynamic dispatch. Check the selected implementation and cross-crate layout. |
@@ -48,7 +49,7 @@ ARM-18 also needs tests of how threads observe each other's memory operations.
 2. State the exact operation, mode, and expected result.
 3. Search the AMD64 backend for code or proofs that can serve both targets.
 4. Add a test. If the backend rejects the case, record the error.
-5. Run the test on Grace. Compare the result with the reference.
+5. Run the test on AArch64 hardware. Compare the result with the reference.
 6. Update the row and its evidence. Recount the percentages if the rows change.
 
 To print the current count from this file, run this command in its directory.

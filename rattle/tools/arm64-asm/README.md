@@ -147,6 +147,23 @@ point, non-executable stack and disjoint page-rounded load segments for
 unresolved symbols and remaining relocations. `ADRP` uses architectural
 4 KiB pages on all these kernels.
 
+## Differential tests against the MIR interpreter
+
+Each program in [tests/diff](tests/diff) runs once under the MIR interpreter
+on the host and once as an AArch64 executable. Its standard output and exit
+status must match. An interpreter abort must end the executable with `BRK`,
+which Linux reports as SIGTRAP and gVisor as SIGILL. A program that
+reaches undefined behavior in the interpreter fails the build.
+
+```sh
+# Run after build.sh and tests/bodies.sh. diff.sh needs each library's MIR.
+source bootstrap/steps.sh
+for crate in $(crates library/std); do source_step rattle build/arm64-test "$crate" mir; done
+tools/arm64-asm/tests/diff.sh build/arm64-test build/arm64-diff
+```
+
+Copy `build/arm64-diff` to AArch64 Linux and run `./run-diff.sh`.
+
 ## Current limits
 
 * The front end and library still assume x86-64 Linux. For example,
