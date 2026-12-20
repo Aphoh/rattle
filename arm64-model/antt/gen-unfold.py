@@ -1,7 +1,7 @@
 # Writes AArch64/Unfold.antt: `unfolding AArch64.Unfold.all` evaluates the model.
 import re, pathlib
 here = pathlib.Path(__file__).parent
-mods = ["Ops", "Syntax", "Memory", "State", "Eval", "Decode", "Semantics", "Conformance/Support"]
+mods = ["Ops", "Syntax", "Memory", "State", "Float", "Simd", "Eval", "Decode", "Semantics", "Conformance/Support"]
 names = """toNat ofNat ofInt allOnes add sub mul udiv umod neg ◌&&&◌ ◌|||◌ ◌^^^◌ ~~~◌ ◌<<<◌ ◌>>>◌ append
 getLsbD toInt sshiftRight setWidth signExtend""".split()
 lines = [f"X86.Std.BitVec.{n}" for n in names]

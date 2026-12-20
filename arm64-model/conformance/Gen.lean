@@ -23,6 +23,8 @@ def reg : Reg → String
 
 def rw : RegWidth → String | .W32 => "W32" | .W64 => "W64"
 def mw : MemWidth → String | .B8 => "B8" | .H16 => "H16" | .W32 => "M32" | .X64 => "X64"
+def smw : SimdMemSize → String
+  | .B8 => "SB8" | .H16 => "SH16" | .S32 => "S32" | .D64 => "D64" | .Q128 => "Q128"
 def cc (c : CondCode) : String := ((toString (repr c)).splitOn ".").getLast!
 def nm {α} [Repr α] (a : α) : String :=
   let s := toString (repr a)
@@ -89,6 +91,34 @@ def instr : Instr → Option String
   | .ldapurStlur sz opc rn rt o => some s!"ldapurStlur {mw sz} {bv opc} {reg rn} {reg rt} {bv o}"
   | .prfm p a => some s!"prfm {bv p} {addr a}"
   | .prfmLit p o => some s!"prfmLit {bv p} {bv o}"
+  | .ldpSimd sz vt1 vt2 a => some s!"ldpSimd {smw sz} {bv vt1} {bv vt2} {addr a}"
+  | .stpSimd sz vt1 vt2 a => some s!"stpSimd {smw sz} {bv vt1} {bv vt2} {addr a}"
+  | .ldrSimd sz vt a => some s!"ldrSimd {smw sz} {bv vt} {addr a}"
+  | .strSimd sz vt a => some s!"strSimd {smw sz} {bv vt} {addr a}"
+  | .fmovGprVec sf ft rm opc rn rd =>
+      some s!"fmovGprVec {bs sf} {bv ft} {bv rm} {bv opc} {bv rn} {bv rd}"
+  | .simdImmShift q op ih ib opc rn rd =>
+      some s!"simdImmShift {bs q} {bs op} {bv ih} {bv ib} {bv opc} {bv rn} {bv rd}"
+  | .simdInsDup q op i5 i4 rn rd =>
+      some s!"simdInsDup {bs q} {bs op} {bv i5} {bv i4} {bv rn} {bv rd}"
+  | .simdThreeSame q u sz rm opc rn rd =>
+      some s!"simdThreeSame {bs q} {bs u} {bv sz} {bv rm} {bv opc} {bv rn} {bv rd}"
+  | .simdTwoRegMisc q u sz opc rn rd =>
+      some s!"simdTwoRegMisc {bs q} {bs u} {bv sz} {bv opc} {bv rn} {bv rd}"
+  | .fpDataProc1 ft opc rn rd =>
+      some s!"fpDataProc1 {bv ft} {bv opc} {bv rn} {bv rd}"
+  | .fpDataProc2 ft rm opc rn rd =>
+      some s!"fpDataProc2 {bv ft} {bv rm} {bv opc} {bv rn} {bv rd}"
+  | .fpCompare ft rm op rn opc2 =>
+      some s!"fpCompare {bv ft} {bv rm} {bv op} {bv rn} {bv opc2}"
+  | .fpImm ft i8 rd =>
+      some s!"fpImm {bv ft} {bv i8} {bv rd}"
+  | .fpCondCompare ft rm c rn op nzcv =>
+      some s!"fpCondCompare {bv ft} {bv rm} {bv c} {bv rn} {bs op} {bv nzcv}"
+  | .fpCondSelect ft rm c rn rd =>
+      some s!"fpCondSelect {bv ft} {bv rm} {bv c} {bv rn} {bv rd}"
+  | .fpDataProc3 ft o1 rm o0 ra rn rd =>
+      some s!"fpDataProc3 {bv ft} {bs o1} {bv rm} {bs o0} {bv ra} {bv rn} {bv rd}"
   | _ => none
 
 def expected (w : BitVec 32) : String :=
@@ -99,9 +129,9 @@ def expected (w : BitVec 32) : String :=
     | none => s!"some (unmodelled {bv w})"
 
 def opsNames : List String :=
-  ["B8", "BFM", "H16", "M32", "SBFM", "UBFM", "W32", "W64", "X64", "LDADD", "LDCLR", "LDEOR", "LDSET", "LDSMAX",
-   "LDSMIN", "LDUMAX", "LDUMIN", "SWP", "EQ", "NE", "CS", "CC", "MI", "PL", "VS", "VC", "HI", "LS", "GE", "LT", "GT",
-   "LE", "AL", "NV"]
+  ["B8", "BFM", "D64", "H16", "M32", "Q128", "S32", "SB8", "SBFM", "SH16", "UBFM", "W32", "W64", "X64",
+   "LDADD", "LDCLR", "LDEOR", "LDSET", "LDSMAX", "LDSMIN", "LDUMAX", "LDUMIN", "SWP",
+   "EQ", "NE", "CS", "CC", "MI", "PL", "VS", "VC", "HI", "LS", "GE", "LT", "GT", "LE", "AL", "NV"]
 
 def syntaxNames : List String :=
   ["ADD", "ADDS", "AND", "ANDS", "ASR", "ASRV", "BIC", "BICS", "CLS", "CLZ", "CSEL", "CSINC", "CSINV", "CSNEG",
@@ -110,9 +140,11 @@ def syntaxNames : List String :=
    "SMSUBL", "SMULH", "SUB", "SUBS", "SXTB", "SXTH", "SXTW", "SXTX", "UDIV", "UMADDL", "UMSUBL", "UMULH", "UXTB",
    "UXTH", "UXTW", "UXTX", "UnscaledOffset", "addSubCarry", "addSubExt", "addSubImm", "addSubShift", "adr",
    "atomicRmw", "b", "bCond", "barrier", "bitfield", "bl", "blr", "br", "cas", "casp", "cbz", "condCompareImm",
-   "condCompareReg", "condSelect", "dataProc1", "dataProc2", "dataProc3", "extr", "gpr", "hint", "ldapr",
-   "ldapurStlur", "ldarStlr", "ldnp", "ldp", "ldr", "ldrLit", "ldxp", "ldxr", "logicalImm", "logicalShift",
-   "moveWide", "msrDitImm", "nop", "prfm", "prfmLit", "ret", "sp", "stnp", "stp", "str", "stxp", "stxr", "sysReg",
+   "condCompareReg", "condSelect", "dataProc1", "dataProc2", "dataProc3", "extr", "fmovGprVec", "fpCompare",
+   "fpCondCompare", "fpCondSelect", "fpDataProc1", "fpDataProc2", "fpDataProc3", "fpImm", "gpr", "hint", "ldapr",
+   "ldapurStlur", "ldarStlr", "ldnp", "ldp", "ldpSimd", "ldr", "ldrLit", "ldrSimd", "ldxp", "ldxr", "logicalImm",
+   "logicalShift", "moveWide", "msrDitImm", "nop", "prfm", "prfmLit", "ret", "simdImmShift", "simdInsDup",
+   "simdThreeSame", "simdTwoRegMisc", "sp", "stnp", "stp", "stpSimd", "str", "strSimd", "stxp", "stxr", "sysReg",
    "system", "tbz", "udf", "unmodelled", "xzr"]
 
 def initNames : List String := ["false", "none", "refl", "some", "true", "◌#◌", "◌≡◌"]
@@ -170,7 +202,8 @@ def observe (s : CpuState Unit Unit) (addrs : List (BitVec 64)) : List (BitVec 6
 
 -- The base address the instruction accesses from, if it accesses memory.
 def accessBase : Instr → Option (BitVec 64)
-  | .ldr _ _ _ _ a | .str _ _ a | .ldp _ _ _ _ a | .stp _ _ _ a => some (evalAddrMode start a).1
+  | .ldr _ _ _ _ a | .str _ _ a | .ldp _ _ _ _ a | .stp _ _ _ a
+  | .ldrSimd _ _ a | .strSimd _ _ a | .ldpSimd _ _ _ a | .stpSimd _ _ _ a => some (evalAddrMode start a).1
   | .ldnp _ rn _ _ o | .stnp _ rn _ _ o | .ldapurStlur _ _ rn _ o => some (start.readReg64 rn + o)
   | .ldarStlr _ _ rn _ | .ldxr _ _ rn _ | .stxr _ _ _ rn _ | .ldxp _ _ rn _ _ | .stxp _ _ _ rn _ _
   | .cas _ _ _ _ rn _ | .casp _ _ _ _ _ rn _ _ | .atomicRmw _ _ _ _ _ rn _ | .ldapr _ rn _ =>
