@@ -1,0 +1,508 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Concrete `RattleThreads.Theorem.IsLinked` and `RattleThreads.Start.Layouts` for `hello`
+-- on `Arm64.HelloImage.image`, with `main`'s `Implements` a hypothesis (`HelloMainSim`),
+-- `HelloStubs.hello_stubs`, and `A64Build.a64_build` / `a64_region_fits` / `a64_ignores_refusals`.
+use AArch64.Memory.{Mem-canExec, Mem-perm, Mem-read32, Mem-read64, Mem-read8, Mem-readSized, Option-x}
+use AArch64.Ops.{X64}
+use AArch64.Proofs.Sym.{AllCode}
+use Arm64.HelloImage.{image as elf_image}
+use Arm64.Launched.{word}
+use Arm64.RtMap.{mapWords, rsz}
+use Arm64.RtRemap.{remapWords}
+use Arm64.RtRun.{wakeWords}
+use Arm64.RtSys.{sysWords}
+use Arm64.RtUnmap.{unmapWords}
+use Arm64.RtWait.{waitWords}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{
+    addBits, addNat, eqBits, modNat, mulNat, subNat, ◌#◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌^◌, ◌≤◌
+}
+from Arm64Refinement.ArithLinked use
+    word64_byte, read64_of_image, rsz_arith
+from AArch64.Proofs.Mem use allPerm_of
+from Arm64Refinement.A64Build use
+    a64_build, a64_ignores_refusals, a64_overhead, a64_region_fits, a64_region_size
+from Arm64Refinement.A64Instance use stubs
+from Arm64Refinement.A64Kernel use aarch64_kernel, has_code
+from Arm64Refinement.A64Map use aOf, dOf, zOf
+from Arm64Refinement.HelloMir use hello_program
+from Arm64Refinement.ArithWords use byte_code, pack32, perm_x
+from Arm64Refinement.Convention use arm64, aapcs64
+from Arm64Refinement.HelloExecutable use source_of
+from Arm64Refinement.Processor use Registers, byte, is_code, lift
+from ArmMirHello use main
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌/◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Platform use calls_in
+from RattleFunction.Function use Implements, IsExit, Simulation, routine_of
+from RattleFunction.Processor use
+    Cpu, Image, Rights, Routine, Setting, function, map_pages, overflow, remap_pages, system_call,
+    unmap_pages, wait, wake
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunctionTests.Toy use no_cache
+from RattleInstances.Behavior use MayReach
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Program use no_instances
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Value use Value
+from RattleLinux.SystemCalls use linux_calls, same_name
+from RattleThreads.Build use Build, IsRegion, Region, setting_of, source_in
+from RattleThreads.Loaded use IsLaidOut
+from RattleThreads.Machine use Host
+from RattleThreads.Start use Layouts, no_pages, with_pages
+from RattleThreads.Stubs use HasImage, Stubs
+from RattleThreads.Theorem use IsLinked
+from native.Bits use bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Concrete `hello` `Image` with startup RO words (`0x440468..0x440488`)
+--    and `Host` / `Build` via `A64Build.a64_build`
+-- ---------------------------------------------------------------------------
+
+abbrev pub hello_code_range : Range
+hello_code_range = range 0x410000 0x2000
+
+-- Constant (RO + RX) bytes from `Arm64.HelloImage.image`.
+abbrev pub hello_elf_bytes : ℕ → Option ℕ
+hello_elf_bytes a =
+    cond (in_range (range 0x400000 0x1c8) a)
+      (some (Bits.toNat (elf_image.file (a - 0x400000))))
+      (cond (in_range hello_code_range a)
+        (some (Bits.toNat (elf_image.file (a - 0x400000))))
+        (cond (in_range (range 0x420000 0x478) a)
+          (some (Bits.toNat (elf_image.file (a - 0x400000))))
+          none))
+
+-- Routine entry points in `hello`: the runtime's are arith's; `main` is at `0x410da8`,
+-- `__rt_sys_write` at `0x411734`.
+abbrev pub hello_entry_of : Routine → Option ℕ
+hello_entry_of (function c _ _) = cond (eqb c.id main) (some 0x410da8) none
+hello_entry_of overflow = some 0x410dd0
+hello_entry_of map_pages = some 0x410b08
+hello_entry_of unmap_pages = some 0x410c3c
+hello_entry_of remap_pages = some 0x410bd8
+hello_entry_of wake = some 0x410c54
+hello_entry_of wait = some 0x410c74
+hello_entry_of (system_call name) = cond (same_name name "write") (some 0x411734) none
+hello_entry_of _ = none
+
+-- `main`'s frame (`0x180` locals and six pushes); runtime routines get one frame, functions two.
+abbrev pub hello_frame : ℕ
+hello_frame = 0x1e0
+
+abbrev pub hello_room : Routine → ℕ
+hello_room (function _ _ _) = 2 * hello_frame
+hello_room _ = hello_frame
+
+pub hello_map_room : 48 ≤ hello_room map_pages
+hello_map_room = omega
+
+pub hello_wait_does_room : 16 ≤ hello_room wait
+hello_wait_does_room = omega
+
+pub hello_write_does_room : 16 ≤ hello_room (system_call "write")
+hello_write_does_room = omega
+
+-- The 32 startup read-only bytes at `0x440468..0x440488`:
+-- `__rt_tls` (`Z = 8` at `0x440468`, `A = 8` at `0x440470`, `0` at `0x440478`)
+-- and `__rt_default_stack` (`default` at `0x440480`).
+abbrev pub hello_rt_bytes : (default a : ℕ) → Option ℕ
+hello_rt_bytes default a =
+    cond (in_range (range 0x440468 8) a) (some (word64_byte 8 (a - 0x440468)))
+      (cond (in_range (range 0x440470 8) a) (some (word64_byte 8 (a - 0x440470)))
+        (cond (in_range (range 0x440478 8) a) (some 0)
+          (cond (in_range (range 0x440480 8) a) (some (word64_byte default (a - 0x440480)))
+            (hello_elf_bytes a))))
+
+-- `hello`'s `Image` for a given default stack size (from `_start`).
+-- `entry` uses `hello_entry_of`: `main ↦ 0x410da8`, `overflow ↦ 0x410dd0`,
+-- `map/unmap/remap/wake/wait/write` at their `f9209bd7d` addresses, `spawn ↦ none`, `panic ↦ none`.
+abbrev pub hello_image_at : (default : ℕ) → Image
+hello_image_at default = record {
+  bytes = hello_rt_bytes default;
+  code = hello_code_range;
+  entry = hello_entry_of;
+  static_address = λ _. 0x43ffe8;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = no_instances;
+}
+
+-- ELF loaded pages of `hello` (4 KiB page-aligned segments of `Arm64.HelloImage.segments`).
+abbrev pub hello_is_loaded_elf : ℕ → Bool
+hello_is_loaded_elf a =
+    in_range (range 0x400000 0x1000) a
+    || in_range (range 0x410000 0x2000) a
+    || in_range (range 0x420000 0x1000) a
+    || in_range (range 0x43f000 0x2000) a
+
+abbrev pub hello_is_loaded_writable_elf : ℕ → Bool
+hello_is_loaded_writable_elf a = in_range (range 0x43f000 0x2000) a
+
+-- Loaded / writable sets including the initial Linux launch stack `init_stack`.
+abbrev pub hello_is_loaded : Range → ℕ → Bool
+hello_is_loaded init_stack a = hello_is_loaded_elf a || in_range init_stack a
+
+abbrev pub hello_is_loaded_writable : Range → ℕ → Bool
+hello_is_loaded_writable init_stack a = hello_is_loaded_writable_elf a || in_range init_stack a
+
+-- `hello`'s `Source` for any runtime config.
+abbrev pub hello_source : RuntimeConfig → Source
+hello_source config = source_of hello_program main config
+
+-- Base `Host` before main-stack pages are claimed (carrying the launch's `init_stack`).
+abbrev pub hello_host_base : (default stack_limit : ℕ) (init_stack stack_room : Range) → Host (arm64 hello_room)
+hello_host_base default stack_limit init_stack stack_room = record {
+  kernel = aarch64_kernel (aapcs64 hello_room) (hello_image_at default);
+  image = hello_image_at default;
+  system_calls = linux_calls;
+  is_loaded = hello_is_loaded init_stack;
+  is_loaded_writable = hello_is_loaded_writable init_stack;
+  stack_limit = stack_limit;
+  stack_room = stack_room;
+}
+
+-- `Host` after claiming the main stack's `pages`.
+abbrev pub hello_host : (default stack_limit : ℕ) (init_stack pages : Range) → Host (arm64 hello_room)
+hello_host default stack_limit init_stack pages = record {
+  kernel = aarch64_kernel (aapcs64 hello_room) (hello_image_at default);
+  image = hello_image_at default;
+  system_calls = linux_calls;
+  is_loaded = λ a. hello_is_loaded init_stack a || in_range pages a;
+  is_loaded_writable = λ a. hello_is_loaded_writable init_stack a || in_range pages a;
+  stack_limit = stack_limit;
+  stack_room = no_pages;
+}
+
+-- Concrete `Build` from `A64Build.a64_build`:
+-- `locals_size = 4096`, `tcb = 16` (`thread_pointer_offset = 2^64 - 16`), `slots = 0x440488`.
+abbrev pub hello_build : RuntimeConfig → (default stack_limit : ℕ) (init_stack pages : Range) → Build (arm64 hello_room)
+hello_build config default stack_limit init_stack pages =
+    a64_build {room = hello_room} (hello_source config) (hello_host default stack_limit init_stack pages)
+      default 4096 16 0x440488
+
+-- `Implements` for `hello`'s `main` on `hello_image_at default`: a hypothesis until `main` is simulated.
+abbrev pub HelloMainSim : ℕ → Type 1
+HelloMainSim default = (setting : Setting) → setting.program ≡ hello_program
+    → setting.image ≡ hello_image_at default → Implements (arm64 hello_room) setting main
+
+-- ---------------------------------------------------------------------------
+-- 2. Discharging `AllCode`, `has_code`, and `HasArithWords` from `Arm64.HelloImage.image`
+-- ---------------------------------------------------------------------------
+
+-- Byte `j < 4` of the little-endian 32-bit word `word elf_image o` is `elf_image.file (o + j)`.
+elf_word_byte : (o j : ℕ) → j < 4
+    → Bits.toNat (word elf_image o) / 256 ^ j % 256 ≡ Bits.toNat (elf_image.file (o + j))
+unfolding word BitVec.append BitVec.toNat BitVec.ofNat elf_image
+elf_word_byte o zero _ =
+    let h0 = BitVec.toNat_lt (elf_image.file o) in
+    let h1 = BitVec.toNat_lt (elf_image.file (o + 1)) in
+    let h2 = BitVec.toNat_lt (elf_image.file (o + 2)) in
+    let h3 = BitVec.toNat_lt (elf_image.file (o + 3)) in
+    let e0 : o + 0 ≡ o = omega in
+    rw e0 (omega (h0, h1, h2, h3))
+elf_word_byte o (suc zero) _ =
+    let h0 = BitVec.toNat_lt (elf_image.file o) in
+    let h1 = BitVec.toNat_lt (elf_image.file (o + 1)) in
+    let h2 = BitVec.toNat_lt (elf_image.file (o + 2)) in
+    let h3 = BitVec.toNat_lt (elf_image.file (o + 3)) in
+    omega (h0, h1, h2, h3)
+elf_word_byte o (suc (suc zero)) _ =
+    let h0 = BitVec.toNat_lt (elf_image.file o) in
+    let h1 = BitVec.toNat_lt (elf_image.file (o + 1)) in
+    let h2 = BitVec.toNat_lt (elf_image.file (o + 2)) in
+    let h3 = BitVec.toNat_lt (elf_image.file (o + 3)) in
+    omega (h0, h1, h2, h3)
+elf_word_byte o (suc (suc (suc zero))) _ =
+    let h0 = BitVec.toNat_lt (elf_image.file o) in
+    let h1 = BitVec.toNat_lt (elf_image.file (o + 1)) in
+    let h2 = BitVec.toNat_lt (elf_image.file (o + 2)) in
+    let h3 = BitVec.toNat_lt (elf_image.file (o + 3)) in
+    omega (h0, h1, h2, h3)
+elf_word_byte _ (suc (suc (suc (suc _)))) h = absurd (omega h)
+
+-- On `hello_code_range`, `hello_rt_bytes default` is the ELF byte.
+pub rt_bytes_code : (default a : ℕ) → in_range hello_code_range a ≡ true
+    → hello_rt_bytes default a ≡ some (Bits.toNat (elf_image.file (a - 0x400000)))
+rt_bytes_code default a hc =
+    let n1 : in_range (range 0x440468 8) a ≡ false = grind_qf only hc in
+    let n2 : in_range (range 0x440470 8) a ≡ false = grind_qf only hc in
+    let n3 : in_range (range 0x440478 8) a ≡ false = grind_qf only hc in
+    let n4 : in_range (range 0x440480 8) a ≡ false = grind_qf only hc in
+    let n5 : in_range (range 0x400000 0x1c8) a ≡ false = grind_qf only hc in
+    rw (n1, n2, n3, n4, n5, hc) refl
+
+-- Check a `List (Option (Bits 32))` against `Arm64.HelloImage.image` at `base`.
+unfoldable pub words_match : (base : ℕ) → List (Option (Bits 32)) → Bool
+words_match _ [] = true
+words_match base (none ∷ rest) =
+    in_range hello_code_range base
+    && in_range hello_code_range (base + 3)
+    && words_match (base + 4) rest
+words_match base (some w ∷ rest) =
+    in_range hello_code_range base
+    && in_range hello_code_range (base + 3)
+    && (word elf_image (base - 0x400000) == w)
+    && words_match (base + 4) rest
+
+exec_loaded_at : (default : ℕ) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (base : ℕ)
+    → in_range hello_code_range base ≡ true
+    → in_range hello_code_range (base + 3) ≡ true
+    → Mem-canExec (lift (hello_image_at default) rights cpu fails).mem (base # 64) 4 ≡ true
+unfolding Mem-canExec Mem-perm lift BitVec.toNat BitVec.add BitVec.ofNat
+exec_loaded_at default rights cpu fails base h0 h3 =
+    allPerm_of (lift (hello_image_at default) rights cpu fails).mem Option-x (base # 64) 4
+      λ j hj.
+        let aj : Bits.toNat (base # 64 + j # 64) ≡ base + j = grind (h0, h3, hj) in
+        let hcj : in_range hello_code_range (base + j) ≡ true = grind_qf only (h0, h3, hj) in
+        let bj = rt_bytes_code default (base + j) hcj in
+        perm_x (hello_image_at default) rights _ _ (rw (aj, bj, hcj) refl)
+
+word_loaded_at : (default : ℕ) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (base : ℕ) (w : Bits 32)
+    → in_range hello_code_range base ≡ true
+    → in_range hello_code_range (base + 3) ≡ true
+    → word elf_image (base - 0x400000) ≡ w
+    → (Mem-canExec (lift (hello_image_at default) rights cpu fails).mem (base # 64) 4 ≡ true)
+      × (Mem-read32 (lift (hello_image_at default) rights cpu fails).mem (base # 64) ≡ w)
+unfolding Mem-canExec Mem-perm Mem-read32 Mem-read8 lift BitVec.toNat BitVec.add BitVec.ofNat
+word_loaded_at default rights cpu fails base w h0 h3 weq =
+    let at_j : (j : ℕ) → j < 4 → Bits.toNat (base # 64 + j # 64) ≡ base + j =
+        λ j hj. grind (h0, h3, hj) in
+    let cb : (j : ℕ) → j < 4
+          → (is_code (hello_image_at default) (Bits.toNat (base # 64 + j # 64)) ≡ true)
+            × (byte (hello_image_at default) cpu (Bits.toNat (base # 64 + j # 64)) ≡ Bits.toNat w / 256 ^ j % 256) =
+        λ j hj.
+          let aj = at_j j hj in
+          let hcj : in_range hello_code_range (base + j) ≡ true = grind_qf only (h0, h3, hj) in
+          let bj = rt_bytes_code default (base + j) hcj in
+          let off : base + j - 0x400000 ≡ (base - 0x400000) + j = grind_qf only (h0, hj) in
+          let wb : Bits.toNat (elf_image.file (base + j - 0x400000)) ≡ Bits.toNat w / 256 ^ j % 256 =
+              ap (λ o. Bits.toNat (elf_image.file o)) off
+              ∙ sym (elf_word_byte (base - 0x400000) j hj)
+              ∙ ap (λ x. Bits.toNat x / 256 ^ j % 256) weq in
+          (rw (aj, bj, hcj) refl,
+            ap (byte (hello_image_at default) cpu) aj ∙ byte_code (hello_image_at default) rights cpu _ _ bj hcj ∙ wb) in
+    (allPerm_of (lift (hello_image_at default) rights cpu fails).mem Option-x (base # 64) 4
+        λ j hj. perm_x (hello_image_at default) rights _ _ (cb j hj).0,
+      rw ((cb 3 omega).1, (cb 2 omega).1, (cb 1 omega).1, (cb 0 omega).1) (pack32 w))
+
+pub all_code_of_match : (default : ℕ) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (base : ℕ) (ws : List (Option (Bits 32)))
+    → base + 4 * length ws < 2 ^ 63
+    → words_match base ws ≡ true
+    → AllCode (lift (hello_image_at default) rights cpu fails).mem (base # 64) ws
+unfolding AllCode AArch64.Proofs.Sym.HasWord BitVec.toNat BitVec.ofNat BitVec.add words_match
+all_code_of_match _ _ _ _ _ [] _ _ = tt
+all_code_of_match default rights cpu fails base (none ∷ rest) lt ok =
+    let h0 : in_range hello_code_range base ≡ true = grind_qf only ok in
+    let h3 : in_range hello_code_range (base + 3) ≡ true = grind_qf only ok in
+    let hrest : words_match (base + 4) rest ≡ true = grind_qf only ok in
+    let step : base # 64 + 4 # 64 ≡ (base + 4) # 64 = BitVec.ext _ _ (grind lt) in
+    (exec_loaded_at default rights cpu fails base h0 h3, tt,
+      subst⁻¹ (λ a. AllCode (lift (hello_image_at default) rights cpu fails).mem a rest) step
+        (all_code_of_match default rights cpu fails (base + 4) rest (omega lt) hrest))
+all_code_of_match default rights cpu fails base (some w ∷ rest) lt ok =
+    let h0 : in_range hello_code_range base ≡ true = grind_qf only ok in
+    let h3 : in_range hello_code_range (base + 3) ≡ true = grind_qf only ok in
+    let hw : (word elf_image (base - 0x400000) == w) ≡ true = grind_qf only ok in
+    let weq : word elf_image (base - 0x400000) ≡ w =
+        BitVec.ext _ _ (grind_qf only hw) in
+    let hrest : words_match (base + 4) rest ≡ true = grind_qf only ok in
+    let wl = word_loaded_at default rights cpu fails base w h0 h3 weq in
+    let step : base # 64 + 4 # 64 ≡ (base + 4) # 64 = BitVec.ext _ _ (grind lt) in
+    (wl.0, wl.1,
+      subst⁻¹ (λ a. AllCode (lift (hello_image_at default) rights cpu fails).mem a rest) step
+        (all_code_of_match default rights cpu fails (base + 4) rest (omega lt) hrest))
+
+-- The 6 runtime routine code tables match `Arm64.HelloImage.image`.
+pub map_words_ok : words_match 0x4102fc mapWords ≡ true
+unfolding words_match mapWords word elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte
+    BitVec.append BitVec.toNat BitVec.ofNat
+map_words_ok = refl
+
+pub unmap_words_ok : words_match 0x410c3c unmapWords ≡ true
+unfolding words_match unmapWords word elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte
+    BitVec.append BitVec.toNat BitVec.ofNat
+unmap_words_ok = refl
+
+pub remap_words_ok : words_match 0x410bd8 remapWords ≡ true
+unfolding words_match remapWords word elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte
+    BitVec.append BitVec.toNat BitVec.ofNat
+remap_words_ok = refl
+
+pub wake_words_ok : words_match 0x410c54 wakeWords ≡ true
+unfolding words_match wakeWords word elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte
+    BitVec.append BitVec.toNat BitVec.ofNat
+wake_words_ok = refl
+
+pub wait_words_ok : words_match 0x410c74 waitWords ≡ true
+unfolding words_match waitWords word elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte
+    BitVec.append BitVec.toNat BitVec.ofNat
+wait_words_ok = refl
+
+pub sys_words_ok : words_match 0x411734 sysWords ≡ true
+unfolding words_match sysWords word elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte
+    BitVec.append BitVec.toNat BitVec.ofNat
+sys_words_ok = refl
+
+-- Every `svc #0` / `brk #0` instruction required by `A64Instance.stubs` is at its exact address.
+pub overflow_brk_ok : (default : ℕ) → has_code (hello_image_at default) 0x410dd0 [ 0x00, 0x00, 0x20, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+overflow_brk_ok _ = refl
+
+pub map_svc_ok : (default : ℕ) → has_code (hello_image_at default) 0x410b28 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+map_svc_ok _ = refl
+
+pub svc0_ok : (default : ℕ) → has_code (hello_image_at default) 0x410bac [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+svc0_ok _ = refl
+
+pub svc1_ok : (default : ℕ) → has_code (hello_image_at default) 0x410bc4 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+svc1_ok _ = refl
+
+pub unmap_svc_ok : (default : ℕ) → has_code (hello_image_at default) 0x410c4c [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+unmap_svc_ok _ = refl
+
+pub remap_svc_ok : (default : ℕ) → has_code (hello_image_at default) 0x410c24 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+remap_svc_ok _ = refl
+
+pub wake_svc_ok : (default : ℕ) → has_code (hello_image_at default) 0x410c6c [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+wake_svc_ok _ = refl
+
+pub untimed_svc_ok : (default : ℕ) → has_code (hello_image_at default) 0x410cd0 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+untimed_svc_ok _ = refl
+
+pub yield_svc_ok : (default : ℕ) → has_code (hello_image_at default) 0x410c84 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+yield_svc_ok _ = refl
+
+pub timed_svc_ok : (default : ℕ) → has_code (hello_image_at default) 0x410cb4 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+timed_svc_ok _ = refl
+
+pub write_svc_ok : (default : ℕ) → has_code (hello_image_at default) 0x411740 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+unfolding elf_image Arm64.HelloImage.runs AArch64.Linux.Load.runsByte BitVec.toNat BitVec.ofNat
+write_svc_ok _ = refl
+
+-- ---------------------------------------------------------------------------
+-- 3. Discharging `dOf`/`aOf`/`zOf` and `region_is` from `hello_image_at default`
+-- ---------------------------------------------------------------------------
+
+-- ---------------------------------------------------------------------------
+-- 4. Concrete `IsLaidOut`, `IsLinked`, and `Layouts` for `hello`
+-- ---------------------------------------------------------------------------
+
+mod _ (config : RuntimeConfig) (default stack_limit : ℕ) (init_stack pages : Range)
+    (default_pos : 0 < default)
+    (default_le : default ≤ config.stack_size)
+    (stack_small : config.stack_size ≤ 2 ^ 46)
+    (overhead_ok : a64_overhead 4096 ≤ config.thread_overhead)
+    (init_stack_ok : (a : ℕ) → in_range init_stack a ≡ true → 4096 ≤ a × a + 4096 < 2 ^ 48 + 4096)
+    (pages_ok : (a : ℕ) → in_range pages a ≡ true → 4096 ≤ a × a + 4096 < 2 ^ 47) where
+
+  abbrev pub build : Build (arm64 hello_room)
+  build = hello_build config default stack_limit init_stack pages
+
+  -- `IsLaidOut` for `hello_build`: all 9 fields discharged.
+  pub hello_is_laid_out : IsLaidOut build
+  hello_is_laid_out = record {
+    has_locals = (omega, refl, omega);
+    has_align = (omega, refl);
+    locals_fit = λ _ _ _ _ never. absurd (none-ne-some _ never);
+    locals_are_apart = λ _ _ _ _ _ _ _ _ never. absurd (none-ne-some _ never);
+    is_in_user_space = λ a h.
+        by_test (in_range pages a)
+          (λ hp. omega (pages_ok a hp))
+          (λ np. by_test (in_range init_stack a)
+            (λ hi. init_stack_ok a hi)
+            (λ ni. grind_qf only (rw (np, ni) at h)));
+    writable_is_loaded = λ a h.
+        by_test (in_range pages a)
+          (λ hp. rw hp (grind_qf only))
+          (λ np. grind_qf only (rw np at h));
+    image_is_loaded = λ a h.
+        by_test (in_range (range 0x440468 8) a) (λ y. grind_qf only y)
+          (λ n1. by_test (in_range (range 0x440470 8) a) (λ y. grind_qf only y)
+            (λ n2. by_test (in_range (range 0x440478 8) a) (λ y. grind_qf only y)
+              (λ n3. by_test (in_range (range 0x440480 8) a) (λ y. grind_qf only y)
+                (λ n4. by_test (in_range (range 0x400000 0x1c8) a) (λ y. grind_qf only y)
+                  (λ n5. by_test (in_range hello_code_range a) (λ y. grind_qf only y)
+                    (λ n6. by_test (in_range (range 0x420000 0x478) a) (λ y. grind_qf only y)
+                      (λ n7. absurd (grind_qf only (rw (n1, n2, n3, n4, n5, n6, n7) at h)))))))));
+    cache_is_loaded = λ _ h. absurd (grind_qf only h);
+    slots_are_loaded = λ a h. (grind_qf only h, grind_qf only h, grind_qf only h);
+  }
+
+  -- Concrete `IsLinked` for `hello`, given `main`'s `Implements` and the runtime's `Stubs`.
+  pub hello_is_linked : HelloMainSim default → Stubs build → IsLinked build
+  hello_is_linked main_sim the_stubs = record {
+    implements = λ region _ f site start is_f entry.
+        elim (eqb f main) as (λ b. eqb f main ≡ b → Simulation (arm64 hello_room) (setting_of build region) start (IsExit (arm64 hello_room) (setting_of build region) site start)) [
+          | true ↦ λ is_m.
+              let eq_m : f ≡ main = grind is_m in
+              main_sim (setting_of build region) refl refl site start (is_f ∙ eq_m) entry
+          | false ↦ λ not_m.
+              let no_at : (hello_image_at default).entry (routine_of site) ≡ none =
+                  ap (λ id. cond (eqb id main) (some 0x410da8) none) is_f ∙ rw not_m refl in
+              absurd (none-ne-some _ (sym no_at ∙ entry.is_call.is_at))
+        ] refl;
+    stubs = the_stubs;
+    is_laid_out = hello_is_laid_out;
+    region_fits = λ asked.
+        a64_region_fits {room = hello_room} (hello_source config) (hello_host default stack_limit init_stack pages)
+          default 4096 16 0x440488 asked refl overhead_ok default_le stack_small omega;
+    is_x86 = refl;
+    same_calls = λ _. refl;
+    ignores_refusals = λ name row trace it found.
+        a64_ignores_refusals name row trace (calls_in trace) it found;
+  }
+
+-- Concrete `Layouts` for `hello` (with `HasSameCode` trivial since the code image is unchanged).
+abbrev pub hello_layouts : (config : RuntimeConfig) (default stack_limit : ℕ) (init_stack stack_room pages : Range)
+    (main_reg : Region)
+    → Layouts (hello_host_base default stack_limit init_stack stack_room) (plain_source (hello_source config))
+hello_layouts config default stack_limit init_stack stack_room pages main_reg = record {
+  Place = Unit {0};
+  pages = λ _. pages;
+  cache = λ _. no_cache (hello_image_at default);
+  build = λ _. record {
+    source = hello_source config;
+    host = with_pages (hello_host_base default stack_limit init_stack stack_room)
+        (no_cache (hello_image_at default)) (hello_image_at default) pages;
+    region_size = a64_region_size default 4096;
+    least_region_size = a64_overhead 4096;
+    locals_size = 4096;
+    locals_align = 4096;
+    thread_pointer_offset = 2 ^ 64 - 16;
+    slots = 0x440488;
+  };
+  main_region = λ _. main_reg;
+  has_source = λ _. refl;
+  has_host = λ _. refl;
+  has_same_code = λ _. record {
+    bytes = refl;
+    may_run = λ _ _ h. h;
+    step = λ _ _ _ h. h;
+  };
+}
