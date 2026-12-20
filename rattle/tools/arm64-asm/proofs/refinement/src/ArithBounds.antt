@@ -1,0 +1,203 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Launch, stack-room, claimed-pages, and runtime-config bounds for `arith_follows_apart`:
+-- 1. `init_stack` (`launch_stack l`) bounds from `launchOk k4 elf_image l ≡ true`.
+-- 2. `stack_room` and `pages` bounds up to AArch64's `space_end = 2 ^ 48 + 4096` (including
+--    every `stack_above host probe` claimed during startup, any subrange of `[4096, l.top)`,
+--    and `no_pages`).
+-- 3. Concrete `arith_config : RuntimeConfig` (`stack_size = 2 ^ 32`, `thread_overhead = a64_overhead 4096`,
+--    `inputs = none`) covering both branches of `__rt_stack_default`, plus `arith_follows_bounded`
+--    composing `ArithRegion.arith_follows_apart` + `ArithSource` + these bounds.
+
+from AArch64.Linux.Abi use k4
+from AArch64.Linux.Load use Launch, launchOk
+from Arm64.ArithImage use image as elf_image
+from Arm64Refinement.A64Build use a64_overhead
+from Arm64Refinement.ArithFunction use arith_room
+from Arm64Refinement.ArithLaunchFacts use
+    arith_init_stack_in_user_space, arith_init_stack_low, arith_stack_above_elf, launch_stack
+from Arm64Refinement.ArithLinked use arith_host_base, arith_layouts, arith_source
+from Arm64Refinement.ArithRegion use arith_follows_apart
+from Arm64Refinement.ArithSource use arith_is_safe, arith_only_write
+from Arm64Refinement.Convention use arm64
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Proofs.ToMir use was_safe
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleThreads.Build use Region
+from RattleThreads.Machine use Process, stack_above
+from RattleThreads.Runs use FollowsSource
+from RattleThreads.Start use IsStart, no_pages
+from X86.Base.Bits use toNat
+from native.Bool use leb
+from std.Bool use cond, false, true
+from std.Option use none
+from std.Path use refl, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Launch & `init_stack` bounds from `launchOk k4 elf_image l ≡ true`
+-- ---------------------------------------------------------------------------
+
+pub arith_lowest_ge : (l : Launch) → launchOk k4 elf_image l ≡ true → 4096 ≤ l.lowest
+unfolding launchOk
+arith_lowest_ge l ok = grind_qf only ok
+
+pub arith_top_le : (l : Launch) → launchOk k4 elf_image l ≡ true → l.top ≤ 2 ^ 48
+unfolding launchOk
+arith_top_le l ok = grind_qf only ok
+
+-- `init_stack` (`launch_stack l = range (l.top - l.size) l.size`) lies in `[4096, 2 ^ 48)`.
+pub arith_init_stack_bounds : (l : Launch) → launchOk k4 elf_image l ≡ true
+    → (a : ℕ) → in_range (launch_stack l) a ≡ true → 4096 ≤ a × a + 4096 < 2 ^ 48 + 4096
+arith_init_stack_bounds = arith_init_stack_in_user_space
+
+pub arith_init_stack_below_62 : (l : Launch) → launchOk k4 elf_image l ≡ true
+    → (launch_stack l).start + (launch_stack l).size ≤ 2 ^ 62
+arith_init_stack_below_62 = arith_init_stack_low
+
+-- ---------------------------------------------------------------------------
+-- 2. `stack_room` and `pages` bounds (AArch64 `space_end = 2 ^ 48 + 4096`)
+-- ---------------------------------------------------------------------------
+
+-- Canonical stack room available to `asks_for_stack` for launch `l`: `[l.lowest, l.top)`.
+abbrev pub arith_stack_room : Launch → Range
+arith_stack_room l = range l.lowest (l.top - l.lowest)
+
+pub arith_stack_room_pos : (l : Launch) → launchOk k4 elf_image l ≡ true → 0 < (arith_stack_room l).start
+arith_stack_room_pos l ok = omega (arith_lowest_ge l ok)
+
+pub arith_stack_room_end_le : (l : Launch) → launchOk k4 elf_image l ≡ true
+    → l.lowest ≤ l.top
+    → end_of (arith_stack_room l) ≤ 2 ^ 48
+arith_stack_room_end_le l ok lo_le = omega (arith_top_le l ok, lo_le)
+
+-- Alternative stack room `[0x441000, l.top)` above all ELF segments (needs no `l.lowest ≤ l.top`).
+abbrev pub arith_elf_stack_room : Launch → Range
+arith_elf_stack_room l = range 0x441000 (l.top - 0x441000)
+
+pub arith_elf_stack_room_pos : (l : Launch) → 0 < (arith_elf_stack_room l).start
+arith_elf_stack_room_pos _ = omega
+
+pub arith_elf_stack_room_end_le : (l : Launch) → launchOk k4 elf_image l ≡ true
+    → end_of (arith_elf_stack_room l) ≤ 2 ^ 48
+arith_elf_stack_room_end_le l ok =
+    let above = arith_stack_above_elf l ok in
+    let top = arith_top_le l ok in
+    omega (above, top)
+
+pub arith_elf_stack_room_space_end : (l : Launch) → launchOk k4 elf_image l ≡ true
+    → end_of (arith_elf_stack_room l) ≤ (arm64 arith_room).space_end
+arith_elf_stack_room_space_end l ok = omega (arith_elf_stack_room_end_le l ok)
+
+-- Any `pages` with `4096 ≤ pages.start` and `end_of pages ≤ l.top` satisfies `pages_ok`.
+pub arith_pages_in_launch_bounds : (l : Launch) (pages : Range)
+    → launchOk k4 elf_image l ≡ true
+    → 4096 ≤ pages.start
+    → end_of pages ≤ l.top
+    → (a : ℕ) → in_range pages a ≡ true → 4096 ≤ a × a + 4096 < 2 ^ 48 + 4096
+arith_pages_in_launch_bounds l pages ok lo hi a ha =
+    let top = arith_top_le l ok in
+    (grind_qf only (lo, ha), grind_qf only (hi, top, ha))
+
+-- Every `stack_above host probe` claimed by `asks_for_stack` satisfies `pages_ok`
+-- whenever `end_of stack_room ≤ 2 ^ 48` (for any `probe : ℕ`).
+pub arith_stack_above_bounds :
+    (default stack_limit : ℕ) (init_stack stack_room : Range) (probe : ℕ)
+    → end_of stack_room ≤ 2 ^ 48
+    → (a : ℕ)
+    → in_range (stack_above (arith_host_base default stack_limit init_stack stack_room) probe) a ≡ true
+    → 4096 ≤ a × a + 4096 < 2 ^ 48 + 4096
+arith_stack_above_bounds _ _ _ _ _ room_le a ha =
+    (grind_qf only ha, grind_qf only (room_le, ha))
+
+-- Specialized to `arith_elf_stack_room l` under `launchOk k4 elf_image l ≡ true`:
+-- zero extra hypotheses on `probe` or `stack_room`.
+pub arith_claimed_pages_bounds :
+    (default : ℕ) (l : Launch) (probe : ℕ)
+    → launchOk k4 elf_image l ≡ true
+    → (a : ℕ)
+    → in_range (stack_above (arith_host_base default (toNat l.stackSoft) (launch_stack l) (arith_elf_stack_room l)) probe) a ≡ true
+    → 4096 ≤ a × a + 4096 < 2 ^ 48 + 4096
+arith_claimed_pages_bounds default l probe ok =
+    arith_stack_above_bounds default (toNat l.stackSoft) (launch_stack l) (arith_elf_stack_room l) probe
+      (arith_elf_stack_room_end_le l ok)
+
+-- Vacuous `pages_ok` for `no_pages = range 0 0`.
+pub arith_no_pages_bounds :
+    (a : ℕ) → in_range no_pages a ≡ true → 4096 ≤ a × a + 4096 < 2 ^ 48 + 4096
+arith_no_pages_bounds a ha = absurd (grind_qf only ha)
+
+-- ---------------------------------------------------------------------------
+-- 3. Concrete `RuntimeConfig` & `__rt_stack_default` bounds
+-- ---------------------------------------------------------------------------
+
+-- Fallback stack size `__rt_stack_bytes` = 8 MiB (`0x800000`).
+abbrev pub arith_default_stack : ℕ
+arith_default_stack = 0x800000
+
+-- What `__rt_stack_default` stores in `__rt_default_stack`:
+-- `toNat l.stackSoft` when `≤ 4 GiB` (`2 ^ 32`), otherwise `0x800000` (8 MiB).
+abbrev pub arith_runtime_default : Launch → ℕ
+arith_runtime_default l = cond (leb (toNat l.stackSoft) (2 ^ 32)) (toNat l.stackSoft) arith_default_stack
+
+-- Concrete `RuntimeConfig` for `arith`:
+-- `stack_size = 2 ^ 32` (4 GiB, upper-bounding both branches of `__rt_stack_default`),
+-- `thread_overhead = a64_overhead 4096` (204,800 bytes), `inputs = none`.
+abbrev pub arith_config : RuntimeConfig
+arith_config = record {
+  stack_size = 2 ^ 32;
+  thread_overhead = a64_overhead 4096;
+  table_space = 0;
+  uses_avx512 = false;
+  inputs = none;
+}
+
+pub arith_config_no_inputs : arith_config.inputs ≡ none
+arith_config_no_inputs = refl
+
+pub arith_default_pos : 0 < arith_default_stack
+arith_default_pos = omega
+
+pub arith_default_le : arith_default_stack ≤ arith_config.stack_size
+arith_default_le = omega
+
+pub arith_stack_small : arith_config.stack_size ≤ 2 ^ 46
+arith_stack_small = omega
+
+pub arith_overhead_ok : a64_overhead 4096 ≤ arith_config.thread_overhead
+arith_overhead_ok = omega
+
+pub arith_runtime_default_le : (l : Launch) → arith_runtime_default l ≤ arith_config.stack_size
+arith_runtime_default_le l = grind_qf only
+
+pub arith_runtime_default_pos : (l : Launch) → 0 < toNat l.stackSoft → 0 < arith_runtime_default l
+arith_runtime_default_pos l pos = grind_qf only pos
+
+-- ---------------------------------------------------------------------------
+-- 4. Composed `FollowsSource` for `arith` with all launch/config/source/region
+--    premises discharged (for `arith_config`, `arith_elf_stack_room l`, and
+--    claimed `pages = stack_above host probe`)
+-- ---------------------------------------------------------------------------
+
+pub arith_follows_bounded :
+    (default : ℕ) (l : Launch) (probe : ℕ)
+    (main_reg : Region) (first : Process (arm64 arith_room))
+    → launchOk k4 elf_image l ≡ true
+    → 0 < default
+    → default ≤ 2 ^ 32
+    → (let host = arith_host_base default (toNat l.stackSoft) (launch_stack l) (arith_elf_stack_room l) in
+       let pages = stack_above host probe in
+       IsStart host (arith_layouts arith_config default (toNat l.stackSoft) (launch_stack l)
+           (arith_elf_stack_room l) pages main_reg) first
+       → FollowsSource host (plain_source (arith_source arith_config)) first)
+arith_follows_bounded default l probe main_reg first ok default_pos default_le is_start =
+    let host = arith_host_base default (toNat l.stackSoft) (launch_stack l) (arith_elf_stack_room l) in
+    let pages = stack_above host probe in
+    arith_follows_apart arith_config default (toNat l.stackSoft) (launch_stack l)
+      (arith_elf_stack_room l) pages main_reg first
+      default_pos default_le arith_stack_small arith_overhead_ok
+      (arith_init_stack_bounds l ok)
+      (arith_claimed_pages_bounds default l probe ok)
+      (arith_only_write arith_config default (toNat l.stackSoft) (launch_stack l) pages)
+      is_start
+      (was_safe (arith_source arith_config) (arith_is_safe arith_config arith_config_no_inputs))
