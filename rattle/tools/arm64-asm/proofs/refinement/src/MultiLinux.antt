@@ -5,12 +5,12 @@
 -- fatal-signal filtering (`was_killed_by_signal`).
 -- Threads are interleaved at instruction granularity under sequential consistency.
 
-from AArch64.Linux.Abi use SIGTRAP, SIG_BLOCK, k4
+from AArch64.Linux.Abi use SIGTRAP, SIG_BLOCK, k4, sys_write
 from AArch64.Linux.Load use Image, Launch, Segment, launchOk
 from AArch64.Linux.Threads use
-    Dead, FutexWait, KernelEvent, ProcStep, ProcSteps, ProcessState, Ready, ThreadState, WaitState,
+    Dead, FutexWait, InCall, KernelEvent, ProcStep, ProcSteps, ProcessState, Ready, ThreadState, WaitState,
     ev_mmap, ev_mmap_refused, ev_mremap, ev_munmap, ev_ppoll, ev_signal, ev_sigprocmask, ev_spawn,
-    ev_spawn_refused, ev_write, p_brk0, p_clone, p_clone_invalid, p_clone_refused, p_exec,
+    ev_spawn_refused, ev_write, ev_write_call, ev_ppoll_call, firstSent, p_svc_call, p_svc_return, p_brk0, p_clone, p_clone_invalid, p_clone_refused, p_exec,
     p_exit_group, p_exit_thread, p_futex_again, p_futex_eintr, p_futex_fault, p_futex_invalid,
     p_futex_timeout, p_futex_wait, p_futex_wake, p_halt_unmapped, p_signal_fatal, p_signal_ignore,
     p_signal_kill, p_sigprocmask, p_svc_plain, startProcess, threadAt, isBrk0, threadCpu
@@ -32,7 +32,7 @@ from RattleBehavior.Behavior use
     overflowed, panicked, running
 from RattleBehavior.Budget use Resource, RuntimeConfig, bytes_for, mapped_bytes, new_threads, unmappings
 from RattleBehavior.Executable use IsCompiledFor, MayShow, Platform
-from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
 from RattleDenotation.Program use Program
 from Rattle.linux.specs.Executable use HasNoWritableCodeOf
 from RattleLanguage.Options use is_some
@@ -40,9 +40,10 @@ from RattleLanguage.Syntax use FunctionId, i64
 from RattleLanguage.Value use from_bits
 from RattleLinux.SystemCalls use linux_calls
 from X86.Base.Bits use Bits, toNat
-from X86.Init use eqBits, ◌#◌, ◌==◌
+from X86.Init use eqBits, !◌, ◌#◌, ◌==◌
 from native.Bool use ltb
 from native.List use length
+from AArch64.Linux.Threads use nthThread
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
@@ -57,6 +58,7 @@ abbrev pub may_step : WaitState → Bool
 may_step Ready = true
 may_step (FutexWait _ timed) = timed
 may_step Dead = false
+may_step (InCall _) = true
 
 -- Only another thread can make a stuck thread run (matching x86's `Observe.is_stuck`).
 abbrev pub all_stuck : List ThreadState → Bool
@@ -102,23 +104,48 @@ block_request how set oldset size = record {
   sent = [ map toNat set ];
 }
 
+-- `write` and `ppoll` show their request when they enter the kernel and their reply when they
+-- leave it, as x86's do: a call that never returns shows only its request.
+abbrev pub write_answer : Bits 64 → List (Bits 8) → Bits 64 → Exchange
+write_answer fd bytes result = record {
+  request = write_request fd bytes;
+  received = [];
+  result = from_bits i64 (toNat result);
+}
+
+abbrev pub ppoll_answer :
+    (nfds : ℕ) (timed : Bool) (sigmask : Bits 64) (sent received : List (List (Bits 8))) (result : Bits 64)
+    → Exchange
+ppoll_answer nfds timed sigmask sent received result = record {
+  request = ppoll_request nfds timed sigmask sent;
+  received = map (map toNat) received;
+  result = from_bits i64 (toNat result);
+}
+
+-- The request of a thread in `InCall sent` with these registers.
+abbrev pub call_request : (Bits 5 → Bits 64) → List (List (Bits 8)) → SystemRequest
+call_request regs sent =
+    cond (regs (8 # 5) == sys_write)
+      (write_request (regs (0 # 5)) (firstSent sent))
+      (ppoll_request (toNat (regs (1 # 5))) (! (regs (2 # 5) == 0 # 64)) (regs (3 # 5)) sent)
+
+abbrev pub in_call : WaitState → Bool
+in_call (InCall _) = true
+in_call _ = false
+
+-- What a process starts with: thread `i` has id `i + 1`, and none is in a call.
+pub record StartsClean (p : ProcessState) : Type 0 where
+  pub tids : (i : ℕ) (t : ThreadState) → nthThread p.threads i ≡ some t → t.tid ≡ suc i
+  pub next : p.nextTid ≡ suc (length p.threads)
+  pub calm : (i : ℕ) (t : ThreadState) → nthThread p.threads i ≡ some t → in_call t.wait ≡ false
+
 abbrev pub event_of_kernel : KernelEvent → List Event
-event_of_kernel (ev_write tid fd bytes result) =
-    let req = write_request fd bytes in
-    [
-      requested (tid - 1) req,
-      replied (tid - 1) (record { request = req; received = []; result = from_bits i64 (toNat result) }),
-    ]
+event_of_kernel (ev_write_call tid fd bytes) = [ requested (tid - 1) (write_request fd bytes) ]
+event_of_kernel (ev_ppoll_call tid nfds timed sigmask sent) =
+    [ requested (tid - 1) (ppoll_request nfds timed sigmask sent) ]
+event_of_kernel (ev_write tid fd bytes result) = [ replied (tid - 1) (write_answer fd bytes result) ]
 event_of_kernel (ev_ppoll tid nfds timed sigmask sent received result) =
-    let req = ppoll_request nfds timed sigmask sent in
-    [
-      requested (tid - 1) req,
-      replied (tid - 1) (record {
-        request = req;
-        received = map (map toNat) received;
-        result = from_bits i64 (toNat result);
-      }),
-    ]
+    [ replied (tid - 1) (ppoll_answer nfds timed sigmask sent received result) ]
 event_of_kernel (ev_sigprocmask tid how (some set) oldset size _ _) =
     let req = block_request how set oldset size in
     cond (how == SIG_BLOCK)
@@ -198,7 +225,9 @@ pub exited_is_final : {p : ProcessState} {c : Bits 64} → p.status ≡ Exited c
 exited_is_final d _ _ (p_exec _ r _ _ _ _ _) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_brk0 _ r _ _ _) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_halt_unmapped _ r _ _ _) = absurd (cc (sym d ∙ r))
-exited_is_final d _ _ (p_svc_plain _ r _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_svc_plain _ r _ _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_svc_call _ r _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_svc_return _ r _ _ _) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_exit_group _ r _ _ _ _) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_exit_thread _ r _ _ _ _) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_clone _ r _ _ _ _ _ _) = absurd (cc (sym d ∙ r))
@@ -227,7 +256,9 @@ abbrev pub actor : {p q : ProcessState} {ev : KernelEvent} → ProcStep p ev q �
 actor (p_exec i _ _ _ _ _ _) = some i
 actor (p_brk0 i _ _ _ _) = some i
 actor (p_halt_unmapped i _ _ _ _) = some i
-actor (p_svc_plain i _ _ _ _ _ _) = some i
+actor (p_svc_plain i _ _ _ _ _ _ _) = some i
+actor (p_svc_call i _ _ _ _ _) = some i
+actor (p_svc_return i _ _ _ _) = some i
 actor (p_exit_group i _ _ _ _ _) = some i
 actor (p_exit_thread i _ _ _ _ _) = some i
 actor (p_clone i _ _ _ _ _ _ _) = some i
@@ -255,18 +286,24 @@ abbrev pub is_running : ExecStatus → Bool
 is_running Running = true
 is_running _ = false
 
-abbrev pub is_runnable : ProcessState → ℕ → Bool
-is_runnable p i =
-    is_running p.status && elim (threadAt p i) [ none ↦ false | some t ↦ may_step t.wait ]
+-- A thread in a call that may hang (x86's `HangingCalls`) need not come back from it.
+abbrev pub may_run : HangingCalls → (Bits 5 → Bits 64) → WaitState → Bool
+may_run may_hang regs (InCall sent) =
+    not (may_hang (call_request regs sent).name (call_request regs sent).arguments)
+may_run _ _ w = may_step w
+
+abbrev pub is_runnable : HangingCalls → ProcessState → ℕ → Bool
+is_runnable may_hang p i =
+    is_running p.status && elim (threadAt p i) [ none ↦ false | some t ↦ may_run may_hang t.regs t.wait ]
 
 -- An infinite run from `first`, in which each thread that can step does, again and again.
-pub record MultiRun (first : ProcessState) : Type 0 where
+pub record MultiRun (may_hang : HangingCalls) (first : ProcessState) : Type 0 where
   pub state : ℕ → ProcessState
   pub events : ℕ → List KernelEvent
   pub label : ℕ → Option ℕ
   pub starts : state 0 ≡ first
   pub steps : (time : ℕ) → RunStep (state time) (events time) (label time) (state (suc time))
-  pub is_fair : (i : ℕ) → Often λ u. (label u ≡ some i) ⊎ (is_runnable (state u) i ≡ false)
+  pub is_fair : (i : ℕ) → Often λ u. (label u ≡ some i) ⊎ (is_runnable may_hang (state u) i ≡ false)
 
 -- The events up to `time`.
 abbrev pub history : (events : ℕ → List KernelEvent) → ℕ → List KernelEvent
@@ -344,7 +381,7 @@ pub record MultiRunsAs (source : Source) (first : ProcessState) : Type 0 where
   pub is_explained : (now : ProcessState) (evs : List KernelEvent)
       → ProcSteps first evs now → MayShow source (multi_snapshot now evs)
   -- Every fair run that no signal kills looks like a fair run of MIR.
-  pub is_allowed : (may_hang : HangingCalls) (run : MultiRun first)
+  pub is_allowed : (may_hang : HangingCalls) (run : MultiRun may_hang first)
       → ((time : ℕ) → was_killed_by_signal (history run.events time) ≡ false)
       → Allows source may_hang (λ time. multi_snapshot (run.state time) (history run.events time))
 

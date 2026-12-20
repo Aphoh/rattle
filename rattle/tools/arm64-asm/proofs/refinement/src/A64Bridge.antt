@@ -9,16 +9,16 @@ from Arm64Refinement.A64Adv use adv_head
 from RattleThreads.Runs use is_advance_of
 from RattleLanguage.Options use any
 from RattleLanguage.Options use is_some
-from AArch64.Linux.Threads use Dead, applyCpu, fromCpu, retThread, updateThread, setThread, threadCpu, tx, FutexWait, ProcessState, Ready, ThreadState, WaitState, nthThread
+from AArch64.Linux.Threads use Dead, InCall, mayBlock, applyCpu, fromCpu, retThread, updateThread, setThread, threadCpu, tx, FutexWait, ProcessState, Ready, ThreadState, WaitState, nthThread
 from AArch64.Memory use Mem-read8
 from AArch64.State use ExecStatus, Exited, Running
 from RattleFunction.Proofs.Blocks use by_test
-from Arm64Refinement.A64Kernel use Resumes, has_code, reg, runtime_numbers, service_at
+from Arm64Refinement.A64Kernel use Resumes, checked_call, has_code, reg, runtime_numbers, service_at
 from Arm64Refinement.A64SysDoes use add_small
 from RattleLanguage.Syntax use i64
 from Prim.Native.Nat use ◌-◌
 from RattleLanguage.Value use from_bits
-from Arm64Refinement.MultiLinux use event_of_kernel, is_running, status_at_proc, write_request
+from Arm64Refinement.MultiLinux use call_request, event_of_kernel, is_running, status_at_proc, write_request
 from AArch64.Linux.Threads use ev_write
 from RattleBehavior.Behavior use Ledger, Status, exited
 from RattleBehavior.Budget use Resource
@@ -130,6 +130,16 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       × (toNat registers.pc + 4 < 2 ^ 64)
       × (is_some timeout ≡ timed)
   TaskIs Dead _ task = task ≡ absent
+  -- In `write` or `ppoll`: the shared task asks for the call that the registers make, which it
+  -- found when it entered.
+  TaskIs (InCall sent) registers task =
+      (it : Transfer) × (find : (ℕ → ℕ) → Option Transfer) × (bytes : ℕ → ℕ)
+      × (task ≡ in_kernel registers (transfers it) (asking (sent_from bytes it)))
+      × (request_for it (sent_from bytes it) ≡ call_request registers.regs sent)
+      × (checked_call host.image host.is_loaded host.is_loaded_writable registers ≡ some (finds_transfer find))
+      × (find bytes ≡ some it)
+      × (mayBlock (registers.regs (8 # 5)) ≡ true)
+      × (toNat registers.pc + 4 < 2 ^ 64)
 
   pub record Matches (p : ProcessState) (m : Process (aarch64 abi)) : Type 0 where
     pub tasks : (i : ℕ) (t : ThreadState) → nthThread p.threads i ≡ some t
@@ -327,6 +337,43 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
           leaving = refl;
         })
 
+  -- The rest of such a transfer, for a task that has asked: the kernel replies, and the thread
+  -- goes on with the answer.
+  pub reply_steps : {m : Process (aarch64 abi)} {r after : Registers}
+      (i : ℕ) (it : Transfer) (sent : List (List ℕ)) (row : SystemCall) (result : ℤ)
+      → m.ended ≡ none → m.tasks i ≡ in_kernel r (transfers it) (asking sent)
+      → it.filled ≡ [] → host.system_calls it.name ≡ some row
+      → row.allows m.trace (exchange_of it sent result) ≡ true
+      → fits i64 result ≡ true
+      → host.kernel.Resumes r result after
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ other_step, other_step, other_step ] last
+        × Answers m i after (m.trace ++ [ replied i (exchange_of it sent result) ]) last
+  unfolding fits_buffers filled_with
+  reply_steps {m} {r} {after} i it sent row result ended at filled named allows fit resumed =
+      let t = transfers it in
+      let ev = exchange_of it sent result in
+      let n4 = record m { trace = m.trace ++ [ replied i ev ] } in
+      let wanted = filled_with it.filled [] (seen_by n4.memory i) in
+      let m4 = with_task n4 i (in_kernel r t (copying wanted result)) in
+      let m5 = with_task m4 i (in_kernel r t (answered result)) in
+      let s4 = by_kernel at (replies row [] result ev refl named allows fit refl) in
+      let s5 = by_kernel (assigned_own n4.tasks i _) (has_copied (λ a _. rw (filled) refl)) in
+      let s6 = by_user (assigned_own m4.tasks i _) (resumes resumed) in
+      (with_task m5 i (ready after),
+        then_steps i ended s4 (then_steps i ended s5 (then_steps i ended s6 stays)),
+        record {
+          tasks = λ j. grind_qf;
+          traced = refl;
+          memory = refl;
+          ends_as = refl;
+          counts = refl;
+          ledger = refl;
+          mapped = refl;
+          set_up = refl;
+          leaving = refl;
+        })
+
   pub length_bytes_in : (bytes : ℕ → ℕ) (start size : ℕ) → length (bytes_in bytes start size) ≡ size
   unfolding bytes_in
   length_bytes_in _ _ zero = refl
@@ -488,11 +535,11 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       → m.is_set_up ≡ true → hs SIGPIPE ≡ SIG_IGN
   pipe_same mt e h = ap (λ f. f SIGPIPE) e ∙ mt.pipe h
 
-  pub thread_updated :
-      {p : ProcessState} {m last : Process (aarch64 abi)} {t : ThreadState} {s' : LinuxState} {r' : Registers}
+  pub thread_back :
+      {p : ProcessState} {m last : Process (aarch64 abi)} {t0 t : ThreadState} {s' : LinuxState} {r' : Registers}
       {trace : List Event} (i : ℕ)
       → Matches host p m → p.status ≡ Running
-      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → nthThread p.threads i ≡ some t0 → t.tid ≡ t0.tid → t.wait ≡ Ready
       → s'.mem ≡ p.mem → s'.status ≡ p.status
       → regs_of (fromCpu t s') ≡ r'
       → Answers host m i r' trace last
@@ -500,7 +547,7 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       → fixed s'.os ≡ fixed p.os
       → Matches host (applyCpu p i t s') last
   unfolding applyCpu fromCpu
-  thread_updated {p} {m} {last} {t} {s'} {r'} i mt st found wait mem_eq st_eq regs answers pipe rl =
+  thread_back {p} {m} {last} {t0} {t} {s'} {r'} i mt st found tq wait mem_eq st_eq regs answers pipe rl =
       let ts = p.threads in
       let u = fromCpu t s' in
       let at_i : (j : ℕ) → j ≡ i → nthThread (setThread ts i u) j ≡ some u = λ j ji.
@@ -528,7 +575,7 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
           (λ y.
             let ji : j ≡ i = grind (y) in
             let tu : u ≡ t' = some-injective _ _ (sym (at_i j ji) ∙ e) in
-            subst (λ v. v.tid ≡ suc j) tu (mt.tid_is i t found ∙ ap suc (sym ji)))
+            subst (λ v. v.tid ≡ suc j) tu (tq ∙ mt.tid_is i t0 found ∙ ap suc (sym ji)))
           (λ n. mt.tid_is j t' (sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e));
         next_tid = mt.next_tid ∙ ap suc (sym (length_set ts i u));
         task_count = answers.counts ∙ mt.task_count ∙ sym (length_set ts i u);
@@ -556,6 +603,21 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
         shows = λ status e.
             absurd (none-ne-some status (sym (mt.running (rw (st) refl)) ∙ sym answers.ends_as ∙ e));
       }
+
+  pub thread_updated :
+      {p : ProcessState} {m last : Process (aarch64 abi)} {t : ThreadState} {s' : LinuxState} {r' : Registers}
+      {trace : List Event} (i : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → s'.mem ≡ p.mem → s'.status ≡ p.status
+      → regs_of (fromCpu t s') ≡ r'
+      → Answers host m i r' trace last
+      → (m.is_set_up ≡ true → s'.os.handlers SIGPIPE ≡ SIG_IGN)
+      → fixed s'.os ≡ fixed p.os
+      → Matches host (applyCpu p i t s') last
+  unfolding applyCpu fromCpu
+  thread_updated {p} {m} {last} {t} {s'} {r'} {trace} i mt st found wait mem_eq st_eq regs answers pipe rl =
+      thread_back {t0 = t} {t = t} i mt st found refl wait mem_eq st_eq regs answers pipe rl
 
 mod _ {abi : Abi} (host : Host (aarch64 abi)) where
   -- Linux's answer to `write` is one the shared row allows, and fits a 64-bit result.
@@ -818,6 +880,40 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
     pub mapped : last.mapped ≡ m.mapped
     pub set_up : last.is_set_up ≡ m.is_set_up
     pub leaving : last.leaving ≡ m.leaving
+
+  -- A thread enters the kernel for a transfer, which sends its request and then asks; the
+  -- answer may never come.
+  pub ask_steps : {m : Process (aarch64 abi)} {r : Registers} {find : (ℕ → ℕ) → Option Transfer}
+      (i : ℕ) (it : Transfer)
+      → m.ended ≡ none → m.tasks i ≡ ready r
+      → host.kernel.service_at r ≡ some (finds_transfer find)
+      → found_in (seen_by m.memory i) (finds_transfer find) ≡ transfers it
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step ] last
+        × Leaves m i (in_kernel r (transfers it) (asking (sent_of host m i it))) last
+        × (last.trace ≡ m.trace ++ [ requested i (request_for it (sent_of host m i it)) ])
+        × (last.ledger ≡ m.ledger)
+  ask_steps {m} {r} {find} i it ended at svc found =
+      let t = transfers it in
+      let sent = sent_of host m i it in
+      let m1 = with_task m i (in_kernel r (found_in (seen_by m.memory i) (finds_transfer find)) entered) in
+      let m2 = with_task m1 i (in_kernel r t (holding sent)) in
+      let n3 = record m2 { trace = m2.trace ++ [ requested i (request_for it sent) ] } in
+      let s1 = by_user at (enters svc) in
+      let s2 = by_kernel (assigned_own m.tasks i _ ∙ ap (λ s. in_kernel r s entered) found) gathers in
+      let s3 = by_kernel (assigned_own m1.tasks i _) sends in
+      (with_task n3 i (in_kernel r t (asking sent)),
+        then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3 stays)),
+        record {
+          tasks = λ j. grind_qf;
+          memory = refl;
+          ends_as = refl;
+          counts = refl;
+          mapped = refl;
+          set_up = refl;
+          leaving = refl;
+        },
+        refl, refl)
 
   -- A thread's new state on both sides keeps them matched, whatever it waits on.
   pub thread_put :
@@ -1170,6 +1266,7 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
   sleeps_task a Ready r task is = rw (is) refl
   sleeps_task a (FutexWait b _) r task is = rw (is.3) (bits_eqb b a)
   sleeps_task a Dead r task is = rw (is) refl
+  sleeps_task a (InCall _) r task is = rw (is.3) refl
 
   pub sleeps_same : {p : ProcessState} {m : Process (aarch64 abi)} (a : Bits 64)
       → Matches host p m → (o : ℕ) → sleeps_at (toNat a) (m.tasks o) ≡ waits_in a p.threads o
@@ -1635,47 +1732,3 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
 pub app_two : (xs : List Event) (a b : Event) → (xs ++ [ a ]) ++ [ b ] ≡ xs ++ [ a, b ]
 app_two [] a b = refl
 app_two (y ∷ ys) a b = ap (λ zs. y ∷ zs) (app_two ys a b)
-
-mod _ {abi : Abi} (host : Host (aarch64 abi)) where
-  -- `write_sim`, with the shared trace growing by the events Linux's `write` shows.
-  pub write_traced :
-      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {raw : LinuxState} (i : ℕ)
-      → Matches host p m → p.status ≡ Running
-      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
-      → x (threadCpu p t) 8 ≡ sys_write → p.os.handlers SIGPIPE ≡ SIG_IGN
-      → LinuxSvc (threadCpu p t) raw
-      → host.kernel.service_at (regs_of t)
-          ≡ some (finds_transfer (find_transfer itself write_row (reg (regs_of t))))
-      → find_transfer itself write_row (reg (regs_of t)) (seen_by m.memory i) ≡ some (write_transfer (reg (regs_of t)))
-      → reg (regs_of t) 2 < 2 ^ 63
-      → host.system_calls "write" ≡ some (call_of write_row)
-      → ((v : Bits 64) → host.kernel.Resumes (regs_of t) (from_bits i64 (toNat v)) (ret_regs (regs_of t) v))
-      → reg (regs_of t) 0 < 2 ^ 32 → reg (regs_of t) 1 + reg (regs_of t) 2 ≤ 2 ^ 64
-      → ((k : ℕ) → k < reg (regs_of t) 2 → host.is_loaded (reg (regs_of t) 1 + k) || m.mapped (reg (regs_of t) 1 + k) ≡ true)
-      → (last : Process (aarch64 abi))
-        × ProcessSteps host m [ advancing i, other_step, other_step, other_step, other_step, other_step ] last
-        × Matches host (applyCpu p i t (wrapSvcState (threadCpu p t) raw)) last
-        × (last.trace ≡ m.trace ++ event_of_kernel
-            (ev_write t.tid (x (threadCpu p t) 0)
-              (readBytes p.mem (x (threadCpu p t) 1) (toNat (x (threadCpu p t) 2)))
-              (x (wrapSvcState (threadCpu p t) raw) 0)))
-        × (last.ledger ≡ m.ledger)
-  unfolding threadCpu x fromCpu
-  write_traced {p} {m} {t} {raw} i mt st found wait k8 ig step svc lt big named resumed small fits buf_mapped =
-      let r = regs_of t in
-      let ans = write_answered p t raw k8 ig step in
-      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
-      let at : m.tasks i ≡ ready r = subst (λ w. TaskIs host w r (m.tasks i)) wait (mt.tasks i t found) in
-      let it = write_transfer (reg r) in
-      let ok = write_ok host (reg r) (seen_by m.memory i)
-          (m.trace ++ [ requested i (request_for it (sent_of host m i it)) ]) (threadCpu p t) ans.0 ans.4 refl big in
-      let run = write_steps host i (from_bits i64 (toNat ans.0)) ended at svc lt named ok.0 ok.1 (resumed ans.0) in
-      let eqf : (b : Bits 64) → host.is_loaded (toNat b) || m.mapped (toNat b) ≡ true
-          → seen_by m.memory i (toNat b) ≡ toNat (Mem-read8 p.mem b) = λ b h.
-          seen_drained m.memory i (mt.drained i) (toNat b) ∙ mt.ram b h in
-      let req = write_request_is (seen_by m.memory i) p r (λ n. host.is_loaded n || m.mapped n) eqf small fits buf_mapped in
-      let v0 : x (wrapSvcState (threadCpu p t) raw) 0 ≡ ans.0 =
-          ap (λ R. R.regs (0x0 # 5)) ans.1 ∙ rw (x0_is_x0) refl in
-      let tid1 : t.tid - 1 ≡ i = ap (λ n. n - 1) (mt.tid_is i t found) ∙ grind in
-      (run.0, run.1, thread_updated host i mt st found wait ans.2 ans.3 ans.1 run.2 (pipe_same host mt ans.5) ans.6,
-        run.2.traced ∙ app_two m.trace _ _ ∙ rw (req, tid1, v0) refl, run.2.ledger)

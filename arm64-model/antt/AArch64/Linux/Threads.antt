@@ -42,6 +42,9 @@ pub data WaitState : Type 0 where
   Ready : WaitState
   FutexWait : (uaddr : Bits 64) → (timed : Bool) → WaitState
   Dead : WaitState
+  -- In `write` or `ppoll`, which may block: Linux has read what the call sends and has not
+  -- answered yet. It may never answer.
+  InCall : (sent : List (List (Bits 8))) → WaitState
 
 pub record ThreadState : Type 0 where
   pub regs : Bits 5 → Bits 64
@@ -140,6 +143,7 @@ unfoldable pub isAlive : WaitState → Bool
 isAlive Ready = true
 isAlive (FutexWait _ _) = true
 isAlive Dead = false
+isAlive (InCall _) = true
 
 unfoldable pub anyAlive : List ThreadState → Bool
 anyAlive [] = false
@@ -261,6 +265,11 @@ isPlainSvc nr =
     ! (nr == sys_exit || nr == sys_exit_group || nr == sys_clone || nr == sys_futex
       || nr == sys_rt_sigprocmask)
 
+-- The plain calls that may block until something outside the process acts. Each takes one step
+-- to ask (`p_svc_call`) and one to answer (`p_svc_return`), and the answer may never come.
+unfoldable pub mayBlock : Bits 64 → Bool
+mayBlock nr = nr == sys_write || nr == sys_ppoll
+
 abbrev pub isBrk0 : Instr → Bool
 isBrk0 (system true imm) = imm == 0 # 16
 isBrk0 _ = false
@@ -268,6 +277,11 @@ isBrk0 _ = false
 -- Observable kernel events emitted by process steps (mirroring x86's kernel event trace).
 pub data KernelEvent : Type 0 where
   ev_none : KernelEvent
+  -- `write` and `ppoll` asked, with the bytes Linux read; their answers are `ev_write`, `ev_sigpipe`
+  -- and `ev_ppoll`.
+  ev_write_call : (tid : Nat) (fd : Bits 64) (bytes : List (Bits 8)) → KernelEvent
+  ev_ppoll_call : (tid nfds : Nat) (timed : Bool) (sigmask : Bits 64) (sent : List (List (Bits 8)))
+      → KernelEvent
   ev_write : (tid : Nat) (fd : Bits 64) (bytes : List (Bits 8)) (result : Bits 64) → KernelEvent
   ev_sigpipe : (tid : Nat) → KernelEvent
   ev_mmap : (tid : Nat) (addr : Bits 64) (len : Nat) → KernelEvent
@@ -322,6 +336,39 @@ svcEvent tid s s' =
       else ev_none
     else ev_none
 
+-- What Linux reads when a thread asks for `write` (the buffer) or `ppoll` (the entries, then the
+-- timeout if any).
+unfoldable pub callSent : LinuxState → List (List (Bits 8))
+callSent s =
+    if x s 8 == sys_write then [ readBytes s.mem (x s 1) (Bits.toNat (x s 2)) ]
+    else
+      readBytes s.mem (x s 0) (Bits.toNat (x s 1) * pollfd_size)
+        ∷ (if x s 2 == 0 # 64 then [] else [ readBytes s.mem (x s 2) timespec_size ])
+
+unfoldable pub callEvent : Nat → LinuxState → KernelEvent
+callEvent tid s =
+    if x s 8 == sys_write then ev_write_call tid (x s 0) (readBytes s.mem (x s 1) (Bits.toNat (x s 2)))
+    else ev_ppoll_call tid (Bits.toNat (x s 1)) (! (x s 2 == 0 # 64)) (x s 3) (callSent s)
+
+unfoldable pub firstSent : List (List (Bits 8)) → List (Bits 8)
+firstSent [] = []
+firstSent (b ∷ _) = b
+
+-- How `write` ends: `SIGPIPE` kills the process, or Linux answers.
+unfoldable pub writeAnswer : Nat → Bits 64 → List (Bits 8) → Bits 64 → ExecStatus → KernelEvent
+writeAnswer tid _ _ _ (Signaled _) = ev_sigpipe tid
+writeAnswer tid fd bytes result _ = ev_write tid fd bytes result
+
+-- The answer to a call that asked with `sent`, from `s` to `s'`.
+unfoldable pub returnEvent : Nat → List (List (Bits 8)) → LinuxState → LinuxState → KernelEvent
+returnEvent tid sent s s' =
+    if x s 8 == sys_write then writeAnswer tid (x s 0) (firstSent sent) (x s' 0) s'.status
+    else
+      ev_ppoll tid (Bits.toNat (x s 1)) (! (x s 2 == 0 # 64)) (x s 3) sent
+        (if ltb (Bits.toNat (x s' 0)) (2 ^ 63)
+          then [ readBytes s'.mem (x s 0) (Bits.toNat (x s 1) * pollfd_size) ] else [])
+        (x s' 0)
+
 -- ## Multi-threaded process small-step relation (SC interleaving at instruction granularity)
 
 pub data ProcStep : ProcessState → KernelEvent → ProcessState → Type 0 where
@@ -349,9 +396,23 @@ pub data ProcStep : ProcessState → KernelEvent → ProcessState → Type 0 whe
       → p.status ≡ Running
       → threadAt p i ≡ some t → t.wait ≡ Ready
       → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
-      → isPlainSvc (tx t 8) ≡ true
+      → isPlainSvc (tx t 8) ≡ true → mayBlock (tx t 8) ≡ false
       → evalSvcRel LinuxSvc (threadCpu p t) s'
       → ProcStep p (svcEvent t.tid (threadCpu p t) s') (applyCpu p i t s')
+  -- Any ready thread asks for `write` or `ppoll`: Linux reads what the call sends.
+  p_svc_call : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → mayBlock (tx t 8) ≡ true
+      → ProcStep p (callEvent t.tid (threadCpu p t))
+          (updateThread p i (record t { wait = InCall (callSent (threadCpu p t)) }))
+  -- Linux answers a thread's `write` or `ppoll`, perhaps after other threads have run, or never.
+  p_svc_return : {p : ProcessState} (i : Nat) {t : ThreadState} {sent : List (List (Bits 8))} {s' : LinuxState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ InCall sent
+      → evalSvcRel LinuxSvc (threadCpu p t) s'
+      → ProcStep p (returnEvent t.tid sent (threadCpu p t) s') (applyCpu p i (record t { wait = Ready }) s')
   -- `exit_group(code)`: terminates the entire process regardless of other threads.
   p_exit_group : {p : ProcessState} (i : Nat) {t : ThreadState}
       → p.status ≡ Running
@@ -535,12 +596,12 @@ lift_halt_unmapped {s} r f = p_halt_unmapped zero r refl refl f
 
 pub lift_svc_plain : {s s' : LinuxState}
     → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
-    → isPlainSvc (x s 8) ≡ true → evalSvcRel LinuxSvc s s'
+    → isPlainSvc (x s 8) ≡ true → mayBlock (x s 8) ≡ false → evalSvcRel LinuxSvc s s'
     → ProcStep (singleProc s) (svcEvent 1 s s') (singleProc s')
 unfolding threadAt nthThread tx x singleProc mainThread
-lift_svc_plain {s} {s'} r f pl ev =
+lift_svc_plain {s} {s'} r f pl nb ev =
     let q = subst (λ c. evalSvcRel LinuxSvc c s') (sym (threadCpu_single s)) ev in
-    let step1 = p_svc_plain zero r refl refl f pl q in
+    let step1 = p_svc_plain zero r refl refl f pl nb q in
     subst (λ e. ProcStep (singleProc s) e (singleProc s')) (ap (λ c. svcEvent 1 c s') (threadCpu_single s))
       (subst (λ z. ProcStep (singleProc s) (svcEvent 1 (threadCpu (singleProc s) (mainThread s)) s') z)
         (applyCpu_single s s') step1)
