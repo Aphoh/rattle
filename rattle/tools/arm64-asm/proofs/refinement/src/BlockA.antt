@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Machine side of `rt_f0`'s lock release (block A, 0x4111a8–0x41120c).
 use AArch64.Memory.{Mem-read64, Mem-read8}
+use AArch64.State.{writeRegs}
+use AArch64.Syntax.{gpr}
 use AArch64.Proofs.Sym.{AllKnown, applyW, gam, val}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
@@ -11,20 +13,22 @@ use X86.Init.{
 }
 from Arm64Refinement.ArithLoop1 use
     Read64, SavedCallee, fstart_of, frame_after_stack_writes, frame_no_image, read64_of_bytes,
-    saved_preserved, stands_keep_outside, stands_keep_outside_frame
+    fetched_at, saved_preserved, stands_keep_outside, stands_keep_outside_frame
 from Arm64Refinement.ArithLoop1Sym use symAt
-from Arm64Refinement.ArithMir1 use arith_ctx, arith_types
+from Arm64Refinement.ArithMir1 use arith_ctx, arith_types, tail_after
+from Arm64Refinement.AtomicRmw use by_casal32
+from Arm64Refinement.AtomicRun use stays_shared
 from Arm64Refinement.ArithWords use
     HasArithWords, arith_frame, arith_low, fits_frame_at, safe_frame_at
-from Arm64Refinement.BlockAMir use body74, with71
-from Arm64Refinement.BlockASym use a1_frame, a1_regs, p_lock, run_a1, s_a1
+from Arm64Refinement.BlockAMir use body74, decoded74, l74, th_cas, with71
+from Arm64Refinement.BlockASym use decode_4111b4, a1_frame, a1_regs, p_lock, run_a1, s_a1
 from Arm64Refinement.Convention use aapcs64, arm64
 from Arm64Refinement.Processor use Registers, grants_write, lift
 from Arm64Refinement.Run use Stands, shape_of
 from Arm64Refinement.SymRun use by_sym
 from Prim.Native.Nat use ℕ
-from RattleDenotation.Denotation use Flow, run_body
-from RattleFunction.Agreement use is_private, own_part
+from RattleDenotation.Denotation use Flow, and_then, run_body
+from RattleFunction.Agreement use IsWellFormed, is_private, own_part
 from RattleFunction.Function use CallSite, IsEntry, routine_of
 from RattleFunction.Operations use IsShared, resumed
 from RattleFunction.Processor use Cpu, Routine, Setting
@@ -34,6 +38,8 @@ from RattleLanguage.Bytes use end_of, range
 from RattleLanguage.Value use Pointer
 from RattleMachine.Thread use Computation
 from RattleTrees.Tree use ◌>>=◌
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleFunction.Cache use Updates
 from RattleDenotation.Expressions use Locals
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -76,6 +82,33 @@ mod _ (room : Routine → ℕ) (setting : Setting) (site : CallSite) (start : St
     pub touched_empty : now.touched ≡ []
     pub steps_eq : now.steps ≡ base.steps
     pub moved : base.instructions ≤ now.instructions
+
+  -- At 0x4111b8, after `casal` found `n`: MIR has decoded v74 = n; x10 = n.
+  pub record AtA2 (e : IsEntry (arm64 room) setting site start) (base now : State (arm64 room)) : Type 0 where
+    pub at : AtBlockA e base
+    pub n : ℕ
+    pub n_lt : n < 2 ^ 32
+    pub v : Bits 64
+    pub v_n : Bits.toNat v ≡ n
+    pub thread_eq : now.thread
+        ≡ resumed (run_body arith_ctx arith_types (tail_after 1 body74) (l74 at.rest at.p n) >>= at.K) site.callers
+    pub pc_eq : now.cpu.registers.pc ≡ 0x4111b8 # 64
+    pub sp_eq : now.cpu.registers.sp ≡ base.cpu.registers.sp
+    pub x29_eq : now.cpu.registers.regs (29 # 5) ≡ base.cpu.registers.regs (29 # 5)
+    pub x9_eq : now.cpu.registers.regs (9 # 5) ≡ at.p.address # 64
+    pub x10_eq : now.cpu.registers.regs (10 # 5) ≡ v
+    pub x11_eq : now.cpu.registers.regs (11 # 5) ≡ 0 # 64
+    pub saved : SavedCallee now.cpu.bytes (Bits.toNat now.cpu.registers.sp) start.cpu.registers
+    pub slot_lock : Read64 now.cpu.bytes (Bits.toNat now.cpu.registers.sp + 240) (at.p.address # 64)
+    pub in_frame : InFrame (fstart_of room setting site start e) ((the_cache (arm64 room) setting).Describes now.tables) no_slots now.memory now.cpu.bytes
+    pub tables_grow : TablesGrow (arm64 room) setting start.tables now.tables
+    pub touched_empty : now.touched ≡ []
+    pub moved : base.steps < now.steps
+
+grow_then : {Tables : Type 0} {cache : RattleFunction.Cache.Cache Tables} {by : RattleFunction.Cache.Purpose → Bool}
+    {a b c : Tables} → Updates cache by a b → Updates cache by b c → Updates cache by a c
+grow_then u RattleFunction.Cache.no_updates = u
+grow_then u (RattleFunction.Cache.then_update v purpose h up) = RattleFunction.Cache.then_update (grow_then u v) purpose h up
 
 mod _ (room : Routine → ℕ) (setting : Setting)
     (has_words : HasArithWords setting.image)
@@ -188,4 +221,76 @@ mod _ (room : Routine → ℕ) (setting : Setting)
             touched_empty = ab.touched_empty;
             steps_eq = refl;
             moved = omega;
+          }))
+
+  -- `casal w10, w11, [x9]`: MIR's compare_exchange(v71, 2, 0) with the same old word.
+  pub cas_step : {base now : State (arm64 room)} → AtCasA room setting site start entry base now
+      → ((s : State (arm64 room)) → AtA2 room setting site start entry base s → Reaches (arm64 room) setting Goal s)
+      → Reaches (arm64 room) setting Goal now
+  unfolding BitVec.toNat BitVec.add BitVec.ofNat BitVec.sub AArch64.State.writeRegs
+  cas_step {base} {now} ac rest =
+      Reaches.assumes λ valid_now.
+      let wf_now = valid_now.0 in
+      let ab = ac.at in
+      let fstart = fstart_of room setting site start entry in
+      let is_st = entry.is_call.passes in
+      let sp0 = Bits.toNat start.cpu.registers.sp in
+      let sp0_lo : setting.stack.start + arith_frame ≤ sp0 =
+          omega (is_st.has_room, has_room (routine_of site)) in
+      let sp0_hi : sp0 ≤ end_of setting.stack = omega is_st.is_on_stack in
+      let sp0_lt47 : sp0 < 2 ^ 47 =
+          let mapped = wf_now.is_mapped (sp0 - 1) (grind (sp0_lo, sp0_hi)) in
+          omega (mapped.1, sp0_lo) in
+      let sp_now = Bits.toNat now.cpu.registers.sp in
+      let sp_eq_nat : sp_now ≡ sp0 - arith_frame =
+          ap Bits.toNat (ac.sp_eq ∙ ab.sp_eq) ∙ grind (sp0_lo, sp0_lt47, BitVec.toNat_lt start.cpu.registers.sp) in
+      let sp_lo : setting.stack.start ≤ sp_now = omega (sp_eq_nat, sp0_lo) in
+      let sp_hi : sp_now + arith_frame ≤ fstart.top = omega (sp_eq_nat, sp0_lo) in
+      let free_now : (id : RattleLanguage.Value.BlockId) (blk : RattleMemory.Memory.Block)
+            → own_part setting now.memory id ≡ some blk
+            → RattleFunction.Agreement.lies_on (range fstart.top (end_of setting.stack - fstart.top)) blk.addresses ≡ true =
+          λ id blk found. fstart.stack_is_free id blk (sym (ac.in_frame.blocks id) ∙ found) in
+      let priv : (a : ℕ) → sp_now ≤ a → a < sp_now + arith_frame → is_private setting now.memory a ≡ true =
+          λ a alo ahi. RattleFunction.Proofs.Frame.private_unless_owned setting now.memory now.cpu.bytes a wf_now
+              (grind (sp_lo, sp_hi, sp0_hi, alo, ahi))
+              (λ id blk found has.
+                let lo : fstart.top ≤ a = grind (free_now id blk found, has) in
+                absurd (omega (lo, sp_hi, ahi))) in
+      let th = ac.thread_eq ∙ ab.thread_eq ∙ th_cas ab.rest ab.p ab.K site.callers in
+      let shared : IsShared now.memory ab.p = rw ac.memory_eq (stays_shared {p = ab.p} ab.in_frame.grows ab.p_shared) in
+      by_casal32 (aapcs64 room) setting ab.p.address 2 0 (10 # 5) (9 # 5) (11 # 5) refl refl refl refl
+        ab.p_aligned (omega ab.p_roof) shared th
+        (ap Bits.toNat ac.x9_eq ∙ omega ab.p_roof)
+        (rw ac.x10_eq refl) (rw ac.x11_eq refl)
+        (λ cpu_x eq_r. fetched_at setting.image _ cpu_x 460 has_words omega (ap (λ r. r.pc) eq_r ∙ ac.pc_eq) ∙ decode_4111b4)
+        ac.in_frame
+        (λ after_s old n v h_th h_read h_reg v_n v_lt fr _ tg tch st _ priv_kept.
+          let n_lt : n < 2 ^ 32 = omega (v_n, v_lt) in
+          let sp'_nat : Bits.toNat after_s.cpu.registers.sp ≡ sp_now = ap Bits.toNat (ap (λ r. r.sp) h_reg) in
+          let keep : (a : ℕ) → sp_now ≤ a → a < sp_now + arith_frame → after_s.cpu.bytes a ≡ now.cpu.bytes a =
+              λ a alo ahi. priv_kept a (priv a alo ahi) in
+          let regs' : after_s.cpu.registers.regs ≡ writeRegs now.cpu.registers.regs (gpr (10 # 5)) v =
+              ap (λ r. r.regs) h_reg in
+          rest after_s (record {
+            at = ab;
+            n = n;
+            n_lt = n_lt;
+            v = v;
+            v_n = v_n;
+            thread_eq = h_th ∙ ap (λ t. resumed (t >>= ab.K) site.callers)
+                (ap (λ t. t >>= and_then (run_body arith_ctx arith_types (tail_after 1 body74)))
+                    (decoded74 (with71 ab.rest ab.p) old n h_read n_lt)
+                  ∙ pure-bind _ _);
+            pc_eq = ap (λ r. r.pc) h_reg ∙ rw ac.pc_eq refl;
+            sp_eq = ap (λ r. r.sp) h_reg ∙ ac.sp_eq;
+            x29_eq = ap (λ f. f (29 # 5)) regs' ∙ ac.x29_eq;
+            x9_eq = ap (λ f. f (9 # 5)) regs' ∙ ac.x9_eq;
+            x10_eq = ap (λ f. f (10 # 5)) regs';
+            x11_eq = ap (λ f. f (11 # 5)) regs' ∙ ac.x11_eq;
+            saved = rw sp'_nat (saved_preserved {r = start.cpu.registers} ac.saved (λ a alo ahi. keep a (omega alo) ahi));
+            slot_lock = rw sp'_nat (λ j hj. keep (sp_now + 240 + j) omega (omega hj) ∙ ac.slot_lock j hj);
+            in_frame = fr;
+            tables_grow = grow_then ab.tables_grow (subst (λ t. TablesGrow (arm64 room) setting t after_s.tables) ac.tables_eq tg);
+            touched_empty = tch;
+            moved = omega (ac.steps_eq, st);
           }))
