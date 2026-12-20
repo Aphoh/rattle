@@ -3,6 +3,9 @@
 
 -- Each Linux/AArch64 step, matched by the shared machine: the cases of `A64Fair.FairSim`.
 
+from AArch64.Linux.Threads use pid_max_limit
+from Prim.Native.String use String
+from RattleLinux.SystemCalls use linux_calls
 from AArch64.Linux.Process use Proc
 from AArch64.Linux.Threads use
     Dead, FutexWait, KernelEvent, anyAlive, ProcStep, ProcessState, ThreadState, Ready, applyCpu, ev_exit_group,
@@ -444,6 +447,9 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
     pub resumes : (b : Registers) (z : ℤ) (a : Registers) → Resumes b z a → host.kernel.Resumes b z a
     pub forks : (b c : Registers) → Forks b c → host.kernel.Forks b c
     pub low : host.image.code.start + host.image.code.size ≤ 2 ^ 63
+    pub loaded_low : (a : ℕ) → host.is_loaded a ≡ true → a < 2 ^ 62
+    pub loaded_writable_low : (a : ℕ) → host.is_loaded_writable a ≡ true → a < 2 ^ 62
+    pub calls : (name : String) → host.system_calls name ≡ linux_calls name
 
 mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (aarch64 abi)}
     (follows : FollowsSource host source m0) where
@@ -468,15 +474,16 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
       → Explains host p evs m → p.status ≡ Running
       → threadAt p i ≡ some t → t.wait ≡ Ready
       → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
-      → tx t 8 ≡ sys_clone → p.nextTid < 2 ^ 63
+      → tx t 8 ≡ sys_clone → p.nextTid < pid_max_limit
       → Out host p
           (record p {
             threads = setThread p.threads i (retThread t (p.nextTid # 64)) ++ [ spawnedChild t p.nextTid ];
             nextTid = suc p.nextTid;
           })
           (ev_spawn t.tid p.nextTid) evs m (some i)
-  unfolding threadAt tx
-  clone_case {p} {t = t} i before lk steps e st found wait fetch h8 bound =
+  unfolding threadAt tx pid_max_limit
+  clone_case {p} {t = t} i before lk steps e st found wait fetch h8 lim =
+      let bound : p.nextTid < 2 ^ 63 = grind (lim) in
       let mt = matched host e st in
       let sv = served host follows i before lk.serves steps e st found wait fetch in
       let c = clone_call host.image (regs_of t) sv.0 sv.2 (reg_is t 8 sys_clone h8 ∙ clone_num) in
@@ -487,7 +494,7 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
             (pos_bits_wide p.nextTid bound ∙ ap pos mt.next_tid)
             (lk.resumes _ _ _ (ret_resumes (regs_of t) (p.nextTid # 64) room)) in
       let r = clone_step host i e st found wait (sv.1 ∙ ap some c.0)
-          (lk.forks _ _ (forks_child t p.nextTid room c.1 c.2)) res in
+          (lk.forks _ _ (forks_child t p.nextTid room c.1 c.2)) res lim in
       (r.0, r.1, r.2, r.4, (λ _. r.3, inl r.3))
 
   pub refused_case :
@@ -674,64 +681,60 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
             (tx t 2) (tx t 3) (if tx t 2 == 0 # 64 then [] else le64 t.blocked) nb)
           evs m (some i)
 
-  abbrev pub TidsBounded : Type 0
-  TidsBounded = (p : ProcessState) (evs : List KernelEvent) (m : Process (aarch64 abi))
-      → Explains host p evs m → p.status ≡ Running → p.nextTid ≤ 2 ^ 22
-
   -- Every Linux step, matched by the shared machine.
-  pub dispatch_step : IsLinux host → PlainSim → MaskSim → TidsBounded
+  pub dispatch_step : IsLinux host → PlainSim → MaskSim
       → {p q : ProcessState} {ev : KernelEvent} {evs : List KernelEvent} {m : Process (aarch64 abi)}
         (before : List Label) → ProcessSteps host m0 before m
       → Explains host p evs m → (h : ProcStep p ev q) → Out host p q ev evs m (actor h)
-  dispatch_step lk _ _ _ before steps e (p_exec i st found wait fetch svc0) =
+  dispatch_step lk _ _ before steps e (p_exec i st found wait fetch svc0) =
       exec_case host follows i before lk.serves steps e st found wait fetch svc0
-  dispatch_step lk _ _ _ before steps e (p_halt_unmapped i st found wait fetch) =
+  dispatch_step lk _ _ before steps e (p_halt_unmapped i st found wait fetch) =
       absurd (halt_case host follows i before lk.serves steps e st found wait fetch)
-  dispatch_step lk plain_sim _ _ before steps e (p_svc_plain i st found wait fetch pl rel) =
+  dispatch_step lk plain_sim _ before steps e (p_svc_plain i st found wait fetch pl rel) =
       plain_sim _ _ _ _ _ i before steps e st found wait fetch pl rel
-  dispatch_step lk _ _ _ before steps e (p_exit_group i st found wait fetch h8) =
+  dispatch_step lk _ _ before steps e (p_exit_group i st found wait fetch h8) =
       exit_group_case host follows i before lk.serves steps e st found wait fetch h8
-  dispatch_step lk _ _ _ before steps e (p_exit_thread i st found wait fetch h8) =
+  dispatch_step lk _ _ before steps e (p_exit_thread i st found wait fetch h8) =
       exit_thread_case host follows i before lk.serves steps e st found wait fetch h8
-  dispatch_step lk _ _ tids before steps e (p_clone i st found wait fetch h8 ok _) =
-      clone_case i before lk steps e st found wait fetch h8 (grind (tids _ _ _ e st))
-  dispatch_step lk _ _ _ before steps e (p_clone_refused i err st found wait fetch h8 ok which) =
+  dispatch_step lk _ _ before steps e (p_clone i st found wait fetch h8 ok lim) =
+      clone_case i before lk steps e st found wait fetch h8 lim
+  dispatch_step lk _ _ before steps e (p_clone_refused i err st found wait fetch h8 ok which) =
       refused_case i before lk steps e st found wait fetch h8 err which
-  dispatch_step lk _ _ _ before steps e (p_clone_invalid i st found wait fetch h8 bad) =
+  dispatch_step lk _ _ before steps e (p_clone_invalid i st found wait fetch h8 bad) =
       invalid_case i before lk steps e st found wait fetch h8 bad
-  dispatch_step lk _ _ _ before steps e (p_futex_wait i st found wait fetch h8 w al rd holds tm) =
+  dispatch_step lk _ _ before steps e (p_futex_wait i st found wait fetch h8 w al rd holds tm) =
       sleep_case i before lk steps e st found wait fetch h8 w al holds
-  dispatch_step lk _ _ _ before steps e (p_futex_again i st found wait fetch h8 w al rd nh) =
+  dispatch_step lk _ _ before steps e (p_futex_again i st found wait fetch h8 w al rd nh) =
       skip_case i before lk steps e st found wait fetch h8 w (neg EAGAIN)
-  dispatch_step lk _ _ _ before steps e (p_futex_fault i st found wait fetch h8 w al bad) =
+  dispatch_step lk _ _ before steps e (p_futex_fault i st found wait fetch h8 w al bad) =
       skip_case i before lk steps e st found wait fetch h8 w (neg EFAULT)
-  dispatch_step lk _ _ _ before steps e (p_futex_invalid i st found wait fetch h8 w mis) =
+  dispatch_step lk _ _ before steps e (p_futex_invalid i st found wait fetch h8 w mis) =
       skip_case i before lk steps e st found wait fetch h8 w (neg EINVAL)
-  dispatch_step lk _ _ tids {p} before steps e (p_futex_wake i k st found wait fetch h8 w ws woke) =
+  dispatch_step lk _ _ {p} before steps e (p_futex_wake i k st found wait fetch h8 w ws woke) =
       let mt = matched host e st in
-      wake_case i k before lk steps e st found wait fetch h8 w ws woke (grind (tids _ _ _ e st, mt.next_tid))
-  dispatch_step lk _ _ _ before steps e (p_futex_timeout i st found wait) =
+      wake_case i k before lk steps e st found wait fetch h8 w ws woke (grind (mt.tids, mt.next_tid))
+  dispatch_step lk _ _ before steps e (p_futex_timeout i st found wait) =
       wake_err_case i (neg ETIMEDOUT) lk e st found wait refl refl refl refl
-  dispatch_step lk _ _ _ before steps e (p_futex_eintr i st found wait) =
+  dispatch_step lk _ _ before steps e (p_futex_eintr i st found wait) =
       wake_err_case i (neg EINTR) lk e st found wait refl refl refl refl
-  dispatch_step lk _ mask_sim _ before steps e (p_sigprocmask i nb st found wait fetch h8 h3 which wd) =
+  dispatch_step lk _ mask_sim before steps e (p_sigprocmask i nb st found wait fetch h8 h3 which wd) =
       mask_case i before lk steps e st found wait fetch h8 nb which
         (λ n. mask_sim _ _ _ _ i before steps e st found wait fetch h8 h3 nb which wd n)
-  dispatch_step lk _ _ _ before steps e (p_signal_kill st) = fatal_case host SIGKILL e st
-  dispatch_step lk _ _ _ before steps e (p_signal_ignore g st c hd) = ignore_case host g e st
-  dispatch_step lk _ _ _ before steps e (p_signal_fatal g st c f hd u) = fatal_case host g e st
+  dispatch_step lk _ _ before steps e (p_signal_kill st) = fatal_case host SIGKILL e st
+  dispatch_step lk _ _ before steps e (p_signal_ignore g st c hd) = ignore_case host g e st
+  dispatch_step lk _ _ before steps e (p_signal_fatal g st c f hd u) = fatal_case host g e st
 
-  pub dispatch : IsLinux host → PlainSim → MaskSim → TidsBounded → FairSim host m0
-  dispatch lk plain_sim mask_sim tids p q ev evs m before steps e st h =
-      dispatch_step lk plain_sim mask_sim tids before steps e h
+  pub dispatch : IsLinux host → PlainSim → MaskSim → FairSim host m0
+  dispatch lk plain_sim mask_sim p q ev evs m before steps e st h =
+      dispatch_step lk plain_sim mask_sim before steps e h
 
 mod _ {abi : Abi} (host : Host (aarch64 abi)) where
   -- A Linux/AArch64 process runs as MIR says, given the plain calls, the other `rt_sigprocmask`
-  -- operations and the thread-id bound.
+  -- operations.
   pub linux_runs_as : {m0 : Process (aarch64 abi)} (source : Given.Source) → Given.IsSafe source
       → {first : ProcessState} (follows : FollowsSource host (plain_source source) m0)
       → Explains host first [] m0 → IsLinux host
-      → PlainSim host follows → MaskSim host follows → TidsBounded host follows
+      → PlainSim host follows → MaskSim host follows
       → MultiRunsAs source first
-  linux_runs_as source safe follows e lk plain_sim mask_sim tids =
-      runs_as host (dispatch host follows lk plain_sim mask_sim tids) source safe follows e
+  linux_runs_as source safe follows e lk plain_sim mask_sim =
+      runs_as host (dispatch host follows lk plain_sim mask_sim) source safe follows e
