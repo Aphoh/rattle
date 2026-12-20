@@ -103,6 +103,13 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   It derives the two zeroed cache control words from the loaded ELF,
   checks the zero-to-zero comparisons and swaps, and composes the native
   process trace to `Heaps::map` with explicit stack headroom.
+- `zip-keep-bridge-check` pairs that native return with the captured
+  single-threaded MIR execution. It checks the zero control words at
+  entry and return, and the unchanged candidate slots.
+- `zip-map-bridge-check` pairs the first pending source `map_pages`
+  operation with Linux `mmap` at the linked `svc` instruction. Both
+  request lengths equal sixteen Grace pages. The adjacent native and
+  shared-model proofs cover success at a free address and ENOMEM.
 - `zip-deterministic-prefix-check` follows the executable Linux runner
   from launch through the first allocator iteration with its fixed
   `sysinfo` bytes, an admitted first probe, and stack headroom. Its
@@ -121,6 +128,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   descriptor through the continuation, constructs the input slice, and
   follows the actual decoder call. The descriptor contents in the reply
   state are explicit premises.
+  The loop-header proof checks the capacity guard and reaches the read
+  when at least 256 KiB remain. The decoder entry proof checks the
+  stack guard and the saved link and argument slots.
 - `zip-svc-check` checks all 49,152 aligned words in the executable mapping
   and proves that a finite modeled process trace stays single threaded if
   each executed `RET` targets a continuation of a certified direct call.
@@ -156,7 +166,10 @@ the thread pointer at `0x47eff0`, its zeroed TLS region, and the probe and
 stack mapping derived from the native `prlimit64` and `sysinfo` replies.
 It checks the restored SP, updated TLS words, and successful SIGPIPE
 installation after stack growth, as well as the linked stdin arguments
-and saved return word. The trace with a 524,288-byte compressed input
+and saved return word. The [allocation trace](fixture/first-mmap-grace.log)
+checks the 1 MiB mapping request, the aligned Linux reply and both
+header words ahead of the buffer used for the first read.
+The trace with a 524,288-byte compressed input
 also checks the read after the vector grows.
 Given a valid compressed file, run
 `python3 fixture/trace-arguments.py /path/to/decompress /path/to/zlib-stream /tmp/decoded empty`.

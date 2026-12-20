@@ -44,11 +44,11 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   16-byte temporary, tail-copy bounds, and frees.
 - [Long distance-one simulation](projects/bulk-run/src/Bridge.antt)
   relates those loops to the linked return, given source memory
-  operation and history witnesses. Producing those witnesses from
-  the initial window and frame remains open.
+  operation and history witnesses. The [entry-based proof](projects/bulk-full/README.md)
+  derives those witnesses from the initial frame, window and layout facts.
 - [Fast decoder call site](projects/caller/) checks the linked dispatch
   to `rt_f26` and the continuation at `0x421714`. Its shared theorem
   follows the actual MIR call and return at distances 2–31 given the
-  helper's entry and memory premises. The [short distance-one caller
-  theorem](projects/caller-unit/src/Lib.antt) uses the same continuation
-  for runs of 2 through 15 bytes.
+  helper's entry and memory premises. The [distance-one caller
+  theorem](projects/caller-full/src/Lib.antt) uses the same continuation
+  for all linked distance-one helper calls.

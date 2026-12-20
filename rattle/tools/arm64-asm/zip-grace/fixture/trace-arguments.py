@@ -104,6 +104,7 @@ def trace(exe, stream, output, populated):
     probe_answered = False
     sigpipe_ignored = False
     read_calls = 0
+    input_mapping = None
     pid = os.fork()
     if pid == 0:
         try:
@@ -136,6 +137,7 @@ def trace(exe, stream, output, populated):
             assert tls == 0x47eff0, tls
             assert probe_answered and expected_probe is not None
             assert sigpipe_ignored
+            assert input_mapping is not None
             assert read_calls > 0
             print(f"argc={argc} envc={envc} stack-top={selected:#x} argv={argv:#x} envp={envp:#x} tls={tls:#x} exit={os.WEXITSTATUS(status)}")
             return os.WEXITSTATUS(status)
@@ -191,6 +193,9 @@ def trace(exe, stream, output, populated):
                             for address in range(0x47efb0, 0x47efe0, 8)]
                 assert contents == [limit_register, limit_register, stack_top, 1,
                                     limit_register, stack_top], contents
+            if pc - 4 == 0x410b50 and input_mapping is None:
+                assert number == 222
+                assert args == [0, 1 << 20, 3, 0x22, (1 << 64) - 1, 0], args
             if pc - 4 == 0x4383b4:
                 frame = _sp + 16
                 registers = general_registers(pid)
@@ -206,6 +211,11 @@ def trace(exe, stream, output, populated):
                 assert number == 63 and args[:3] == [0, destination, available]
                 assert ptrace(PTRACE_PEEKDATA, pid, frame + 1384) == available
                 assert ptrace(PTRACE_PEEKDATA, pid, frame + 1392) == destination
+                if read_calls == 0:
+                    assert base == input_mapping + 64 and capacity == 524288 and used == 0
+                    assert ptrace(PTRACE_PEEKDATA, pid, base - 16) == input_mapping
+                    assert ptrace(PTRACE_PEEKDATA, pid, base - 8) == input_mapping + (1 << 20)
+                    print(f"initial read buffer={base:#x}, mapping header checked")
                 read_calls += 1
         elif op == PTRACE_SYSCALL_INFO_EXIT:
             result, is_error = struct.unpack_from("=qB", info, 24)
@@ -232,6 +242,10 @@ def trace(exe, stream, output, populated):
                 assert result == 0 and not is_error, (result, is_error)
                 sigpipe_ignored = True
                 print(f"SIGPIPE ignored at {pc - 4:#x}, restored SP={sp:#x}, stack TLS checked")
+            if pc - 4 == 0x410b50 and pending == 222 and input_mapping is None:
+                assert not is_error and result > 0 and result % 65536 == 0
+                input_mapping = result
+                print(f"first mmap: 1048576 bytes, base={result:#x}, 64 KiB aligned")
             if pc - 4 == 0x4383b4 and pending == 63:
                 print(f"stdin {read_calls}: capacity={capacity} used={used} count={available} result={result}")
             pending = None

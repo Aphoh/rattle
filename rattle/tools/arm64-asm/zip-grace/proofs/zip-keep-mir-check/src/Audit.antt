@@ -1,0 +1,126 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Follow the evaluated keep body through Rattle's actual world transitions.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌
+from RattleDenotation.Operations use AtomicOp, Room, atomic, for_frame, for_tables, on_world, plain, reserve
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.Layout.Scalars use pointer_layout
+from RattleLanguage.MemoryOp use allocate_stack, find_static, free_stack
+from RattleLanguage.Options use repeat
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Value use Pointer, Value, ptr, unit
+from RattleMachine.History use empty_history
+from RattleMachine.World use World, perform
+from RattleMachineTests.Run use memory_choice
+from RattleMachineTests.Script use Script, choose_script, no_scripts, op_script, ret_script, scripted_enter
+from RattleMemory.Memory use Memory, load_bytes, pointer_into
+from RattleMemory.Result use Result, done, undefined, impossible, ◌>>=◌
+from RattleTrees.Node use fin
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from ZipGraceAllocatorMir.State use kept_base, target
+from ZipGraceFirstAllocator.MirNull use null_pointer
+from ZipGraceKeepMir.Machine use cache_memory, first_base, first_id, invocation, program, second_base, second_id
+
+pub data KeepEffect : Type 0 where
+    reserves : Room → KeepEffect
+    locates : ℕ → Pointer → KeepEffect
+    reads : Pointer → (size : ℕ) → Option ℕ → KeepEffect
+    allocates : (size align : ℕ) → Pointer → KeepEffect
+    compares : Pointer → (size expected : ℕ) → (sent received : Option ℕ) → KeepEffect
+    frees : Pointer → (size : ℕ) → KeepEffect
+
+pub record Finished : Type 0 where
+    pub value : Value
+    pub effects : List KeepEffect
+    pub world : World
+
+abbrev pub noted : KeepEffect → Finished → Finished
+noted event rest = record rest { effects = event ∷ rest.effects }
+
+abbrev pub initial_world : World
+initial_world = record { memory = cache_memory; history = empty_history; sleepers = []; trace = [] }
+
+abbrev pub number : ℕ → Bytes → Option ℕ
+number = read_number target.endianness
+
+abbrev pub audit : (fuel : ℕ) → Script Value → World → Result Finished
+audit zero _ _ = impossible
+audit (suc _) (ret_script val) w = done (record { value = val; effects = []; world = w })
+audit (suc fuel) (choose_script (fin zero) next) w = audit fuel (next (0, omega)) w
+audit (suc fuel) (op_script (inl (reserve room)) next) w =
+    audit fuel (next tt) w >>= λ rest. done (noted (reserves room) rest)
+audit (suc fuel) (op_script (inl (on_world (plain (find_static id)))) next) w =
+    perform target 0 (plain (find_static id)) tt w >>= λ got.
+      audit fuel (next got.0) got.1 >>= λ rest. done (noted (locates id got.0) rest)
+audit (suc fuel) (op_script (inl (on_world (atomic acquire_release AtomicOp.atomic_load address size))) next) w =
+    perform target 0 (atomic acquire_release AtomicOp.atomic_load address size) 0 w >>= λ got.
+      audit fuel (next got.0) got.1 >>= λ rest. done (noted (reads address size (number size got.0)) rest)
+audit (suc fuel) (op_script (inl (on_world (plain (allocate_stack size align)))) next) w =
+    let op = allocate_stack size align in
+    perform target 0 (plain op) (memory_choice w.memory op) w >>= λ got.
+      audit fuel (next got.0) got.1 >>= λ rest. done (noted (allocates size align got.0) rest)
+audit (suc fuel) (op_script (inl (on_world (atomic acquire_release (AtomicOp.compare_exchange expected bytes) address size))) next) w =
+    perform target 0 (atomic acquire_release (AtomicOp.compare_exchange expected bytes) address size) 0 w >>= λ got.
+      audit fuel (next got.0) got.1 >>= λ rest.
+        done (noted (compares address size expected (number size bytes) (number size got.0)) rest)
+audit (suc fuel) (op_script (inl (on_world (plain (free_stack address size)))) next) w =
+    perform target 0 (plain (free_stack address size)) tt w >>= λ got.
+      audit fuel (next got.0) got.1 >>= λ rest. done (noted (frees address size) rest)
+audit (suc _) _ _ = undefined
+
+abbrev pub inspected : Result Finished
+inspected = audit 160 (scripted_enter program (no_scripts program) invocation).script initial_world
+
+abbrev pub first_pointer : Pointer
+first_pointer = pointer_into 0 first_base
+
+abbrev pub second_pointer : Pointer
+second_pointer = pointer_into 1 second_base
+
+abbrev pub temp_first : Pointer
+temp_first = pointer_into 3 0x47d000
+
+abbrev pub temp_second : Pointer
+temp_second = pointer_into 4 0x47d000
+
+abbrev pub expected : List KeepEffect
+expected =
+    reserves for_frame ∷ reserves for_tables ∷
+    locates first_id first_pointer ∷ reads first_pointer 8 (some 0) ∷
+    allocates 16 8 temp_first ∷ compares first_pointer 8 0 (some 0) (some 0) ∷ frees temp_first 16 ∷
+    locates second_id second_pointer ∷ reads second_pointer 8 (some 0) ∷
+    allocates 16 8 temp_second ∷ compares second_pointer 8 0 (some 0) (some 0) ∷ frees temp_second 16 ∷ []
+
+abbrev pub answers : Result Finished → Option (Value × List KeepEffect)
+answers (done result) = some (result.value, result.effects)
+answers _ = none
+
+pub exact_effects : answers inspected ≡ some (unit, expected)
+exact_effects = refl
+
+abbrev pub controls : Memory → Option ℕ × Option ℕ
+controls memory =
+    let read : Pointer → Option ℕ = λ p. elim (load_bytes memory p 8 8) [ done bytes ↦ number 8 bytes | _ ↦ none ] in
+    (read first_pointer, read second_pointer)
+
+abbrev pub cache : Memory → (count start : ℕ) → List (Option Value)
+cache memory zero start = []
+cache memory (suc n) start =
+    let slot = pointer_into 2 (kept_base + 8 * start) in
+    (elim (load_bytes memory slot 8 8) [ done bytes ↦ (pointer_layout target 0).decode bytes | _ ↦ none ])
+      ∷ cache memory n (suc start)
+
+pub initially_zero_controls : controls cache_memory ≡ (some 0, some 0)
+initially_zero_controls = refl
+
+pub initially_zero_cache : cache cache_memory 85 0 ≡ repeat 85 (some (ptr null_pointer))
+initially_zero_cache = refl
+
+abbrev pub final_words : Result Finished → Option ((Option ℕ × Option ℕ) × List (Option Value))
+final_words (done result) = some (controls result.world.memory, cache result.world.memory 85 0)
+final_words _ = none
+
+pub unchanged_words : final_words inspected ≡ some ((some 0, some 0), repeat 85 (some (ptr null_pointer)))
+unchanged_words = refl

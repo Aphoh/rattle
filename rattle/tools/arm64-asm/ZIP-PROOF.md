@@ -70,7 +70,9 @@ byte-specific proofs and rerun the native tests on the new file.
    and reaches `__rt_main` or the linked `SIGTRAP`. Given stack
    headroom, the successful path continues through the first allocator's
    empty-cache scan and return, completes the null `heap::alloc::kept::keep`
-   path, and reaches the first mapping call.
+   path, and reaches the exact first `mmap` instruction. The captured
+   MIR's pending request and the linked runtime's raw and rounded
+   lengths each specify 1 MiB, or sixteen Grace pages.
    The executable runner theorem covers the first scan iteration.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
@@ -94,6 +96,11 @@ byte-specific proofs and rerun the native tests on the new file.
    length, result slot and return address. The captured MIR constructs
    and passes a slice with the matching pointer and length. Establishing
    the descriptor and ownership throughout the read loop remains open.
+   Given the descriptor, the loop-header proof checks the remaining
+   capacity against the 256 KiB growth threshold and reaches the
+   blocking read when the available space meets that threshold.
+   The decoder prologue checks its 3,968-byte frame guard and saves
+   the input address and length, result address, and actual link.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -120,15 +127,15 @@ byte-specific proofs and rerun the native tests on the new file.
    the initial writable window and stack premises. It proves exact byte
    effects and stack lifetimes. For longer runs, the MIR denotation
    now reduces to two checked copy loops with explicit temporary
-   allocations, loads, stores, and frees. A simulation connects those
-   loops to the native return given explicit source memory-operation and
-   history witnesses. Deriving those witnesses from the caller's initial
-   window and stack state remains open.
+   allocations, loads, stores, and frees. The shared simulation now
+   derives the long-run memory operations and access history from the
+   initial window, stack layouts, and clean text history. The caller
+   still needs to establish those entry premises.
    The linked `rt_f27` near-match dispatch follows the guards, helper
    call, result store, and join. Its shared proof takes the actual MIR
    call step and resumes the caller with the helper's exit witness. The
-   short distance-one proof also composes with that caller for runs of
-   2 through 15 bytes.
+   distance-one proof also composes with that caller for all runs
+   greater than one byte.
    The decoder still needs to establish the helper entry and lift the
    native guard and resume to the shared state.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the
@@ -143,8 +150,11 @@ byte-specific proofs and rerun the native tests on the new file.
    its linked address. The paired theorem checks the slot addresses,
    the null result, and the empty-cache postcondition. The next native
    call loads and performs a zero-to-zero compare-and-swap on each of
-   the two cache control words, returns and reaches the mapping call.
-   The mapping call's execution and continuation remain open.
+   the two cache control words. The paired source run checks both
+   accesses and the unchanged slots at return. The first mapping
+   request's success and ENOMEM steps are checked in the native and
+   shared process relations under their page, availability, and host
+   premises. The allocator's continuation after the reply remains open.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -177,7 +187,7 @@ byte-specific proofs and rerun the native tests on the new file.
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
 | Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
-| Optimized decoder's near-match dispatch | Checked native guards, call, helper return and join. The shared proof uses the helper's entry premises, including on distance-one runs of 2–15 bytes. |
+| Optimized decoder's near-match dispatch | Checked native guards, call, helper return and join. The shared proof includes every distance-one helper call under explicit initial ABI, window, stack, and memory premises. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

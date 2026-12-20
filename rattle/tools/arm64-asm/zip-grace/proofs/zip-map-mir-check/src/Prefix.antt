@@ -1,0 +1,156 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Use the Rattle machine's proof-producing stepper, pausing before it answers map_pages.
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleDenotation.Operations use AtomicOp, Invocation, Room, atomic, for_frame, for_tables, on_memory, on_world, plain, reserve
+from RattleLanguage.Bytes use read_number
+from RattleLanguage.MemoryOp use MemoryAnswer, find_static, map_pages
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.Machine use Starts, State, Steps, first_step, is_asleep, no_steps, schedules, start
+from RattleMachine.History use empty_history
+from RattleMachine.World use World, perform
+from RattleMachineTests.Run use ScriptCaller, ScriptState, advance, by_cases, first_state, live, state_of,
+    thread_of, thread_present
+from RattleMachineTests.Script use Script, no_scripts, op_script
+from RattleTrees.Proofs.Tree use root-node
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, none
+from RattleMemory.Memory use pointer_into
+from RattleMemory.Result use done
+from ZipGraceAllocatorMir.State use target
+from std.Path use ap, refl, subst, ◌≡◌, ◌∙◌
+from ZipGraceMapMir.Machine use filled_base, filled_id, invocation, loaded_memory, loaded_statics, placement, program
+
+abbrev pub before_map : (size : ℕ) →
+    (MemoryAnswer (map_pages size) → Script Value) → List ScriptCaller → World → State
+before_map size next callers world =
+    state_of program (no_scripts program)
+        (live [(op_script (inl (on_memory (map_pages size))) next, callers)] world)
+
+pub data BeforeEffect : Type 0 where
+    enters : Invocation → BeforeEffect
+    reserves : Room → BeforeEffect
+    finds : ℕ → BeforeEffect
+    loads : Pointer → ℕ → BeforeEffect
+
+abbrev pub effect : Script Value → Option BeforeEffect
+effect (op_script (inr called) _) = some (enters called)
+effect (op_script (inl (reserve room)) _) = some (reserves room)
+effect (op_script (inl (on_world (plain (find_static id)))) _) = some (finds id)
+effect (op_script (inl (on_world (atomic acquire_release AtomicOp.atomic_load addr size))) _) =
+    some (loads addr size)
+effect _ = none
+
+pub record Pending (before : State) : Type 0 where
+    pub size : ℕ
+    pub next : MemoryAnswer (map_pages size) → Script Value
+    pub callers : List ScriptCaller
+    pub world : World
+    pub effects : List BeforeEffect
+    pub walked : Unit {0} → Steps program before (before_map size next callers world)
+
+abbrev pub MachineState : Type 0
+MachineState = ScriptState program (no_scripts program)
+
+abbrev pub before : MachineState
+before = first_state program (no_scripts program) invocation [] loaded_memory
+
+abbrev pub prefix : (fuel : ℕ) → (s : MachineState) → Option (Pending (state_of program (no_scripts program) s))
+prefix zero _ = none
+prefix (suc fuel) (live [ (op_script (inl (on_world (plain (map_pages size)))) next, callers) ] world) =
+    some (record { size = size; next = next; callers = callers; world = world; effects = []; walked = λ _. no_steps _ })
+prefix (suc fuel) (live [ thread ] world) =
+    elim (effect thread.0) [
+      none ↦ none
+    | some seen ↦ by_cases (is_asleep world 0) (λ _. none) λ awake.
+      elim (advance program (no_scripts program) [ thread ] world 0 0 thread.0 thread.1) [
+         none ↦ none
+       | some (after, proof) ↦ elim (prefix fuel after) [
+            none ↦ none
+          | some rest ↦ some (record {
+              size = rest.size; next = rest.next; callers = rest.callers; world = rest.world;
+              effects = seen ∷ rest.effects;
+              walked = λ _. first_step
+                (schedules _ world 0 (thread_of thread) (thread_present [ thread ] 0 thread refl)
+                    (awake tt) (proof tt)) (rest.walked tt);
+              })
+          ]
+      ]
+    ]
+prefix (suc _) _ = none
+
+abbrev pub checked_prefix : Option (Pending (state_of program (no_scripts program) before))
+checked_prefix = prefix 42 before
+
+abbrev pub expected_bytes : ℕ
+expected_bytes = 1048576
+
+abbrev pub answer : Option (Pending (state_of program (no_scripts program) before)) →
+    Option ℕ
+answer (some pending) = some pending.size
+answer none = none
+
+pub checks_requested_size : answer checked_prefix ≡ some expected_bytes
+checks_requested_size = refl
+
+abbrev pub effects_of : Option (Pending (state_of program (no_scripts program) before)) →
+    Option (List BeforeEffect)
+effects_of (some p) = some p.effects
+effects_of none = none
+
+pub checks_effects : effects_of checked_prefix ≡
+    some (enters invocation ∷ reserves for_frame ∷ reserves for_tables ∷ finds filled_id ∷
+        loads (pointer_into 1 filled_base) 8 ∷ [])
+checks_effects = refl
+
+pub record MapRequest : Type 0 where
+    pub initial : State
+    pub begins : Starts program invocation initial
+    pub next : MemoryAnswer (map_pages expected_bytes) → Script Value
+    pub callers : List ScriptCaller
+    pub world : World
+    pub steps : Steps program initial (before_map expected_bytes next callers world)
+
+pub first_map_request : MapRequest
+first_map_request =
+    let pending : (p : Pending (state_of program (no_scripts program) before)) ×
+        (p.size ≡ expected_bytes) =
+        elim checked_prefix as (λ p. answer p ≡ some expected_bytes →
+          (q : Pending (state_of program (no_scripts program) before)) × (q.size ≡ expected_bytes)) [
+          some p ↦ λ agrees. (p, std.Option.some-injective p.size expected_bytes agrees)
+        | none ↦ λ invalid. absurd cc
+        ] checks_requested_size in
+    let ready = subst (λ size.
+        (next : MemoryAnswer (map_pages size) → Script Value) ×
+          Steps program (state_of program (no_scripts program) before)
+              (before_map size next pending.0.callers pending.0.world))
+        pending.1 (pending.0.next, pending.0.walked tt) in
+    record {
+        initial = state_of program (no_scripts program) before;
+        begins = (placement, ap (start invocation) loaded_statics ∙ rw root-node);
+        next = ready.0; callers = pending.0.callers; world = pending.0.world; steps = ready.1;
+    }
+
+
+abbrev pub empty_world : World
+empty_world = record { memory = loaded_memory; history = empty_history; sleepers = []; trace = [] }
+
+abbrev pub load_filled_word : Option ℕ
+load_filled_word =
+    elim (perform target 0 (atomic acquire_release AtomicOp.atomic_load (pointer_into 1 filled_base) 8)
+        0 empty_world) [
+      done (bytes, _) ↦ read_number target.endianness 8 bytes
+    | _ ↦ none
+    ]
+
+pub filled_starts_zero : load_filled_word ≡ some 0
+filled_starts_zero = refl
+
+pub no_platform_events : first_map_request.world.trace ≡ []
+unfolding first_map_request
+no_platform_events = refl
+
+pub no_memory_writes : first_map_request.world.memory ≡ loaded_memory
+unfolding first_map_request
+no_memory_writes = refl
