@@ -1,0 +1,193 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Running a Linux-model run of ordinary instructions inside `RattleThreads.Start.Prepares`.
+-- A Linux state mirrors a `Cpu` when it has the `Cpu`'s registers, no pending store-exclusive
+-- failures, and a memory with the same permissions and bytes as the lifted one. Every step of a
+-- Linux run with no `svc` and no exclusive store is then the processor's only step, from the
+-- mirrored `Cpu` to one that mirrors the next Linux state.
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem, Mem-canExec, Mem-perm, Mem-read32, Mem-read8, Option-r, Option-w, Option-x, Perm, cellPerm, vmMetaUnit}
+use AArch64.Proofs.Area.{Area, Away, Each, SameRead, SameWrite, Writable, allPerm_same}
+use AArch64.Proofs.FootExec.{exec_frame, exec_perm, exec_reads, exec_rights, exec_stores, footprint_reframe, stores_within}
+use AArch64.Proofs.FootFails.{exec_fails, keepsFails}
+use AArch64.Proofs.Footprint.{footprint, reframe}
+use AArch64.Semantics.{SvcRel, Steps, exec, exec_svc, fetchMem, halt_unmapped, isSvc0, stay, step}
+use AArch64.State.{CpuState, Running, setStatus}
+use AArch64.Syntax.{Instr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{addBits, addNat, false, true, ◌#◌, ◌+◌, ◌&&◌, !◌}
+from Arm64Refinement.A64ExecSim use away_of, each_at, each_in, in_area, meta_unit, read8_cells
+from Arm64Refinement.A64Footprint use each_map
+from Arm64Refinement.Processor use Abi, Fits, MayRun, Registers, Step, aarch64, fetched, lift, perm
+from Arm64Refinement.Run use Model, Moves, Shape, Stands, advance, shape_of
+from Arm64Refinement.RunsSym use Unwritten, step_unwritten
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range
+from RattleThreads.Machine use Host
+from RattleThreads.Start use Prepares, prepares_more, rights_with
+from std.List use []
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Two memories with the same permission and byte everywhere.
+abbrev pub MemSame : Mem (Unit {0}) → Mem (Unit {0}) → Type 0
+MemSame m m' = (a : Bits 64) → (Mem-perm m a ≡ Mem-perm m' a) × (Mem-read8 m a ≡ Mem-read8 m' a)
+
+pub mem_same_sym : (m m' : Mem (Unit {0})) → MemSame m m' → MemSame m' m
+mem_same_sym m m' h a = (sym (h a).0, sym (h a).1)
+
+pub fetch_same : {O O' : Type 0} (m m' : Mem (Unit {0})) → MemSame m m' → (pc : Bits 64)
+    → fetchMem {OsExt = O} m pc ≡ fetchMem {OsExt = O'} m' pc
+unfolding fetchMem Mem-canExec Mem-read32
+fetch_same m m' h pc =
+    rw (allPerm_same m m' Option-x pc 4 (λ i lt. ap Option-x (h (pc + i # 64)).0),
+        (h (pc + 3 # 64)).1, (h (pc + 2 # 64)).1, (h (pc + 1 # 64)).1, (h (pc + 0 # 64)).1) refl
+
+each_all : (A : Area) (Q : Bits 64 → Type 0) → ((a : Bits 64) → Q a) → Each A Q
+each_all A Q f = each_map A (λ a. in_area A a ≡ true) Q (λ x _. f x) (each_in A)
+
+pub stands_lift : (image : Image) (rights : Rights) (cpu : Cpu Registers)
+    → Stands image rights cpu (lift image rights cpu [])
+unfolding lift
+stands_lift image rights cpu fails = refl
+
+perm_unit : (p q : Option (Perm × Unit {0})) (v w : Bits 8)
+    → cellPerm (some (p, v)) ≡ cellPerm (some (q, w)) → p ≡ q
+unfolding cellPerm
+perm_unit none none v w e = refl
+perm_unit none (some q) v w e = absurd (cc e)
+perm_unit (some p) none v w e = absurd (cc e)
+perm_unit (some p) (some q) v w e = ap (λ z. some (z, tt)) (some-injective p.0 q.0 e)
+
+read8_of : (m : Mem (Unit {0})) (a : Bits 64) (c : Option (Perm × Unit {0}) × Bits 8)
+    → m.cells a ≡ some c → Mem-read8 m a ≡ c.1
+unfolding Mem-read8
+read8_of m a c e = rw e refl
+
+shape_cell : (image : Image) (rights : Rights) (m : Mem (Unit {0})) (a : Bits 64)
+    (c : Option (Option (Perm × Unit {0}) × Bits 8))
+    → m.cells a ≡ c
+    → cellPerm c ≡ cellPerm (some (perm image rights (Bits.toNat a), Mem-read8 m a))
+    → (m.cells a ≡ none → ⊥)
+    → m.cells a ≡ some (perm image rights (Bits.toNat a), Mem-read8 m a)
+shape_cell image rights m a none e hp hn = absurd (hn e)
+shape_cell image rights m a (some c) e hp hn =
+    e ∙ ap (λ p. some (p, c.1)) (perm_unit c.0 _ c.1 _ hp)
+      ∙ ap (λ v. some (perm image rights (Bits.toNat a), v)) (sym (read8_of m a c e))
+
+-- The Linux state `s` mirrors `cpu`.
+abbrev pub Mirrors : {O : Type 0} → Image → Rights → CpuState O (Unit {0}) → Cpu Registers → Type 0
+Mirrors {O} image rights s cpu =
+    (reframe s (lift image rights cpu []).mem tt ≡ lift image rights cpu [])
+    × MemSame s.mem (lift image rights cpu []).mem
+
+mod _ {O : Type 0} (image : Image) (rights : Rights) where
+  pub mirror_fetch : {s : CpuState O (Unit {0})} {cpu : Cpu Registers} {i : Instr}
+      → Mirrors image rights s cpu → fetchMem {OsExt = O} s.mem s.pc ≡ some i → fetched image rights cpu ≡ some i
+  unfolding fetched reframe lift
+  mirror_fetch {s} {cpu} mir f =
+      let M = lift image rights cpu [] in
+      ap (fetchMem {OsExt = Unit {0}} M.mem) (sym (ap (λ (z : Model). z.pc) mir.0))
+        ∙ fetch_same M.mem s.mem (mem_same_sym _ _ mir.1) s.pc ∙ f
+
+  pub mirror_step : {s : CpuState O (Unit {0})} {cpu : Cpu Registers} (i : Instr)
+      → Mirrors image rights s cpu
+      → fetchMem {OsExt = O} s.mem s.pc ≡ some i
+      → isSvc0 i ≡ false
+      → keepsFails i ≡ true
+      → Fits rights i (lift image rights cpu [])
+      → (execInstPure i s).status ≡ Running
+      → MayRun image rights cpu
+        × ((next : Cpu Registers) → Step image rights cpu next
+            → Mirrors image rights (execInstPure i s) next × Unwritten rights cpu next)
+  unfolding reframe Mem-perm cellPerm perm Option-w Option-x lift fetched
+  mirror_step {s} {cpu} i mir f nsvc keep fits run1 =
+      let M : Model = lift image rights cpu [] in
+      let s1 = execInstPure i s in
+      let ag = mir.0 in
+      let ms = mir.1 in
+      let sr : Each (footprint i s).reads (SameRead s.mem M.mem) =
+          each_all _ _ (λ a. ((ms a).1, ap Option-r (ms a).0, meta_unit s.mem a ∙ sym (meta_unit M.mem a))) in
+      let sw : Each (footprint i s).writes (SameWrite s.mem M.mem) =
+          each_all _ _ (λ a. ap (λ P. Option-w P && ! Option-x P) (ms a).0) in
+      let t : Model = execInstPure i M in
+      let er = exec_reads i s M.mem tt sr sw in
+      let et : t ≡ reframe s1 t.mem tt =
+          subst (λ z. execInstPure i z ≡ reframe s1 (execInstPure i z).mem tt) ag er in
+      let fM : fetchMem {OsExt = Unit {0}} M.mem M.pc ≡ some i = mirror_fetch {s = s} {cpu = cpu} mir f in
+      let runT : t.status ≡ Running = ap (λ (z : Model). z.status) et ∙ run1 in
+      let fpM : footprint i M ≡ footprint i s = ap (footprint i) (sym ag) ∙ footprint_reframe i s M.mem tt in
+      let shapeM : Shape image rights M.mem = shape_of image rights {s = M} (stands_lift image rights cpu) in
+      let wrM : Each (footprint i M).stores (Writable M.mem) =
+          stores_within i M (Writable M.mem) (exec_rights i M runT).1 in
+      let shapeT : Shape image rights t.mem = λ a.
+          shape_cell image rights t.mem a (t.mem.cells a) refl
+            (exec_perm i M a ∙ ap cellPerm (shapeM a))
+            (λ hn. by_test (in_area (footprint i M).stores a)
+              (λ y. let wa = each_at _ (Writable M.mem) a wrM y in
+                absurd (grind_qf (wa, exec_perm i M a, hn)))
+              (λ nf. absurd (cc (sym hn ∙ exec_frame i M a (away_of _ a nf) ∙ shapeM a)))) in
+      let movesT : Moves image rights M.mem t.mem = λ a fx.
+          by_test (in_area (footprint i M).stores a)
+            (λ y. let wa = each_at _ (Writable M.mem) a wrM y in
+              absurd (grind_qf (wa, shapeM a, fx)))
+            (λ nf. read8_cells _ _ a (exec_frame i M a (away_of _ a nf))) in
+      let go = advance image rights cpu M t i fits (stands_lift image rights cpu) fM nsvc
+          (λ fails. exec_fails i M fails keep) runT shapeT movesT in
+      (go.0, λ next st.
+        let o = go.1 next st in
+        let st0 : lift image rights next [] ≡ record t { exclFails = [] } = o.1 [] in
+        let ef : s1.exclFails ≡ [] =
+            ap (λ (z : CpuState O (Unit {0})). z.exclFails) (exec_fails i s s.exclFails keep)
+              ∙ ap (λ (z : Model). z.exclFails) ag in
+        let mid : reframe s1 t.mem tt ≡ record t { exclFails = [] } =
+            ap (λ e. record (reframe s1 t.mem tt) { exclFails = e }) ef
+              ∙ sym (ap (λ (z : Model). record z { exclFails = [] }) et) in
+        let regs_ok : reframe s1 (lift image rights next []).mem tt ≡ lift image rights next [] =
+            ap (λ (z : Model). reframe s1 z.mem tt) st0 ∙ mid ∙ sym st0 in
+        let msT : MemSame s1.mem t.mem = λ a.
+            (exec_perm i s a ∙ (ms a).0 ∙ sym (exec_perm i M a),
+             by_test (in_area (footprint i s).stores a)
+               (λ y. each_at _ _ a (exec_stores i s M.mem tt sr sw run1) y
+                 ∙ ap (λ z. Mem-read8 (execInstPure i z).mem a) ag)
+               (λ nf. read8_cells _ _ a (exec_frame i s a (away_of _ a nf)) ∙ (ms a).1
+                 ∙ sym (read8_cells _ _ a (exec_frame i M a
+                     (subst (λ F. Away F.stores a) (sym fpM) (away_of _ a nf)))))) in
+        ((regs_ok, subst (λ m. MemSame s1.mem m) (sym (ap (λ (z : Model). z.mem) st0)) msT),
+          step_unwritten image rights cpu next st))
+
+mod _ {abi : Abi} (host : Host (aarch64 abi))
+    {Then : Range → Cpu (aarch64 abi).Registers → Type 0}
+    (given : Option Range)
+    {O : Type 0} (svc : SvcRel O (Unit {0}))
+    (no_svc : (a b : CpuState O (Unit {0})) → svc a b → ⊥)
+    (keeps : (cpu : Cpu Registers) (i : Instr)
+        → fetched host.image (rights_with host given) cpu ≡ some i → keepsFails i ≡ true) where
+
+  steps_running : {a b : CpuState O (Unit {0})} → Steps svc a b → b.status ≡ Running → a.status ≡ Running
+  steps_running (stay _) h = h
+  steps_running (step (exec r _ _) _) h = r
+  steps_running (step (exec_svc r _ _) _) h = r
+  steps_running (step (halt_unmapped r _) _) h = r
+
+  -- A Linux run with no `svc` and no exclusive store, from a state that mirrors `cpu`.
+  pub prepares_linux : {s s' : CpuState O (Unit {0})} → Steps svc s s' → s'.status ≡ Running
+      → {cpu : Cpu (aarch64 abi).Registers}
+      → Mirrors host.image (rights_with host given) s cpu
+      → ((next : Cpu (aarch64 abi).Registers)
+          → Mirrors host.image (rights_with host given) s' next
+          → Unwritten (rights_with host given) cpu next
+          → Prepares host Then given next)
+      → Prepares host Then given cpu
+  unfolding setStatus
+  prepares_linux (stay _) fin mir rest = rest _ mir (λ _ _. refl)
+  prepares_linux (step (exec {inst = i} r f n) more) fin {cpu} mir rest =
+      let rights = rights_with host given in
+      let go = mirror_step host.image rights i mir f n
+          (keeps cpu i (mirror_fetch host.image rights mir f)) tt (steps_running more fin) in
+      prepares_more go.0 (λ next st.
+        let o = go.1 next st in
+        prepares_linux more fin o.0 (λ n2 m2 u2. rest n2 m2 (λ a nw. u2 a nw ∙ o.1 a nw)))
+  prepares_linux (step (exec_svc r f e) more) fin mir rest = absurd (no_svc _ _ e.1)
+  prepares_linux (step (halt_unmapped r f) more) fin mir rest = absurd (cc (steps_running more fin))
