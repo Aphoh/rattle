@@ -208,9 +208,9 @@ theorem parse_image {size code} {f : File} (is : f = .ofList (header size ++ cod
     simp only [Elf.stop, image, reduceCtorEq, if_false, codeSegment, stackSegment,
       Elf.Segment.pageEnd, List.foldl, stackTop, pageBytes, ← whole] at this ⊢
     omega
-  simp only [Elf.parse, Option.ite_none_right_eq_some, Option.bind_eq_some_iff,
+  simp only [Elf.parse, Elf.parseFor, Option.ite_none_right_eq_some, Option.bind_eq_some_iff,
     Option.filter_eq_some_iff, room, and_true]
-  simp [Elf.isElf, Elf.Kind.parse, Elf.ofHeaders, Elf.phoff, File.uint, image,
+  simp [Elf.isElfFor, Elf.Kind.parse, Elf.ofHeaders, Elf.phoff, File.uint, image,
     Elf.ProgramHeader.isLoad, Elf.ProgramHeader.isInterpreter, Elf.ProgramHeader.isStack,
     PT_INTERP, PT_GNU_STACK, ofBytes_toBytes, words, others, headers, ordered, plain, filled]
   simp [Elf.Segment.valid, Elf.Segment.inFile, Elf.Segment.addrOfOffset, Elf.firstSegmentOk,
