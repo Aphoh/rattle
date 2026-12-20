@@ -3,7 +3,7 @@
 -- PT_LOAD segments mapped by whole pages, the first stack with argc, argv, envp and auxv, every
 -- register zero, and pc at the entry. Where the stack lies is the `Launch`. Linux would choose it at
 -- random; the layout within it is the one below. No vDSO is mapped.
-use AArch64.Linux.Abi.{AT_ENTRY, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, PageSize, SIG_DFL, pageBytes}
+use AArch64.Linux.Abi.{AT_ENTRY, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, PageSize, SIG_DFL, pageBytes}
 use AArch64.Linux.Process.{LinuxState, pages, wordByte}
 use AArch64.Memory.{Perm, Perm-rw}
 use AArch64.State.{Running}
@@ -156,14 +156,57 @@ segmentsOk p from (g ∷ rest) lim =
 unfoldable pub stackGap : Nat
 stackGap = 131072
 
+-- `STACK_TOP` is `TASK_SIZE_64` (2^48), and `randomize_stack_top` (mm/util.c) takes it down by at
+-- most `STACK_RND_MASK` pages (0x3ffff of 4 KiB, or 0x3fff of 64 KiB), before `setup_arg_pages`
+-- aligns it to a page: the stack ends at most 1 GiB below 2^48 (x86's `stackHigh` is the same bound).
+unfoldable pub stackRandom : Nat
+stackRandom = 2 ^ 30
+
+-- `_STK_LIM`, and `ARG_MAX`: the room for arguments under a small stack limit.
+unfoldable pub stkLim : Nat
+stkLim = 0x800000
+
+unfoldable pub argMax : Nat
+argMax = 2 ^ 17
+
+-- The auxv words that `saved_auxv` holds (`AT_VECTOR_SIZE`) are fewer than 64 on arm64.
+unfoldable pub auxWords : Nat
+auxWords = 64
+
+-- Whether auxv holds AT_SECURE with value 1.
+unfoldable pub secure : List (Bits 64) → Bool
+secure [] = false
+secure (k ∷ []) = false
+secure (k ∷ v ∷ rest) = (k == AT_SECURE && v == 1 # 64) || secure rest
+
+unfoldable pub argLimit : Nat → Nat
+argLimit soft =
+    if leb (stkLim / 4 * 3) (soft / 4) then stkLim / 4 * 3
+    else if leb argMax (soft / 4) then soft / 4 else argMax
+
+-- The room for strings and pointers (`bprm_stack_limits`, fs/exec.c): 3/4 of `_STK_LIM`, at most a
+-- quarter of RLIMIT_STACK, at least `ARG_MAX`. In secure mode the limit may have been capped since.
+unfoldable pub argRoom : Launch → Nat
+argRoom l =
+    if secure l.aux && eqb (Bits.toNat l.stackSoft) stkLim then stkLim / 4 * 3 else argLimit (Bits.toNat l.stackSoft)
+
+-- Linux counts a pointer for each string before it copies them; the strings and those pointers fit
+-- in `argRoom`, and auxv fits in `saved_auxv` (x86's `Launch-argsFit`).
+unfoldable pub argsFit : Launch → Bool
+argsFit l =
+    leb (List.length (cStrings (l.args ++ l.env)) + 8 * (List.length l.args + List.length l.env)) (argRoom l)
+    && ltb (List.length l.aux) auxWords
+
 -- The launches that Linux may make of `img`: a page-aligned stack below 2^48, above the
 -- segments, with `stackGap` bytes free under the vector, 16 random bytes, and auxv in pairs.
 -- `mmap_min_addr` is at least a page, as `LSM_MMAP_MIN_ADDR` and `CONFIG_DEFAULT_MMAP_MIN_ADDR` are.
 -- `setup_arg_pages` (fs/exec.c) grows the stack VMA only to `rlim_cur & PAGE_MASK` bytes, so the
 -- soft RLIMIT_STACK must cover the stack in use plus `stackGap` (x86's `Launch-valid` asks the same).
+-- The stack ends within `stackRandom` of 2^48, and the arguments fit (`argsFit`).
 unfoldable pub launchOk : PageSize → Image → Launch → Bool
 launchOk p img l =
     eqb (l.top % pageBytes p) 0 && eqb (l.size % pageBytes p) 0 && leb l.top (2 ^ 48) && leb 4096 l.lowest && leb l.size l.top
     && eqb (List.length l.random) 16 && auxOk l.aux && leb (l.top - l.size + stackGap) (spAt p img l)
     && segmentsOk p 0 img.segments (l.top - l.size) && leb (Bits.toNat l.stackSoft) (Bits.toNat l.stackHard)
     && leb (l.top - pageDown p (spAt p img l) + stackGap) (Bits.toNat l.stackSoft / pageBytes p * pageBytes p)
+    && leb (2 ^ 48 - stackRandom) l.top && argsFit l
