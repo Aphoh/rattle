@@ -136,9 +136,12 @@ def ProgramHeader.isStack (h : ProgramHeader) : Bool := h.type == PT_GNU_STACK
 def ProgramHeader.isAligned (h : ProgramHeader) : Bool :=
   2 ^ 63 % h.alignment == 0 && pageBytes <ᵇ h.alignment
 
-/-- The magic number, 64-bit, little-endian, x86-64. -/
-def isElf (f : File) : Bool :=
-  64 ≤ᵇ f.size && f.uint 0 6 == 0x0102464C457F && f.uint 18 2 == EM_X86_64
+/-- The magic number, 64-bit, little-endian, for the ELF `machine`. -/
+def isElfFor (machine : Nat) (f : File) : Bool :=
+  64 ≤ᵇ f.size && f.uint 0 6 == 0x0102464C457F && f.uint 18 2 == machine
+
+/-- x86-64. -/
+def isElf (f : File) : Bool := isElfFor EM_X86_64 f
 
 def Kind.parse (f : File) : Option Kind :=
   if f.uint 16 2 == ET_EXEC then some .exec
@@ -253,10 +256,14 @@ def ofHeaders (f : File) (kind : Kind) (headers : List ProgramHeader) : Option E
         interpreter := interpreter.map (·.segment.path f) }
   else none
 
-/-- `none` for files not described here. Linux may still refuse to start the others. -/
-def parse (f : File) : Option Elf :=
-  if isElf f then (Kind.parse f).bind fun kind =>
+/-- `none` for files not described here, or not for the ELF `machine`. Linux may still refuse to
+start the others. -/
+def parseFor (machine : Nat) (f : File) : Option Elf :=
+  if isElfFor machine f then (Kind.parse f).bind fun kind =>
     ((programHeaders f).bind (ofHeaders f kind)).filter (·.fitsWith 0) else none
+
+/-- x86-64. -/
+def parse (f : File) : Option Elf := parseFor EM_X86_64 f
 
 /-- As `parse`, but only the pages of loaded segments count. -/
 def parseInterpreter (f : File) : Option Elf :=

@@ -203,7 +203,7 @@ theorem over_above {s : Segment} {old : List Segment} (own : a ≤ s.pageStart)
 
 theorem first_le {f e} (parsed : parse f = some e) (movable : e.kind = .dyn)
     (alone : e.interpreter = none) : ∀ g ∈ e.segments, firstAddr f / 4096 * 4096 ≤ g.addr := by
-  simp only [parse, ofHeaders, Option.ite_none_right_eq_some, Option.bind_eq_some_iff,
+  simp only [parse, parseFor, ofHeaders, Option.ite_none_right_eq_some, Option.bind_eq_some_iff,
     Option.filter_eq_some_iff, Option.some.injEq, Bool.and_eq_true] at parsed
   obtain ⟨_, _, _, ⟨_, table, ⟨⟨⟨⟨_, first⟩, _⟩, _⟩, _⟩, rfl⟩, _⟩ := parsed
   rw [firstAddr, table, Option.bind_some, ← List.head?_filter (p := ProgramHeader.isLoad)]
@@ -217,7 +217,7 @@ theorem first_le {f e} (parsed : parse f = some e) (movable : e.kind = .dyn)
   grind
 
 theorem first_lt {f e} (parsed : parse f = some e) : firstAddr f < e.stop := by
-  simp only [parse, ofHeaders, Option.ite_none_right_eq_some, Option.bind_eq_some_iff,
+  simp only [parse, parseFor, ofHeaders, Option.ite_none_right_eq_some, Option.bind_eq_some_iff,
     Option.filter_eq_some_iff, Option.some.injEq, Bool.and_eq_true] at parsed
   obtain ⟨_, _, _, ⟨_, table, ⟨⟨⟨⟨⟨valid, _⟩, first⟩, _⟩, _⟩, _⟩, rfl⟩, _⟩ := parsed
   rw [firstAddr, table, Option.bind_some, ← List.head?_filter]
@@ -245,7 +245,7 @@ abbrev Parsed (f : File) (e : Elf) : Prop := parse f = some e ∨ parseInterpret
 
 theorem Parsed.made {f e} (parsed : Parsed f e) :
     (∃ kind headers, ofHeaders f kind headers = some e) ∧ e.fitsWith 0 := by
-  simp only [Parsed, parse, parseInterpreter, Option.ite_none_right_eq_some,
+  simp only [Parsed, parse, parseFor, parseInterpreter, Option.ite_none_right_eq_some,
     Option.bind_eq_some_iff, Option.filter_eq_some_iff] at parsed
   obtain ⟨_, _, _, ⟨_, _, made⟩, fits⟩ | ⟨_, _, _, ⟨_, _, made⟩, fits⟩ := parsed
   all_goals exact ⟨⟨_, _, made⟩, fits⟩

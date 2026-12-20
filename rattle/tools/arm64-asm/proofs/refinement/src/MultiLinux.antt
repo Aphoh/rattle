@@ -1,59 +1,70 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Multi-threaded Linux on AArch64 as a platform of `RattleBehavior.Executable.IsCompiledFor`,
--- mirroring x86-64's `RunsAs` with kernel events (`KernelEvent`), ledger accounting for refused
--- thread spawns and mappings, and external fatal-signal filtering (`was_killed_by_signal`).
+-- mirroring x86-64's `RunsAs` with kernel events (`KernelEvent`), ledger accounting for requested
+-- resources and refused thread spawns/mappings, `deadlocked`/`overflowed` status, and external
+-- fatal-signal filtering (`was_killed_by_signal`).
 -- Threads are interleaved at instruction granularity under sequential consistency.
 
-from AArch64.Linux.Abi use PageSize, SIG_BLOCK, k4
-from AArch64.Linux.Load use Image, Launch, launchOk
-from AArch64.Linux.Process use Proc
+from AArch64.Linux.Abi use SIGTRAP, SIG_BLOCK, k4
+from AArch64.Linux.Load use Image, Launch, Segment, launchOk
 from AArch64.Linux.Threads use
-    KernelEvent, ProcStep, ProcSteps, ProcessState, ThreadState, ev_mmap_refused, ev_signal,
-    ev_ppoll, ev_sigprocmask, ev_spawn_refused, ev_write, p_clone, p_clone_invalid, p_clone_refused, p_exec, p_exit_group,
-    p_exit_thread, p_futex_again, p_futex_eintr, p_futex_fault, p_futex_invalid, p_futex_timeout,
-    p_futex_wait, p_futex_wake, p_halt_unmapped, p_sigprocmask, p_signal_fatal, p_signal_ignore,
-    p_signal_kill, p_svc_plain, startProcess, threadAt, WaitState, Ready, FutexWait, Dead
-from AArch64.Memory use vmMetaUnit
-from AArch64.Semantics use fetchMem
-from AArch64.State use ExecStatus, Exception, Exited, Halted, Running, udfFault
-from AArch64.Syntax use Instr, system
+    Dead, FutexWait, KernelEvent, ProcStep, ProcSteps, ProcessState, Ready, ThreadState, WaitState,
+    ev_mmap, ev_mmap_refused, ev_mremap, ev_munmap, ev_ppoll, ev_signal, ev_sigprocmask, ev_spawn,
+    ev_spawn_refused, ev_write, p_brk0, p_clone, p_clone_invalid, p_clone_refused, p_exec,
+    p_exit_group, p_exit_thread, p_futex_again, p_futex_eintr, p_futex_fault, p_futex_invalid,
+    p_futex_timeout, p_futex_wait, p_futex_wake, p_halt_unmapped, p_signal_fatal, p_signal_ignore,
+    p_signal_kill, p_sigprocmask, p_svc_plain, startProcess, threadAt
+from AArch64.State use ExecStatus, Exception, Exited, Running, Signaled, udfFault
+from AArch64.Memory use Perm, Perm-ro, Perm-rw, Perm-rx
 from Arm64Refinement.Convention use aarch64_linux
-from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.linux.specs.Settings use config_with_inputs, inputs_from
 from RattleBehavior.Behavior use
-    Allows, HangingCalls, IsSafe, Ledger, Snapshot, Source, Status, crashed, exited, overflowed,
-    panicked, running
-from RattleBehavior.Budget use RuntimeConfig
+    Allows, HangingCalls, IsSafe, Ledger, Snapshot, Source, Status, crashed, deadlocked, exited,
+    overflowed, panicked, running
+from RattleBehavior.Budget use Resource, RuntimeConfig, bytes_for, mapped_bytes, new_threads, unmappings
 from RattleBehavior.Executable use IsCompiledFor, MayShow, Platform
 from RattleBehavior.Locals use LocalsNeed
 from RattleDenotation.Platform use Event, SystemRequest, replied, requested
 from RattleDenotation.Program use Program
+from Rattle.linux.specs.Executable use HasNoWritableCodeOf
+from RattleLanguage.Options use is_some
 from RattleLanguage.Syntax use FunctionId, i64
 from RattleLanguage.Value use from_bits
 from RattleLinux.SystemCalls use linux_calls
 from X86.Base.Bits use Bits, toNat
 from X86.Init use eqBits, ◌#◌, ◌==◌
+from native.Bool use ltb
 from native.List use length
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use sym, ◌∙◌, ◌≡◌
+use X86User.Abi.Elf
+from X86User.Abi.Elf use File
+from X86User.Abi.ElfNumbers use EM_AARCH64
 
-abbrev pub is_brk0 : Option Instr → Bool
-is_brk0 (some (system true imm)) = imm == 0 # 16
-is_brk0 _ = false
+-- A thread can step unless it is dead or waits with no timeout.
+abbrev pub may_step : WaitState → Bool
+may_step Ready = true
+may_step (FutexWait _ timed) = timed
+may_step Dead = false
 
-abbrev pub any_at_brk0 : ProcessState → List ThreadState → Bool
-any_at_brk0 _ [] = false
-any_at_brk0 p (t ∷ ts) =
-    is_brk0 (fetchMem {OsExt = Proc} p.mem t.pc) || any_at_brk0 p ts
+-- Only another thread can make a stuck thread run (matching x86's `Observe.is_stuck`).
+abbrev pub all_stuck : List ThreadState → Bool
+all_stuck [] = true
+all_stuck (t ∷ ts) = not (may_step t.wait) && all_stuck ts
+
+abbrev pub is_signaled : ExecStatus → Bool
+is_signaled (Signaled _) = true
+is_signaled _ = false
 
 abbrev pub status_at_proc : ProcessState → Status
 status_at_proc p = elim p.status [
-  | Running ↦ running
+  | Running ↦ cond (all_stuck p.threads) deadlocked running
   | Exited code ↦ exited (toNat code)
-  | Halted ↦ cond (any_at_brk0 p p.threads) overflowed crashed
+  | Signaled sig ↦ cond (sig == SIGTRAP # 7) overflowed crashed
   | Exception udfFault ↦ panicked
   | _ ↦ crashed
 ]
@@ -115,25 +126,51 @@ abbrev pub events_of_kernel : List KernelEvent → List Event
 events_of_kernel [] = []
 events_of_kernel (ev ∷ rest) = event_of_kernel ev ++ events_of_kernel rest
 
--- Ledger accounting for refused thread spawns and refused mappings.
+-- Ledger accounting for requested resources and refused thread spawns/mappings (mirroring x86's `Observe.ledger_of`).
+abbrev pub count_mapped_bytes : List KernelEvent → ℕ
+count_mapped_bytes [] = 0
+count_mapped_bytes (ev_mmap _ _ len ∷ rest) = bytes_for len + count_mapped_bytes rest
+count_mapped_bytes (ev_mmap_refused _ len ∷ rest) = bytes_for len + count_mapped_bytes rest
+count_mapped_bytes (ev_mremap _ len ∷ rest) = bytes_for len + count_mapped_bytes rest
+count_mapped_bytes (_ ∷ rest) = count_mapped_bytes rest
+
+abbrev pub count_unmappings : List KernelEvent → ℕ
+count_unmappings [] = 0
+count_unmappings (ev_munmap _ _ _ ∷ rest) = suc (count_unmappings rest)
+count_unmappings (ev_mremap _ _ ∷ rest) = suc (count_unmappings rest)
+count_unmappings (_ ∷ rest) = count_unmappings rest
+
+abbrev pub count_new_threads : List KernelEvent → ℕ
+count_new_threads [] = 0
+count_new_threads (ev_spawn _ _ ∷ rest) = suc (count_new_threads rest)
+count_new_threads (ev_spawn_refused _ ∷ rest) = suc (count_new_threads rest)
+count_new_threads (_ ∷ rest) = count_new_threads rest
+
+abbrev pub asked_of_kernel : List KernelEvent → Resource → ℕ
+asked_of_kernel evs mapped_bytes = count_mapped_bytes evs
+asked_of_kernel evs unmappings = count_unmappings evs
+asked_of_kernel evs new_threads = count_new_threads evs
+
 abbrev pub count_refused_threads : List KernelEvent → ℕ
 count_refused_threads [] = 0
 count_refused_threads (ev_spawn_refused _ ∷ rest) = suc (count_refused_threads rest)
 count_refused_threads (_ ∷ rest) = count_refused_threads rest
 
-abbrev pub count_refused_maps : List KernelEvent → ℕ
-count_refused_maps [] = 0
-count_refused_maps (ev_mmap_refused _ ∷ rest) = suc (count_refused_maps rest)
-count_refused_maps (_ ∷ rest) = count_refused_maps rest
+abbrev pub count_refused_maps : (ℕ → Bool) → List KernelEvent → ℕ
+count_refused_maps _ [] = 0
+count_refused_maps has_size (ev_mmap_refused _ len ∷ rest) =
+    cond (ltb 0 (bytes_for len) && has_size (bytes_for len)) 1 0 + count_refused_maps has_size rest
+count_refused_maps has_size (_ ∷ rest) = count_refused_maps has_size rest
 
 abbrev pub ledger_of_kernel : List KernelEvent → Ledger
 ledger_of_kernel evs = record {
-  asked = λ _. 0;
-  refused_maps = λ _. count_refused_maps evs;
+  asked = asked_of_kernel evs;
+  refused_maps = λ has_size. count_refused_maps has_size evs;
   refused_threads = count_refused_threads evs;
 }
 
--- Whether a fatal signal arrived during the run (mirroring x86's `was_killed` / `IsNeverKilled`).
+-- Whether an external fatal signal arrived during the run (mirroring x86's `was_killed` / `IsNeverKilled`).
+-- `write`'s `SIGPIPE` emits `ev_sigpipe`, not `ev_signal`, so it is never masked as an external kill.
 abbrev pub was_killed_by_signal : List KernelEvent → Bool
 was_killed_by_signal [] = false
 was_killed_by_signal (ev_signal _ true ∷ _) = true
@@ -141,7 +178,7 @@ was_killed_by_signal (_ ∷ rest) = was_killed_by_signal rest
 
 abbrev pub multi_snapshot : ProcessState → List KernelEvent → Snapshot
 multi_snapshot now evs = record {
-  status = cond (was_killed_by_signal evs) running (status_at_proc now);
+  status = cond (is_signaled now.status && was_killed_by_signal evs) running (status_at_proc now);
   trace = events_of_kernel evs;
   ledger = ledger_of_kernel evs;
 }
@@ -151,7 +188,8 @@ abbrev pub IsMultiFinal : ProcessState → Type 0
 IsMultiFinal p = (ev : KernelEvent) (q : ProcessState) → ProcStep p ev q → ⊥
 
 pub exited_is_final : {p : ProcessState} {c : Bits 64} → p.status ≡ Exited c → IsMultiFinal p
-exited_is_final d _ _ (p_exec _ r _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_exec _ r _ _ _ _ _) = absurd (cc (sym d ∙ r))
+exited_is_final d _ _ (p_brk0 _ r _ _ _) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_halt_unmapped _ r _ _ _) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_svc_plain _ r _ _ _ _ _) = absurd (cc (sym d ∙ r))
 exited_is_final d _ _ (p_exit_group _ r _ _ _ _) = absurd (cc (sym d ∙ r))
@@ -179,7 +217,8 @@ Often P = (t : ℕ) → (u : ℕ) × (t ≤ u) × P u
 
 -- The thread that takes a step, if any.
 abbrev pub actor : {p q : ProcessState} {ev : KernelEvent} → ProcStep p ev q → Option ℕ
-actor (p_exec i _ _ _ _ _) = some i
+actor (p_exec i _ _ _ _ _ _) = some i
+actor (p_brk0 i _ _ _ _) = some i
 actor (p_halt_unmapped i _ _ _ _) = some i
 actor (p_svc_plain i _ _ _ _ _ _) = some i
 actor (p_exit_group i _ _ _ _ _) = some i
@@ -208,12 +247,6 @@ pub data RunStep : ProcessState → List KernelEvent → Option ℕ → ProcessS
 abbrev pub is_running : ExecStatus → Bool
 is_running Running = true
 is_running _ = false
-
--- A thread can step unless it is dead or waits with no timeout.
-abbrev pub may_step : WaitState → Bool
-may_step Ready = true
-may_step (FutexWait _ timed) = timed
-may_step Dead = false
 
 abbrev pub is_runnable : ProcessState → ℕ → Bool
 is_runnable p i =
@@ -278,3 +311,45 @@ aarch64_linux_multi_platform = record {
 
 abbrev pub IsMultiCompiledFrom : RuntimeConfig → Program → FunctionId → Image → Type 0
 IsMultiCompiledFrom = IsCompiledFor aarch64_linux_multi_platform
+
+-- ## The executable as the bytes of its ELF file
+
+-- What `execve` maps for a segment that `Elf.parseFor` reads.
+abbrev pub segment_of : Elf.Segment → Segment
+segment_of s = record {
+  offset = s.offset;
+  vaddr = s.addr;
+  filesz = s.fileSize;
+  memsz = s.memSize;
+  perm = cond s.writable Perm-rw (cond s.executable Perm-rx Perm-ro);
+}
+
+-- The image that `AArch64.Linux.Load` starts, of a file that `Elf.parseFor EM_AARCH64` reads as
+-- `elf`: its entry, where its program headers are mapped, its segments, and the file's bytes.
+abbrev pub image_of : File → Elf.Elf → Image
+image_of file elf = record {
+  entry = elf.entry # 64;
+  phdr = elf.phdr;
+  phnum = elf.phnum;
+  segments = map segment_of elf.segments;
+  file = Elf.File-get file;
+}
+
+-- As `IsMultiExecutableOf`, of the file itself: it is an AArch64 ELF with no writable code and no
+-- executable stack, and its image runs as MIR does.
+pub record IsMultiExecutableFile (source : Source) (file : File) : Type 0 where
+  pub parses : is_some (Elf.parseFor EM_AARCH64 file) ≡ true
+  pub no_writable_code : HasNoWritableCodeOf (Elf.parseFor EM_AARCH64) file
+  pub runs : (elf : Elf.Elf) → Elf.parseFor EM_AARCH64 file ≡ some elf
+      → IsMultiExecutableOf source (image_of file elf)
+
+abbrev pub aarch64_linux_multi_file_platform : Platform
+aarch64_linux_multi_file_platform = record {
+  target = aarch64_linux;
+  system_calls = linux_calls;
+  Executable = File;
+  IsExecutableOf = IsMultiExecutableFile;
+}
+
+abbrev pub IsMultiCompiledFromFile : RuntimeConfig → Program → FunctionId → File → Type 0
+IsMultiCompiledFromFile = IsCompiledFor aarch64_linux_multi_file_platform
