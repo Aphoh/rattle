@@ -245,4 +245,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecoderResultStore.stores_caller_vector \
     --show ZipGraceChecksumBlock.DecoderReturn.returns_from_decoder \
     --show ZipGraceChecksumBlock.DecoderSuccessReturn.returns_success_vector \
+    --show ZipGraceChecksumBlock.DecoderSuccessLength.chooses_success_length \
+    --show ZipGraceChecksumBlock.DecoderSuccessfulTail.returns_tagged_success \
+    --show ZipGraceChecksumBlock.DecoderVerifiedReturn.returns_verified_output \
+    --show ZipGraceChecksumBlock.DecoderVerifiedReturn.process_returns_verified_output \
     "$ANTT_CACHE_DIR"

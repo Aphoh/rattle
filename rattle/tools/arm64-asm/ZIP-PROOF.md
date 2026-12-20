@@ -219,15 +219,18 @@ byte-specific proofs and rerun the native tests on the new file.
    length is four and the trailer bytes encode the Adler-32 of the supplied
    output slice. The proof assumes the final cursors, readable trailer bytes
    when the length is four, disjoint buffers, and enough writable stack.
-   Separately, the native success return from `0x41c0f0` assembles the
-   output vector and stores its three words in the actual caller's result
-   slot. The epilogue reloads the saved registers and returns to the saved
-   link with the caller's stack restored. This takes the finalized vector
-   words, saved frame, and writable caller result slot as premises.
-   Connecting the trailer tag to this return, closing the error return,
-   and connecting the remaining native stored-block copies remain open.
-   Establishing the vector's ownership, provenance, and disjointness at
-   that point in the whole function remains open.
+   On the admitted success path, the theorem now continues from
+   `0x41bd18` through the real return to the caller. It checks the computed
+   Adler-32 and the result tag, chooses the produced length, and stores
+   the output pointer, capacity, and produced length in the caller's
+   result slot. The returned bytes match the supplied decoded slice.
+   The proof assumes the valid trailer, final decoder cursors, output
+   capacity and initialized-length invariant, preserved ABI frame, and
+   disjoint output, stack, and caller result regions. Its process-level
+   wrapper takes no syscall transitions and preserves the single-thread
+   process through this successful tail. The error return and the link
+   from the remaining native decoder paths to the final cursors remain
+   open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
    linked instructions against MIR one operation at a time. Compose the
    checks through branches, calls, loops, and the runtime. Two strict
