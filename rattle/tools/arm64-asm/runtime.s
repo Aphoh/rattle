@@ -43,6 +43,11 @@ __rt_stack:
 __rt_key:
     .zero 8
 
+// An address at or above the top of the main thread's stack.
+.balign 8
+__rt_stack_top:
+    .zero 8
+
 .text
 .macro function name
     .balign 4
@@ -73,6 +78,7 @@ _start:
     add x11,sp,#8
     add x12,x11,x10,lsl #3
     add x12,x12,#8
+    bl __rt_find_top
     bl __rt_arguments
     bl __rt_main_tls
     bl __rt_main_limit
@@ -94,6 +100,7 @@ function main
     mov x10,x0
     mov x11,x1
     mov x12,x2
+    bl __rt_find_top
     bl __rt_copy_inputs
     bl __rt_arguments
     // The auxiliary vector follows the variables that Linux gave, after the
@@ -127,6 +134,37 @@ function main
     .cfi_def_cfa_offset 0
     ret
 end main
+
+// Keeps in __rt_stack_top an address at or above the top of the main
+// thread's stack, as x86-64 finds it: the end of the highest of the x10
+// arguments at x11 and the variables at x12, and room for the program's
+// path above that. Changes only x13 to x17.
+function __rt_find_top
+    mov x13,xzr
+    mov x14,x11
+    mov x15,x10
+1:  cbz x15,2f
+    ldr x16,[x14],#8
+    cmp x16,x13
+    csel x13,x16,x13,hi
+    sub x15,x15,#1
+    b 1b
+2:  mov x14,x12
+3:  ldr x16,[x14],#8
+    cbz x16,4f
+    cmp x16,x13
+    csel x13,x16,x13,hi
+    b 3b
+4:  cbz x13,6f
+5:  ldrb w16,[x13],#1
+    cbnz w16,5b
+    // At least what lies between the program's path and the top.
+    add x13,x13,#0x2,lsl #12
+    add x13,x13,#0x400
+6:  adrp x17,__rt_stack_top
+    str x13,[x17,:lo12:__rt_stack_top]
+    ret
+end __rt_find_top
 
 // Copies the x10 arguments at x11 and the variables at x12, which may be
 // null, into a new mapping, laid out as Linux does with an empty auxiliary
@@ -481,7 +519,7 @@ end __rt_stack_enter
 
 // The main thread's stack may grow to RLIMIT_STACK below where it started,
 // but no further than the machine's memory and swap, as on x86-64. The last
-// 64 KiB are left for the runtime and C.
+// __rt_reserve_bytes are left for the runtime and C.
 function __rt_main_limit
     stp x29,x30,[sp,#-128]!
     .cfi_def_cfa_offset 128
@@ -515,10 +553,40 @@ function __rt_main_limit
     csel x11,x11,x13,ls
     cmp x10,x11
     csel x10,x10,x11,ls
-    add x13,sp,#128
-    sub x12,x13,x10
-    add x12,x12,#0x10000
-    bl __rt_set_stack
+    // Claims the stack as x86-64 does: rt_sigprocmask reads its set from
+    // the lowest page, so Linux grows the stack to it or refuses with
+    // EFAULT, before it refuses the operation with EINVAL. On a refusal it
+    // tries half the size, and at most the default.
+    adrp x13,__rt_stack_top
+    ldr x13,[x13,:lo12:__rt_stack_top]
+    add x14,sp,#128
+    cmp x13,x14
+    csel x13,x13,x14,hs
+1:  and x14,x10,#-4096
+    sub x14,x13,x14
+    add x15,x14,#4096
+    ldr x12,=__rt_reserve_bytes
+    add x12,x15,x12
+    add x16,x12,#16
+    mov x17,sp
+    cmp x16,x17
+    b.hi 3f
+    mov x0,#3
+    mov x1,x14
+    mov x2,xzr
+    mov x3,#8
+    mov x8,#135
+    svc #0
+    cmn x0,#22
+    b.eq 2f
+    ldr x12,=__rt_stack_bytes
+    lsr x10,x10,#1
+    cmp x10,x12
+    csel x10,x10,x12,ls
+    b 1b
+    // No room for even a call is an overflow.
+3:  brk #0
+2:  bl __rt_set_stack
     ldp x29,x30,[sp],#128
     .cfi_restore 29
     .cfi_restore 30
@@ -551,8 +619,10 @@ function __rt_spawn
     ldr x12,=pthread_create
     cbnz x12,.Lspawn_c
     // A guard of 64 KiB is whole pages for any page size. The stack's limit
-    // leaves as much again above it for the runtime and C.
-    add x11,x11,#0x20000
+    // leaves __rt_reserve_bytes above it for the runtime and C.
+    ldr x12,=__rt_reserve_bytes
+    add x11,x11,x12
+    add x11,x11,#0x10000
     str x11,[sp,#32]
     bl __rt_tls_size
     ldr x13,[sp,#32]
@@ -563,11 +633,15 @@ function __rt_spawn
     bl __rt_map
     cbz x9,.Lspawn_failed
     mov x15,x9
+    // The guard is inaccessible only if the program was linked with guard pages.
+    ldr x0,=__rt_guard_pages
+    cbz x0,.Lspawn_unguarded
     mov x0,x15
     mov x1,#0x10000
     mov x2,xzr
     mov x8,#226
     svc #0
+.Lspawn_unguarded:
     ldr x13,[sp,#32]
     add x9,x15,x13
     sub x13,x11,#1
@@ -576,9 +650,10 @@ function __rt_spawn
     bl __rt_tls_fill
     ldp x16,x17,[sp,#16]
     ldr x14,[sp,#40]
-    // CLONE_VM, FS, FILES, SIGHAND, THREAD, SYSVSEM and SETTLS.
+    // CLONE_VM, FS, FILES, SIGHAND, THREAD and SYSVSEM, as on x86-64. The
+    // thread sets its own TPIDR_EL0, which needs no help from Linux.
     mov x0,#0x0f00
-    movk x0,#0xd,lsl #16
+    movk x0,#0x5,lsl #16
     mov x1,x9
     mov x2,xzr
     mov x3,x9
@@ -629,13 +704,16 @@ function __rt_spawn
     mov x1,#0x10000
     bl pthread_attr_setguardsize
     // libc keeps the thread's locals at the top of its stack. The stack's
-    // limit leaves 128 KiB less those above it for the runtime and C.
+    // limit leaves 64 KiB more than __rt_reserve_bytes, less those, above
+    // libc's guard for the runtime and C.
     bl __rt_tls_size
     ldr x1,[x29,#32]
     add x1,x1,x10
-    // 192 KiB more, rounded up to 64 KiB.
-    mov x2,#0x3ffff
+    ldr x2,=__rt_reserve_bytes
     add x1,x1,x2
+    // 128 KiB more, rounded up to 64 KiB.
+    add x1,x1,#0x2f,lsl #12
+    add x1,x1,#0xfff
     and x1,x1,#-0x10000
     mov x0,sp
     bl pthread_attr_setstacksize
@@ -664,7 +742,10 @@ function __rt_spawn
     bl free
     b .Lspawn_failed
 .Lspawned:
-    add x12,x15,#0x20000
+    msr tpidr_el0,x3
+    ldr x12,=__rt_reserve_bytes
+    add x12,x12,x15
+    add x12,x12,#0x10000
     mrs x13,tpidr_el0
     bl __rt_set_stack
     mov x29,xzr
@@ -702,7 +783,9 @@ function __rt_from_c
     add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
     add x9,x9,#:tprel_lo12_nc:__rt_stack
     ldp x10,x11,[x9,#8]
-    sub x10,x10,#0x20000
+    ldr x12,=__rt_reserve_bytes
+    sub x10,x10,x12
+    sub x10,x10,#0x10000
     cmp sp,x10
     b.lo 1f
     cmp sp,x11
@@ -730,22 +813,29 @@ function __rt_from_c
     cbnz x10,2f
     bl __rt_adopt
 2:  bl __rt_stack_default
-    // A guard of 64 KiB, and as much again below the limit.
-    add x9,x10,#0x20000
+    // A guard of 64 KiB, and the reserve below the limit.
+    ldr x9,=__rt_reserve_bytes
+    add x9,x9,x10
+    add x9,x9,#0x10000
     str x9,[x29,#104]
     bl __rt_map
     cbnz x9,3f
     brk #0
 3:  str x9,[x29,#184]
+    ldr x0,=__rt_guard_pages
+    cbz x0,.Lfrom_c_unguarded
     mov x0,x9
     mov x1,#0x10000
     mov x2,xzr
     mov x8,#226
     svc #0
+.Lfrom_c_unguarded:
     ldr x9,[x29,#184]
     ldr x10,[x29,#104]
     add x13,x9,x10
-    add x12,x9,#0x20000
+    ldr x12,=__rt_reserve_bytes
+    add x12,x12,x9
+    add x12,x12,#0x10000
     mrs x14,tpidr_el0
     add x14,x14,#:tprel_hi12:__rt_stack,lsl #12
     add x14,x14,#:tprel_lo12_nc:__rt_stack
@@ -936,22 +1026,16 @@ function __rt_wake
     ret
 end __rt_wake
 
+// Waits while the u32 at x9 is w10: for good if x12 is zero, and otherwise
+// for x11 nanoseconds, where none only yields, as x86-64's routine does.
 function __rt_wait
     mov x3,xzr
-    mov x0,x9
-    mov x1,#128
-    mov w2,w10
-    mov x8,#98
-    svc #0
-    ret
-end __rt_wait
-
-function __rt_timed_wait
-    cbnz x11,1f
+    cbz x12,1f
+    cbnz x11,2f
     mov x8,#124
     svc #0
     ret
-1:  movz x12,#0xca00
+2:  movz x12,#0xca00
     movk x12,#0x3b9a,lsl #16
     udiv x13,x11,x12
     msub x14,x13,x12,x11
@@ -966,7 +1050,13 @@ function __rt_timed_wait
     add sp,sp,#16
     .cfi_adjust_cfa_offset -16
     ret
-end __rt_timed_wait
+1:  mov x0,x9
+    mov x1,#128
+    mov w2,w10
+    mov x8,#98
+    svc #0
+    ret
+end __rt_wait
 
 // x12 = destination, x13 = source (or fill byte), x14 = byte count.
 // Copies preserve incoming register arguments, including x8.
