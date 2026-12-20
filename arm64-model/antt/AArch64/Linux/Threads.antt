@@ -7,9 +7,9 @@ use AArch64.Eval.{execInstPure}
 use AArch64.Linux.Abi.{
     CLONE_FILES, CLONE_FS, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM,
     EAGAIN, EFAULT, EINTR, EINVAL, ENOMEM, ETIMEDOUT, PageSize, SIGABRT, SIGALRM, SIGHUP, SIGINT,
-    SIGKILL, SIGPIPE, SIGQUIT, SIGRTMIN, SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2, SIG_BLOCK, SIG_DFL,
+    SIGKILL, SIGPIPE, SIGQUIT, SIGRTMIN, SIGSTOP, SIGTERM, SIGTRAP, SIGUSR1, SIGUSR2, SIG_BLOCK, SIG_DFL,
     SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, sigset_size, sys_clone, sys_exit, sys_exit_group, sys_futex,
-    pollfd_size, sys_mmap, sys_munmap, sys_ppoll, sys_rt_sigaction, sys_rt_sigprocmask, sys_write, timespec_size
+    pollfd_size, sys_mmap, sys_mremap, sys_munmap, sys_ppoll, sys_rt_sigaction, sys_rt_sigprocmask, sys_write, timespec_size
 }
 use AArch64.Linux.Load.{Image, Launch, start}
 use AArch64.Linux.Process.{
@@ -261,13 +261,19 @@ isPlainSvc nr =
     ! (nr == sys_exit || nr == sys_exit_group || nr == sys_clone || nr == sys_futex
       || nr == sys_rt_sigprocmask)
 
+abbrev pub isBrk0 : Instr → Bool
+isBrk0 (system true imm) = imm == 0 # 16
+isBrk0 _ = false
+
 -- Observable kernel events emitted by process steps (mirroring x86's kernel event trace).
 pub data KernelEvent : Type 0 where
   ev_none : KernelEvent
   ev_write : (tid : Nat) (fd : Bits 64) (bytes : List (Bits 8)) (result : Bits 64) → KernelEvent
+  ev_sigpipe : (tid : Nat) → KernelEvent
   ev_mmap : (tid : Nat) (addr : Bits 64) (len : Nat) → KernelEvent
-  ev_mmap_refused : (tid : Nat) → KernelEvent
+  ev_mmap_refused : (tid : Nat) (len : Nat) → KernelEvent
   ev_munmap : (tid : Nat) (addr : Bits 64) (len : Nat) → KernelEvent
+  ev_mremap : (tid : Nat) (len : Nat) → KernelEvent
   ev_spawn : (parent child : Nat) → KernelEvent
   ev_spawn_refused : (parent : Nat) → KernelEvent
   ev_thread_exit : (tid : Nat) (code : Bits 64) → KernelEvent
@@ -292,15 +298,17 @@ unfoldable pub svcEvent : Nat → LinuxState → LinuxState → KernelEvent
 svcEvent tid s s' =
     if x s 8 == sys_write then
       elim s'.status [
-        | Signaled _ ↦ ev_signal SIGPIPE true
+        | Signaled _ ↦ ev_sigpipe tid
         | _ ↦ ev_write tid (x s 0) (readBytes s.mem (x s 1) (Bits.toNat (x s 2))) (x s' 0)
       ]
     else if x s 8 == sys_mmap then
-      if x s' 0 == neg ENOMEM then ev_mmap_refused tid
+      if x s' 0 == neg ENOMEM then ev_mmap_refused tid (pages s.os.page (Bits.toNat (x s 1)))
       else ev_mmap tid (x s' 0) (pages s.os.page (Bits.toNat (x s 1)))
     else if x s 8 == sys_munmap then
       if x s' 0 == 0 # 64 then ev_munmap tid (x s 0) (pages s.os.page (Bits.toNat (x s 1)))
       else ev_none
+    else if x s 8 == sys_mremap then
+      ev_mremap tid (pages s.os.page (Bits.toNat (x s 2)))
     else if x s 8 == sys_ppoll then
       ev_ppoll tid (Bits.toNat (x s 1)) (! (x s 2 == 0 # 64)) (x s 3)
         (readBytes s.mem (x s 0) (Bits.toNat (x s 1) * pollfd_size)
@@ -317,12 +325,18 @@ svcEvent tid s s' =
 -- ## Multi-threaded process small-step relation (SC interleaving at instruction granularity)
 
 pub data ProcStep : ProcessState → KernelEvent → ProcessState → Type 0 where
-  -- Any ready thread executes one non-SVC A64 instruction against shared memory.
+  -- Any ready thread executes one non-SVC, non-`brk #0` A64 instruction against shared memory.
   p_exec : {p : ProcessState} (i : Nat) {t : ThreadState} {inst : Instr}
       → p.status ≡ Running
       → threadAt p i ≡ some t → t.wait ≡ Ready
-      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some inst → isSvc0 inst ≡ false
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some inst → isSvc0 inst ≡ false → isBrk0 inst ≡ false
       → ProcStep p ev_none (applyCpu p i t (execInstPure inst (threadCpu p t)))
+  -- Any ready thread executes `brk #0` (Linux delivers `SIGTRAP`).
+  p_brk0 : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system true (0 # 16))
+      → ProcStep p ev_none (record p { status = Signaled (SIGTRAP # 7) })
   -- Any ready thread faults on an unmapped/non-executable instruction fetch.
   p_halt_unmapped : {p : ProcessState} (i : Nat) {t : ThreadState}
       → p.status ≡ Running
@@ -502,16 +516,16 @@ pub threadCpu_single : (s : LinuxState) → threadCpu (singleProc s) (mainThread
 unfolding threadCpu singleProc mainThread
 threadCpu_single s = refl
 
--- A plain (non-exit/non-futex) single-threaded step lifts directly to a 1-thread `ProcStep`.
+-- A plain (non-exit/non-futex/non-`brk #0`) single-threaded step lifts directly to a 1-thread `ProcStep`.
 pub lift_plain_exec : {s : LinuxState} {inst : Instr}
-    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some inst → isSvc0 inst ≡ false
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some inst → isSvc0 inst ≡ false → isBrk0 inst ≡ false
     → ProcStep (singleProc s) ev_none (singleProc (execInstPure inst s))
 unfolding threadAt nthThread singleProc mainThread threadCpu
-lift_plain_exec {s} {inst} r f n =
+lift_plain_exec {s} {inst} r f n nb =
     subst (λ q. ProcStep (singleProc s) ev_none q) (applyCpu_single s (execInstPure inst s))
       (subst (λ c. ProcStep (singleProc s) ev_none (applyCpu (singleProc s) zero (mainThread s) (execInstPure inst c)))
         (sym (threadCpu_single s))
-        (p_exec zero r refl refl f n))
+        (p_exec zero r refl refl f n nb))
 
 pub lift_halt_unmapped : {s : LinuxState}
     → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ none
