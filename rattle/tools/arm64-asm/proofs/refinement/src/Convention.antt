@@ -16,8 +16,9 @@ from Rattle.assembler.specs.Machine use load
 from Rattle.x64_refinement.specs.Convention use
     Holds, Passing, Signature, by_address, bytes_from, in_two_words, not_passed, padded,
     passing_by_size, signature_by, type_of, type_size, word_bytes
-from Rattle.x64_refinement.specs.Interface use result_of
-from RattleFunction.Processor use Cpu, Encoding, Processor, Routine, Setting
+from RattleFunction.Processor use Cpu, Encoding, Processor, Routine, Setting, function, wait, wake
+from RattleFunction.Operations use number
+from RattleLanguage.Syntax use u32
 from RattleFunctionTests.Toy use no_cache
 from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleLanguage.Layout use layout_of
@@ -145,17 +146,81 @@ mod _ (setting : Setting) (arguments : List Value) (result : Concrete) (start : 
     pub is_back : (Bits.toNat s.registers.pc ≡ x start 30) × (sp_of s ≡ sp_of start)
     pub keeps_registers : map (x s) callee_saved ≡ map (x start) callee_saved
 
+-- The runtime's routines (`runtime.s`) take their arguments in x9 up, where `whole/values.rt` loads
+-- them, and give their result in x9. `wait`'s `has_timeout` isn't passed: the backend calls
+-- `__rt_timed_wait`, which takes the nanoseconds in x11. `__rt_wake` wakes at most 2^31 - 1
+-- threads, as Linux reads the count, so only that much of it need be passed.
+pub data Slot : Type 0 where
+  in_register : ℕ → Slot
+  clamped : ℕ → Slot
+  left_out : Slot
+
+abbrev pub clamp : ℕ → ℕ
+clamp n = cond (leb n 2147483647) n 2147483647
+
+abbrev pub routine_registers : Routine → List Slot
+routine_registers wake = [ in_register 9, clamped 10 ]
+routine_registers wait = [ in_register 9, in_register 10, left_out, in_register 11 ]
+routine_registers _ = [ in_register 9, in_register 10, in_register 11 ]
+
+mod _ (setting : Setting) (Stands : Encoding) where
+  abbrev pub InSlot : Cpu Registers → Slot → Value → Type 0
+  InSlot start (in_register r) value =
+      Holds setting.program.declarations Stands value (word_bytes (x start r))
+  InSlot start (clamped r) value =
+      (n : ℕ) × (value ≡ number u32 n) × (clamp n ≡ clamp (x start r % 2 ^ 32))
+  InSlot _ left_out _ = Unit
+
+  abbrev pub InRegisters : Cpu Registers → List Slot → List Value → Type 0
+  InRegisters start (slot ∷ slots) (value ∷ rest) = InSlot start slot value × InRegisters start slots rest
+  InRegisters _ _ _ = Unit
+
+  -- A call of a runtime routine, which keeps to its frame below sp.
+  pub record IsRuntimeStart (routine : Routine) (arguments : List Value) (room : ℕ) (start : Cpu Registers)
+      : Type 0 where
+    pub has_arguments : InRegisters start (routine_registers routine) arguments
+    pub can_return : IsUserAddress (x start 30)
+    pub is_aligned : sp_of start % 16 ≡ 0
+    pub has_room : setting.stack.start + room ≤ sp_of start
+    pub is_on_stack : sp_of start ≤ end_of setting.stack
+
+  pub record HasRuntimeReturned (start : Cpu Registers) (value : Value) (s : Cpu Registers) : Type 0 where
+    pub has_result : Holds setting.program.declarations Stands value (word_bytes (x s 9))
+    pub is_back : (Bits.toNat s.registers.pc ≡ x start 30) × (sp_of s ≡ sp_of start)
+    pub keeps_registers : map (x s) callee_saved ≡ map (x start) callee_saved
+
+abbrev pub passes_by : (room : Routine → ℕ) (setting : Setting) (Stands : Encoding)
+    (is_private : ℕ → Bool) (routine : Routine) (arguments : List Value) (start : Cpu Registers)
+    → Type 0
+passes_by room setting Stands is_private (function c result way) arguments start =
+    IsStart setting arguments result start Stands is_private (room (function c result way))
+passes_by room setting Stands _ routine arguments start =
+    IsRuntimeStart setting Stands routine arguments (room routine) start
+
+abbrev pub returns_by : (setting : Setting) (Stands : Encoding) (routine : Routine)
+    (arguments : List Value) (start : Cpu Registers) (value : Value) (cpu : Cpu Registers) → Type 0
+returns_by setting Stands (function _ result _) arguments start value cpu =
+    HasReturned setting arguments result start Stands value cpu
+returns_by setting Stands _ _ start value cpu = HasRuntimeReturned setting Stands start value cpu
+
+abbrev pub frame_top_by : Setting → Routine → (arguments : List Value) (start : Cpu Registers) → ℕ
+frame_top_by setting (function _ result _) arguments start = arguments_end setting arguments result start
+frame_top_by _ _ _ start = sp_of start
+
+abbrev pub is_lent_by : Setting → Routine → (arguments : List Value) (start : Cpu Registers) → ℕ → Bool
+is_lent_by setting (function _ result _) arguments start = in_range (result_place setting arguments result start)
+is_lent_by _ _ _ _ = λ _. false
+
 -- `room routine` bounds what the routine and its callees put on the stack.
 abbrev pub aapcs64 : (room : Routine → ℕ) → Abi
 aapcs64 room = record {
   Tables = Unit {0};
   Passes = λ setting _ Stands is_private routine arguments start.
-      IsStart setting arguments (result_of routine) start Stands is_private (room routine);
+      passes_by room setting Stands is_private routine arguments start;
   Returns = λ setting Stands routine arguments start value cpu.
-      HasReturned setting arguments (result_of routine) start Stands value cpu;
-  frame_top = λ setting routine arguments start. arguments_end setting arguments (result_of routine) start;
-  is_lent = λ setting routine arguments start.
-      in_range (result_place setting arguments (result_of routine) start);
+      returns_by setting Stands routine arguments start value cpu;
+  frame_top = frame_top_by;
+  is_lent = is_lent_by;
   cache = λ _ image. no_cache image;
 }
 

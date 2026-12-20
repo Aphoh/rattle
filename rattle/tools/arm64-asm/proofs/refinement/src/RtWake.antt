@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A `bl __rt_wake` or `bl __rt_timed_wait` calls MIR's `wake` or timed `wait` routine in the way
+-- `Convention.routine_registers` says, given the registers that `whole/values.rt` loads before it.
+from Arm64Refinement.AddFunction use from_bits_pos
+from Arm64Refinement.Convention use aarch64_linux, arm64, clamp, sp_of, x
+from Arm64Refinement.Processor use Registers
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌, ◌^◌
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_bits, holds_int
+from RattleFunction.Agreement use lies_on, own_part
+from RattleFunction.Operations use number, wake_count
+from RattleFunction.Processor use Cpu, Routine, Setting, wait, wake
+from RattleFunction.Simulation use InSync, IsAt, IsCall, State, encoding, the_cache
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.Syntax use u32, u64
+from RattleIntegers.Integer use pos
+from RattleLanguage.Value use BlockId, Pointer, bool, int, ptr
+from RattleMemory.Memory use Block
+from std.Bool use Bool, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+use X86.Base.Bits
+use X86.Std.BitVec
+
+mod _ (room : Routine → ℕ) (setting : Setting)
+    (is_arm : setting.program.declarations.target ≡ aarch64_linux) where
+  -- The stack as a runtime routine needs it.
+  pub record Roomy (routine : Routine) (cpu : Cpu Registers) : Type 0 where
+    pub can_return : IsUserAddress (x cpu 30)
+    pub is_aligned : sp_of cpu % 16 ≡ 0
+    pub has_room : setting.stack.start + room routine ≤ sp_of cpu
+    pub is_on_stack : sp_of cpu ≤ end_of setting.stack
+
+  abbrev pub StackIsFree : State (arm64 room) → Type 0
+  StackIsFree now = (id : BlockId) (block : Block)
+      → own_part setting now.memory id ≡ some block
+      → lies_on (range (sp_of now.cpu) (end_of setting.stack - sp_of now.cpu)) block.addresses ≡ true
+
+  pub held_u64 : (now : State (arm64 room)) (r : ℕ)
+      → Holds setting.program.declarations (encoding (arm64 room) setting now)
+          (number u64 (x now.cpu r)) (word_bytes (x now.cpu r))
+  held_u64 now r =
+      let lt : x now.cpu r < 2 ^ 64 = BitVec.toNat_lt (now.cpu.registers.regs (Bits.ofNat 5 r)) in
+      subst (λ i. Holds setting.program.declarations (encoding (arm64 room) setting now) (int u64 i)
+          (word_bytes (x now.cpu r)))
+        (from_bits_pos (x now.cpu r) lt)
+        (holds_bits setting.program.declarations is_arm
+          ((the_cache (arm64 room) setting).Describes now.tables) now.memory u64 (x now.cpu r) lt)
+
+  pub held_u32 : (now : State (arm64 room)) (r e : ℕ) → e < 2 ^ 32 → x now.cpu r % 2 ^ 32 ≡ e
+      → Holds setting.program.declarations (encoding (arm64 room) setting now)
+          (number u32 e) (word_bytes (x now.cpu r))
+  held_u32 now r e small low =
+      (holds_int setting.program.declarations is_arm
+          ((the_cache (arm64 room) setting).Describes now.tables) now.memory u32 (pos e) (x now.cpu r)).1
+        (grind (small), grind (small, low))
+
+  -- `mov w10,#0x7fffffff` or the count, then `bl __rt_wake`.
+  pub wake_call : (now : State (arm64 room)) (count : Option ℕ)
+      → clamp (wake_count count) ≡ clamp (x now.cpu 10 % 2 ^ 32)
+      → IsAt (arm64 room) setting wake now → InSync (arm64 room) setting now
+      → Roomy wake now.cpu → StackIsFree now
+      → IsCall (arm64 room) setting wake [ number u64 (x now.cpu 9), number u32 (wake_count count) ] now
+  wake_call now count clamped at sync roomy free = record {
+    is_at = at;
+    in_sync = sync;
+    passes = record {
+      has_arguments = (held_u64 now 9, ((wake_count count, refl, clamped), tt));
+      can_return = roomy.can_return;
+      is_aligned = roomy.is_aligned;
+      has_room = roomy.has_room;
+      is_on_stack = roomy.is_on_stack;
+    };
+    stack_is_free = free;
+  }
+
+  -- The pointer, the expected value and the nanoseconds in x9, x10 and x11, then `bl __rt_timed_wait`.
+  pub wait_call : (now : State (arm64 room)) (pointer : Pointer) (expected : ℕ) (has_timeout : Bool)
+      → Holds setting.program.declarations (encoding (arm64 room) setting now) (ptr pointer)
+          (word_bytes (x now.cpu 9))
+      → expected < 2 ^ 32 → x now.cpu 10 % 2 ^ 32 ≡ expected
+      → IsAt (arm64 room) setting wait now → InSync (arm64 room) setting now
+      → Roomy wait now.cpu → StackIsFree now
+      → IsCall (arm64 room) setting wait
+          [ ptr pointer, number u32 expected, bool has_timeout, number u64 (x now.cpu 11) ] now
+  wait_call now pointer expected has_timeout pointed small low at sync roomy free = record {
+    is_at = at;
+    in_sync = sync;
+    passes = record {
+      has_arguments = (pointed, (held_u32 now 10 expected small low, (tt, (held_u64 now 11, tt))));
+      can_return = roomy.can_return;
+      is_aligned = roomy.is_aligned;
+      has_room = roomy.has_room;
+      is_on_stack = roomy.is_on_stack;
+    };
+    stack_is_free = free;
+  }
+
+-- arith's `wake(lock)` has no count, so the backend passes 0x7fffffff (0x411204), which is enough.
+pub wakes_all : clamp (wake_count none) ≡ clamp (2147483647 % 2 ^ 32)
+wakes_all = refl

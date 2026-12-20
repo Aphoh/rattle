@@ -52,4 +52,5 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show Arm64Refinement.Atomic.needs_its_word --show Arm64Refinement.AddExecutable.add_compiled \
     --show Arm64Refinement.HelloExecutable.hello_compiled --show Arm64Refinement.ArithExecutable.arith_compiled --show Arm64Refinement.ArithMir.has_main \
     --show Arm64Refinement.ArithMir.has_signature --show Arm64Refinement.HelloGrounded.hello_grounded \
-    --show Arm64Refinement.HelloGrounded.hello_mir_compiled "$ANTT_CACHE_DIR"
+    --show Arm64Refinement.HelloGrounded.hello_mir_compiled --show Arm64Refinement.RtWake.wake_call \
+    --show Arm64Refinement.RtWake.wait_call --show Arm64Refinement.RtWake.wakes_all "$ANTT_CACHE_DIR"
