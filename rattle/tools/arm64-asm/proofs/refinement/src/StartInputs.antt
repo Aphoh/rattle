@@ -1,0 +1,314 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The inputs' arrays where Linux leaves them: the strings and the argv/envp pointers read from the
+-- initial stack, and the six `__rt_bounds` words that `__rt_arguments` writes.
+
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Init.{addBits, addNat, modNat, refl, subNat, true, false, ◌++◌, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌∷◌}
+from AArch64.Linux.Abi use PageSize, k4
+from AArch64.Linux.Facts use cstr_app, layout, length_app, room
+from AArch64.Linux.Load use Image as LinuxImage, Launch, auxv, cStrings, launchOk, pointers, spAt, strAt, vector
+from AArch64.Memory use Mem-read8, Mem-readSized, Mem-read64
+from AArch64.Ops use X64
+from AArch64.Proofs.Mem use toNat_add
+from AArch64.Proofs.Sym use Sym, applyW, gam
+from Arm64.Args use bytesAt, bytes_some, cs_nil
+from Arm64Refinement.A64Slot use long_digit
+from Arm64Refinement.LaunchInputs use a64_in_place, bytes_room, input_count, pointer_words, same_length, text_count, vec_len_eq
+from Arm64Refinement.LinuxPrepares use Mirrors
+from Arm64Refinement.Processor use Registers, is_code, lift
+from Arm64Refinement.StartState use InputsHold, read64_long, read8_low
+from Prim.Native.Nat use ℕ, ◌*◌, ◌%◌, ◌/◌, suc
+from Rattle.linux.specs.Settings use inputs_from
+from Rattle.runtime_theory.specs.Lemmas.Bounds use HoldsEach
+from Rattle.runtime_theory.specs.Lemmas.Environment use addresses_from
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.InputArrays use bound_words, list_words, text
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleBehavior.Proofs.Arrays use pointer_count
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLinuxInputs.Inputs use input_bytes, pointers_to, terminated
+from RattleThreads.Machine use long_at
+from X86.Proofs.Basics use by_cases
+from native.Bool use ltb
+from native.List use length, length-map
+from std.List use List, [], map
+from X86.Base.Bits use toNat
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `C`'s bytes from `base`, and `V`'s words from `base`, in a byte map.
+abbrev pub StrAt : (ℕ → ℕ) → List (Bits 8) → ℕ → Type 0
+StrAt ram C base = (i : ℕ) → i < List.length C → ram (base + i) ≡ Bits.toNat (List.getD C i (0 # 8))
+
+abbrev pub VecAt : (ℕ → ℕ) → List (Bits 64) → ℕ → Type 0
+VecAt ram V base = (k : ℕ) → k < List.length V → (j : ℕ) → j < 8
+    → ram (base + 8 * k + j) ≡ word_bytes (Bits.toNat (List.getD V k (0 # 64))) j
+
+lit_nat : (n : ℕ) → n < 2 ^ 64 → Bits.toNat (n # 64) ≡ n
+unfolding BitVec.toNat BitVec.ofNat
+lit_nat n lt = omega lt
+
+app_assoc : {A : Type 0} (xs ys zs : List A) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+app_assoc [] ys zs = refl
+app_assoc (x ∷ xs) ys zs = ap (λ r. x ∷ r) (app_assoc xs ys zs)
+
+app_nil : {A : Type 0} (xs : List A) → xs ≡ xs ++ []
+app_nil [] = refl
+app_nil (x ∷ xs) = ap (λ r. x ∷ r) (app_nil xs)
+
+cons_eq : {x y : ℕ} {xs ys : List ℕ} → x ≡ y → xs ≡ ys → (x ∷ xs) ≡ (y ∷ ys)
+cons_eq {x} {y} {xs} {ys} e es = ap (λ z. z ∷ xs) e ∙ ap (λ zs. y ∷ zs) es
+
+mod _ (ram : ℕ → ℕ) where
+  str_head : (x : Bits 8) (C : List (Bits 8)) (base : ℕ) → StrAt ram (x ∷ C) base → ram base ≡ Bits.toNat x
+  unfolding List.getD
+  str_head x C base h =
+      let e : List.length (x ∷ C) ≡ suc (List.length C) = refl in
+      let z : base + 0 ≡ base = omega in
+      subst (λ y. ram y ≡ Bits.toNat x) z (h 0 (omega e))
+
+  str_next : (x : Bits 8) (C : List (Bits 8)) (base : ℕ) → StrAt ram (x ∷ C) base → StrAt ram C (base + 1)
+  unfolding List.getD
+  str_next x C base h i lt =
+      let e : List.length (x ∷ C) ≡ suc (List.length C) = refl in
+      let z : base + suc i ≡ base + 1 + i = omega in
+      subst (λ y. ram y ≡ Bits.toNat (List.getD C i (0 # 8))) z (h (suc i) (omega (e, lt)))
+
+  vec_head : (x : Bits 64) (V : List (Bits 64)) (base : ℕ) → VecAt ram (x ∷ V) base
+      → (j : ℕ) → j < 8 → ram (base + j) ≡ word_bytes (Bits.toNat x) j
+  unfolding List.getD
+  vec_head x V base h j hj =
+      let e : List.length (x ∷ V) ≡ suc (List.length V) = refl in
+      let z : base + 8 * 0 + j ≡ base + j = omega in
+      subst (λ y. ram y ≡ word_bytes (Bits.toNat x) j) z (h 0 (omega e) j hj)
+
+  vec_next : (x : Bits 64) (V : List (Bits 64)) (base : ℕ) → VecAt ram (x ∷ V) base → VecAt ram V (base + 8)
+  unfolding List.getD
+  vec_next x V base h k lt j hj =
+      let e : List.length (x ∷ V) ≡ suc (List.length V) = refl in
+      let z : base + 8 * suc k + j ≡ base + 8 + 8 * k + j = omega in
+      subst (λ y. ram y ≡ word_bytes (Bits.toNat (List.getD V k (0 # 64))) j) z (h (suc k) (omega (e, lt)) j hj)
+
+  one_byte : (b v : ℕ) → v < 256 → ram b ≡ v → (i : ℕ) → i < 1 → ram (b + i) ≡ word_bytes v i
+  one_byte b v hv hr i hi =
+      let e : i ≡ 0 = omega hi in
+      let z : b + 0 ≡ b = omega in
+      let w : v ≡ word_bytes v 0 = omega hv in
+      subst (λ j. ram (b + j) ≡ word_bytes v j) (sym e) (ap ram z ∙ hr ∙ w)
+
+  bytes_hold : (s R : List (Bits 8)) (T : List ℕ) (base : ℕ) → StrAt ram (s ++ R) base
+      → ((b : ℕ) → b ≡ base + List.length s → StrAt ram R b → HoldsEach 1 ram T b)
+      → HoldsEach 1 ram (map toNat s ++ T) base
+  bytes_hold [] R T base h k =
+      k base omega h
+  bytes_hold (x ∷ s) R T base h k =
+      let e1 : List.length (x ∷ s) ≡ suc (List.length s) = refl in
+      (one_byte base (Bits.toNat x) (BitVec.toNat_lt x) (str_head x (s ++ R) base h),
+       bytes_hold s R T (base + 1) (str_next x (s ++ R) base h) (λ b e st. k b (omega (e, e1)) st))
+
+  str_hold : (ss : List (List (Bits 8))) (R : List (Bits 8)) (T : List ℕ) (base : ℕ)
+      → StrAt ram (cStrings ss ++ R) base
+      → ((b : ℕ) → b ≡ base + List.length (cStrings ss) → StrAt ram R b → HoldsEach 1 ram T b)
+      → HoldsEach 1 ram (terminated (map (map toNat) ss) ++ T) base
+  unfolding cStrings
+  str_hold [] R T base h k =
+      k base omega h
+  str_hold (s ∷ ss) R T base h k =
+      let R' = 0 # 8 ∷ (cStrings ss ++ R) in
+      let T' = 0 ∷ (terminated (map (map toNat) ss) ++ T) in
+      let h' : StrAt ram (s ++ R') base = subst (λ C. StrAt ram C base) (app_assoc s (0 # 8 ∷ cStrings ss) R) h in
+      let lc : List.length (cStrings (s ∷ ss)) ≡ List.length s + suc (List.length (cStrings ss)) =
+          length_app s (0 # 8 ∷ cStrings ss) in
+      let z8 : Bits.toNat (0 # 8) ≡ 0 = BitVec.toNat_ofNat 8 0 in
+      subst (λ xs. HoldsEach 1 ram xs base) (sym (app_assoc (map toNat s) (0 ∷ terminated (map (map toNat) ss)) T))
+        (bytes_hold s R' T' base h' (λ b e st.
+          (one_byte b 0 omega (str_head (0 # 8) (cStrings ss ++ R) b st ∙ z8),
+           str_hold ss R T (b + 1) (str_next (0 # 8) (cStrings ss ++ R) b st)
+             (λ b' e' st'. k b' (omega (e, e', lc)) st'))))
+
+  addr_hold : (a a' : ℕ) (ss : List (List (Bits 8))) (R : List (Bits 64)) (T : List ℕ) (base : ℕ)
+      → (0 < List.length ss → a ≡ a') → a' + List.length (cStrings ss) < 2 ^ 64
+      → VecAt ram (pointers a' ss ++ (0 # 64 ∷ R)) base
+      → ((b : ℕ) → b ≡ base + 8 * (List.length ss + 1) → VecAt ram R b → HoldsEach 8 ram T b)
+      → HoldsEach 8 ram (addresses_from a (map (map toNat) ss) ++ T) base
+  unfolding pointers cStrings
+  addr_hold a a' [] R T base same fit h k =
+      let z64 : Bits.toNat (0 # 64) ≡ 0 = BitVec.toNat_ofNat 64 0 in
+      (λ j hj. vec_head (0 # 64) R base h j hj ∙ ap (λ z. word_bytes z j) z64,
+       k (base + 8) omega (vec_next (0 # 64) R base h))
+  addr_hold a a' (s ∷ ss) R T base same fit h k =
+      let e1 : List.length (s ∷ ss) ≡ suc (List.length ss) = refl in
+      let ea : a ≡ a' = same (omega e1) in
+      let lc : List.length (cStrings (s ∷ ss)) ≡ List.length s + suc (List.length (cStrings ss)) =
+          length_app s (0 # 8 ∷ cStrings ss) in
+      let lm : length (map toNat s) ≡ List.length s = length-map s toNat ∙ same_length s in
+      let a2 = a' + List.length s + 1 in
+      let rest : HoldsEach 8 ram (addresses_from a2 (map (map toNat) ss) ++ T) (base + 8) =
+          addr_hold a2 a2 ss R T (base + 8) (λ _. refl) (omega (fit, lc))
+            (vec_next (a' # 64) (pointers a2 ss ++ (0 # 64 ∷ R)) base h)
+            (λ b e st. k b (omega (e, e1)) st) in
+      let ma : a2 ≡ a + length (map toNat s) + 1 = omega (ea, lm) in
+      (λ j hj. vec_head (a' # 64) (pointers a2 ss ++ (0 # 64 ∷ R)) base h j hj
+          ∙ ap (λ z. word_bytes z j) (lit_nat a' (omega (fit, lc)) ∙ sym ea),
+       subst (λ y. HoldsEach 8 ram (addresses_from y (map (map toNat) ss) ++ T) (base + 8)) ma rest)
+
+  str_none : (C : List (Bits 8)) → List.length C ≡ 0 → (b : ℕ) → StrAt ram C b
+  str_none C e b i lt = absurd (omega (e, lt))
+
+-- Linux's strings, vector and the six bounds in a byte map are the launch's inputs there.
+pub inputs_hold_of : (img : LinuxImage) (l : Launch) (ok : launchOk k4 img l ≡ true) (ram : ℕ → ℕ)
+    → StrAt ram (cStrings (l.args ++ l.env)) (strAt l)
+    → VecAt ram (vector k4 img l) (spAt k4 img l)
+    → HoldsEach 8 ram
+        [ Bits.toNat (bytesAt img k4 l # 64),
+          Bits.toNat ((bytesAt img k4 l + List.length (cStrings l.args)) # 64),
+          Bits.toNat ((bytesAt img k4 l + List.length (cStrings (l.args ++ l.env))) # 64),
+          Bits.toNat ((spAt k4 img l + 8) # 64),
+          Bits.toNat ((spAt k4 img l + 8 * (List.length l.args + 2)) # 64),
+          Bits.toNat ((spAt k4 img l + 8 * (List.length l.args + 2 + suc (List.length l.env))) # 64) ] 0x440428
+    → InputsHold (a64_in_place img l ok) ram
+unfolding a64_in_place vector
+inputs_hold_of img l ok ram hs hv hb =
+    let r = room k4 img l ok in
+    let lay = layout r in
+    let vl = vec_len_eq k4 img l in
+    let bt = bytes_room img l ok in
+    let la : List.length (l.args ++ l.env) ≡ List.length l.args + List.length l.env = length_app l.args l.env in
+    let lc : List.length (cStrings (l.args ++ l.env)) ≡ List.length (cStrings l.args) + List.length (cStrings l.env) =
+        ap List.length (cstr_app l.args l.env) ∙ length_app (cStrings l.args) (cStrings l.env) in
+    let S = bytesAt img k4 l in
+    let A = map (map toNat) l.args in
+    let E = map (map toNat) l.env in
+    let some_at : 0 < List.length (l.args ++ l.env) → S ≡ strAt l = λ h. bytes_some img k4 l h in
+    let split : cStrings (l.args ++ l.env) ≡ cStrings l.args ++ (cStrings l.env ++ []) =
+        cstr_app l.args l.env ∙ ap (λ z. cStrings l.args ++ z) (app_nil (cStrings l.env)) in
+    let hsS : StrAt ram (cStrings l.args ++ (cStrings l.env ++ [])) S =
+        by_cases (ltb 0 (List.length (l.args ++ l.env)))
+          (λ h. subst (λ b. StrAt ram (cStrings l.args ++ (cStrings l.env ++ [])) b) (sym (some_at (grind_qf only h)))
+              (subst (λ C. StrAt ram C (strAt l)) split hs))
+          (λ h. str_none ram (cStrings l.args ++ (cStrings l.env ++ []))
+              (ap List.length (sym split) ∙ cs_nil (l.args ++ l.env) (grind_qf only h)) S) in
+    let text_hold : HoldsEach 1 ram (terminated A ++ terminated E) S =
+        str_hold ram l.args (cStrings l.env ++ []) (terminated E) S hsS (λ b e st.
+          subst (λ xs. HoldsEach 1 ram xs b) (sym (app_nil (terminated E)))
+            (str_hold ram l.env [] [] b st (λ _ _ _. tt))) in
+    let V2 = pointers (strAt l + List.length (cStrings l.args)) l.env ++ (0 # 64 ∷ auxv k4 img l) in
+    let fit_a : strAt l + List.length (cStrings l.args) < 2 ^ 64 = omega (lay.2, r.roof, lc) in
+    let fit_e : strAt l + List.length (cStrings l.args) + List.length (cStrings l.env) < 2 ^ 64 = omega (lay.2, r.roof, lc) in
+    let tc : length (terminated A) ≡ List.length (cStrings l.args) = text_count l.args in
+    let lists_hold : HoldsEach 8 ram (addresses_from S A ++ (addresses_from (S + length (terminated A)) E ++ []))
+        (spAt k4 img l + 8) =
+        addr_hold ram S (strAt l) l.args V2 (addresses_from (S + length (terminated A)) E ++ []) (spAt k4 img l + 8)
+          (λ h. some_at (omega (h, la))) fit_a
+          (vec_next ram (List.length l.args # 64) (pointers (strAt l) l.args ++ (0 # 64 ∷ V2)) (spAt k4 img l) hv)
+          (λ b e st.
+            addr_hold ram (S + length (terminated A)) (strAt l + List.length (cStrings l.args)) l.env (auxv k4 img l) [] b
+              (λ h. let es = some_at (omega (h, la)) in omega (es, tc)) fit_e st (λ _ _ _. tt)) in
+    let lm : length A ≡ List.length l.args = length-map l.args (map toNat) ∙ same_length l.args in
+    let pc : length (pointers_to 0 A) ≡ List.length l.args + 1 = pointer_count 0 A ∙ ap (λ n. n + 1) lm in
+    let pw : length (pointers_to 0 A ++ pointers_to (length (terminated A)) E)
+        ≡ List.length l.args + List.length l.env + 2 = pointer_words l in
+    let ic : length (input_bytes (inputs_from l.args l.env)) ≡ List.length (cStrings (l.args ++ l.env)) = input_count l in
+    let hi : (n : ℕ) → n ≤ l.top → n < 2 ^ 64 = λ n h. omega (h, r.roof) in
+    let e0 : Bits.toNat (S # 64) ≡ S + 0 = lit_nat S (hi S (omega bt.1)) ∙ omega in
+    let e1 : Bits.toNat ((S + List.length (cStrings l.args)) # 64) ≡ S + length (terminated A) =
+        lit_nat _ (hi _ (omega (bt.1, lc))) ∙ omega tc in
+    let e2 : Bits.toNat ((S + List.length (cStrings (l.args ++ l.env))) # 64) ≡ S + length (input_bytes (inputs_from l.args l.env)) =
+        lit_nat _ (hi _ (omega bt.1)) ∙ omega ic in
+    let e3 : Bits.toNat ((spAt k4 img l + 8) # 64) ≡ spAt k4 img l + 8 + 0 =
+        lit_nat _ (hi _ (omega (lay.0, lay.1, lay.2, vl))) ∙ omega in
+    let e4 : Bits.toNat ((spAt k4 img l + 8 * (List.length l.args + 2)) # 64) ≡ spAt k4 img l + 8 + 8 * length (pointers_to 0 A) =
+        lit_nat _ (hi _ (omega (lay.0, lay.1, lay.2, vl))) ∙ omega pc in
+    let e5 : Bits.toNat ((spAt k4 img l + 8 * (List.length l.args + 2 + suc (List.length l.env))) # 64)
+        ≡ spAt k4 img l + 8 + 8 * length (pointers_to 0 A ++ pointers_to (length (terminated A)) E) =
+        lit_nat _ (hi _ (omega (lay.0, lay.1, lay.2, vl))) ∙ omega pw in
+    let bw : [ Bits.toNat (bytesAt img k4 l # 64),
+          Bits.toNat ((bytesAt img k4 l + List.length (cStrings l.args)) # 64),
+          Bits.toNat ((bytesAt img k4 l + List.length (cStrings (l.args ++ l.env))) # 64),
+          Bits.toNat ((spAt k4 img l + 8) # 64),
+          Bits.toNat ((spAt k4 img l + 8 * (List.length l.args + 2)) # 64),
+          Bits.toNat ((spAt k4 img l + 8 * (List.length l.args + 2 + suc (List.length l.env))) # 64) ]
+        ≡ bound_words (a64_in_place img l ok).placed = cons_eq e0 (cons_eq e1 (cons_eq e2 (cons_eq e3 (cons_eq e4 (cons_eq e5 refl))))) in
+    (text_hold, lists_hold, subst (λ ws. HoldsEach 8 ram ws 0x440428) bw hb)
+
+-- Through a start-up whose writes leave the stack from `spAt` up as Linux made it.
+mod _ (image : Image) (R : Rights) (img : LinuxImage)
+    (low_ok : (p : PageSize) (l : Launch) → launchOk p img l ≡ true → 0x441000 ≤ l.top - l.size)
+    (l : Launch) (ok : launchOk k4 img l ≡ true) (sp_hi : 0x445000 + 16 ≤ spAt k4 img l)
+    (σ : Sym) (c0 c1 : Cpu Registers)
+    (mir : Mirrors image R (gam (Arm64.Launched.base img 0x441000 k4 l) σ) c0)
+    (hmem : (lift image R c1 []).mem ≡ (lift image R c0 []).mem)
+    (lt1 : (k : ℕ) → c1.bytes k < 256)
+    (nc : (a : ℕ) → 0x445000 ≤ a → is_code image a ≡ false)
+    (keep : (a : Bits 64) → Bits.toNat (Arm64.Launched.base img 0x441000 k4 l).sp ≤ Bits.toNat a
+        → Mem-read8 (applyW (Arm64.Launched.base img 0x441000 k4 l) σ.ws) a
+          ≡ Mem-read8 (Arm64.Launched.base img 0x441000 k4 l).mem a) where
+  bsp : Bits.toNat (Arm64.Launched.base img 0x441000 k4 l).sp ≡ spAt k4 img l
+  unfolding Arm64.Launched.base
+  bsp =
+      let r = room k4 img l ok in
+      let lay = layout r in
+      ap Bits.toNat (Arm64.Launched.base_sp img 0x441000 k4 l) ∙ lit_nat _ (omega (lay.0, lay.1, lay.2, r.roof))
+
+  hi_byte : (a : ℕ) → spAt k4 img l ≤ a → a < 2 ^ 64
+      → c1.bytes a ≡ Bits.toNat (Mem-read8 (Arm64.Launched.base img 0x441000 k4 l).mem (a # 64))
+  unfolding gam
+  hi_byte a h1 h2 =
+      let ta = lit_nat a h2 in
+      let nc' : is_code image (Bits.toNat (a # 64)) ≡ false =
+          subst (λ x. is_code image x ≡ false) (sym ta) (nc a (omega (h1, sp_hi))) in
+      sym (read8_low image R c1 (a # 64) nc' (lt1 _) ∙ ap c1.bytes ta)
+        ∙ ap (λ m. Bits.toNat (Mem-read8 m (a # 64))) hmem
+        ∙ ap Bits.toNat (sym (mir.1 (a # 64)).1)
+        ∙ ap Bits.toNat (keep (a # 64) (rw (bsp, ta) h1))
+
+  read64_same : (a : Bits 64) → spAt k4 img l ≤ Bits.toNat a → Bits.toNat a + 8 < 2 ^ 64
+      → Mem-readSized (lift image R c0 []).mem X64 false a
+        ≡ Mem-readSized (Arm64.Launched.base img 0x441000 k4 l).mem X64 false a
+  unfolding gam Mem-readSized Mem-read64
+  read64_same a h1 h2 =
+      let kp : (j : ℕ) → j < 8 → Bits.toNat (Arm64.Launched.base img 0x441000 k4 l).sp ≤ Bits.toNat (a + j # 64) =
+          λ j hj. rw bsp (grind (toNat_add a (j # 64), BitVec.toNat_ofNat 64 j, h1, h2, hj)) in
+      rw (sym (mir.1 (a + 7 # 64)).1, sym (mir.1 (a + 6 # 64)).1, sym (mir.1 (a + 5 # 64)).1, sym (mir.1 (a + 4 # 64)).1,
+          sym (mir.1 (a + 3 # 64)).1, sym (mir.1 (a + 2 # 64)).1, sym (mir.1 (a + 1 # 64)).1, sym (mir.1 (a + 0 # 64)).1,
+          keep (a + 7 # 64) (kp 7 omega), keep (a + 6 # 64) (kp 6 omega), keep (a + 5 # 64) (kp 5 omega),
+          keep (a + 4 # 64) (kp 4 omega), keep (a + 3 # 64) (kp 3 omega), keep (a + 2 # 64) (kp 2 omega),
+          keep (a + 1 # 64) (kp 1 omega), keep (a + 0 # 64) (kp 0 omega)) refl
+
+  str_ok : StrAt c1.bytes (cStrings (l.args ++ l.env)) (strAt l)
+  unfolding Arm64.Launched.base applyW AArch64.Proofs.Sym.lowW
+  str_ok i lt =
+      let r = room k4 img l ok in
+      let lay = layout r in
+      let n = strAt l + i in
+      let z : n - strAt l ≡ i = omega in
+      hi_byte n (omega (lay.0, lay.1)) (omega (lay.2, r.roof, lt))
+        ∙ ap Bits.toNat (Arm64.Launched.str_w img 0x441000 low_ok k4 l ok [] refl n (omega) (omega lt)
+            ∙ ap (λ j. List.getD (cStrings (l.args ++ l.env)) j (0 # 8)) z)
+
+  vec_ok : VecAt c1.bytes (vector k4 img l) (spAt k4 img l)
+  unfolding Arm64.Launched.base applyW AArch64.Proofs.Sym.lowW Mem-readSized
+  vec_ok k hk j hj =
+      let r = room k4 img l ok in
+      let lay = layout r in
+      let q = spAt k4 img l + 8 * k in
+      let fq : q + 8 < 2 ^ 64 = omega (lay.0, lay.1, lay.2, r.roof, hk) in
+      let tq = lit_nat q (omega fq) in
+      let nc8 : (i : ℕ) → i < 8 → is_code image (q + i) ≡ false = λ i hi. nc (q + i) (omega sp_hi) in
+      let lg : long_at c1.bytes q ≡ Bits.toNat (List.getD (vector k4 img l) k (0 # 64)) =
+          sym (read64_long image R c1 q fq nc8 lt1)
+            ∙ ap (λ m. Bits.toNat (Mem-readSized m X64 false (q # 64))) hmem
+            ∙ ap Bits.toNat (read64_same (q # 64) (rw tq omega) (rw tq fq))
+            ∙ ap Bits.toNat (Arm64.Launched.vec_w img 0x441000 low_ok k4 l ok [] refl k hk) in
+      long_digit c1.bytes q lt1 j hj ∙ ap (λ z. z / 256 ^ j % 256) lg
+
+  pub start_inputs : HoldsEach 8 c1.bytes
+        [ Bits.toNat (bytesAt img k4 l # 64),
+          Bits.toNat ((bytesAt img k4 l + List.length (cStrings l.args)) # 64),
+          Bits.toNat ((bytesAt img k4 l + List.length (cStrings (l.args ++ l.env))) # 64),
+          Bits.toNat ((spAt k4 img l + 8) # 64),
+          Bits.toNat ((spAt k4 img l + 8 * (List.length l.args + 2)) # 64),
+          Bits.toNat ((spAt k4 img l + 8 * (List.length l.args + 2 + suc (List.length l.env))) # 64) ] 0x440428
+      → InputsHold (a64_in_place img l ok) c1.bytes
+  start_inputs hb = inputs_hold_of img l ok c1.bytes str_ok vec_ok hb
