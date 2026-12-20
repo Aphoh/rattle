@@ -87,3 +87,8 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   window and table facts, it derives the run length from the linked
   tables and follows the far match to the shared and native join at
   `0x421714`. It proves the length bound of 3 through 258.
+- [Packed-hit selection](projects/hit/src/Lib.antt) starts at
+  `0x4211fc` and MIR assignment 107. It checks the direct hit and the
+  secondary-table lookup against the same initialized table bytes,
+  then follows the length and far-match paths to the join. Its
+  premises include the preceding root-table hit and caller layouts.

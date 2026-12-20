@@ -11,7 +11,7 @@ from GraceZipElf.Fresh use image
 from GraceZipReturnSlotSyscalls.Memory use free_avoids_mapped
 from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
 from X86.Base.Bits use Bits, toNat
-from X86.Init use addBits, addNat, eqBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
+from X86.Init use addBits, addNat, eqBits, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
 use X86.Std.BitVec
 from X86.Proofs.Basics use by_cases, eq_of_beq
 from native.Bool use leb, ltb
@@ -37,7 +37,7 @@ from ZipGraceReadArgs.Process use Returned, consumed_payload_survives, reading
 from ZipGraceReadArgs.ReadReply use CallerSnapshot, ReadBufferApart, ReadDescriptor, process_eof_from_snapshot,
     ReadLoopFrame, next_read_uses_vector, process_resumes_input, resume_read_with_vector
 from ZipGraceReadArgs.Success use next_used, success_pc
-from ZipGraceReadCall use ReadTrap, read_reply_state
+from ZipGraceReadCall use ReadTrap, read_reply_memory, read_reply_state
 
 buffer_avoids_used : (s : LinuxState) → (a b : Bits 64) → Free s a request_bytes → isFree s.mem b ≡ false →
     Outside (a + 64 # 64) 524288 b
@@ -334,13 +334,52 @@ pub record FullInput (l : Launch) (s : LinuxState) (base : Bits 64) : Type 0 whe
     pub count : length bytes ≡ 524288
     pub memory : readBytes s.mem base 524288 ≡ bytes
 
+pub record FullReplyContinuity (call loop : LinuxState) (base : Bits 64) : Type 0 where
+    pub sp : loop.sp ≡ call.sp
+    pub stack_limit : loop.regs (28 # 5) ≡ call.regs (28 # 5)
+    pub os : loop.os ≡ call.os
+    pub thread : loop.tpidrEl0 ≡ call.tpidrEl0
+    pub perms : (a : Bits 64) → Mem-perm loop.mem a ≡ Mem-perm call.mem a
+    pub outside : (a : Bits 64) → Outside (call.sp - 16 # 64) 1832 a → Outside base 524288 a →
+        loop.mem.cells a ≡ call.mem.cells a
+
+pub full_reply_continuity :
+    (l : Launch) → (trap reply loop : LinuxState) → (base : Bits 64) → (waiting : WaitingInput l trap base) →
+    evalSvcRel LinuxSvc trap reply → Returned trap reply loop (0 # 64) →
+    FullReplyContinuity waiting.call loop base
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+full_reply_continuity l trap reply loop base waiting answer state =
+    let call = waiting.call in let v = waiting.caller in
+    let ready = waiting.read in
+    let reply_state = read_reply_state call trap reply base (524288 # 64) ready answer in
+    let memory = read_reply_memory trap reply ready.number answer in
+    let sp = ap (λ a. a + 16 # 64) (reply_state.sp ∙ ready.sp)
+        ∙ add_add call.sp 0xfffffffffffffff0 16 ∙ add_zero call.sp in
+    let below : trap.sp ≡ call.sp - 16 # 64 =
+        ready.sp ∙ BitVec.ext _ _ (grind only (v.high, v.roof)) in
+    record {
+        sp = state.sp ∙ sp;
+        stack_limit = state.stack_limit ∙ reply_state.stack_limit ∙ ready.stack_limit;
+        os = state.os ∙ reply_state.os ∙ ready.os;
+        thread = state.thread ∙ reply_state.tp ∙ ready.tp;
+        perms = λ a. state.perms a ∙ memory.0 a ∙ ready.perms a;
+        outside = λ a separate buffer_away.
+            let after : (i : ℕ) → i + 8 ≤ 1816 → Outside (reply.sp + 16 # 64 + i # 64) 8 a =
+                λ i small. grind only (separate, small, ap toNat sp, v.high, v.roof, BitVec.toNat_lt a) in
+            let stub : (i : ℕ) → i + 8 ≤ 16 → Outside (trap.sp + i # 64) 8 a =
+                λ i small. grind only (separate, small, ap toNat below, v.high, v.roof, BitVec.toNat_lt a) in
+            state.outside a (after 96 omega) (after 1400 omega) (after 1464 omega) ∙
+                memory.1 a (rw (ready.buffer, ready.length) buffer_away) ∙
+                ready.outside a (grind only (separate, ap toNat below, v.high, v.roof, BitVec.toNat_lt a)) (stub 8 omega);
+    }
+
 pub full_first_reply_restores_vector :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
     (trap reply : LinuxState) → (base : Bits 64) → (waiting : WaitingInput l trap base) →
     evalSvcRel LinuxSvc trap reply → x reply 0 ≡ initial_capacity →
     (loop : LinuxState) × (events : List KernelEvent) ×
         ProcSteps (reading mask trap) events (singleProcWith mask loop) ×
-        Returned trap reply loop (0 # 64) × FullInput l loop base
+        Returned trap reply loop (0 # 64) × FullInput l loop base × FullReplyContinuity waiting.call loop base
 unfolding BitVec.toNat BitVec.ofNat neg success_pc BitVec.sub x
 full_first_reply_restores_vector l ok mask trap reply base waiting answer count =
     let cap = initial_capacity in
@@ -360,7 +399,8 @@ full_first_reply_restores_vector l ok mask trap reply base waiting answer count 
           inl data_ ↦
             let n : length data_.0 ≡ 524288 = grind (data_.3, ap toNat (sym data_.1 ∙ count)) in
             (resumed.0, resumed.1, resumed.2, resumed.3,
-                record { pc = pc; frame = frame; bytes = data_.0; count = n; memory = subst (λ k. readBytes resumed.0.mem base k ≡ data_.0) n data_.2; })
+                record { pc = pc; frame = frame; bytes = data_.0; count = n; memory = subst (λ k. readBytes resumed.0.mem base k ≡ data_.0) n data_.2; },
+                full_reply_continuity l trap reply resumed.0 base waiting answer resumed.3)
         | inr failed ↦ absurd (grind (failed.1, failed.2, ap toNat (sym failed.3 ∙ count)))
         ]
     | inr failed ↦ absurd (grind (failed.1, failed.2, ap toNat (sym failed.3 ∙ count)))

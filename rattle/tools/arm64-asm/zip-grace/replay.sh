@@ -52,6 +52,7 @@ python3 -B "$bundle/decoder/fixture/check-growth-quote.py" "$bundle/decoder/fixt
 python3 -B "$bundle/decoder/fixture/check-release-quote.py" "$bundle/decoder/fixture/decompress.mir.gz"
 python3 -B "$bundle/decoder/fixture/quote-give-back.py" "$bundle/decoder/fixture/decompress.mir.gz" \
     --check "$bundle/proofs/zip-main-read-mir-check/src/Release/GiveBack.antt"
+python3 -B "$bundle/decoder/fixture/check-eof-quote.py" "$bundle/decoder/fixture/decompress.mir.gz"
 bash rattle/bootstrap/mounts/generate.sh
 
 # Make the decoder's existing copy proof available against the same ELF
@@ -126,6 +127,13 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceGrowthPrefixCopy.SizedGrowth.process_full_vector_grows_into_decoder \
     --show ZipGraceGrowthPrefixCopy.SizedGrowth.process_full_first_reply_grows_into_decoder \
     --show ZipGraceGrowthPrefixCopy.Pair.process_paired_second_read \
+    --show ZipGraceGrowthPrefixCopy.FirstReply.process_launch_full_growth \
+    --show ZipGraceGrowthPrefixCopy.PairEof.pairs_observed_decoder_entry \
+    --show ZipGraceHeapMapFrame.ReadPath.full_reply_continuity \
+    --show GraceZipWholeSvc.History.one_thread_at_every_launch_split \
+    --show ZipGraceMainReadMir.Eof.Drive.growth_to_decode \
+    --show ZipGraceMainReadMir.Eof.Checked.decoder_prefix_readable \
+    --show ZipGraceMainReadMir.Eof.Pair.enters_registered_decoder \
     --show ZipGraceMainReadMir.Relocate.Trace.traced_source_steps \
     --show ZipGraceMainReadMir.Relocate.Native.pending_read_addresses_agree \
     --show ZipGraceMainReadMir.Relocate.Native.prefix_agrees_at_native_request \

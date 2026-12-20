@@ -1,0 +1,109 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Denotation use Flow, after_block, after_iteration, normally, run_action, run_body
+from RattleDenotation.Expressions use end_storage
+from RattleLanguage.Syntax use Body, generic, loop, skip, ◌⨾◌
+from RattleLanguage.Value use Value, ptr, unit
+from RattleMachineTests.Script use Script, fault_script, ret_script, scripted_action, scripted_body, then_script, tree_of, tree_of-then_script
+from RattleTrees.Node use fault
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from std.Path use refl, ◌≡◌, ◌∙◌
+from ZipGraceMainMirPrefix.Prefix use MainOps
+from std.Logic use inl, inr
+from ZipGraceMainReadMir.Eof.Env use context
+from ZipGraceMainReadMir.Eof.Quote use enter_decode, eof_case
+from ZipGraceMainReadMir.Quote use read_iteration, read_result
+from ZipGraceMainReadMir.Relocate.Trace use traced_locals
+from ZipGraceMainReadMir.Release.Main use growth_suffix
+from ZipGraceMainReadMir.Release.Model use vector_slot
+from ZipGraceMainReadMir.Types use types
+
+abbrev pub second_iteration : (error : Body) → Body
+second_iteration error = read_iteration skip (read_result error eof_case)
+
+abbrev at_caller : Body → Flow → Script Flow
+at_caller rest flow = elim (after_block flow) [
+    normally locals ↦ (scripted_body context types (enter_decode rest) locals).script
+  | other ↦ ret_script other
+]
+
+-- The captured WithStorage(2) is still active at the beginning of this slice.
+-- Leaving the loop releases its descriptor before the enclosing block ends.
+abbrev release_descriptor : Body → Flow → Script Flow
+release_descriptor rest flow =
+    then_script (scripted_action (end_storage context (generic 3) (ptr vector_slot))).script
+        λ _. at_caller rest flow
+
+abbrev pub stayed_in_loop : (error rest : Body) → Flow → Script Flow
+stayed_in_loop error rest flow = elim (after_iteration flow) [
+    inl locals ↦ then_script (scripted_body context types (loop (second_iteration error) ⨾ skip) locals).script
+        (release_descriptor rest)
+  | inr _ ↦ fault_script
+]
+
+abbrev pub segment : (error rest : Body) → Script Value
+segment error rest =
+    then_script (then_script (scripted_body context types growth_suffix traced_locals).script
+        (stayed_in_loop error rest)) (λ _. ret_script unit)
+
+abbrev pub caller_tree : Body → Flow → Tree MainOps Flow
+caller_tree rest flow = elim (after_block flow) [
+    normally locals ↦ run_body context types (enter_decode rest) locals
+  | other ↦ pure other
+]
+
+caller_denotes : (rest : Body) → (flow : Flow) → tree_of (at_caller rest flow) ≡ caller_tree rest flow
+caller_denotes rest flow = elim (after_block flow) as (λ reached.
+    tree_of (elim reached [
+        normally locals ↦ (scripted_body context types (enter_decode rest) locals).script
+      | other ↦ ret_script other ]) ≡
+    elim reached [
+        normally locals ↦ run_body context types (enter_decode rest) locals
+      | other ↦ pure other ]) [
+    normally locals ↦ (scripted_body context types (enter_decode rest) locals).denotes tt
+  | RattleDenotation.Denotation.exiting _ _ ↦ refl
+  | RattleDenotation.Denotation.returning _ ↦ refl
+]
+
+abbrev pub leave_tree : Body → Flow → Tree MainOps Flow
+leave_tree rest flow =
+    run_action (end_storage context (generic 3) (ptr vector_slot)) >>= λ _. caller_tree rest flow
+
+leave_denotes : (rest : Body) → (flow : Flow) → tree_of (release_descriptor rest flow) ≡ leave_tree rest flow
+leave_denotes rest flow =
+    let done = scripted_action (end_storage context (generic 3) (ptr vector_slot)) in
+    tree_of-then_script done.script (λ _. at_caller rest flow)
+    ∙ (λ i. done.denotes tt i >>= λ _. caller_denotes rest flow i)
+
+abbrev pub retry_tree : (error rest : Body) → Flow → Tree MainOps Flow
+retry_tree error rest flow = elim (after_iteration flow) [
+    inl l ↦ run_body context types (loop (second_iteration error) ⨾ skip) l >>= leave_tree rest
+  | inr _ ↦ node fault
+]
+
+retry_denotes : (error rest : Body) → (flow : Flow) →
+    tree_of (stayed_in_loop error rest flow) ≡ retry_tree error rest flow
+retry_denotes error rest flow = elim (after_iteration flow) as (λ reached.
+    tree_of (elim reached [
+        inl l ↦ then_script (scripted_body context types (loop (second_iteration error) ⨾ skip) l).script
+            (release_descriptor rest)
+      | inr _ ↦ fault_script ]) ≡
+    elim reached [
+        inl l ↦ run_body context types (loop (second_iteration error) ⨾ skip) l >>= leave_tree rest
+      | inr _ ↦ node fault ]) [
+    inl l ↦
+        let walk = scripted_body context types (loop (second_iteration error) ⨾ skip) l in
+        tree_of-then_script walk.script (release_descriptor rest)
+            ∙ (λ i. walk.denotes tt i >>= λ f. leave_denotes rest f i)
+  | inr _ ↦ refl
+]
+
+pub segment_denotes : (error rest : Body) →
+    tree_of (segment error rest) ≡
+        ((run_body context types growth_suffix traced_locals >>= retry_tree error rest) >>= λ _. pure unit)
+segment_denotes error rest =
+    let begin = scripted_body context types growth_suffix traced_locals in
+    let first = tree_of-then_script begin.script (stayed_in_loop error rest)
+        ∙ (λ i. begin.denotes tt i >>= λ flow. retry_denotes error rest flow i) in
+    tree_of-then_script (then_script begin.script (stayed_in_loop error rest)) (λ _. ret_script unit)
+        ∙ (λ i. first i >>= λ _. pure unit)

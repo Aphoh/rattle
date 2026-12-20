@@ -131,14 +131,19 @@ byte-specific proofs and rerun the native tests on the new file.
    slot 16. The second blocking read retains the original bytes.
    EOF on that read reaches the decoder with the replacement
    address and accumulated length. This trace assumes the caller
-   frame and runtime facts at the loop entry. A composition from the
-   full first reply checks that all 512 KiB of received input are
-   present at decoder entry. It still takes the allocator's frame,
-   runtime, and range facts after that reply as premises.
+   frame and runtime facts at the loop entry. A composed launch trace
+   preserves the caller's allocation context across the first read
+   and checks that all 512 KiB of received input are present at
+   decoder entry. Its premises include the initial stack and mapping
+   conditions, the allocation context at the blocked first read, a
+   full first reply, an admitted growth mapping, and EOF on the
+   second read.
    The source machine replays the release and next read at two
    concrete pairs of mapping addresses. For any admitted disjoint
    placements, the relocated source effects and native second read
    agree on the buffer address, count, and initialized bytes.
+   At the observed grown address, the source EOF trace and native
+   decoder call agree on the input address, length, and bytes.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated

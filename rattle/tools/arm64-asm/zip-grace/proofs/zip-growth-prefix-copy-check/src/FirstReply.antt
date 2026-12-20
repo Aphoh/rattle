@@ -1,0 +1,203 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Carry the allocator's context from the pending first syscall to its full reply.
+from AArch64.Linux.Abi use k64, sysinfo_size
+from AArch64.Linux.Facts use allPerm_agree, read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Free, LinuxState, LinuxSvc, readBytes, x
+from AArch64.Linux.Threads use KernelEvent, ProcessState, ProcSteps, procSteps_trans, singleProcWith, startProcess
+from AArch64.Memory use Option-r, Option-w, Option-x, vmMetaUnit
+from AArch64.Proofs.Mem use Apart, Outside
+from AArch64.Proofs.Sym use gam
+from AArch64.Semantics use evalSvcRel
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌<◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌≤◌
+use X86.Std.BitVec
+from native.List use length
+from std.Bool use not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceFirstHeapMap use MapHeadroom, heap_gate, request_bytes
+from ZipGraceGrowthAlloc use EmptyRuntime, at_mmap, mapped_bytes
+from ZipGraceGrowthMapBody.Stores use RequestOutside
+from ZipGraceGrowthPrefixCopy.CacheMiss use OldInputApart, ZeroedSetup
+from ZipGraceGrowthPrefixCopy.CacheRead use CacheOutsideAllocator, GrowthReadFrame, WatchedWord
+from ZipGraceGrowthPrefixCopy.SizedGrowth use GrowthAfterFirstReply, ResizeSpace, process_full_first_reply_grows_into_decoder
+from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap
+from ZipGraceHeapMapFrame.ReadPath use FullInput, FullReplyContinuity, WaitingInput, launch_requests_read_at
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceNonnullKeep use header, slot16
+from ZipGraceNullKeep use NullControls, first_control, second_control
+from ZipGraceProcessStartup use launch_mask
+from ZipGraceReadArgs.Decode use DecoderEntry
+from ZipGraceReadArgs.Growth use initial_capacity
+from ZipGraceReadArgs.Process use reading
+from ZipGraceReadArgs.ReadReply use ReadBufferApart
+
+pub record FirstReplyResources (call : LinuxState) (map old : Bits 64) : Type 0 where
+    pub page : call.os.page ≡ k64
+    pub space : ResizeSpace call
+    pub cache : GrowthReadFrame call old (map + 64 # 64)
+    pub controls : NullControls call
+    pub runtime : EmptyRuntime call
+    pub old_outside : (i : ℕ) → i < 524288 → RequestOutside call (old + i # 64)
+    pub old_frame : (i : ℕ) → i < 524288 → Outside call.sp 1816 (old + i # 64)
+    pub old_new : Apart (map + 64 # 64) 524288 old 524288
+    pub outside : CacheOutsideAllocator call old
+    pub apart : OldInputApart call old
+    pub future_read : ReadBufferApart call (map + 64 # 64 + initial_capacity) (268435456 # 64)
+    pub first_away : (i : ℕ) → i < 8 → Outside old 524288 (first_control + i # 64)
+    pub second_away : (i : ℕ) → i < 8 → Outside old 524288 (second_control + i # 64)
+    pub slot_away : (i : ℕ) → i < 8 → Outside old 524288 (slot16 + i # 64)
+    pub gate_away : (i : ℕ) → i < 8 → Outside old 524288 (heap_gate + i # 64)
+    pub tls_away : (i : ℕ) → i < 8 → Outside old 524288 (0x47f008 # 64 + i # 64)
+
+pub after_full_first_reply :
+    (l : Launch) → (trap loop : LinuxState) → (map old : Bits 64) →
+    (waiting : WaitingInput l trap old) → FullInput l loop old → FullReplyContinuity waiting.call loop old →
+    FirstReplyResources waiting.call map old → GrowthAfterFirstReply l loop map old
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub AArch64.Memory.Mem-canWrite
+after_full_first_reply l trap loop map old waiting filled stays first =
+    let call = waiting.call in let c = first.cache in let space = first.space in
+    let g = stays.sp in let roof = waiting.caller.roof in
+    let new = map + 64 # 64 in
+    let known_bytes : (a : Bits 64) → toNat a + 8 ≤ 0x47f010 →
+        ((i : ℕ) → i < 8 → Outside old 524288 (a + i # 64)) →
+        (i : ℕ) → i < 8 → loop.mem.cells (a + i # 64) ≡ call.mem.cells (a + i # 64) =
+        λ a high apart i h. stays.outside (a + i # 64)
+            (grind only (high, h, space.room, roof)) (apart i h) in
+    let first_cells = known_bytes first_control omega first.first_away in
+    let second_cells = known_bytes second_control omega first.second_away in
+    let slot_cells = known_bytes slot16 omega first.slot_away in
+    let gate_cells = known_bytes heap_gate omega first.gate_away in
+    let tls_cells = known_bytes (0x47f008 # 64) omega first.tls_away in
+    let watch : (a value : Bits 64) → WatchedWord call new a value →
+        ((i : ℕ) → i < 8 → loop.mem.cells (a + i # 64) ≡ call.mem.cells (a + i # 64)) → WatchedWord loop new a value =
+        λ a value before cells. record {
+            word = read64_agree loop.mem call.mem a cells ∙ before.word;
+            rw_bytes = λ i h. stays.perms (a + i # 64) ∙ before.rw_bytes i h;
+            apart = λ i h. rw g (before.apart i h);
+        } in
+    let header_cells = λ (i : ℕ) (h : i < 8).
+        let a = header old + i # 64 in
+        let safe = (c.old_header.apart i h).1 in
+        stays.outside a (grind only (safe, space.room, roof, BitVec.toNat_lt a))
+            (grind only (h, c.old_positive, c.old_roof)) in
+    record {
+        page = rw stays.os first.page;
+        input = record {
+            frame = filled.frame;
+            old_perms = λ i h. stays.perms _ ∙ sym (waiting.read.perms _) ∙ waiting.writable i h;
+            old_outside = λ i h. rw g (first.old_outside i h);
+            old_frame = λ i h. rw g (first.old_frame i h); old_new = first.old_new;
+        };
+        space = record {
+            room = rw g space.room; limit = rw (g, stays.stack_limit) space.limit;
+            writable = λ i h. rw g (stays.perms _ ∙ space.writable i h);
+        };
+        cache = record {
+            room = rw g c.room; guard = rw (g, stays.stack_limit) c.guard;
+            below = λ i h. rw g (stays.perms _ ∙ c.below i h);
+            old_positive = c.old_positive; old_aligned = c.old_aligned; old_roof = c.old_roof;
+            old_header = watch _ _ c.old_header header_cells;
+            old_header_apart = λ i h. rw g (c.old_header_apart i h);
+            first = watch _ _ c.first first_cells; second = watch _ _ c.second second_cells;
+            slot = watch _ _ c.slot slot_cells;
+            stack_apart = λ i h. rw g (c.stack_apart i h);
+            new_apart = λ i h. rw g (c.new_apart i h); new_slot = c.new_slot;
+        };
+        controls = record {
+            first = read64_agree loop.mem call.mem first_control first_cells ∙ first.controls.first;
+            second = read64_agree loop.mem call.mem second_control second_cells ∙ first.controls.second;
+            first_writable = allPerm_agree loop.mem call.mem (λ p. Option-w p && not (Option-x p)) first_control 8
+                first_cells ∙ first.controls.first_writable;
+            first_readable = allPerm_agree loop.mem call.mem Option-r first_control 8 first_cells ∙ first.controls.first_readable;
+            second_writable = allPerm_agree loop.mem call.mem (λ p. Option-w p && not (Option-x p)) second_control 8
+                second_cells ∙ first.controls.second_writable;
+            second_readable = allPerm_agree loop.mem call.mem Option-r second_control 8 second_cells ∙ first.controls.second_readable;
+        };
+        runtime = record {
+            thread = stays.thread ∙ first.runtime.thread;
+            tls_readable = allPerm_agree loop.mem call.mem Option-r (0x47f008 # 64) 8 tls_cells ∙ first.runtime.tls_readable;
+            no_handler = read64_agree loop.mem call.mem (0x47f008 # 64) tls_cells ∙ first.runtime.no_handler;
+            gate = read64_agree loop.mem call.mem heap_gate gate_cells ∙ first.runtime.gate;
+            gate_w = allPerm_agree loop.mem call.mem (λ p. Option-w p && not (Option-x p)) heap_gate 8 gate_cells ∙ first.runtime.gate_w;
+            gate_r = allPerm_agree loop.mem call.mem Option-r heap_gate 8 gate_cells ∙ first.runtime.gate_r;
+        };
+        outside = record {
+            header_bytes = λ i h. rw g (first.outside.header_bytes i h);
+            first = λ i h. rw g (first.outside.first i h); second = λ i h. rw g (first.outside.second i h);
+            slot = λ i h. rw g (first.outside.slot i h);
+        };
+        apart = record {
+            data_controls = first.apart.data_controls; header_controls = first.apart.header_controls;
+            data_scratch = λ i h. rw g (first.apart.data_scratch i h);
+            header_scratch = λ i h. rw g (first.apart.header_scratch i h);
+        };
+        read_apart = record {
+            text = first.future_read.text; stack = λ i h. rw g (first.future_read.stack i h);
+        };
+    }
+
+pub process_pending_full_growth :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (trap reply : LinuxState) → (map old : Bits 64) → (waiting : WaitingInput l trap old) →
+    evalSvcRel LinuxSvc trap reply → x reply 0 ≡ initial_capacity → FirstReplyResources waiting.call map old →
+    ((again : LinuxState) → (eof : LinuxState) × evalSvcRel LinuxSvc again eof × (x eof 0 ≡ 0 # 64)) →
+    (loop start zeroed : LinuxState) × ZeroedSetup l start zeroed × (input : List (Bits 8)) ×
+    (0 < toNat map → Free (gam zeroed (at_mmap zeroed)) map mapped_bytes →
+        (again entry out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (reading mask trap) events (singleProcWith mask out) ×
+        DecoderEntry entry out (map + 64 # 64) initial_capacity ×
+        (readBytes out.mem (map + 64 # 64) 524288 ≡ input))
+process_pending_full_growth l ok mask trap reply map old waiting answered full resources eof =
+    process_full_first_reply_grows_into_decoder l ok mask trap reply map old waiting answered full
+        (λ loop _ filled same. after_full_first_reply l trap loop map old waiting filled same resources) eof
+
+pub record FullGrowthHost (l : Launch) (trap : LinuxState) (old : Bits 64) (waiting : WaitingInput l trap old) : Type 0 where
+    pub map : Bits 64
+    pub resources : FirstReplyResources waiting.call map old
+    pub reply : LinuxState
+    pub receives_bytes : evalSvcRel LinuxSvc trap reply
+    pub full : x reply 0 ≡ initial_capacity
+    pub available : (start zeroed : LinuxState) → ZeroedSetup l start zeroed →
+        (0 < toNat map) × Free (gam zeroed (at_mmap zeroed)) map mapped_bytes
+    pub eof : (again : LinuxState) → (reply : LinuxState) × evalSvcRel LinuxSvc again reply × (x reply 0 ≡ 0 # 64)
+
+pub record LaunchGrowthDecode (l : Launch) (final : ProcessState) : Type 0 where
+    pub entry : LinuxState
+    pub out : LinuxState
+    pub map : Bits 64
+    pub input : List (Bits 8)
+    pub final_cpu : final ≡ singleProcWith (launch_mask l) out
+    pub decoder : DecoderEntry entry out (map + 64 # 64) initial_capacity
+    pub contents : readBytes out.mem (map + 64 # 64) 524288 ≡ input
+
+pub process_launch_full_growth :
+    (l : Launch) → launchOk k64 image l ≡ true → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → (a : Bits 64) × Free s a request_bytes) →
+    ((trap : LinuxState) → (old : Bits 64) → (waiting : WaitingInput l trap old) →
+        FullGrowthHost l trap old waiting) →
+    (final : ProcessState) × (events : List KernelEvent) × ProcSteps (startProcess k64 image l) events final ×
+        (LaunchGrowthDecode l final ⊎ ((s : LinuxState) × (final ≡ singleProcWith (launch_mask l) s) × StartupTrap s))
+process_launch_full_growth l ok bytes count headroom initial_map host =
+    let (at, events, launch, pending) = launch_requests_read_at l ok bytes count headroom initial_map in
+    let mask = launch_mask l in
+    elim pending [
+      inl (trap, raw, linked, waiting) ↦
+        let old = raw + 64 # 64 in
+        let h = host trap old waiting in
+        let (loop, start, zeroed, setup, input, continue) =
+            process_pending_full_growth l ok mask trap h.reply h.map old waiting
+                h.receives_bytes h.full h.resources h.eof in
+        let region = h.available start zeroed setup in
+        let (_, entry, out, _, native, decoder, same) = continue region.0 region.1 in
+        let first = subst (ProcSteps (startProcess k64 image l) events) linked launch in
+        (singleProcWith mask out, _, procSteps_trans first native,
+            inl (record { entry = entry; out = out; map = h.map; input = input;
+                final_cpu = refl; decoder = decoder; contents = same; }))
+    | inr aborts ↦ (at, events, launch, inr aborts)
+    ]

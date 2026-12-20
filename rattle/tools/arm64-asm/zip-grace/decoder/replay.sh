@@ -47,6 +47,7 @@ python3 -B dispatch/quote.py "$work/fixture/decompress.mir.gz"
 python3 -B far-loop/quote.py "$work/fixture/decompress.mir.gz"
 python3 -B distance/quote.py "$work/fixture/decompress.mir.gz"
 python3 -B length/quote.py "$work/fixture/decompress.mir.gz"
+python3 -B hit/quote.py "$work/fixture/decompress.mir.gz"
 
 mv lowering check-lowering
 mv bindings check-bindings
@@ -64,7 +65,7 @@ fi
 
 ANTT_CACHE_DIR="$work/cache"
 export ANTT_CACHE_DIR
-for project in ref zero effect history caller unit caller-full inline dispatch lookup table far all far-loop distance far-link length; do
+for project in ref zero effect history caller unit caller-full inline dispatch lookup table far all far-loop distance far-link length hit; do
     (cd "$project" && antt check -j 4 src)
 done
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
@@ -89,4 +90,6 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show GraceZipDistance.execute \
     --show GraceZipFarLink.valid \
     --show GraceZipLength.valid \
+    --show GraceZipHit.direct \
+    --show GraceZipHit.secondary \
     "$ANTT_CACHE_DIR"
