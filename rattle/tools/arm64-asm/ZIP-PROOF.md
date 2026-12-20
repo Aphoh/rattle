@@ -248,9 +248,16 @@ byte-specific proofs and rerun the native tests on the new file.
    setup, and all stdout writes to cleanup. On a write failure, the
    concatenated chunks and the remaining suffix still equal the decoded
    list. The composition keeps the trailer, caller-frame, readable
-   output, and host-reply premises. Executing cleanup through process
-   exit, completing the decoder error return, and establishing the
-   final cursors from the remaining native decoder paths remain open.
+   output, and host-reply premises. Local cleanup proofs cover both
+   vector destructor call sites. Each skips a zero capacity or enters
+   the same linked deallocator with the saved pointer, capacity and
+   byte alignment. A separate process proof follows the saved status
+   byte from `0x412d14` through register restoration, the native return
+   to `_start`, and Linux `exit_group` with that exact byte. It assumes
+   the cleanup calls have returned with the saved main frame intact.
+   Connecting the deallocator calls and their returns, completing the
+   decoder error return, and establishing the final cursors from the
+   remaining native decoder paths remain open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
    linked instructions against MIR one operation at a time. Compose the
    checks through branches, calls, loops, and the runtime. Two strict
