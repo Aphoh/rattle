@@ -1,0 +1,230 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Eval use execInstPure
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-allPerm, Mem-canWrite, Mem-perm, Mem-read64, Mem-readSized, Mem-writeSized, Option-r, vmMetaUnit
+from AArch64.Ops use AddWithCarry64, CS, ConditionHolds, MemWidth, X64
+from AArch64.Proofs.Insn use lsl_zero
+from AArch64.Proofs.Loop use pinR
+from AArch64.Proofs.Mem use Outside, add_zero, toNat_add
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, Fits, Plan, Sym, Val, Wr, applyW, arg,
+    extF, ext_ok, gam, jump, lit, look, look_ok, rel, run_ok, step_by, steps_app, symTo, tls, val
+from AArch64.Semantics use Steps, isSvc0, stay, step
+from AArch64.State use Running, readReg64, setPC
+from AArch64.Syntax use Reg-lr, SUBS, gpr, ret, sp
+from Arm64.Args use get
+from Arm64.Launched use lowR_and
+from Arm64Refinement.Claim use pinV
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, zero, suc, ◌*◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, mulNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ~~~◌
+use X86.Std.BitVec
+from native.Bool use leb, leb-eq-true_iff
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceDecoderNativeAlloc use size
+from ZipGraceFirstAllocator.CallerFrame use cell_outside_write
+from ZipGraceFirstAllocator.Effects use word_width, width_eq
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceFirstAllocator.Native use AllocatorFrame, base, frame_size
+from ZipGraceLargeCacheTake use FrameOutside, carry_ge, stack_slot, taken
+from ZipGraceMainEntry use TextIntact, fresh_cpu
+from ZipGraceMainFirstCall use alloc_target, branch_stack, check_stack
+from ZipGraceMainLimit use loaded_code_in
+from ZipGraceStart use words_at
+
+abbrev pub take_link : Bits 64
+take_link = 0x41657c # 64
+
+abbrev pub slot_at : ℕ → Bits 64
+slot_at i = (0x47c7f0 + i * 8) # 64
+
+pub record EmptyBin (s : LinuxState) : Type 0 where
+    pub zero_word : (i : ℕ) → 48 ≤ i → i < 64 → Mem-read64 s.mem (slot_at i) ≡ 0 # 64
+    pub readable : (i : ℕ) → 48 ≤ i → i < 64 → Mem-allPerm s.mem Option-r (slot_at i) 8 ≡ true
+    pub writable : (i : ℕ) → 48 ≤ i → i < 64 → Mem-canWrite s.mem (slot_at i) 8 ≡ true
+
+unfoldable pub slots_known : ℕ → ℕ → List (Val × MemWidth × Bits 64)
+slots_known i zero = []
+slots_known i (suc n) = (lit (slot_at i), X64, 0 # 64) ∷ slots_known (suc i) n
+
+unfoldable pub slots_rws : ℕ → ℕ → List (Bits 64 × ℕ)
+slots_rws i zero = []
+slots_rws i (suc n) = (slot_at i, 8) ∷ slots_rws (suc i) n
+
+known : (s : LinuxState) → EmptyBin s → (i n : ℕ) → 48 ≤ i → i + n ≤ 64 → AllKnown s (slots_known i n)
+unfolding AllKnown slots_known Mem-readSized val
+known s bin i zero lo hi = tt
+known s bin i (suc n) lo hi = (bin.zero_word i lo (omega hi), known s bin (suc i) n (omega lo) (omega hi))
+
+rws : (s : LinuxState) → EmptyBin s → (i n : ℕ) → 48 ≤ i → i + n ≤ 64 → AllRw s.mem (slots_rws i n)
+unfolding AllRw slots_rws
+rws s bin i zero lo hi = tt
+rws s bin i (suc n) lo hi =
+    (bin.writable i lo (omega hi), bin.readable i lo (omega hi), rws s bin (suc i) n (omega lo) (omega hi))
+
+unfoldable pub plan : ℕ → ℕ → Plan
+plan a n = record {
+    below = frame_size; above = 0; low = 0x490000; floor = 0x410000;
+    code = a # 64; words = words_at a n; rws = slots_rws 48 16; ros = []; known = slots_known 48 16;
+    fixed = []; tls_below = 0; tls_size = 0;
+}
+
+fits : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    AllocatorFrame s → EmptyBin s → (a n : ℕ) → 0x410000 ≤ a → a + 4 * n ≤ 0x4383f0 → Fits (plan a n) s
+unfolding plan AllRo
+fits l ok s text frame bin a n lo hi = record {
+    aligned = frame.align; base = omega frame.room; low_lt = omega; room = inr frame.room;
+    roof = grind (BitVec.toNat_lt s.sp); frame = λ i small. frame.writable i (omega small);
+    code = loaded_code_in l ok s text a n lo hi; rws = rws s bin 48 16 omega omega; ros = tt; known = known s bin 48 16 omega omega;
+    tls_roof = grind (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+    tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+}
+
+abbrev arg0 : Sym
+arg0 = pinR (freshAt alloc_target) (0 # 5) (lit size)
+
+abbrev arg1 : Sym
+arg1 = pinR arg0 (1 # 5) (lit size)
+
+abbrev entry : Sym
+entry = pinR arg1 (2 # 5) (lit (1 # 64))
+
+unfoldable before_guard : Sym
+before_guard = get (symTo (plan 0x412e64 12) 8 (0x412e84 # 64) entry)
+
+abbrev compared : LinuxState → Sym
+compared s = extF s before_guard SUBS sp (gpr (28 # 5))
+
+abbrev guarded : LinuxState → Sym
+guarded s = jump (compared s) (0x412e90 # 64)
+
+unfoldable upper_class : LinuxState → Sym
+upper_class s = get (symTo (plan 0x412e90 179) 160 (0x41315c # 64) (guarded s))
+
+unfoldable lower_class : LinuxState → Sym
+lower_class s = get (symTo (plan 0x41315c 176) 160 (0x413418 # 64) (upper_class s))
+
+unfoldable scanned : LinuxState → Sym
+scanned s = get (symTo (plan 0x413418 169) 1400 (0x4136b8 # 64) (lower_class s))
+
+unfoldable restored : LinuxState → Sym
+restored s = get (symTo (plan 0x4136b8 11) 10 (0x4136e0 # 64) (scanned s))
+
+abbrev returned : LinuxState → Sym
+returned s = jump (restored s) take_link
+
+unfoldable evaluate : Unit {0}
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan slots_known slots_rws words_at GraceZipElf.Raw.packed_at
+    GraceZipElf.Raw.raw_byte pinR freshAt get extF before_guard upper_class lower_class scanned restored
+evaluate = tt
+
+scan_eval : (s : LinuxState) → symTo (plan 0x413418 169) 1400 (0x4136b8 # 64) (lower_class s) ≡ some (scanned s)
+unfolding evaluate
+scan_eval s = refl
+
+guard_value : (s : LinuxState) → AllocatorFrame s → ConditionHolds CS (gam s (compared s)).pstate ≡ true
+unfolding evaluate BitVec.toNat BitVec.ofNat BitVec.sub
+guard_value s frame =
+    let current = s.sp + 0xffffffffffffff30 # 64 in let limit = s.regs (28 # 5) in
+    let eq : toNat (base s) ≡ toNat current = grind (frame.room, toNat_add s.sp (0xffffffffffffff30 # 64), BitVec.toNat_lt s.sp) in
+    ap (λ z. ConditionHolds CS (AddWithCarry64 current (~~~ z) true).1) (lsl_zero limit)
+        ∙ carry_ge current limit ∙ (leb-eq-true_iff _ _).1 (rw (sym eq) frame.guard)
+
+abbrev pub BinOutside : Bits 64 → Type 0
+BinOutside b = (toNat b < 0x47c970) ⊎ (0x47c9f0 ≤ toNat b)
+
+unfoldable allowed_address : Val → Bool
+allowed_address (lit a) = leb 0x47c970 (toNat a) && leb (toNat a + 8) 0x47c9f0
+allowed_address (rel c) = stack_slot frame_size (rel c)
+allowed_address (arg _) = false
+allowed_address (tls _) = false
+
+unfoldable writes : List Wr → Bool
+writes [] = true
+writes (w ∷ ws) = (word_width w.w && allowed_address w.a) && writes ws
+
+checked_writes : (s : LinuxState) → writes (restored s).ws ≡ true
+unfolding evaluate writes allowed_address stack_slot
+checked_writes s = refl
+
+outside_address : (s : LinuxState) → AllocatorFrame s → (v : Val) → allowed_address v ≡ true →
+    (b : Bits 64) → FrameOutside s frame_size b → BinOutside b → Outside (val s v) 8 b
+unfolding allowed_address stack_slot val
+outside_address s frame (rel c) allowed b stack bin =
+    let h = lowR_and (leb (2 ^ 64 - frame_size) (toNat c)) (leb (toNat c) (2 ^ 64 - 8)) allowed in
+    let lt = BitVec.toNat_lt s.sp in
+    let lo : toNat s.sp - frame_size ≤ toNat (s.sp + c) = grind (h.0, h.1, frame.room, toNat_add s.sp c, lt) in
+    let hi : toNat (s.sp + c) + 8 ≤ toNat s.sp = grind (h.0, h.1, frame.room, toNat_add s.sp c, lt) in
+    elim stack [
+        inl low ↦ grind (lo, hi, low, lt, BitVec.toNat_lt b)
+      | inr high ↦ grind (lo, hi, high, lt, BitVec.toNat_lt b)
+    ]
+outside_address s frame (lit a) allowed b stack bin =
+    let bounds = lowR_and (leb 0x47c970 (toNat a)) (leb (toNat a + 8) 0x47c9f0) allowed in
+    elim bin [
+        inl low ↦ grind (bounds.0, bounds.1, low, BitVec.toNat_lt b)
+      | inr high ↦ grind (bounds.0, bounds.1, high, BitVec.toNat_lt b)
+    ]
+outside_address s frame (arg _) bad b stack bin = absurd cc
+outside_address s frame (tls _) bad b stack bin = absurd cc
+
+preserve : (s : LinuxState) → AllocatorFrame s → (ws : List Wr) → writes ws ≡ true →
+    (a : Bits 64) → FrameOutside s frame_size a → BinOutside a → (applyW s ws).cells a ≡ s.mem.cells a
+unfolding writes applyW Mem-writeSized
+preserve s f [] shape a stack bin = refl
+preserve s f (w ∷ ws) shape a stack bin =
+    let pair = lowR_and (word_width w.w && allowed_address w.a) (writes ws) shape in
+    let hd = lowR_and (word_width w.w) (allowed_address w.a) pair.0 in
+    rw (width_eq w.w hd.0) (cell_outside_write (applyW s ws) (val s w.a) (val s w.v) a
+        (outside_address s f w.a hd.1 a stack bin)) ∙ preserve s f ws pair.1 a stack bin
+
+pub record Returned (s q : LinuxState) : Type 0 where
+    pub pc : q.pc ≡ take_link
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub null : q.regs (0 # 5) ≡ 0 # 64
+    pub x19 : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub x28 : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub thread : q.tpidrEl0 ≡ s.tpidrEl0
+    pub os : q.os ≡ s.os
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → FrameOutside s frame_size a → BinOutside a → q.mem.cells a ≡ s.mem.cells a
+
+pub medium_take_returns_null : {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → s.pc ≡ alloc_target → s.status ≡ Running →
+    s.regs (0 # 5) ≡ size → s.regs (1 # 5) ≡ size → s.regs (2 # 5) ≡ 1 # 64 → s.regs (30 # 5) ≡ take_link →
+    TextIntact l s → AllocatorFrame s → EmptyBin s → (q : LinuxState) × Steps svc s q × Returned s q
+unfolding evaluate setPC execInstPure Reg-lr isSvc0 readReg64 BitVec.ofNat BitVec.toNat
+medium_take_returns_null {svc} l ok s pc running wanted minimum alignment link text frame bin =
+    let f = λ (a n : ℕ) (lo : 0x410000 ≤ a) (hi : a + 4 * n ≤ 0x4383f0).
+        fits l ok s text frame bin a n lo hi in
+    let front = f 0x412e64 12 omega omega in
+    let eq = sym (pinV s arg1 (2 # 5) (lit (1 # 64)) alignment)
+        ∙ sym (pinV s arg0 (1 # 5) (lit size) minimum)
+        ∙ sym (pinV s (freshAt alloc_target) (0 # 5) (lit size) wanted)
+        ∙ ap (λ p. gam s (freshAt p)) (sym pc) ∙ fresh_cpu s running in
+    let start = subst (λ q. Steps svc q (gam s before_guard)) eq
+        (run_ok front svc 8 (0x412e84 # 64) entry before_guard refl) in
+    let cmp = step_by front svc before_guard (compared s) check_stack refl refl (ext_ok s before_guard SUBS sp (gpr (28 # 5))) in
+    let pass = step_by front svc (compared s) (guarded s) branch_stack refl refl (taken (gam s (compared s)) (guard_value s frame)) in
+    let up = run_ok (f 0x412e90 179 omega omega) svc 160 (0x41315c # 64) (guarded s) (upper_class s) refl in
+    let low = run_ok (f 0x41315c 176 omega omega) svc 160 (0x413418 # 64) (upper_class s) (lower_class s) refl in
+    let scan = run_ok (f 0x413418 169 omega omega) svc 1400 (0x4136b8 # 64) (lower_class s) (scanned s) (scan_eval s) in
+    let last = f 0x4136b8 11 omega omega in let r = restored s in
+    let leave = run_ok last svc 10 (0x4136e0 # 64) (scanned s) r refl in
+    let finish = step_by last svc r (returned s) (ret Reg-lr) refl refl (ap (setPC (gam s r)) link) in
+    (gam s (returned s), steps_app start (step cmp (step pass (steps_app up (steps_app low
+        (steps_app scan (steps_app leave (step finish (stay _)))))))),
+     record {
+        pc = refl; running = refl; sp = add_zero s.sp; null = refl; x19 = refl; x28 = refl; fp = refl; thread = refl; os = refl;
+        permissions = permission_log s r.ws; cells = preserve s frame r.ws (checked_writes s);
+     })

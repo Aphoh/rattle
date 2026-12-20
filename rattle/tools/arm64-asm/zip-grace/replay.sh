@@ -88,7 +88,7 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check \
     zip-write-call-check zip-heap-map-refusal-scan-check zip-main-read-mir-check \
     zip-growth-alloc-check zip-growth-map-body-check zip-nonnull-keep-check zip-large-cache-take-check \
-    zip-growth-prefix-copy-check; do
+    zip-decoder-native-alloc-check zip-growth-prefix-copy-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
@@ -128,6 +128,9 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceGrowthPrefixCopy.SizedGrowth.process_full_first_reply_grows_into_decoder \
     --show ZipGraceGrowthPrefixCopy.Pair.process_paired_second_read \
     --show ZipGraceGrowthPrefixCopy.FirstReply.process_launch_full_growth \
+    --show ZipGraceDecoderNativeAlloc.Linked.sized_decoder_entry \
+    --show ZipGraceDecoderNativeAlloc.Process.process_decoder_allocates \
+    --show ZipGraceGrowthPrefixCopy.DecoderAlloc.launch_continues_through_decoder_allocation \
     --show ZipGraceGrowthPrefixCopy.PairEof.pairs_observed_decoder_entry \
     --show ZipGraceHeapMapFrame.ReadPath.full_reply_continuity \
     --show GraceZipWholeSvc.History.one_thread_at_every_launch_split \

@@ -92,3 +92,8 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   secondary-table lookup against the same initialized table bytes,
   then follows the length and far-match paths to the join. Its
   premises include the preceding root-table hit and caller layouts.
+- [Root-table lookup](projects/root/src/Lib.antt) starts at
+  `0x4211cc` and MIR assignment 104. It computes the root index
+  from the bit buffer and checks the linked table read. It follows
+  either selected hit through the successful far-copy join given
+  the initialized table, caller layout and decoding premises.

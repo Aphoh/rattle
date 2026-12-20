@@ -175,6 +175,12 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   the observed grown address, it continues through EOF and agrees
   with the native decoder entry on the input pointer, length and bytes.
   [Grace mapping sample](fixture/input-growth-relocation-grace.log)
+- With that 512 KiB compressed input, the decoder requests a
+  2,162,688-byte output buffer. The native proof checks its 16-slot
+  cache scan, the modeled `mmap` of `0x281000` bytes, and the return to
+  the decoder with a zeroed payload, initialized metadata and the
+  original stack pointer. The launch trace continues through this
+  allocation under the stated cache and mapping premises.
 - `zip-write-call-check` checks the linked stdout request, the bytes
   offered to Linux, and the return from a modeled reply with SIGPIPE
   ignored. It records the bytes written on success and preserves the

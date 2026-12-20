@@ -160,6 +160,12 @@ byte-specific proofs and rerun the native tests on the new file.
    zeroed allocator or the out-of-memory routine. The zeroed allocator
    receives the computed size and alignment one. The out-of-memory
    routine reaches the linked trap and the modeled Linux SIGTRAP.
+   For the 524,288-byte input path, the launch trace continues through
+   the decoder's first successful allocation. It checks the cache scan,
+   the admitted mapping on a 64 KiB-page kernel, and the return to the
+   decoder with the requested buffer, exact mapping metadata and
+   zeroed payload. It takes the decoder frame, cache state and mapping
+   availability as premises at that call.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
