@@ -32,10 +32,13 @@ byte-specific proofs and rerun the native tests on the new file.
    From each launch accepted by the 64 KiB model, both kernels checked a
    path through `prlimit64`, the stack-default store, and the return to
    `_start`. The same path now covers the argument and environment walk
-   and records the relocated stack-top store. An exact launch also has a
-   matching initial shared-machine state, including its memory rights.
-   Page-aware transition and fairness interfaces are checked. The
-   remaining startup and per-step ownership proofs still need to use them.
+   and records the relocated stack-top store. It then enters
+   `__rt_arguments` and writes the original `argv` and `envp` pointers
+   to the linked slots. An exact launch has a matching initial
+   shared-machine state, including its memory rights. The page-aware
+   `mmap` success and refusal simulations are checked against the same
+   model as stdin. The remaining startup and per-step ownership proofs
+   are open.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
    short reads, EOF, errors, and calls that wait. Reuse the existing
@@ -94,7 +97,8 @@ input and EOF, and errors on both stdin and stdout. A traced run with a
 stored the 8 MiB fallback. Both decoded the same valid input correctly.
 Two further traces checked the stack-top value against the actual launch
 stack, with an empty environment and with populated arguments and
-environment.
+environment. The linked `argv` and `envp` stores also matched the launch
+vector in both cases.
 
 ## Proof artifacts
 
