@@ -222,4 +222,11 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.AdlerTrailerEntry.computes_output_checksum \
     --show ZipGraceChecksumBlock.AdlerPack.packs_adler \
     --show ZipGraceChecksumBlock.AdlerTrailerEntry.prepares_adler_trailer \
+    --show ZipGraceChecksumBlock.CompareLoad.reads_comparison_byte \
+    --show ZipGraceChecksumBlock.CompareBranch.branches_on_compared_bytes \
+    --show ZipGraceChecksumBlock.CompareEqual.advances_equal_comparison \
+    --show ZipGraceChecksumBlock.CompareMismatch.returns_nonzero_on_mismatch \
+    --show ZipGraceChecksumBlock.CompareCall.comparison_returns \
+    --show ZipGraceChecksumBlock.CompareLoop.compares_nonempty_windows \
+    --show ZipGraceChecksumBlock.TrailerCompare.compares_four_trailer_bytes \
     "$ANTT_CACHE_DIR"
