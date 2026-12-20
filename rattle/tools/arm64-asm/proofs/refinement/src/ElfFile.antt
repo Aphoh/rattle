@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- `arith` and `hello` stated over the bytes of their ELF files (`MultiLinux.IsMultiCompiledFromFile`).
+-- `Elf.parseFor EM_AARCH64`, x86's ELF parser read for AArch64, takes each file to an ELF with no
+-- writable code and no executable stack, and `MultiLinux.image_of` of it is the image that
+-- `arith_multi_compiled`/`hello_multi_compiled` start from. So no reading of the headers by
+-- `image-antt.py` is trusted: a file here is only its `size` and `runs`, every nonzero byte of it.
+use X86.Std.List
+from X86.Std.List use all
+use X86User.Abi.Elf
+from AArch64.Linux.Load use Image, runsByte
+from Arm64.ArithImage use image as arith_image, runs as arith_runs, segments as arith_segments, size as arith_size
+from Arm64.HelloImage use image as hello_image, runs as hello_runs, segments as hello_segments, size as hello_size
+from Arm64Refinement.ArithBounds use arith_config
+from Arm64Refinement.ArithMir use arith_program
+from Arm64Refinement.ArithMultiExecutable use arith_multi_compiled
+from Arm64Refinement.HelloBounds use hello_config
+from Arm64Refinement.HelloMir use hello_program
+from Arm64Refinement.HelloMultiExecutable use hello_multi_compiled
+from Arm64Refinement.MultiLinux use IsMultiCompiledFrom, IsMultiCompiledFromFile, IsMultiExecutableOf, image_of
+from ArmMirArith use main as arith_main
+from ArmMirHello use main as hello_main
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId
+from X86.Base.Bits use Bits
+from X86.Init use if◌then◌else◌, ◌#◌, ◌&&◌
+from X86.Std.Nat use ble_of_le
+from X86User.Abi.Elf use File
+from X86User.Abi.ElfNumbers use EM_AARCH64
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Every run ends at or below `n`.
+abbrev pub runs_below : List (ℕ × List (Bits 8)) → ℕ → Bool
+runs_below [] n = true
+runs_below (r ∷ rest) n = cond (leb (r.0 + length r.1) n) (runs_below rest n) false
+
+pub runsByte_past : (rs : List (ℕ × List (Bits 8))) (n a : ℕ) → runs_below rs n ≡ true → n ≤ a
+    → runsByte rs a ≡ 0 # 8
+unfolding runsByte
+runsByte_past [] n a _ _ = refl
+runsByte_past (r ∷ rest) n a below le =
+    elim (leb (r.0 + length r.1) n) as
+      (λ b. leb (r.0 + length r.1) n ≡ b → runsByte (r ∷ rest) a ≡ 0 # 8) [
+      | true ↦ λ ok.
+          let rest_zero : runsByte rest a ≡ 0 # 8 =
+              runsByte_past rest n a (subst (λ b. cond b (runs_below rest n) false ≡ true) ok below) le in
+          let past : ltb a (r.0 + length r.1) ≡ false =
+              (ltb-eq-false_iff a (r.0 + length r.1)).1 (omega ((leb-eq-true_iff (r.0 + length r.1) n).0 ok, le)) in
+          subst
+            (λ c. (if leb r.0 a && c then List.getD r.1 (a - r.0) (0 # 8) else runsByte rest a) ≡ 0 # 8)
+            (sym past)
+            (elim (leb r.0 a) as
+              (λ c. (if c && false then List.getD r.1 (a - r.0) (0 # 8) else runsByte rest a) ≡ 0 # 8) [
+              | true ↦ rest_zero
+              | false ↦ rest_zero
+            ])
+      | false ↦ λ bad. absurd (cc (subst (λ b. cond b (runs_below rest n) false ≡ true) bad below))
+    ] refl
+
+-- The file of `n` bytes that are `rs` and zeros.
+abbrev pub file_of : ℕ → List (ℕ × List (Bits 8)) → File
+file_of n rs = record { size = n; byte = runsByte rs }
+
+pub file_get_runs : (rs : List (ℕ × List (Bits 8))) (n : ℕ) → runs_below rs n ≡ true
+    → Elf.File-get (file_of n rs) ≡ runsByte rs
+unfolding Elf.File-get
+file_get_runs rs n below = fun_ext λ a.
+    elim (ltb a n) as (λ b. ltb a n ≡ b → Elf.File-get (file_of n rs) a ≡ runsByte rs a) [
+      | true ↦ λ lt.
+          let inside : X86.Std.Nat.blt a n ≡ true = ble_of_le (suc a) n ((ltb-eq-true_iff a n).0 lt) in
+          subst (λ c. (if c then runsByte rs a else 0 # 8) ≡ runsByte rs a) (sym inside) refl
+      | false ↦ λ ge.
+          let past : runsByte rs a ≡ 0 # 8 = runsByte_past rs n a below ((ltb-eq-false_iff a n).0 ge) in
+          elim (X86.Std.Nat.blt a n) as (λ c. (if c then runsByte rs a else 0 # 8) ≡ runsByte rs a) [
+            | true ↦ refl
+            | false ↦ sym past
+          ]
+    ] refl
+
+-- The image of what `Elf.parseFor` reads, or `img` if it reads nothing.
+abbrev pub opt_image : File → Image → Option Elf.Elf → Image
+opt_image file img none = img
+opt_image file img (some elf) = image_of file elf
+
+abbrev pub NoWx : Option Elf.Elf → Type 0
+NoWx none = Unit {0}
+NoWx (some elf) =
+    (all elf.segments (λ it. not (it.writable && it.executable)) ≡ true) × (elf.executableStack ≡ false)
+
+-- A theorem about the image is one about the file, once the parser's reading of the file is known.
+pub compiled_from_file : {defaults : RuntimeConfig} {program : Program} {main : FunctionId} {img : Image}
+    (n : ℕ) (rs : List (ℕ × List (Bits 8)))
+    → IsMultiCompiledFrom defaults program main img
+    → runs_below rs n ≡ true
+    → is_some (Elf.parseFor EM_AARCH64 (file_of n rs)) ≡ true
+    → NoWx (Elf.parseFor EM_AARCH64 (file_of n rs))
+    → img ≡ record (opt_image (file_of n rs) img (Elf.parseFor EM_AARCH64 (file_of n rs))) { file = runsByte rs }
+    → IsMultiCompiledFromFile defaults program main (file_of n rs)
+compiled_from_file {img = img} n rs c below parses no_wx shape = record {
+  is_for_linux = c.is_for_linux;
+  has_signature = c.has_signature;
+  is_executable = record {
+    parses = parses;
+    no_writable_code = λ elf e. subst NoWx e no_wx;
+    runs = λ elf e.
+      subst (IsMultiExecutableOf _)
+        (shape
+          ∙ ap (λ o. record (opt_image (file_of n rs) img o) { file = runsByte rs }) e
+          ∙ ap (λ g. record (image_of (file_of n rs) elf) { file = g }) (sym (file_get_runs rs n below)))
+        c.is_executable;
+  };
+}
+
+-- `arith`'s ELF file.
+abbrev pub arith_file : File
+arith_file = file_of arith_size arith_runs
+
+pub arith_multi_compiled_file : IsMultiCompiledFromFile arith_config arith_program arith_main arith_file
+unfolding X86User.Proofs.Unfold.all arith_image arith_runs arith_segments arith_size runsByte
+arith_multi_compiled_file =
+    compiled_from_file arith_size arith_runs arith_multi_compiled refl refl (refl, refl) refl
+
+-- `hello`'s ELF file.
+abbrev pub hello_file : File
+hello_file = file_of hello_size hello_runs
+
+pub hello_multi_compiled_file : IsMultiCompiledFromFile hello_config hello_program hello_main hello_file
+unfolding X86User.Proofs.Unfold.all hello_image hello_runs hello_segments hello_size runsByte
+hello_multi_compiled_file =
+    compiled_from_file hello_size hello_runs hello_multi_compiled refl refl (refl, refl) refl
