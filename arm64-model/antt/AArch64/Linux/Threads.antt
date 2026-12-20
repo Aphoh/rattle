@@ -6,20 +6,22 @@
 use AArch64.Eval.{execInstPure}
 use AArch64.Linux.Abi.{
     CLONE_FILES, CLONE_FS, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM,
-    EAGAIN, EFAULT, EINTR, EINVAL, ENOMEM, ETIMEDOUT, PageSize, SIGABRT, SIGALRM, SIGHUP, SIGINT,
-    SIGKILL, SIGPIPE, SIGQUIT, SIGRTMIN, SIGSTOP, SIGTERM, SIGTRAP, SIGUSR1, SIGUSR2, SIG_BLOCK, SIG_DFL,
-    SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, sigset_size, sys_clone, sys_exit, sys_exit_group, sys_futex,
-    pollfd_size, sys_mmap, sys_mremap, sys_munmap, sys_ppoll, sys_rt_sigaction, sys_rt_sigprocmask, sys_write, timespec_size
+    EAGAIN, EFAULT, EINTR, EINVAL, ENOMEM, ETIMEDOUT, MREMAP_MAYMOVE, PageSize, SIGABRT, SIGALRM,
+    SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGRTMIN, SIGSTOP, SIGTERM, SIGTRAP, SIGUSR1,
+    SIGUSR2, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, map_private_anon, pollfd_size,
+    prot_rw, rlimits, sigset_size, sys_clone, sys_exit, sys_exit_group, sys_futex, sys_mmap,
+    sys_mprotect, sys_mremap, sys_munmap, sys_ppoll, sys_prlimit64, sys_rt_sigaction,
+    sys_rt_sigprocmask, sys_sched_yield, sys_sysinfo, sys_write, timespec_size
 }
 use AArch64.Linux.Load.{Image, Launch, start}
 use AArch64.Linux.Process.{
-    LinuxState, LinuxSvc, Proc, allFree, allMapped, canCatch, futexHolds, inRange, isFree, isSignal,
-    isWait, isWake, le64, neg, pages, readBytes, writeBytes, x
+    LinuxState, LinuxSvc, Proc, aligned, allFree, allMapped, canCatch, futexHolds, inRange, isFree,
+    isSignal, isWait, isWake, le64, neg, pages, protOf, readBytes, writeBytes, x
 }
 use AArch64.Memory.{Mem, Mem-canRead, Mem-canWrite, Mem-read64, vmMetaUnit}
 use AArch64.Ops.{PState}
 use AArch64.Semantics.{evalSvcRel, fetchMem, isSvc0}
-use AArch64.State.{ExecStatus, Exited, Halted, Running, Signaled}
+use AArch64.State.{Exception, ExecStatus, Exited, Halted, Running, Signaled, unmodeledSvc}
 use AArch64.Syntax.{Instr, system}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
@@ -99,8 +101,8 @@ fromCpu t s = record t {
   exclFails = s.exclFails;
 }
 
-unfoldable pub mainThread : LinuxState → ThreadState
-mainThread s = record {
+abbrev pub mainThreadWith : Bits 64 → LinuxState → ThreadState
+mainThreadWith mask s = record {
   regs = s.regs;
   vregs = s.vregs;
   sp = s.sp;
@@ -110,22 +112,28 @@ mainThread s = record {
   fpsr = s.fpsr;
   dit = s.dit;
   exclFails = s.exclFails;
-  blocked = 0 # 64;
+  blocked = mask;
   tid = 1;
   wait = Ready;
 }
 
-unfoldable pub singleProc : LinuxState → ProcessState
-singleProc s = record {
+unfoldable pub mainThread : LinuxState → ThreadState
+mainThread s = mainThreadWith (0 # 64) s
+
+abbrev pub singleProcWith : Bits 64 → LinuxState → ProcessState
+singleProcWith mask s = record {
   mem = s.mem;
-  threads = [ mainThread s ];
+  threads = [ mainThreadWith mask s ];
   nextTid = 2;
   os = s.os;
   status = s.status;
 }
 
+unfoldable pub singleProc : LinuxState → ProcessState
+singleProc s = singleProcWith (0 # 64) s
+
 unfoldable pub startProcess : PageSize → Image → Launch → ProcessState
-startProcess p img l = singleProc (start p img l)
+startProcess p img l = singleProcWith (l.blocked &&& ~~~ (((1 # 64) <<< (SIGKILL - 1)) ||| ((1 # 64) <<< (SIGSTOP - 1)))) (start p img l)
 
 -- ## Thread-table operations
 
@@ -369,6 +377,50 @@ returnEvent tid sent s s' =
           then [ readBytes s'.mem (x s 0) (Bits.toNat (x s 1) * pollfd_size) ] else [])
         (x s' 0)
 
+abbrev pub optIsSome : {A : Type 0} → Option A → Bool
+optIsSome none = false
+optIsSome (some _) = true
+
+-- Whether a ready thread `t` at `svc #0` in state `p` matches one of the modelled `ProcStep` /
+-- `LinuxSvc` transitions (syscall number + supported flags/arguments). When false, `p_svc_unmodelled`
+-- transitions to `Exception unmodeledSvc` instead of silently stalling.
+unfoldable pub svcModelled : ProcessState → ThreadState → Bool
+svcModelled p t =
+    let s = threadCpu p t in
+    let nr = tx t 8 in
+    if nr == sys_exit_group then true
+    else if nr == sys_exit then true
+    else if nr == sys_clone then true
+    else if nr == sys_futex then isWait (tx t 1) || isWake (tx t 1)
+    else if nr == sys_rt_sigprocmask then
+      (tx t 0 == 3 # 64 && tx t 2 == 0 # 64 && tx t 3 == 8 # 64)
+      || (tx t 3 == sigset_size # 64
+        && (tx t 1 == 0 # 64
+          || (Mem-canRead p.mem (tx t 1) sigset_size
+            && optIsSome (updateMask (tx t 0) t.blocked (Mem-read64 p.mem (tx t 1)))))
+        && (tx t 2 == 0 # 64 || Mem-canWrite p.mem (tx t 2) sigset_size))
+    else if nr == sys_mmap then
+      tx t 0 == 0 # 64 && tx t 2 == prot_rw && tx t 3 == map_private_anon
+        && tx t 4 == 0xffffffffffffffff # 64 && tx t 5 == 0 # 64
+    else if nr == sys_munmap then
+      ! aligned s (tx t 0) || eqb (Bits.toNat (tx t 1)) 0
+        || leb (Bits.toNat (tx t 0) + pages s.os.page (Bits.toNat (tx t 1))) (2 ^ 64)
+    else if nr == sys_mprotect then
+      ! aligned s (tx t 0) || optIsSome (protOf (tx t 2))
+    else if nr == sys_mremap then
+      tx t 3 == MREMAP_MAYMOVE
+    else if nr == sys_write then true
+    else if nr == sys_rt_sigaction then
+      ! (tx t 3 == 8 # 64) || ! isSignal (Bits.toNat (tx t 0))
+        || (! (tx t 1 == 0 # 64) && ! canCatch (Bits.toNat (tx t 0)))
+        || tx t 2 == 0 # 64
+    else if nr == sys_prlimit64 then
+      ! ltb (Bits.toNat (tx t 1)) rlimits || (tx t 0 == 0 # 64 && tx t 2 == 0 # 64)
+    else if nr == sys_sysinfo then true
+    else if nr == sys_sched_yield then true
+    else if nr == sys_ppoll then tx t 3 == 0 # 64
+    else false
+
 -- ## Multi-threaded process small-step relation (SC interleaving at instruction granularity)
 
 pub data ProcStep : ProcessState → KernelEvent → ProcessState → Type 0 where
@@ -405,6 +457,7 @@ pub data ProcStep : ProcessState → KernelEvent → ProcessState → Type 0 whe
       → threadAt p i ≡ some t → t.wait ≡ Ready
       → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
       → mayBlock (tx t 8) ≡ true
+      → svcModelled p t ≡ true
       → ProcStep p (callEvent t.tid (threadCpu p t))
           (updateThread p i (record t { wait = InCall (callSent (threadCpu p t)) }))
   -- Linux answers a thread's `write` or `ppoll`, perhaps after other threads have run, or never.
@@ -539,6 +592,14 @@ pub data ProcStep : ProcessState → KernelEvent → ProcessState → Type 0 whe
             mem = if tx t 2 == 0 # 64 then p.mem else writeBytes p.mem (tx t 2) (le64 t.blocked);
             threads = setThread p.threads i (record (retThread t (0 # 64)) { blocked = newBlocked });
           })
+  -- Any ready thread at `svc #0` whose syscall or flags are not modelled transitions to
+  -- `Exception unmodeledSvc` instead of silently stalling.
+  p_svc_unmodelled : {p : ProcessState} (i : Nat) {t : ThreadState}
+      → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → svcModelled p t ≡ false
+      → ProcStep p ev_none (record p { status = Exception unmodeledSvc })
   -- External `SIGKILL`: cannot be caught or blocked; ends the process immediately.
   p_signal_kill : {p : ProcessState}
       → p.status ≡ Running
