@@ -1,0 +1,502 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- `RattleThreads.Start.Prepares` and `RattleThreads.Start.IsStart` for `arith`'s `_start`:
+-- - general `Sym` runner inside `Prepares` (`prepares_step`, `prepares_sym`);
+-- - `service_at` recognition for `prlimit64`, `sysinfo`, `rt_sigprocmask` (stack claim),
+--   `rt_sigaction` (`SIGPIPE`), and `brk #0` (`overflowed`);
+-- - phase builders for `prlimit64` (`asks_for_size stack_limit`), `sysinfo`
+--   (`asks_for_size memory_size`), the halving stack-claim loop (`asks_for_stack` with
+--   `EFAULT` halving retry, `EINVAL` handoff, and `brk #0` `gives_up`), and `rt_sigaction`
+--   (`has_prepared` → `WithStack (IsPreparedIn ...)` via `ArithStart.arith_begins`);
+-- - top-level `arith_prepares` and `arith_is_start`, isolating only the two pieces awaiting
+--   the runtime update (`__rt_main_tls` dropping `mmap`, and `__rt_main_limit` setting
+--   `x28 = stack.start + 0x30000`).
+
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{vmMetaUnit}
+use AArch64.Proofs.Sym.{Fits, Plan, Sym, bind_some, exec_ok, fetch_ok, gam, inj, symStep, symTo}
+use AArch64.Semantics.{isSvc0}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{addNat, eqBits, false, modNat, none, some, true, ◌#◌, ◌%◌, ◌+◌, ◌==◌, ◌≤◌, ◌∷◌}
+use X86.Proofs.Basics.{by_cases}
+from Arm64Refinement.A64Kernel use has_code, has_settings, reg, runtime_numbers, service_at
+from Arm64Refinement.ArithFunction use arith_room
+from Arm64Refinement.ArithLinked use arith_build, arith_host_base
+from Arm64Refinement.ArithStart use
+    arith_begins, arith_code_is_fixed, arith_requests_are_not_run, arith_writable_is_loaded
+from Arm64Refinement.Convention use arm64, reserved_stack, sp_of, x
+from Arm64Refinement.Processor use Abi, Registers, aarch64
+from Arm64Refinement.Run use Model, Shape, Stands, advance
+from Arm64Refinement.RunsSym use Unwritten, step_unwritten
+from Arm64Refinement.SymRun use SafePlan, applyW_shape, fits_fails, gam_fails, moves_exec
+from ArmMirArith use main
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from RattleBehavior.Behavior use overflowed
+from RattleBehavior.Budget use RuntimeConfig
+from RattleFunction.Cache use Updates
+from RattleFunction.Processor use Cpu, Image, function
+from RattleInstances.Behavior use Source, as_loaded
+from RattleInstances.Program use initial_memory
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Types use scalar
+from RattleMachine.Statics use Placement
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleThreads.Buffers use Holds
+from RattleThreads.Build use Region, setting_of
+from RattleThreads.Kernel use
+    answer_at, claims_stack, ends_process, memory_size, reads_size, sets_up, stack_limit
+from RattleThreads.Loaded use IsLoaded
+from RattleThreads.Machine use Host, Process, code_bytes, ready, stack_above, with_bytes
+from RattleThreads.Start use
+    AreFree, HasAnswer, IsNew, IsPrepared, IsPreparedIn, IsStart, Layouts, Prepares,
+    asks_for_size, asks_for_stack, gives_up, has_prepared, prepares_more, rights_with
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Running `AArch64.Proofs.Sym` plans inside `RattleThreads.Start.Prepares`
+-- ---------------------------------------------------------------------------
+
+mod _ {abi : Abi} (host : Host (aarch64 abi))
+    {Then : Range → Cpu (aarch64 abi).Registers → Type 0}
+    (given : Option Range)
+    {P : Plan} {b : Model} (f : Fits P b)
+    (bshape : Shape host.image (rights_with host given) b.mem)
+    (safe : SafePlan P b host.image (rights_with host given)) where
+
+  pub prepares_step : {cpu : Cpu (aarch64 abi).Registers} (σ σ' : Sym)
+      → Stands host.image (rights_with host given) cpu (gam b σ)
+      → symStep P σ ≡ some σ'
+      → ((next : Cpu (aarch64 abi).Registers)
+          → Stands host.image (rights_with host given) next (gam b σ')
+          → Unwritten (rights_with host given) cpu next
+          → Prepares host Then given next)
+      → Prepares host Then given cpu
+  unfolding symStep gam
+  prepares_step {cpu} σ σ' st e rest =
+      let rights = rights_with host given in
+      let q = bind_some _ _ σ' e in
+      by_cases (isSvc0 q.0)
+        (λ h. let u = rw h at q.2 in absurd cc)
+        (λ h.
+          let ex = rw h at q.2 in
+          let go = advance host.image rights cpu (gam b σ) (gam b σ') q.0 tt st
+            (fetch_ok f σ.ws σ.pc q.0 q.1) h
+            (λ fails.
+              ap (execInstPure q.0) (gam_fails b σ fails)
+              ∙ exec_ok (fits_fails P b fails f) q.0 σ σ' ex
+              ∙ sym (gam_fails b σ' fails))
+            refl
+            (applyW_shape b σ'.ws bshape)
+            (moves_exec {image = host.image} {rights = rights} safe q.0 σ σ' ex) in
+          prepares_more go.0
+            (λ next step. rest next (go.1 next step).1
+              (step_unwritten host.image rights cpu next step)))
+
+  pub prepares_sym : (n : ℕ) (target : Bits 64) {cpu : Cpu (aarch64 abi).Registers} (σ σ' : Sym)
+      → Stands host.image (rights_with host given) cpu (gam b σ)
+      → symTo P n target σ ≡ some σ'
+      → ((next : Cpu (aarch64 abi).Registers)
+          → Stands host.image (rights_with host given) next (gam b σ')
+          → Unwritten (rights_with host given) cpu next
+          → Prepares host Then given next)
+      → Prepares host Then given cpu
+  unfolding symTo
+  prepares_sym zero target σ σ' st e rest =
+      by_cases (σ.pc == target)
+        (λ h.
+          let eq = inj (rw h at e) in
+          rest _ (subst (λ s. Stands host.image (rights_with host given) _ (gam b s)) eq st) (λ _ _. refl))
+        (λ h. let u = rw h at e in absurd cc)
+  prepares_sym (suc n) target {cpu} σ σ' st e rest =
+      by_cases (σ.pc == target)
+        (λ h.
+          let eq = inj (rw h at e) in
+          rest _ (subst (λ s. Stands host.image (rights_with host given) _ (gam b s)) eq st) (λ _ _. refl))
+        (λ h.
+          let u = rw h at e in
+          let q = bind_some _ _ σ' u in
+          prepares_step σ q.0 st q.1
+            (λ mid st1 uw1.
+              prepares_sym n target q.0 σ' st1 q.2
+                (λ end_cpu st2 uw2.
+                  rest end_cpu st2 (λ a nw. uw2 a nw ∙ uw1 a nw))))
+
+-- ---------------------------------------------------------------------------
+-- 2. `service_at` recognition for all 5 startup syscalls / traps
+-- ---------------------------------------------------------------------------
+
+mod _ (image : Image) (regs : Registers) where
+  pub service_at_brk :
+      has_code image (Bits.toNat regs.pc) [ 0x00, 0x00, 0x20, 0xd4 ] ≡ true
+      → has_code image (Bits.toNat regs.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ false
+      → has_code image (Bits.toNat regs.pc) [ 0x00, 0x00, 0x00, 0x00 ] ≡ false
+      → service_at image regs ≡ some (ends_process overflowed)
+  unfolding service_at
+  service_at_brk hbrk hsvc hudf = rw (hsvc, hudf, hbrk) refl
+
+  pub service_at_prlimit64 :
+      has_code image (Bits.toNat regs.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+      → reg regs 8 ≡ 261
+      → reg regs 0 ≡ 0 → reg regs 1 ≡ 3 → reg regs 2 ≡ 0 → 0 < reg regs 3
+      → service_at image regs ≡ some (reads_size stack_limit (reg regs 3))
+  unfolding service_at
+  service_at_prlimit64 hsvc h8 h0 h1 h2 h3 =
+      let pos3 : native.Bool.ltb 0 (reg regs 3) ≡ true = grind_qf only h3 in
+      rw (hsvc, h8, runtime_numbers.12, h0, h1, h2, pos3) refl
+
+  pub service_at_sysinfo :
+      has_code image (Bits.toNat regs.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+      → reg regs 8 ≡ 179
+      → 0 < reg regs 0
+      → service_at image regs ≡ some (reads_size memory_size (reg regs 0))
+  unfolding service_at
+  service_at_sysinfo hsvc h8 h0 =
+      let pos0 : native.Bool.ltb 0 (reg regs 0) ≡ true = grind_qf only h0 in
+      rw (hsvc, h8, runtime_numbers.9, pos0) refl
+
+  pub service_at_claim :
+      has_code image (Bits.toNat regs.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+      → reg regs 8 ≡ 135
+      → reg regs 0 ≡ 3 → 0 < reg regs 1 → reg regs 1 % 8 ≡ 0 → reg regs 2 ≡ 0 → reg regs 3 ≡ 8
+      → service_at image regs ≡ some (claims_stack (reg regs 1))
+  unfolding service_at
+  service_at_claim hsvc h8 h0 h1 h1al h2 h3 =
+      let pos1 : native.Bool.ltb 0 (reg regs 1) ≡ true = grind_qf only h1 in
+      rw (hsvc, h8, runtime_numbers.3, h0, pos1, h1al, h2, h3) refl
+
+  pub service_at_sigaction :
+      has_code image (Bits.toNat regs.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+      → reg regs 8 ≡ 134
+      → reg regs 0 ≡ 13 → 0 < reg regs 1 → reg regs 2 ≡ 0 → reg regs 3 ≡ 8
+      → has_settings image (sets_up (range (reg regs 1) 32)) ≡ true
+      → service_at image regs ≡ some (sets_up (range (reg regs 1) 32))
+  unfolding service_at
+  service_at_sigaction hsvc h8 h0 h1 h2 h3 hset =
+      let pos1 : native.Bool.ltb 0 (reg regs 1) ≡ true = grind_qf only h1 in
+      rw (hsvc, h8, runtime_numbers.2, h0, pos1, h2, h3, hset) refl
+
+-- ---------------------------------------------------------------------------
+-- 3. Phase builders for `arith`'s `_start` inside `Prepares`
+-- ---------------------------------------------------------------------------
+
+mod _ (config : RuntimeConfig) (default rlimit_stack : ℕ) (stack_room : Range)
+    (source : Source)
+    (layouts : Layouts (arith_host_base default rlimit_stack stack_room) source) where
+
+  abbrev host : Host (arm64 arith_room)
+  host = arith_host_base default rlimit_stack stack_room
+
+  abbrev Then : Range → Cpu Registers → Type 0
+  Then = IsPreparedIn host layouts
+
+  -- Give-up step (`brk #0` → `ends_process overflowed`).
+  pub prepares_gives_up : {given : Option Range} {cpu : Cpu Registers}
+      → has_code host.image (Bits.toNat cpu.registers.pc) [ 0x00, 0x00, 0x20, 0xd4 ] ≡ true
+      → has_code host.image (Bits.toNat cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ false
+      → has_code host.image (Bits.toNat cpu.registers.pc) [ 0x00, 0x00, 0x00, 0x00 ] ≡ false
+      → Prepares host Then given cpu
+  prepares_gives_up hbrk hsvc hudf =
+      gives_up (service_at_brk host.image _ hbrk hsvc hudf)
+
+  -- Phase: `prlimit64(0, RLIMIT_STACK, 0, place)` via `asks_for_size stack_limit`.
+  pub prepares_prlimit64 : {given : Option Range} {cpu : Cpu Registers} (place : ℕ)
+      → ((a : ℕ) → in_range (answer_at stack_limit place) a ≡ true → host.is_loaded_writable a ≡ true)
+      → has_code host.image (Bits.toNat cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+      → reg cpu.registers 8 ≡ 261
+      → reg cpu.registers 0 ≡ 0 → reg cpu.registers 1 ≡ 3 → reg cpu.registers 2 ≡ 0
+      → reg cpu.registers 3 ≡ place → 0 < place
+      → ((after : Cpu Registers)
+          → host.kernel.Resumes cpu.registers (pos 0) after.registers
+          → HasAnswer host stack_limit place cpu.bytes after.bytes
+          → Prepares host Then given after)
+      → Prepares host Then given cpu
+  prepares_prlimit64 {cpu} place wr hsvc h8 h0 h1 h2 h3 pos3 rest =
+      asks_for_size stack_limit place wr
+        (service_at_prlimit64 host.image cpu.registers hsvc h8 h0 h1 h2 (rw h3 pos3)
+          ∙ ap (λ p. some (reads_size stack_limit p)) h3)
+        rest
+
+  -- Phase: `sysinfo(place)` via `asks_for_size memory_size`.
+  pub prepares_sysinfo : {given : Option Range} {cpu : Cpu Registers} (place : ℕ)
+      → ((a : ℕ) → in_range (answer_at memory_size place) a ≡ true → host.is_loaded_writable a ≡ true)
+      → has_code host.image (Bits.toNat cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+      → reg cpu.registers 8 ≡ 179
+      → reg cpu.registers 0 ≡ place → 0 < place
+      → ((after : Cpu Registers)
+          → host.kernel.Resumes cpu.registers (pos 0) after.registers
+          → HasAnswer host memory_size place cpu.bytes after.bytes
+          → Prepares host Then given after)
+      → Prepares host Then given cpu
+  prepares_sysinfo {cpu} place wr hsvc h8 h0 pos0 rest =
+      asks_for_size memory_size place wr
+        (service_at_sysinfo host.image cpu.registers hsvc h8 (rw h0 pos0)
+          ∙ ap (λ p. some (reads_size memory_size p)) h0)
+        rest
+
+  -- Phase: the halving stack-claim loop (`__rt_main_limit`), parameterized by:
+  -- - `AtLoop j cpu`: loop invariant at the head of turn `j` (`x10 < 2 ^ j`);
+  -- - `step_turn`: runs the loop body from turn `j` either to `brk #0` (`gives_up`)
+  --   or to `rt_sigprocmask(3, probe, 0, 8)` with `probe` inside `host.stack_room`,
+  --   handling `EFAULT` (`negsuc 13`) by halving to `AtLoop j'`, and handing off
+  --   `EINVAL` (`negsuc 21`) to `post_claim` with `some (stack_above host probe)`.
+  pub record ClaimTurn (AtLoop : ℕ → Cpu Registers → Type 0)
+      (PostClaim : Range → Cpu Registers → Type 0) (j : ℕ) (cpu : Cpu Registers) : Type 0 where
+    pub probe : ℕ
+    pub run :
+        Prepares host Then none cpu
+        ⊎ ((svc_cpu : Cpu Registers)
+            → ((Prepares host Then none svc_cpu) → Prepares host Then none cpu)
+            × (has_code host.image (Bits.toNat svc_cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+            × (reg svc_cpu.registers 8 ≡ 135)
+            × (reg svc_cpu.registers 0 ≡ 3)
+            × (reg svc_cpu.registers 1 ≡ probe)
+            × (0 < probe) × (probe % 8 ≡ 0)
+            × (reg svc_cpu.registers 2 ≡ 0) × (reg svc_cpu.registers 3 ≡ 8)
+            × (is_inside (range probe 8) host.stack_room ≡ true)
+            × ((after : Registers)
+                → host.kernel.Resumes svc_cpu.registers (negsuc 13) after
+                → (k : ℕ) × (k < j)
+                  × ((next : Cpu Registers) → AtLoop k next → Prepares host Then none next)
+                  → Prepares host Then none (record svc_cpu { registers = after }))
+            × ((bytes : ℕ → ℕ) (after : Registers)
+                → AreFree host (stack_above host probe) bytes
+                → host.kernel.Resumes svc_cpu.registers (negsuc 21) after
+                → PostClaim (stack_above host probe) (record {
+                    registers = after;
+                    bytes = with_bytes (stack_above host probe) bytes svc_cpu.bytes;
+                  })))
+
+  pub prepares_claim_loop :
+      (AtLoop : ℕ → Cpu Registers → Type 0)
+      (PostClaim : Range → Cpu Registers → Type 0)
+      → ((j : ℕ) (cpu : Cpu Registers) → AtLoop j cpu
+          → Prepares host Then none cpu
+            ⊎ ((probe : ℕ) × (svc_cpu : Cpu Registers)
+                × (Prepares host Then none svc_cpu → Prepares host Then none cpu)
+                × (has_code host.image (Bits.toNat svc_cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+                × (reg svc_cpu.registers 8 ≡ 135)
+                × (reg svc_cpu.registers 0 ≡ 3)
+                × (reg svc_cpu.registers 1 ≡ probe)
+                × (0 < probe) × (probe % 8 ≡ 0)
+                × (reg svc_cpu.registers 2 ≡ 0) × (reg svc_cpu.registers 3 ≡ 8)
+                × (is_inside (range probe 8) host.stack_room ≡ true)
+                × ((after : Registers)
+                    → host.kernel.Resumes svc_cpu.registers (negsuc 13) after
+                    → ((next : Cpu Registers) → (k : ℕ) → k < j → AtLoop k next → Prepares host Then none next)
+                    → Prepares host Then none (record svc_cpu { registers = after }))
+                × ((bytes : ℕ → ℕ) (after : Registers)
+                    → AreFree host (stack_above host probe) bytes
+                    → host.kernel.Resumes svc_cpu.registers (negsuc 21) after
+                    → PostClaim (stack_above host probe) (record {
+                        registers = after;
+                        bytes = with_bytes (stack_above host probe) bytes svc_cpu.bytes;
+                      }))))
+      → ((pages : Range) (cpu : Cpu Registers) → PostClaim pages cpu → Prepares host Then (some pages) cpu)
+      → (bound j : ℕ) → j < bound → (cpu : Cpu Registers) → AtLoop j cpu → Prepares host Then none cpu
+  prepares_claim_loop _ _ _ _ zero _ lt _ _ = absurd (omega lt)
+  prepares_claim_loop AtLoop PostClaim turn post (suc bound) j lt cpu inv =
+      elim (turn j cpu inv) [
+        | inl done_p ↦ done_p
+        | inr (probe, svc_cpu, lift_p, hsvc, h8, h0, h1, pos1, al1, h2, h3, inside, on_efault, on_einval) ↦
+            lift_p (
+              asks_for_stack probe
+                (service_at_claim host.image svc_cpu.registers hsvc h8 h0 (rw h1 pos1) (rw h1 al1) h2 h3
+                  ∙ ap (λ p. some (claims_stack p)) h1)
+                inside
+                (λ after res.
+                  on_efault after res (λ next k hk inv_k.
+                    prepares_claim_loop AtLoop PostClaim turn post bound k (omega (hk, lt)) next inv_k))
+                (λ bytes after free res.
+                  post (stack_above host probe)
+                    (record { registers = after; bytes = with_bytes (stack_above host probe) bytes svc_cpu.bytes })
+                    (on_einval bytes after free res)))
+      ]
+
+  -- Phase: `rt_sigaction(SIGPIPE, SIG_IGN)` (`has_prepared`), closing directly into
+  -- `WithStack (IsPreparedIn host layouts)` using `ArithStart.arith_begins`!
+  pub prepares_sigaction : {pages : Range} {cpu : Cpu Registers} (action : ℕ)
+      → ((a : ℕ) → in_range (range action 32) a ≡ true → host.is_loaded a ≡ true)
+      → has_code host.image (Bits.toNat cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+      → reg cpu.registers 8 ≡ 134
+      → reg cpu.registers 0 ≡ 13 → reg cpu.registers 1 ≡ action → 0 < action
+      → reg cpu.registers 2 ≡ 0 → reg cpu.registers 3 ≡ 8
+      → has_settings host.image (sets_up (range action 32)) ≡ true
+      → ((after : Registers)
+          → host.kernel.Resumes cpu.registers (pos 0) after
+          → (place : layouts.Place) × (layouts.pages place ≡ pages)
+            × (placement : Placement source.program.declarations.target)
+            × (statics : Memory)
+            × (initial_memory (as_loaded source.config source.program) placement ≡ done statics)
+            × IsPrepared (layouts.build place) (layouts.main_region place) statics
+                (record cpu { registers = after }))
+      → Prepares host Then (some pages) cpu
+  prepares_sigaction {pages} {cpu} action loaded hsvc h8 h0 h1 pos1 h2 h3 hset finish =
+      has_prepared (range action 32) loaded
+        (service_at_sigaction host.image cpu.registers hsvc h8 h0 (rw h1 pos1) h2 h3 (rw h1 hset)
+          ∙ ap (λ p. some (sets_up (range p 32))) h1)
+        (λ after res.
+          let (place, pg_eq, placement, statics, init_eq, prep) = finish after res in
+          inl (refl, (place, pg_eq, placement, statics, init_eq, prep)))
+
+  -- Helper: discharge `IsPrepared` for `arith_build` from `IsLoaded` + the post-`rt_sigaction`
+  -- register facts (`pc = 0x4104c8`, `x30 = 0x410030`, `sp`, `tpidr`, `x28 = stack.start + 0x30000`),
+  -- using `ArithStart.arith_begins`!
+  pub arith_is_prepared_after_sigaction :
+      (pages : Range) (region : Region) (statics : Memory) (after_cpu : Cpu Registers)
+      → (let b = arith_build config default rlimit_stack pages in
+         let cache = (arm64 arith_room).cache b.source.program b.host.image in
+         (tables : (arm64 arith_room).Tables)
+         × Updates cache (λ _. true) cache.empty tables
+         × IsLoaded b region statics tables after_cpu.bytes)
+      → after_cpu.registers.pc ≡ 0x4104c8 # 64
+      → after_cpu.registers.regs (30 # 5) ≡ 0x410030 # 64
+      → sp_of after_cpu % 16 ≡ 0
+      → region.stack.start + arith_room (function (record { id = main; generic_args = [] }) (scalar (Ty.int u8)) 0) ≤ sp_of after_cpu
+      → sp_of after_cpu ≤ end_of region.stack
+      → Bits.toNat after_cpu.registers.tpidr ≡ (setting_of (arith_build config default rlimit_stack pages) region).thread_pointer % 2 ^ 64
+      → x after_cpu 28 ≡ region.stack.start + reserved_stack
+      → x after_cpu 28 ≤ sp_of after_cpu
+      → IsPrepared (arith_build config default rlimit_stack pages) region statics after_cpu
+  arith_is_prepared_after_sigaction pages region statics after_cpu (tables, upd, loaded)
+      pc0 lr0 al has_rm on_st tp lim above =
+      (tables, upd, loaded,
+       arith_begins config default rlimit_stack pages region
+         (record { memory = statics; tables = tables }) after_cpu
+         pc0 lr0 al has_rm on_st tp lim above)
+
+  -- Top-level `_start` composer (`Prepares host Then none first`):
+  -- chains `prlimit64` (`asks_for_size stack_limit`) → `sysinfo` (`asks_for_size memory_size`)
+  -- → isolated `pre_claim` (`__rt_find_top` / `__rt_arguments` / pre-claim setup)
+  -- → `prepares_claim_loop` (`asks_for_stack` halving retry + `brk #0` `gives_up`)
+  -- → isolated `post_claim` (`__rt_main_tls` + `__rt_set_stack` setting `x28 = stack.start + 0x30000`)
+  -- → `prepares_sigaction` (`has_prepared` → `arith_is_prepared_after_sigaction` / `ArithStart.arith_begins`).
+  pub arith_prepares :
+      (AtLoop : ℕ → Cpu Registers → Type 0)
+      (PostClaim : Range → Cpu Registers → Type 0)
+      (first : Cpu Registers)
+      -- Phase 1→2: entry to `prlimit64(0, RLIMIT_STACK, 0, prl_place)`
+      → (prl_place : ℕ) × (prl_cpu : Cpu Registers)
+        × (Prepares host Then none prl_cpu → Prepares host Then none first)
+        × ((a : ℕ) → in_range (answer_at stack_limit prl_place) a ≡ true → host.is_loaded_writable a ≡ true)
+        × (has_code host.image (Bits.toNat prl_cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+        × (reg prl_cpu.registers 8 ≡ 261)
+        × (reg prl_cpu.registers 0 ≡ 0) × (reg prl_cpu.registers 1 ≡ 3)
+        × (reg prl_cpu.registers 2 ≡ 0) × (reg prl_cpu.registers 3 ≡ prl_place) × (0 < prl_place)
+        × ((after_prl : Cpu Registers)
+            → host.kernel.Resumes prl_cpu.registers (pos 0) after_prl.registers
+            → HasAnswer host stack_limit prl_place prl_cpu.bytes after_prl.bytes
+            -- Phase 2→3: `prlimit64` answer to `sysinfo(sys_place)`
+            → (sys_place : ℕ) × (sys_cpu : Cpu Registers)
+              × (Prepares host Then none sys_cpu → Prepares host Then none after_prl)
+              × ((a : ℕ) → in_range (answer_at memory_size sys_place) a ≡ true → host.is_loaded_writable a ≡ true)
+              × (has_code host.image (Bits.toNat sys_cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+              × (reg sys_cpu.registers 8 ≡ 179)
+              × (reg sys_cpu.registers 0 ≡ sys_place) × (0 < sys_place)
+              × ((after_sys : Cpu Registers)
+                  → host.kernel.Resumes sys_cpu.registers (pos 0) after_sys.registers
+                  → HasAnswer host memory_size sys_place sys_cpu.bytes after_sys.bytes
+                  -- Isolated pre-claim setup (reaching the stack-claim loop head with fuel `j < bound`)
+                  → (bound j : ℕ) × (j < bound) × (loop_cpu : Cpu Registers)
+                    × (Prepares host Then none loop_cpu → Prepares host Then none after_sys)
+                    × AtLoop j loop_cpu))
+      -- Phase 4: stack-claim loop turn (`asks_for_stack` / `EFAULT` halving / `EINVAL` / `brk #0` `gives_up`)
+      → ((j : ℕ) (cpu : Cpu Registers) → AtLoop j cpu
+          → Prepares host Then none cpu
+            ⊎ ((probe : ℕ) × (svc_cpu : Cpu Registers)
+                × (Prepares host Then none svc_cpu → Prepares host Then none cpu)
+                × (has_code host.image (Bits.toNat svc_cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+                × (reg svc_cpu.registers 8 ≡ 135)
+                × (reg svc_cpu.registers 0 ≡ 3)
+                × (reg svc_cpu.registers 1 ≡ probe)
+                × (0 < probe) × (probe % 8 ≡ 0)
+                × (reg svc_cpu.registers 2 ≡ 0) × (reg svc_cpu.registers 3 ≡ 8)
+                × (is_inside (range probe 8) host.stack_room ≡ true)
+                × ((after : Registers)
+                    → host.kernel.Resumes svc_cpu.registers (negsuc 13) after
+                    → ((next : Cpu Registers) → (k : ℕ) → k < j → AtLoop k next → Prepares host Then none next)
+                    → Prepares host Then none (record svc_cpu { registers = after }))
+                × ((bytes : ℕ → ℕ) (after : Registers)
+                    → AreFree host (stack_above host probe) bytes
+                    → host.kernel.Resumes svc_cpu.registers (negsuc 21) after
+                    → PostClaim (stack_above host probe) (record {
+                        registers = after;
+                        bytes = with_bytes (stack_above host probe) bytes svc_cpu.bytes;
+                      }))))
+      -- Isolated post-claim setup (`__rt_main_tls` + `__rt_set_stack` setting `x28 = stack.start + 0x30000`)
+      -- reaching `rt_sigaction(SIGPIPE, SIG_IGN)` and closing via `prepares_sigaction`
+      → ((pages : Range) (cpu : Cpu Registers) → PostClaim pages cpu
+          → (action : ℕ) × (sig_cpu : Cpu Registers)
+            × (Prepares host Then (some pages) sig_cpu → Prepares host Then (some pages) cpu)
+            × ((a : ℕ) → in_range (range action 32) a ≡ true → host.is_loaded a ≡ true)
+            × (has_code host.image (Bits.toNat sig_cpu.registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true)
+            × (reg sig_cpu.registers 8 ≡ 134)
+            × (reg sig_cpu.registers 0 ≡ 13) × (reg sig_cpu.registers 1 ≡ action) × (0 < action)
+            × (reg sig_cpu.registers 2 ≡ 0) × (reg sig_cpu.registers 3 ≡ 8)
+            × (has_settings host.image (sets_up (range action 32)) ≡ true)
+            × ((after : Registers)
+                → host.kernel.Resumes sig_cpu.registers (pos 0) after
+                → (place : layouts.Place) × (layouts.pages place ≡ pages)
+                  × (placement : Placement source.program.declarations.target)
+                  × (statics : Memory)
+                  × (initial_memory (as_loaded source.config source.program) placement ≡ done statics)
+                  × IsPrepared (layouts.build place) (layouts.main_region place) statics
+                      (record sig_cpu { registers = after })))
+      → Prepares host Then none first
+  arith_prepares AtLoop PostClaim _ (prl_place, prl_cpu, lift_prl, wr_prl, hsvc_prl, h8_prl, h0_prl, h1_prl, h2_prl, h3_prl, pos_prl, after_prl) turn post_claim =
+      lift_prl (
+        prepares_prlimit64 prl_place wr_prl hsvc_prl h8_prl h0_prl h1_prl h2_prl h3_prl pos_prl
+          (λ cpu1 res1 ans1.
+            let (sys_place, sys_cpu, lift_sys, wr_sys, hsvc_sys, h8_sys, h0_sys, pos_sys, after_sys) =
+                after_prl cpu1 res1 ans1 in
+            lift_sys (
+              prepares_sysinfo sys_place wr_sys hsvc_sys h8_sys h0_sys pos_sys
+                (λ cpu2 res2 ans2.
+                  let (bound, j, lt_j, loop_cpu, lift_loop, inv0) = after_sys cpu2 res2 ans2 in
+                  lift_loop (
+                    prepares_claim_loop AtLoop PostClaim turn
+                      (λ pages cpu3 pc.
+                        let (action, sig_cpu, lift_sig, loaded_sig, hsvc_sig, h8_sig, h0_sig, h1_sig, pos_sig, h2_sig, h3_sig, hset_sig, finish) =
+                            post_claim pages cpu3 pc in
+                        lift_sig (
+                          prepares_sigaction action loaded_sig hsvc_sig h8_sig h0_sig h1_sig pos_sig h2_sig h3_sig hset_sig finish))
+                      bound j lt_j loop_cpu inv0)))))
+
+  -- Assemble the full `RattleThreads.Start.IsStart` record for `arith_host_base`,
+  -- discharging `code_is_fixed`, `writable_is_loaded`, and `requests_are_not_run`
+  -- unconditionally from `ArithStart`.
+  pub arith_is_start : (first : Process (arm64 arith_room)) (registers : Registers)
+      → IsNew first
+      → first.tasks 0 ≡ ready registers
+      → first.memory.buffers 0 ≡ []
+      → first.has_stack ≡ false
+      → ((a : ℕ) → first.leaving a ≡ false)
+      → ((a : ℕ) → first.memory.ram a < 256)
+      → Holds first.memory.ram (code_bytes host.image)
+      → (placement : Placement source.program.declarations.target)
+      → (statics : Memory)
+      → initial_memory (as_loaded source.config source.program) placement ≡ done statics
+      → Prepares host Then none (record { registers = registers; bytes = first.memory.ram })
+      → IsStart host layouts first
+  arith_is_start first regs is_new is_ready no_bufs no_st none_lv has_b has_c plc st init prep = record {
+    registers = regs;
+    is_new = is_new;
+    is_ready = is_ready;
+    no_stores = no_bufs;
+    has_no_stack = no_st;
+    none_leaving = none_lv;
+    has_bytes = has_b;
+    has_code = has_c;
+    code_is_fixed = arith_code_is_fixed default rlimit_stack stack_room;
+    writable_is_loaded = arith_writable_is_loaded default rlimit_stack stack_room;
+    requests_are_not_run = arith_requests_are_not_run default rlimit_stack stack_room;
+    placement = plc;
+    statics = st;
+    is_initial = init;
+    prepares = prep;
+  }
