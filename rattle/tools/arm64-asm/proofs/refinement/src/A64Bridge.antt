@@ -5,9 +5,10 @@
 -- machine (`RattleThreads.Machine`), so that what `FollowsSource` says of the latter's runs holds of
 -- the model's. The model is sequentially consistent, so no store waits in a buffer.
 
-from AArch64.Linux.Threads use Dead, fromCpu, setThread, threadCpu, tx, FutexWait, ProcessState, Ready, ThreadState, WaitState, nthThread
+from AArch64.Linux.Threads use Dead, applyCpu, fromCpu, setThread, threadCpu, tx, FutexWait, ProcessState, Ready, ThreadState, WaitState, nthThread
 from AArch64.Memory use Mem-read8
-from AArch64.State use Exited
+from AArch64.State use Exited, Running
+from RattleFunction.Proofs.Blocks use by_test
 from Arm64Refinement.A64Kernel use Resumes, has_code, reg, runtime_numbers, service_at
 from Arm64Refinement.A64SysDoes use add_small
 from RattleLanguage.Syntax use i64
@@ -43,8 +44,9 @@ from X86.Init use addBits, addNat, eqBits, if◌then◌else◌, ◌#◌, ◌&&&�
 from std.Bool use false, true
 from native.List use length
 from std.List use List, [], map, ◌++◌, ◌∷◌
-from std.Option use Option, none, none-ne-some, some
-from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from native.Bool use eqb
 
 -- The status that `exit_group` gives.
 pub low_byte : (v : Bits 64) → toNat (v &&& 0xff # 64) ≡ toNat v % 256
@@ -366,3 +368,64 @@ write_answered p t raw k ig step =
               inr (inr refl))
         ]
     ]
+
+pub length_set : (ts : List ThreadState) (i : ℕ) (u : ThreadState) → length (setThread ts i u) ≡ length ts
+unfolding setThread
+length_set [] zero u = refl
+length_set [] (suc i) u = refl
+length_set (_ ∷ _) zero u = refl
+length_set (_ ∷ ts) (suc i) u = ap suc (length_set ts i u)
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- One running thread's step on both sides keeps them matched: Linux changed only that
+  -- thread's registers, and the shared machine left it ready with the same registers.
+  pub thread_updated :
+      {p : ProcessState} {m last : Process (aarch64 abi)} {t : ThreadState} {s' : LinuxState} {r' : Registers}
+      {trace : List Event} (i : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → s'.mem ≡ p.mem → s'.status ≡ p.status
+      → regs_of (fromCpu t s') ≡ r'
+      → Answers host m i r' trace last
+      → Matches host (applyCpu p i t s') last
+  unfolding applyCpu fromCpu
+  thread_updated {p} {m} {last} {t} {s'} {r'} i mt st found wait mem_eq st_eq regs answers =
+      let ts = p.threads in
+      let u = fromCpu t s' in
+      let at_i : (j : ℕ) → j ≡ i → nthThread (setThread ts i u) j ≡ some u = λ j ji.
+          subst (λ k. nthThread (setThread ts i u) k ≡ some u) (sym ji) (nth_set_same ts i u found) in
+      record {
+        tasks = λ j t' e. by_test (eqb j i)
+          (λ y.
+            let ji : j ≡ i = grind (y) in
+            let tu : u ≡ t' = some-injective _ _ (sym (at_i j ji) ∙ e) in
+            let own : assigned m.tasks i (ready r') j ≡ ready r' = rw (y) refl in
+            let now : last.tasks j ≡ ready (regs_of u) = answers.tasks j ∙ own ∙ ap ready (sym regs) in
+            subst (λ v. TaskIs host v.wait (regs_of v) (last.tasks j)) tu
+              (subst (λ w. TaskIs host w (regs_of u) (last.tasks j)) (sym wait) now))
+          (λ n.
+            let other : nthThread ts j ≡ some t' = sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e in
+            let keep : assigned m.tasks i (ready r') j ≡ m.tasks j = rw (n) refl in
+            subst (λ k. TaskIs host t'.wait (regs_of t') k) (sym (answers.tasks j ∙ keep)) (mt.tasks j t' other));
+        beyond = λ j e. by_test (eqb j i)
+          (λ y. absurd (none-ne-some u (sym e ∙ at_i j (grind (y)))))
+          (λ n.
+            let other : nthThread ts j ≡ none = sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e in
+            let keep : assigned m.tasks i (ready r') j ≡ m.tasks j = rw (n) refl in
+            answers.tasks j ∙ keep ∙ mt.beyond j other);
+        tid_is = λ j t' e. by_test (eqb j i)
+          (λ y.
+            let ji : j ≡ i = grind (y) in
+            let tu : u ≡ t' = some-injective _ _ (sym (at_i j ji) ∙ e) in
+            subst (λ v. v.tid ≡ suc j) tu (mt.tid_is i t found ∙ ap suc (sym ji)))
+          (λ n. mt.tid_is j t' (sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e));
+        next_tid = mt.next_tid ∙ ap suc (sym (length_set ts i u));
+        task_count = answers.counts ∙ mt.task_count ∙ sym (length_set ts i u);
+        drained = λ id. ap (λ mm. mm.buffers id) answers.memory ∙ mt.drained id;
+        ram = λ b. ap (λ mm. mm.ram (toNat b)) answers.memory ∙ mt.ram b
+            ∙ ap (λ mm. toNat (Mem-read8 mm b)) (sym mem_eq);
+        running = λ _. answers.ends_as ∙ mt.running (rw (st) refl);
+        ended = λ _. rw (st_eq, st) refl;
+        shows = λ status e.
+            absurd (none-ne-some status (sym (mt.running (rw (st) refl)) ∙ sym answers.ends_as ∙ e));
+      }
