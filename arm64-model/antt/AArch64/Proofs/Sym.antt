@@ -125,7 +125,8 @@ pub record Plan : Type 0 where
   -- Code, read-write ranges and known values lie under `low`, and `low` under the stack.
   pub low : Nat
   pub code : Bits 64
-  pub words : List (Bits 32)
+  -- `none` marks a word the plan claims nothing of but that it is executable, such as a literal.
+  pub words : List (Option (Bits 32))
   pub rws : List (Bits 64 × Nat)
   -- Read-only ranges under `low`: loaded headers and constants.
   pub ros : List (Bits 64 × Nat)
@@ -138,9 +139,13 @@ pub record Plan : Type 0 where
   pub fixed : List (Bits 64 × Nat)
 
 module _ (m : Mem (Unit {0})) where
-  unfoldable pub AllCode : Bits 64 → List (Bits 32) → Type 0
+  unfoldable pub HasWord : Bits 64 → Option (Bits 32) → Type 0
+  HasWord a none = Unit {0}
+  HasWord a (some w) = Mem-read32 m a ≡ w
+
+  unfoldable pub AllCode : Bits 64 → List (Option (Bits 32)) → Type 0
   AllCode a [] = Unit {0}
-  AllCode a (w ∷ ws) = (Mem-canExec m a 4 ≡ true) × (Mem-read32 m a ≡ w) × AllCode (a + 4 # 64) ws
+  AllCode a (w ∷ ws) = (Mem-canExec m a 4 ≡ true) × HasWord a w × AllCode (a + 4 # 64) ws
 
   unfoldable pub AllRw : List (Bits 64 × Nat) → Type 0
   AllRw [] = Unit {0}
@@ -321,17 +326,26 @@ module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P
   tls_perm c n h i lt = let q = and_true (ltb 0 n) (leb (Bits.toNat c + n) P.tls_size) h in ap (Mem-perm b.mem) (tls_at c n h i lt) ∙ f.tls_rw _ (grind (q.1))
 
 module _ (m : Mem (Unit {0})) where
-  unfoldable pub codeB : Bits 64 → List (Bits 32) → Bool
-  codeB a [] = true
-  codeB a (w ∷ ws) = Mem-canExec m a 4 && ((Mem-read32 m a == w) && codeB (a + 4 # 64) ws)
+  unfoldable pub wordB : Bits 64 → Option (Bits 32) → Bool
+  wordB a none = true
+  wordB a (some w) = Mem-read32 m a == w
 
-  pub code_of : (a : Bits 64) (ws : List (Bits 32)) → codeB a ws ≡ true → AllCode m a ws
+  pub word_of : (a : Bits 64) (w : Option (Bits 32)) → wordB a w ≡ true → HasWord m a w
+  unfolding wordB HasWord
+  word_of a none h = tt
+  word_of a (some w) h = eq_of_beq _ _ h
+
+  unfoldable pub codeB : Bits 64 → List (Option (Bits 32)) → Bool
+  codeB a [] = true
+  codeB a (w ∷ ws) = Mem-canExec m a 4 && (wordB a w && codeB (a + 4 # 64) ws)
+
+  pub code_of : (a : Bits 64) (ws : List (Option (Bits 32))) → codeB a ws ≡ true → AllCode m a ws
   unfolding codeB AllCode
   code_of a [] h = tt
   code_of a (w ∷ ws) h =
       let q = and_true _ _ h in
       let r = and_true _ _ q.1 in
-      (q.0, eq_of_beq _ _ r.0, code_of (a + 4 # 64) ws r.1)
+      (q.0, word_of a w r.0, code_of (a + 4 # 64) ws r.1)
 
   unfoldable pub rwB : List (Bits 64 × Nat) → Bool
   rwB [] = true
@@ -715,9 +729,9 @@ look P (x ∷ ws) w a =
     else if apartV P x.a (MemWidth-bytes x.w) a (MemWidth-bytes w) then look P ws w a
     else none
 
-unfoldable pub codeAt : Bits 64 → List (Bits 32) → Bits 64 → Option (Bits 32)
+unfoldable pub codeAt : Bits 64 → List (Option (Bits 32)) → Bits 64 → Option (Bits 32)
 codeAt a [] pc = none
-codeAt a (w ∷ ws) pc = if pc == a then some w else codeAt (a + 4 # 64) ws pc
+codeAt a (w ∷ ws) pc = if pc == a then w else codeAt (a + 4 # 64) ws pc
 
 unfoldable pub clear : Plan → List Wr → Val → Nat → Bool
 clear P [] a n = true
@@ -728,7 +742,13 @@ fetchV P ws pc =
     if Bits.toNat pc % 4 != 0 then none
     else if clear P ws (lit pc) 4 then bind (codeAt P.code P.words pc) decode else none
 
-pub codeAt_ok : (m : Mem (Unit {0})) (a : Bits 64) (ws : List (Bits 32)) (pc : Bits 64) (w : Bits 32)
+pub has_word : (m : Mem (Unit {0})) (a : Bits 64) (x : Option (Bits 32)) (w : Bits 32)
+    → HasWord m a x → x ≡ some w → Mem-read32 m a ≡ w
+unfolding HasWord
+has_word m a none w h e = absurd cc
+has_word m a (some x) w h e = h ∙ inj e
+
+pub codeAt_ok : (m : Mem (Unit {0})) (a : Bits 64) (ws : List (Option (Bits 32))) (pc : Bits 64) (w : Bits 32)
     → AllCode m a ws → codeAt a ws pc ≡ some w → (Mem-canExec m pc 4 ≡ true) × (Mem-read32 m pc ≡ w)
 unfolding codeAt AllCode
 codeAt_ok m a [] pc w h e = absurd cc
@@ -736,7 +756,7 @@ codeAt_ok m a (x ∷ ws) pc w h e =
     by_cases (pc == a)
       (λ q.
         subst (λ z. (Mem-canExec m z 4 ≡ true) × (Mem-read32 m z ≡ w)) (sym (eq_of_beq pc a q))
-          (h.0, h.1 ∙ inj (rw q at e)))
+          (h.0, has_word m a x w h.1 (rw q at e)))
       (λ q. codeAt_ok m (a + 4 # 64) ws pc w h.2 (rw q at e))
 
 module _ {OsExt : Type 0} (b : CpuState OsExt (Unit {0})) where
@@ -951,7 +971,9 @@ rmwV P σ op sz rs rn rt =
 unfoldable pub selV : Sym → RegWidth → CondSelectOp → Reg → Reg → Reg → CondCode → Option Sym
 selV σ W64 CSEL rd rn rm cond =
     bind σ.flags (λ ps. some (adv (wrv σ rd (if ConditionHolds cond ps then rdv σ rn else rdv σ rm))))
-selV σ W64 CSINC rd rn rm cond = none
+selV σ W64 CSINC rd rn rm cond =
+    bind σ.flags (λ ps. bind (litOf (rdv σ rm)) (λ k.
+      some (adv (wrv σ rd (if ConditionHolds cond ps then rdv σ rn else lit (k + 1 # 64))))))
 selV σ W64 CSINV rd rn rm cond = none
 selV σ W64 CSNEG rd rn rm cond = none
 selV σ W32 op rd rn rm cond = none
@@ -1435,7 +1457,7 @@ module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P
 
   pub sel_ok : (σ σ' : Sym) (w : RegWidth) (op : CondSelectOp) (rd rn rm : Reg) (cond : CondCode)
       → selV σ w op rd rn rm cond ≡ some σ' → execInstPure (condSelect w op rd rn rm cond) (gam b σ) ≡ gam b σ'
-  unfolding selV execInstPure execCondSelect condSelectResult gam advancePC adv narrow flagsOf
+  unfolding selV execInstPure execCondSelect condSelectResult gam advancePC adv narrow flagsOf val
   sel_ok σ σ' W64 CSEL rd rn rm cond e =
       let q = bind_some _ _ σ' e in
       let pick : (if ConditionHolds cond q.0 then readReg (gam b σ) W64 rn else readReg (gam b σ) W64 rm)
@@ -1449,7 +1471,20 @@ module _ {OsExt : Type 0} {P : Plan} {b : CpuState OsExt (Unit {0})} (f : Fits P
         ∙ ap advancePC (write_narrow b (gam b σ) W64 rd (val b (if ConditionHolds cond q.0 then rdv σ rn else rdv σ rm))
             ∙ wr_ok b σ rd (if ConditionHolds cond q.0 then rdv σ rn else rdv σ rm))
         ∙ ap (gam b) (inj q.2)
-  sel_ok σ σ' W64 CSINC rd rn rm cond e = absurd cc
+  sel_ok σ σ' W64 CSINC rd rn rm cond e =
+      let q = bind_some _ _ σ' e in
+      let q2 = bind_some _ _ σ' q.2 in
+      let res : Val = if ConditionHolds cond q.0 then rdv σ rn else lit (q2.0 + 1 # 64) in
+      let pick : (if ConditionHolds cond q.0 then readReg (gam b σ) W64 rn else readReg (gam b σ) W64 rm + 1 # 64)
+            ≡ val b res =
+          by_cases (ConditionHolds cond q.0)
+            (λ h. rw (h) (read_narrow b (gam b σ) W64 rn ∙ rd_ok b σ rn))
+            (λ h. rw (h) (ap (λ v. v + 1 # 64) (read_narrow b (gam b σ) W64 rm ∙ rd_ok b σ rm ∙ litOf_ok b (rdv σ rm) q2.0 q2.1))) in
+      ap (λ fl. advancePC (writeReg (gam b σ) W64 rd
+          (if ConditionHolds cond (flagsOf b fl) then readReg (gam b σ) W64 rn else readReg (gam b σ) W64 rm + 1 # 64))) q.1
+        ∙ ap (λ v. advancePC (writeReg (gam b σ) W64 rd v)) pick
+        ∙ ap advancePC (write_narrow b (gam b σ) W64 rd (val b res) ∙ wr_ok b σ rd res)
+        ∙ ap (gam b) (inj q2.2)
   sel_ok σ σ' W64 CSINV rd rn rm cond e = absurd cc
   sel_ok σ σ' W64 CSNEG rd rn rm cond e = absurd cc
   sel_ok σ σ' W32 op rd rn rm cond e = absurd cc
@@ -1692,6 +1727,7 @@ unfolding
   AArch64.Proofs.Sym.lowA
   AArch64.Proofs.Sym.lowW
   AArch64.Proofs.Sym.codeB
+  AArch64.Proofs.Sym.wordB
   AArch64.Proofs.Sym.rwB
   AArch64.Proofs.Sym.roB
 run = tt
