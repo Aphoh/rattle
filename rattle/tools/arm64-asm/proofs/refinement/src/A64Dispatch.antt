@@ -58,6 +58,13 @@ from RattleThreads.Kernel use Service, ends_process
 from RattleThreads.Machine use Host, Label, Process
 from RattleThreads.Runs use FollowsSource, ProcessSteps
 from X86.Base.Bits use Bits, toNat
+from AArch64.Linux.Process use LinuxState, LinuxSvc, le64, writeBytes
+from AArch64.Linux.Threads use ev_sigprocmask, isPlainSvc, svcEvent, p_svc_plain
+from AArch64.Linux.Abi use EFAULT, EINVAL
+from AArch64.Semantics use evalSvcRel
+from AArch64.Memory use Mem-canWrite
+from Arm64Refinement.A64Fair use FairSim
+from Arm64Refinement.MultiLinux use actor
 from AArch64.Linux.Threads use Wakes, waitersOn, wakes_nil, wakes_skip, wakes_wake, ev_futex_wake, updateMask,
     p_futex_wake, p_sigprocmask
 from AArch64.Linux.Process use isWake
@@ -617,3 +624,96 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
                 ∙ ap (λ h. updateMask h t.blocked (Mem-read64 p.mem (tx t 1))) (sym (bits_are (tx t 0) 3 (grind (y))))
                 ∙ a.2)) ])
         other
+
+  pub wake_err_case :
+      {p : ProcessState} {evs : List KernelEvent} {ev : KernelEvent} {m : Process (aarch64 abi)}
+      {t : ThreadState} {a : Bits 64} {timed : Bool} (i : ℕ) (v : Bits 64)
+      → IsLinux host → Explains host p evs m → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ FutexWait a timed
+      → event_of_kernel ev ≡ [] → was_killed_by_signal [ ev ] ≡ false
+      → count_refused_maps [ ev ] ≡ 0 → count_refused_threads [ ev ] ≡ 0
+      → Out host p (updateThread p i (retThread t v)) ev evs m (some i)
+  unfolding threadAt
+  wake_err_case i v lk e st found wait k1 k2 k3 k4 =
+      stopped host i v (λ r fits. lk.resumes _ _ _ (ret_resumes r v fits)) e st found wait k1 k2 k3 k4
+
+  -- What the dispatcher still takes as given: the plain calls and `rt_sigprocmask` other than the
+  -- probe, and the thread-id bound.
+  abbrev pub PlainSim : Type 0
+  PlainSim = (p : ProcessState) (evs : List KernelEvent) (m : Process (aarch64 abi)) (t : ThreadState)
+      (s' : LinuxState) (i : ℕ) (before : List Label)
+      → ProcessSteps host m0 before m → Explains host p evs m → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → isPlainSvc (tx t 8) ≡ true → evalSvcRel LinuxSvc (threadCpu p t) s'
+      → Out host p (applyCpu p i t s') (svcEvent t.tid (threadCpu p t) s') evs m (some i)
+
+  abbrev pub MaskSim : Type 0
+  MaskSim = (p : ProcessState) (evs : List KernelEvent) (m : Process (aarch64 abi)) (t : ThreadState)
+      (i : ℕ) (before : List Label)
+      → ProcessSteps host m0 before m → Explains host p evs m → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → tx t 8 ≡ sys_rt_sigprocmask → tx t 3 ≡ sigset_size # 64 → (nb : Bits 64)
+      → (((tx t 1 == 0 # 64) ≡ true) × (nb ≡ t.blocked))
+        ⊎ (((tx t 1 == 0 # 64) ≡ false) × (Mem-canRead p.mem (tx t 1) sigset_size ≡ true)
+          × (updateMask (tx t 0) t.blocked (Mem-read64 p.mem (tx t 1)) ≡ some nb))
+      → ((tx t 2 == 0 # 64) ≡ true) ⊎ (Mem-canWrite p.mem (tx t 2) sigset_size ≡ true)
+      → eqb (reg (regs_of t) 0) 3 ≡ false
+      → Out host p
+          (record p {
+            mem = if tx t 2 == 0 # 64 then p.mem else writeBytes p.mem (tx t 2) (le64 t.blocked);
+            threads = setThread p.threads i (record (retThread t (0 # 64)) { blocked = nb });
+          })
+          (ev_sigprocmask t.tid (tx t 0) nb) evs m (some i)
+
+  abbrev pub TidsBounded : Type 0
+  TidsBounded = (p : ProcessState) (evs : List KernelEvent) (m : Process (aarch64 abi))
+      → Explains host p evs m → p.status ≡ Running → p.nextTid ≤ 2 ^ 22
+
+  -- Every Linux step, matched by the shared machine.
+  pub dispatch_step : IsLinux host → PlainSim → MaskSim → TidsBounded
+      → {p q : ProcessState} {ev : KernelEvent} {evs : List KernelEvent} {m : Process (aarch64 abi)}
+        (before : List Label) → ProcessSteps host m0 before m
+      → Explains host p evs m → (h : ProcStep p ev q) → Out host p q ev evs m (actor h)
+  dispatch_step lk _ _ _ before steps e (p_exec i st found wait fetch svc0) =
+      exec_case host follows i before lk.serves steps e st found wait fetch svc0
+  dispatch_step lk _ _ _ before steps e (p_halt_unmapped i st found wait fetch) =
+      absurd (halt_case host follows i before lk.serves steps e st found wait fetch)
+  dispatch_step lk plain_sim _ _ before steps e (p_svc_plain i st found wait fetch pl rel) =
+      plain_sim _ _ _ _ _ i before steps e st found wait fetch pl rel
+  dispatch_step lk _ _ _ before steps e (p_exit_group i st found wait fetch h8) =
+      exit_group_case host follows i before lk.serves steps e st found wait fetch h8
+  dispatch_step lk _ _ _ before steps e (p_exit_thread i st found wait fetch h8) =
+      exit_thread_case host follows i before lk.serves steps e st found wait fetch h8
+  dispatch_step lk _ _ tids before steps e (p_clone i st found wait fetch h8 ok) =
+      clone_case i before lk steps e st found wait fetch h8 (grind (tids _ _ _ e st))
+  dispatch_step lk _ _ _ before steps e (p_clone_refused i err st found wait fetch h8 ok which) =
+      refused_case i before lk steps e st found wait fetch h8 err which
+  dispatch_step lk _ _ _ before steps e (p_clone_invalid i st found wait fetch h8 bad) =
+      invalid_case i before lk steps e st found wait fetch h8 bad
+  dispatch_step lk _ _ _ before steps e (p_futex_wait i st found wait fetch h8 w al rd holds tm) =
+      sleep_case i before lk steps e st found wait fetch h8 w al holds
+  dispatch_step lk _ _ _ before steps e (p_futex_again i st found wait fetch h8 w al rd nh) =
+      skip_case i before lk steps e st found wait fetch h8 w (neg EAGAIN)
+  dispatch_step lk _ _ _ before steps e (p_futex_fault i st found wait fetch h8 w al bad) =
+      skip_case i before lk steps e st found wait fetch h8 w (neg EFAULT)
+  dispatch_step lk _ _ _ before steps e (p_futex_invalid i st found wait fetch h8 w mis) =
+      skip_case i before lk steps e st found wait fetch h8 w (neg EINVAL)
+  dispatch_step lk _ _ tids {p} before steps e (p_futex_wake i k st found wait fetch h8 w ws woke) =
+      let mt = matched host e st in
+      wake_case i k before lk steps e st found wait fetch h8 w ws woke (grind (tids _ _ _ e st, mt.next_tid))
+  dispatch_step lk _ _ _ before steps e (p_futex_timeout i st found wait) =
+      wake_err_case i (neg ETIMEDOUT) lk e st found wait refl refl refl refl
+  dispatch_step lk _ _ _ before steps e (p_futex_eintr i st found wait) =
+      wake_err_case i (neg EINTR) lk e st found wait refl refl refl refl
+  dispatch_step lk _ mask_sim _ before steps e (p_sigprocmask i nb st found wait fetch h8 h3 which wd) =
+      mask_case i before lk steps e st found wait fetch h8 nb which
+        (λ n. mask_sim _ _ _ _ i before steps e st found wait fetch h8 h3 nb which wd n)
+  dispatch_step lk _ _ _ before steps e (p_signal_kill st) = fatal_case host SIGKILL e st
+  dispatch_step lk _ _ _ before steps e (p_signal_ignore g st c hd) = ignore_case host g e st
+  dispatch_step lk _ _ _ before steps e (p_signal_fatal g st c f hd u) = fatal_case host g e st
+
+  pub dispatch : IsLinux host → PlainSim → MaskSim → TidsBounded → FairSim host m0
+  dispatch lk plain_sim mask_sim tids p q ev evs m before steps e st h =
+      dispatch_step lk plain_sim mask_sim tids before steps e h
