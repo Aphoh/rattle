@@ -102,7 +102,13 @@ use X86.Std.BitVec
 
 from RattleThreads.Machine use IsAnswer, tells_size, copies, has_copied, flushes, landing, copying, with_action
 from RattleThreads.Kernel use Size
-from RattleThreads.Buffers use Store, patched, CanAct, stores, IsWithin, assigned, through
+from RattleThreads.Buffers use Store, patched, CanAct, stores, IsWithin, assigned, through, Buffered
+from RattleLanguage.Options use is_some
+from AArch64.Linux.Threads use ev_none
+from Arm64Refinement.A64ExecSim use meta_unit
+from AArch64.Memory use Mem-metaReadable, Option-r
+from RattleThreads.Kernel use memory_size
+from Arm64Refinement.A64Bridge use pos_bits_wide
 from RattleIntegers.Integer use pos
 
 pub mprotect_number : x86_number 226 ≡ some 10
@@ -249,6 +255,30 @@ patch_within start (v ∷ rest) n k e =
         (grind (y), grind (y, lr), grind (kv, toNat_lt v)))
       (λ ne. let ih = patch_within (suc start) rest n k (rw (ne) at e') in
         (grind (ih.0, ne), grind (ih.1, lr), ih.2))
+
+pub none_of : (o : Option ℕ) → ((k : ℕ) → o ≡ some k → ⊥) → o ≡ none
+none_of none f = refl
+none_of (some k) f = absurd (f k refl)
+
+pub some_of : (o : Option ℕ) → is_some o ≡ true → (k : ℕ) × (o ≡ some k)
+some_of none h = absurd (false≢true h)
+some_of (some k) h = (k, refl)
+
+pub patch_first : (start : ℕ) (bs : List (Bits 8)) → 0 < List.length bs
+    → (k : ℕ) × (bytes_patch start bs start ≡ some k)
+patch_first start [] h = absurd (grind (h))
+patch_first start (v ∷ rest) h =
+    (toNat v, patch_cons start v rest start
+      ∙ by_test (eqb start start) (λ y. rw (y) refl) (λ n. absurd (grind (n))))
+
+pub mem_regs : (p : ProcessState) (t : ThreadState) (W : Mem (Unit {0})) (v : Bits 64)
+    → regs_of (fromCpu t (ret (setMem (threadCpu p t) W) v)) ≡ ret_regs (regs_of t) v
+unfolding threadCpu fromCpu X86.Std.BitVec.add AArch64.Linux.Process.ret X86.Std.BitVec.ofNat setMem
+mem_regs p t W v = refl
+
+pub sysinfo_event : (tid : ℕ) (s s' : LinuxState) → x s 8 ≡ sys_sysinfo → svcEvent tid s s' ≡ ev_none
+unfolding svcEvent X86.Std.BitVec.toNat sys_sysinfo X86.Std.BitVec.ofNat AArch64.Linux.Abi.sys_write AArch64.Linux.Abi.sys_mmap AArch64.Linux.Abi.sys_munmap AArch64.Linux.Abi.sys_ppoll AArch64.Linux.Abi.sys_rt_sigaction
+sysinfo_event _ _ _ k = rw (k) refl
 
 pub beq_nat : (a b : Bits 64) → (b == a) ≡ eqb (toNat b) (toNat a)
 unfolding X86.Std.BitVec.toNat
@@ -468,19 +498,6 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
       → Out host p (applyCpu p i t (wrapSvcState (threadCpu p t) raw))
           (svcEvent t.tid (threadCpu p t) (wrapSvcState (threadCpu p t) raw)) evs m (some i)
 
-  -- `sysinfo`'s answer, copied into the caller's buffer.
-  abbrev pub InfoSim : Type 0
-  InfoSim = (p : ProcessState) (evs : List KernelEvent) (m : Process (aarch64 abi)) (t : ThreadState)
-      (raw : LinuxState) (i : ℕ) (before : List Label)
-      → ProcessSteps host m0 before m → Explains host p evs m → p.status ≡ Running
-      → threadAt p i ≡ some t → t.wait ≡ Ready
-      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
-      → LinuxSvc (threadCpu p t) raw → tx t 8 ≡ sys_sysinfo
-      → (info : List (Bits 8))
-      → raw ≡ ret (setMem (threadCpu p t) (writeBytes (threadCpu p t).mem (x (threadCpu p t) 0) info)) (0 # 64)
-      → Out host p (applyCpu p i t (wrapSvcState (threadCpu p t) raw))
-          (svcEvent t.tid (threadCpu p t) (wrapSvcState (threadCpu p t) raw)) evs m (some i)
-
   -- `ppoll`, until Linux logs the exchange the shared transfer logs.
   abbrev pub PollSim : Type 0
   PollSim = (p : ProcessState) (evs : List KernelEvent) (m : Process (aarch64 abi)) (t : ThreadState)
@@ -646,12 +663,10 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
       → host.kernel.Resumes r (pos 0) after
       → (last : Process (aarch64 abi))
         × ProcessSteps host m [ advancing i, other_step, other_step, landing i, other_step, other_step ] last
-        × ((j : ℕ) → last.tasks j ≡ assigned m.tasks i (ready after) j)
         × (last.memory.ram ≡ patched piece.patch m.memory.ram)
         × ((j : ℕ) → last.memory.buffers j ≡ [])
+        × Answers host (record m { memory = last.memory }) i after m.trace last
         × Keeps host m last
-        × (last.ended ≡ m.ended) × (last.task_count ≡ m.task_count) × (last.mapped ≡ m.mapped)
-        × (last.is_set_up ≡ m.is_set_up)
   copy_steps {m} {r} {after} {size} {place} i piece ended at dr svc ans within small resumed =
       let service = reads_size size place in
       let wanted = patched piece.patch m.memory.ram in
@@ -682,11 +697,19 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
       (with_task m5 i (ready after),
         then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3
           (then_steps i ended s4 (then_steps i ended s5 (then_steps i ended s6 stays))))),
-        λ j. grind_qf,
         refl,
         λ j. by_test (eqb j i) (λ y. rw (y) refl) (λ n. rw (n) (dr j)),
-        record { traced = refl; maps = λ _. refl; threads = refl },
-        refl, refl, refl, refl)
+        record {
+          tasks = λ j. grind_qf;
+          traced = refl;
+          memory = refl;
+          ends_as = refl;
+          counts = refl;
+          ledger = refl;
+          mapped = refl;
+          set_up = refl;
+        },
+        record { traced = refl; maps = λ _. refl; threads = refl })
 
 
   -- A byte the shared kernel fills is one the thread may write.
@@ -708,6 +731,106 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
       → IsLinux host → Matches host p m → (a : ℕ) → host.is_loaded_writable a || m.mapped a ≡ true → a < 2 ^ 62
   lo_w {m = m} lk mt a h =
       by_test (host.is_loaded_writable a) (λ y. lk.loaded_writable_low a y) (λ n. grind (mt.mapped_low a (rw (n) at h)))
+
+  -- Linux writing bytes the shared kernel also wrote keeps the two sides matched.
+  pub mem_written :
+      {p : ProcessState} {m : Process (aarch64 abi)} {mem' : Buffered} (a : Bits 64) (bs : List (Bits 8))
+      → Matches host p m → p.status ≡ Running
+      → toNat a + List.length bs ≤ 2 ^ 64
+      → ((n k : ℕ) → bytes_patch (toNat a) bs n ≡ some k → host.is_loaded_writable n || m.mapped n ≡ true)
+      → mem'.ram ≡ patched (bytes_patch (toNat a) bs) m.memory.ram
+      → ((j : ℕ) → mem'.buffers j ≡ [])
+      → Matches host (record p { mem = writeBytes p.mem a bs }) (record m { memory = mem' })
+  mem_written {p} {m} {mem'} a bs mt st room wr eq dr =
+      let W = writeBytes p.mem a bs in
+      let notw : (b : Bits 64) → is_code host.image (toNat b) ≡ true
+          → (k : ℕ) → bytes_patch (toNat a) bs (toNat b) ≡ some k → ⊥ = λ b ic k e.
+          let w = mt.writable b (wr (toNat b) k e) in
+          let c = mt.code b in
+          false≢true (grind (w, c, ic)) in
+      record {
+        tasks = mt.tasks;
+        beyond = mt.beyond;
+        tid_is = mt.tid_is;
+        next_tid = mt.next_tid;
+        task_count = mt.task_count;
+        drained = dr;
+        ram = λ b h. ap (λ f. f (toNat b)) eq
+            ∙ ap (λ z. elim (bytes_patch (toNat a) bs (toNat b)) [ some k ↦ k | none ↦ z ]) (mt.ram b h)
+            ∙ sym (read8_wb p.mem a bs b room);
+        code = λ b. ap Option-x (perm_wb p.mem a bs b) ∙ mt.code b;
+        code_bytes = λ b ic. mt.code_bytes b ic
+            ∙ ap some (sym (read8_wb p.mem a bs b room
+              ∙ ap (λ (o : Option ℕ). elim o [ some k ↦ k | none ↦ toNat (Mem-read8 p.mem b) ])
+                  (none_of _ (notw b ic))));
+        readable = λ b h.
+            ap (λ P. Option-r P && Mem-metaReadable W b) (perm_wb p.mem a bs b)
+              ∙ ap (λ v. Option-r (Mem-perm p.mem b) && v) (meta_unit W b ∙ sym (meta_unit p.mem b))
+              ∙ mt.readable b h;
+        writable = λ b h. ap (λ P. Option-w P && ! Option-x P) (perm_wb p.mem a bs b) ∙ mt.writable b h;
+        running = mt.running;
+        ended = mt.ended;
+        shows = λ status e. absurd (none-ne-some status (sym (mt.running (rw (st) refl)) ∙ e));
+        pipe = mt.pipe;
+        mapped_low = mt.mapped_low;
+        tids = mt.tids;
+      }
+
+  -- `sysinfo` that writes the answer: the shared kernel copies the same 112 bytes.
+  pub info_case :
+      {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
+      (i : ℕ) (before : List Label)
+      → IsLinux host → ProcessSteps host m0 before m
+      → Explains host p evs m → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → (info : List (Bits 8)) → x (threadCpu p t) 8 ≡ sys_sysinfo → List.length info ≡ sysinfo_size
+      → Mem-canWrite (threadCpu p t).mem (x (threadCpu p t) 0) sysinfo_size ≡ true
+      → Out host p
+          (applyCpu p i t (wrapSvcState (threadCpu p t)
+            (ret (setMem (threadCpu p t) (writeBytes (threadCpu p t).mem (x (threadCpu p t) 0) info)) (0 # 64))))
+          (svcEvent t.tid (threadCpu p t) (wrapSvcState (threadCpu p t)
+            (ret (setMem (threadCpu p t) (writeBytes (threadCpu p t).mem (x (threadCpu p t) 0) info)) (0 # 64))))
+          evs m (some i)
+  unfolding threadAt ret fromCpu applyCpu setMem writeBytes threadCpu
+  info_case {p} {evs} {m} {t} i before lk steps e st found wait fetch info k l w =
+      let u = threadCpu p t in
+      let a = x u 0 in
+      let s' = ret (setMem u (writeBytes u.mem a info)) (0 # 64) in
+      let mt = matched host e st in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready (regs_of t) = subst (λ w'. TaskIs host w' (regs_of t) (m.tasks i)) wait (mt.tasks i t found) in
+      let sv = served host follows i before lk.serves steps e st found wait fetch in
+      let cc = sysinfo_call host.image (regs_of t) sv.0 sv.2 (reg_is t 8 sys_sysinfo (sym (x_tx p t 8) ∙ k) ∙ sysinfo_nr) in
+      let place = toNat a in
+      let pl : reg (regs_of t) 0 ≡ place = reg_is t 0 (tx t 0) refl ∙ ap toNat (sym (x_tx p t 0)) in
+      let svc : host.kernel.service_at (regs_of t) ≡ some (reads_size memory_size place) =
+          sv.1 ∙ ap some cc.0 ∙ ap (λ z. some (reads_size memory_size z)) pl in
+      let piece : Store = record { patch = bytes_patch place info; is_unordered = false } in
+      let filled : (n k' : ℕ) → bytes_patch place info n ≡ some k'
+          → kernel_writes (reads_size memory_size place) n ≡ true = λ n k' e'.
+          let pw = patch_within place info n k' e' in grind (pw.0, pw.1, l, sysinfo_is) in
+      let wr : (n k' : ℕ) → bytes_patch place info n ≡ some k' → host.is_loaded_writable n || m.mapped n ≡ true =
+          λ n k' e'. filled_byte i before n steps ended at svc refl (filled n k' e') in
+      let first = patch_first place info (grind (l, sysinfo_is)) in
+      let low : place < 2 ^ 62 = lo_w lk mt place (wr place first.0 first.1) in
+      let room : place + List.length info ≤ 2 ^ 64 = grind (low, l, sysinfo_is) in
+      let pcr = pc_room host t.pc mt fetch lk.low in
+      let resumed = subst (λ z. host.kernel.Resumes (regs_of t) z (ret_regs (regs_of t) (0 # 64)))
+          (pos_bits_wide 0 grind) (lk.resumes _ _ _ (ret_resumes (regs_of t) (0 # 64) pcr)) in
+      let cs = copy_steps i piece ended at mt.drained svc tt
+          (λ n h. let o = some_of _ h in filled n o.0 o.1)
+          (λ n k' e'. (patch_within place info n k' e').2) resumed in
+      let mw = mem_written a info mt st room wr cs.2 cs.3 in
+      let mt' = thread_updated host i mw st found wait refl refl (mem_regs p t (writeBytes u.mem a info) (0 # 64)) cs.4
+          (λ h. mt.pipe h) in
+      let wcan : Mem-canWrite u.mem a (List.length info) ≡ true = ap (λ n. Mem-canWrite u.mem a n) l ∙ w in
+      let wrap : wrapSvcState u s' ≡ s' = wrap_written u a info (0 # 64) wcan in
+      let ex = subst (λ ev. Explains host (applyCpu p i t s') (evs ++ [ ev ]) cs.0)
+          (sym (sysinfo_event t.tid u s' k)) (keeps_step host e st mt' cs.5 refl refl refl refl) in
+      let adv = adv_steps i cs.1 in
+      subst (λ z. Out host p (applyCpu p i t z) (svcEvent t.tid u z) evs m (some i)) (sym wrap)
+        (_, cs.0, cs.1, ex, (λ _. adv, inl adv))
 
   -- Linux lets the thread write all the shared kernel fills.
   pub fills_writable :
@@ -831,7 +954,7 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
           (and_true _ _ rd).0 in
       canRead_unit p.mem (tx t 1) 32 ∙ allPerm_of p.mem Option-r (tx t 1) 32 each
 
-  pub plain_on : MapSim → LimitSim → PollSim → InfoSim → IsLinux host
+  pub plain_on : MapSim → LimitSim → PollSim → IsLinux host
       → {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
         (i : ℕ) (before : List Label)
       → ProcessSteps host m0 before m → Explains host p evs m → p.status ≡ Running
@@ -841,43 +964,43 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
       → Out host p (applyCpu p i t (wrapSvcState (threadCpu p t) raw))
           (svcEvent t.tid (threadCpu p t) (wrapSvcState (threadCpu p t) raw)) evs m (some i)
   unfolding nthThread threadAt
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (exit_group k) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (exit_group k) =
       absurd (not_plain t _ pl (sym (x_tx p t 8) ∙ k) plain_exit_group)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (exit k) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (exit k) =
       absurd (not_plain t _ pl (sym (x_tx p t 8) ∙ k) plain_exit)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (mmap a h z f) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (mmap a h z f) =
       maps _ _ _ _ _ i before steps e st found wait fetch (mmap a h z f) (inl (sym (x_tx p t 8) ∙ h.0))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (mmap_refused h) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (mmap_refused h) =
       maps _ _ _ _ _ i before steps e st found wait fetch (mmap_refused h) (inl (sym (x_tx p t 8) ∙ h.0))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (munmap k a z r) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (munmap k a z r) =
       maps _ _ _ _ _ i before steps e st found wait fetch (munmap k a z r) (inr (inl (sym (x_tx p t 8) ∙ k)))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (munmap_invalid k w) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (munmap_invalid k w) =
       maps _ _ _ _ _ i before steps e st found wait fetch (munmap_invalid k w) (inr (inl (sym (x_tx p t 8) ∙ k)))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (mremap b k f a z m' fr) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (mremap b k f a z m' fr) =
       maps _ _ _ _ _ i before steps e st found wait fetch (mremap b k f a z m' fr) (inr (inr (sym (x_tx p t 8) ∙ k)))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (mremap_refused k f) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (mremap_refused k f) =
       maps _ _ _ _ _ i before steps e st found wait fetch (mremap_refused k f) (inr (inr (sym (x_tx p t 8) ∙ k)))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (mprotect q k a o al) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (mprotect q k a o al) =
       absurd (protect_none i before lk steps e st found wait fetch (sym (x_tx p t 8) ∙ k))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (mprotect_unmapped q k a o al) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (mprotect_unmapped q k a o al) =
       absurd (protect_none i before lk steps e st found wait fetch (sym (x_tx p t 8) ∙ k))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (mprotect_invalid k a) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (mprotect_invalid k a) =
       absurd (protect_none i before lk steps e st found wait fetch (sym (x_tx p t 8) ∙ k))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (write n k le z cr) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (write n k le z cr) =
       write_case i before lk steps e st found wait fetch k (write n k le z cr)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (write_failed n k w) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (write_failed n k w) =
       write_case i before lk steps e st found wait fetch k (write_failed n k w)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (write_broken k h) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (write_broken k h) =
       write_case i before lk steps e st found wait fetch k (write_broken k h)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (write_killed k h) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (write_killed k h) =
       write_case i before lk steps e st found wait fetch k (write_killed k h)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction k a b c d f) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction k a b c d f) =
       sig_case i before lk steps e st found wait fetch k (handled_ret (threadCpu p t)).0 (handled_ret (threadCpu p t)).1
         (handled_pipe p t (sig_row i before lk steps e st found wait fetch k).0)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction_query k a b c d) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction_query k a b c d) =
       let w = sig_row i before lk steps e st found wait fetch k in
       absurd (grind (w.1, ap toNat d, zero_num))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction_invalid k w) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction_invalid k w) =
       let r = sig_row i before lk steps e st found wait fetch k in
       let u = threadCpu p t in
       let s13 : isSignal (toNat (x u 0)) ≡ true = ap isSignal r.0 ∙ sig13.0 in
@@ -887,56 +1010,55 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
         | inr (inl h) ↦ false≢true (sym h ∙ s13)
         | inr (inr h) ↦ false≢true (sym h.1 ∙ c13)
       ])
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction_fault k a c d f) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction_fault k a c d f) =
       absurd (false≢true (sym f ∙ sig_mem p t ∙ sig_reads i before lk steps e st found wait fetch k))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit so ha k a b c d le w) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit so ha k a b c d le w) =
       limits _ _ _ _ _ i before steps e st found wait fetch (prlimit so ha k a b c d le w) (sym (x_tx p t 8) ∙ k)
         so ha le refl
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit_query k a b c d) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit_query k a b c d) =
       let w = limit_row i before lk steps e st found wait fetch k in
       absurd (grind (w.3, ap toNat d, zero_num))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit_invalid k b) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit_invalid k b) =
       let w = limit_row i before lk steps e st found wait fetch k in
       absurd (false≢true (sym b ∙ ap (λ n. ltb n rlimits) w.1 ∙ rl3))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit_fault k a b c d w) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit_fault k a b c d w) =
       let sv = served host follows i before lk.serves steps e st found wait fetch in
       let cc = prlimit_call host.image (regs_of t) sv.0 sv.2 (reg_is t 8 sys_prlimit64 (sym (x_tx p t 8) ∙ k) ∙ prlimit_num) in
       absurd (false≢true (sym w ∙ write_cpu p t 3 16
         ∙ fills_writable i before lk steps e st found wait 3 16 (sv.1 ∙ ap some cc.0) refl (λ k' lt. grind (lt))))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (sysinfo info k l w) =
-      infos _ _ _ _ _ i before steps e st found wait fetch (sysinfo info k l w) (sym (x_tx p t 8) ∙ k)
-        info refl
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (sysinfo_fault k w) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (sysinfo info k l w) =
+      info_case i before lk steps e st found wait fetch info k l w
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (sysinfo_fault k w) =
       let sv = served host follows i before lk.serves steps e st found wait fetch in
       let cc = sysinfo_call host.image (regs_of t) sv.0 sv.2 (reg_is t 8 sys_sysinfo (sym (x_tx p t 8) ∙ k) ∙ sysinfo_nr) in
       absurd (false≢true (sym w ∙ write_cpu p t 0 sysinfo_size
         ∙ fills_writable i before lk steps e st found wait 0 sysinfo_size (sv.1 ∙ ap some cc.0) refl
             (λ k' lt. grind (lt, sysinfo_is))))
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (sched_yield k) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (sched_yield k) =
       yield_case host follows i before lk steps e st found wait fetch k (sched_yield k)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (futex_wake k w) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (futex_wake k w) =
       absurd (not_plain t _ pl (sym (x_tx p t 8) ∙ k) plain_futex)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (futex_again k a b c d) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (futex_again k a b c d) =
       absurd (not_plain t _ pl (sym (x_tx p t 8) ∙ k) plain_futex)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (futex_timed_out k a b c d f) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (futex_timed_out k a b c d f) =
       absurd (not_plain t _ pl (sym (x_tx p t 8) ∙ k) plain_futex)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (futex_fault k a b c) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (futex_fault k a b c) =
       absurd (not_plain t _ pl (sym (x_tx p t 8) ∙ k) plain_futex)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (ppoll n fds k a b c d w r) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (ppoll n fds k a b c d w r) =
       polls _ _ _ _ _ i before steps e st found wait fetch (ppoll n fds k a b c d w r) (sym (x_tx p t 8) ∙ k)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (ppoll_failed n k w) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (ppoll_failed n k w) =
       polls _ _ _ _ _ i before steps e st found wait fetch (ppoll_failed n k w) (sym (x_tx p t 8) ∙ k)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (stack_grown a k b c d f g h u) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (stack_grown a k b c d f g h u) =
       absurd (not_plain t _ pl (sym (x_tx p t 8) ∙ k) plain_mask)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (stack_readable k a b c d) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (stack_readable k a b c d) =
       absurd (not_plain t _ pl (sym (x_tx p t 8) ∙ k) plain_mask)
-  plain_on maps limits polls infos lk {p} {t = t} i before steps e st found wait fetch pl raw (stack_refused k a b c d) =
+  plain_on maps limits polls lk {p} {t = t} i before steps e st found wait fetch pl raw (stack_refused k a b c d) =
       absurd (not_plain t _ pl (sym (x_tx p t 8) ∙ k) plain_mask)
 
-  pub plain_sim : MapSim → LimitSim → PollSim → InfoSim → IsLinux host → PlainSim host follows
-  plain_sim maps limits polls infos lk p evs m t s' i before steps e st found wait fetch pl rel =
+  pub plain_sim : MapSim → LimitSim → PollSim → IsLinux host → PlainSim host follows
+  plain_sim maps limits polls lk p evs m t s' i before steps e st found wait fetch pl rel =
       subst (λ z. Out host p (applyCpu p i t z) (svcEvent t.tid (threadCpu p t) z) evs m (some i)) (sym rel.2)
-        (plain_on maps limits polls infos lk i before steps e st found wait fetch pl rel.0 rel.1)
+        (plain_on maps limits polls lk i before steps e st found wait fetch pl rel.0 rel.1)
 
   -- The blocking `rt_sigprocmask` the shared row accepts, until Linux logs the exchange the shared
   -- transfer logs.
