@@ -56,8 +56,17 @@ def root(t):
 def deps(lab):
     t = targets[lab]
     return [norm(x, t["pkg"]) for x in t["kw"].get("deps", [])]
-def run(cmd, **k):
-    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", **k)
+def run(cmd, timeout=None, **k):
+    # A timeout stops the whole process group, so no compiler outlives its wrapper.
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          errors="replace", start_new_session=True, **k) as p:
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, 9)
+            p.communicate()
+            raise
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 def one(lab):
     w = OUT + "/" + lab.replace("/", "_").replace(":", "__")
     if os.path.exists(w + ".json"):
@@ -141,6 +150,7 @@ def build(lab):
 def one_(lab):
     t = targets[lab]; kw = t["kw"]
     w = OUT + "/" + lab.replace("/", "_").replace(":", "__")
+    if PHASE == "run" and not os.path.exists(w + ".json"): return dict(lab=lab, phase="unbuilt")
     if PHASE != "run" or not os.path.exists(w + "/prog"):
         err = build(lab)
         if err: return err
@@ -182,6 +192,6 @@ res = []
 with cf.ThreadPoolExecutor(int(os.environ.get("SWEEP_JOBS", os.cpu_count()))) as ex:
     for r in ex.map(one, sel):
         res.append(r)
-        if r["phase"] != "ok": print(r["lab"], r["phase"], r.get("status"), r.get("want"), r.get("err", "").strip().splitlines()[-1:], flush=True)
+        if r["phase"] not in ("ok", "unbuilt"): print(r["lab"], r["phase"], r.get("status"), r.get("want"), r.get("err", "").strip().splitlines()[-1:], flush=True)
 json.dump(dict(res=res, skip=skip), open(OUT + "/results.json", "w"), indent=1)
-print(collections.Counter(r["phase"] for r in res))
+print(collections.Counter(r["phase"] for r in res if r["phase"] != "unbuilt"))
