@@ -1,0 +1,113 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-writeSized, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, toNat_add
+from AArch64.Proofs.Sym use Val, Wr, applyW, arg, extF, gam, lit, rel, tls, val
+from Arm64.Launched use lowR_and
+from Prim.Native.Nat use ℕ, ◌^◌, ◌*◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subNat, ◌+◌, ◌-◌, ◌#◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from native.Bool use leb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌, ◌∙◌
+from ZipGraceFirstAllocator.CallerFrame use cell_outside_write
+from ZipGraceFirstAllocator.Effects use word_width, width_eq
+from ZipGraceGrowthAlloc use AllocationFrame, all_frames, at_mmap, evaluate, outer_frame
+from ZipGraceGrowthAlloc.Return use before_return, compares, restore_plan, result_branch, returned
+
+unfoldable write_slot : ℕ → ℕ → Val → Bool
+write_slot lo hi (rel c) = leb lo (toNat c) && leb (toNat c + 8) hi
+write_slot lo hi (lit _) = false
+write_slot lo hi (tls _) = false
+write_slot lo hi (arg _) = false
+
+unfoldable writes : ℕ → ℕ → List Wr → Bool
+writes lo hi [] = true
+writes lo hi (w ∷ ws) = (word_width w.w && write_slot lo hi w.a) && writes lo hi ws
+
+unfoldable request_slot : Val → Bool
+request_slot (rel c) = leb (2 ^ 64 - all_frames) (toNat c) && leb (toNat c) (2 ^ 64 - 8)
+request_slot (lit _) = false
+request_slot (tls _) = false
+request_slot (arg _) = false
+
+unfoldable request_writes : List Wr → Bool
+request_writes [] = true
+request_writes (w ∷ ws) = (word_width w.w && request_slot w.a) && request_writes ws
+
+checked_request : (s : LinuxState) → request_writes (at_mmap s).ws ≡ true
+unfolding evaluate extF request_writes request_slot
+checked_request s = refl
+
+abbrev pub RequestOutside : LinuxState → Bits 64 → Type 0
+RequestOutside s b = (toNat b < toNat s.sp - all_frames) ⊎ (toNat s.sp ≤ toNat b)
+
+outside_request_slot : (s : LinuxState) → AllocationFrame s → (v : Val) → request_slot v ≡ true →
+    (b : Bits 64) → RequestOutside s b → Outside (val s v) 8 b
+unfolding request_slot val
+outside_request_slot s frame (rel c) checked b outside =
+    let limits = lowR_and (leb (2 ^ 64 - all_frames) (toNat c)) (leb (toNat c) (2 ^ 64 - 8)) checked in
+    let r = toNat_add s.sp c in
+    let lo : toNat s.sp - all_frames ≤ toNat (s.sp + c) =
+        grind (r, limits.0, limits.1, frame.space, BitVec.toNat_lt s.sp) in
+    let hi : toNat (s.sp + c) + 8 ≤ toNat s.sp =
+        grind (r, limits.0, limits.1, frame.space, BitVec.toNat_lt s.sp) in
+    elim outside [
+        inl low ↦ grind (lo, hi, low, BitVec.toNat_lt s.sp, BitVec.toNat_lt b)
+      | inr high ↦ grind (lo, hi, high, BitVec.toNat_lt s.sp, BitVec.toNat_lt b)
+    ]
+outside_request_slot s frame (lit _) checked b outside = absurd cc
+outside_request_slot s frame (tls _) checked b outside = absurd cc
+outside_request_slot s frame (arg _) checked b outside = absurd cc
+
+preserve_request : (s : LinuxState) → AllocationFrame s → (log : List Wr) → request_writes log ≡ true →
+    (a : Bits 64) → RequestOutside s a → (applyW s log).cells a ≡ s.mem.cells a
+unfolding request_writes applyW Mem-writeSized
+preserve_request s frame [] checked a outside = refl
+preserve_request s frame (w ∷ ws) checked a outside =
+    let pair = lowR_and _ _ checked in
+    let hd = lowR_and _ _ pair.0 in
+    let distance = outside_request_slot s frame w.a hd.1 a outside in
+    rw (width_eq w.w hd.0) (cell_outside_write (applyW s ws) (val s w.a) (val s w.v) a distance)
+        ∙ preserve_request s frame ws pair.1 a outside
+
+pub request_keeps_caller : (s : LinuxState) → AllocationFrame s → (a : Bits 64) → RequestOutside s a →
+    (gam s (at_mmap s)).mem.cells a ≡ s.mem.cells a
+unfolding gam
+request_keeps_caller s frame a outside = preserve_request s frame (at_mmap s).ws (checked_request s) a outside
+
+checked_return : (s : LinuxState) → (p : Bits 64) → writes 0 outer_frame (returned s p).ws ≡ true
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run restore_plan compares result_branch before_return returned
+    ZipGraceStart.words_at GraceZipElf.Raw.packed_at GraceZipElf.Raw.raw_byte Arm64.Args.get writes write_slot AArch64.Proofs.Loop.pinR Arm64Refinement.PostClaim.freshAt
+checked_return s p = refl
+
+outside_return_slot : (s : LinuxState) → toNat s.sp + outer_frame < 2 ^ 64 →
+    (v : Val) → write_slot 0 outer_frame v ≡ true → (b : Bits 64) → Outside s.sp outer_frame b →
+    Outside (val s v) 8 b
+unfolding write_slot val
+outside_return_slot s roof (rel c) ok b away =
+    let limits = lowR_and (leb 0 (toNat c)) (leb (toNat c + 8) outer_frame) ok in
+    grind (toNat_add s.sp c, limits.1, away, roof, BitVec.toNat_lt b)
+outside_return_slot s roof (lit _) ok b away = absurd cc
+outside_return_slot s roof (tls _) ok b away = absurd cc
+outside_return_slot s roof (arg _) ok b away = absurd cc
+
+preserve_return : (s : LinuxState) → toNat s.sp + outer_frame < 2 ^ 64 →
+    (log : List Wr) → writes 0 outer_frame log ≡ true → (a : Bits 64) → Outside s.sp outer_frame a →
+    (applyW s log).cells a ≡ s.mem.cells a
+unfolding writes applyW Mem-writeSized
+preserve_return s roof [] checked a away = refl
+preserve_return s roof (w ∷ ws) checked a away =
+    let shape = lowR_and _ _ checked in
+    let hd = lowR_and _ _ shape.0 in
+    let apart = outside_return_slot s roof w.a hd.1 a away in
+    rw (width_eq w.w hd.0) (cell_outside_write (applyW s ws) (val s w.a) (val s w.v) a apart)
+        ∙ preserve_return s roof ws shape.1 a away
+
+pub return_keeps_caller : (s : LinuxState) → toNat s.sp + outer_frame < 2 ^ 64 → (p a : Bits 64) →
+    Outside s.sp outer_frame a → (gam s (returned s p)).mem.cells a ≡ s.mem.cells a
+unfolding gam
+return_keeps_caller s roof p a away = preserve_return s roof (returned s p).ws (checked_return s p) a away

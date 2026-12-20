@@ -47,6 +47,8 @@ python3 -B "$bundle/decoder/fixture/quote-map-success.py" \
     cmp - "$bundle/proofs/zip-map-full-mir-check/src/Quote.antt"
 python3 -B "$bundle/decoder/fixture/quote-main-read.py" "$bundle/decoder/fixture/decompress.mir.gz" |
     cmp - "$bundle/proofs/zip-main-read-mir-check/src/Types.antt"
+python3 -B "$bundle/decoder/fixture/check-growth-quote.py" "$bundle/decoder/fixture/decompress.mir.gz" \
+    "$bundle/proofs/zip-main-read-mir-check/src/Growth/ZeroTypes.antt"
 bash rattle/bootstrap/mounts/generate.sh
 
 # Make the decoder's existing copy proof available against the same ELF
@@ -81,7 +83,7 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-heap-map-frame-check zip-map-live-gate-check zip-deterministic-prefix-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check \
     zip-write-call-check zip-heap-map-refusal-scan-check zip-main-read-mir-check \
-    zip-growth-alloc-check zip-growth-prefix-copy-check; do
+    zip-growth-alloc-check zip-growth-map-body-check zip-growth-prefix-copy-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
@@ -106,7 +108,14 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceReadArgs.GrowthInstall.replacement_vector_requests_read \
     --show ZipGraceGrowthAlloc.Process.process_rt_f11_maps_growth \
     --show ZipGraceGrowthAlloc.Return.returns_zeroed_allocation \
+    --show ZipGraceGrowthMapBody.Main.process_growth_allocation_returns_to_main \
     --show ZipGraceGrowthPrefixCopy.copies_initialized_prefix \
+    --show ZipGraceReadArgs.GrowthRelease.releases_old_prefix_buffer \
+    --show ZipGraceReadArgs.GrowthGiveBack.give_back_calls_keep \
+    --show ZipGraceMainReadMir.Growth.Main.after_exact_full_reply \
+    --show ZipGraceMainReadMir.Growth.Copy.copies_first_input \
+    --show ZipGraceMainReadMir.Growth.Copy.installs_grown_vector \
+    --show ZipGraceMainReadMir.Growth.Second.installed_vector_requests_second_read \
     --show ZipGraceReadArgs.Process.appends_read_reply \
     --show ZipGraceWriteCall.Process.process_requests_stdout \
     --show ZipGraceWriteCall.Process.process_resumes_stdout \

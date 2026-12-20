@@ -1,0 +1,143 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use k64, pageBytes
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Free, LinuxState, isFree
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, cellPerm, vmMetaUnit
+from AArch64.Proofs.Sym use add_assoc, gam
+from AArch64.State use Running
+from Arm64Refinement.A64MapSim use aligned_at
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌-◌, ◌≤◌, ◌#◌, ◌+◌, ◌<◌
+use X86.Std.BitVec
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+from ZipGraceFirstHeapMap use frame_size
+from ZipGraceGrowthAlloc use AllocationFrame, EmptyRuntime, ZeroedEntry, all_frames, at_mmap, map_return, mapped_bytes, outer_frame, outer_return, raw_bytes,
+    rt_f11_reaches_growth_mmap, saved_request_words
+from ZipGraceGrowthAlloc.Effects use request_geometry, request_permissions, request_text
+from ZipGraceGrowthAlloc.Process use process_rt_f11_maps_growth
+from ZipGraceGrowthAlloc.Reply use mapped_zeroed, preserves_used, reply_state
+from ZipGraceGrowthMapBody.Path use arbitrary_map_body_returns, header_base, header_end
+from ZipGraceGrowthMapBody.Placement use header_admission, loaded_was_used, was_used_outside
+from ZipGraceHeapMapAny.Placement use writable_was_used
+from ZipGraceHeapMapAny.Sizing use BodyStack
+from ZipGraceGrowthMapBody.Saved use saved_outer_fp
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+
+abbrev pub OutsideFrames : LinuxState → Bits 64 → Type 0
+OutsideFrames s b = (toNat b < toNat s.sp) ⊎ (toNat s.sp + all_frames ≤ toNat b)
+
+pub record LargeMapReturn (s q : LinuxState) (a : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ map_return
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp + frame_size # 64
+    pub payload : q.regs (0 # 5) ≡ a + 64 # 64
+    pub base_word : Mem-read64 q.mem (header_base a) ≡ a
+    pub end_word : Mem-read64 q.mem (header_end a) ≡ a + raw_bytes # 64
+    pub outer_aligned : toNat q.sp % 16 ≡ 0
+    pub outer_space : 0x490000 ≤ toNat q.sp
+    pub outer_cap : toNat q.sp + outer_frame < 2 ^ 64
+    pub outer_stack : (i : ℕ) → i < outer_frame → Mem-perm q.mem (q.sp + i # 64) ≡ some Perm-rw
+    pub outer_fp : q.regs (29 # 5) ≡ q.sp + 480 # 64
+    pub outer_lr : Mem-read64 q.mem (q.sp + 488 # 64) ≡ outer_return
+    pub old_cells : (b : Bits 64) → OutsideFrames s b → isFree s.mem b ≡ false → q.mem.cells b ≡ s.mem.cells b
+    pub new_permissions : (b : Bits 64) → toNat a ≤ toNat b → toNat b < toNat a + mapped_bytes →
+        Mem-perm q.mem b ≡ some Perm-rw
+
+pub process_rt_f11_maps_and_returns :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → ZeroedEntry s → TextIntact l s → AllocationFrame s → EmptyRuntime s → s.os.page ≡ k64 →
+    (a : Bits 64) → 0 < toNat a → Free (gam s (at_mmap s)) a mapped_bytes →
+    (q : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask q)
+      × LargeMapReturn (gam s (at_mmap s)) q a × TextIntact l q
+unfolding pageBytes Mem-perm cellPerm Perm-rw BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub
+process_rt_f11_maps_and_returns l ok mask s entry text frame env page a positive free =
+    let run = process_rt_f11_maps_growth l ok mask s entry text frame env page a positive free in
+    let pre = run.0 in let at = run.3 in let req = gam s (at_mmap s) in
+    let shape = request_geometry s frame in
+    let ready = (rt_f11_reaches_growth_mmap {svc = NoSvc} l ok s entry text frame env).1 in
+    let page' : req.os.page ≡ k64 = rw shape.os page in
+    let text' = request_text l s frame text in
+    let raw_small = λ (i : ℕ) (small : i < all_frames).
+        request_permissions s (req.sp + i # 64) ∙ rw shape.sp (frame.writable i (omega small)) in
+    let total_roof : toNat req.sp + all_frames < 2 ^ 64 =
+        grind (ap toNat shape.sp, frame.cap, frame.space) in
+    let stack0 : BodyStack req = record {
+        aligned = shape.aligned; above_text = shape.room;
+        roof = omega total_roof;
+        stack = λ i small. raw_small i (omega small);
+    } in
+    let reply_old = λ (b : Bits 64) (used : isFree req.mem b ≡ false). preserves_used req a b ready page' free used in
+    let pre_text : TextIntact l pre = λ b lo hi. ap (λ m. m.cells b) at.mem
+        ∙ reply_old b (loaded_was_used l ok req text' b lo hi) ∙ text' b lo hi in
+    let byte_old : (i : ℕ) → i < all_frames → (reply_state req a).mem.cells (req.sp + i # 64) ≡ req.mem.cells (req.sp + i # 64) =
+        λ i small. reply_old (req.sp + i # 64) (writable_was_used req _ (raw_small i small)) in
+    let stack1 : BodyStack pre = record {
+        aligned = rw at.sp stack0.aligned; above_text = rw at.sp stack0.above_text; roof = rw at.sp stack0.roof;
+        stack = λ i small. rw (at.sp, at.mem)
+            (ap cellPerm (byte_old i (omega small)) ∙ stack0.stack i small);
+    } in
+    let word = λ (i : ℕ) (fits : i + 8 ≤ all_frames).
+        read64_agree (reply_state req a).mem req.mem (req.sp + i # 64) (λ k small.
+          let step : req.sp + i # 64 + k # 64 ≡ req.sp + (i + k) # 64 =
+              BitVec.ext _ _ (grind (total_roof, fits, small)) in
+          rw step (byte_old (i + k) (omega (fits, small)))) in
+    let saved = saved_request_words l ok s text frame env in
+    let raw : Mem-read64 pre.mem (pre.sp + 192 # 64) ≡ raw_bytes # 64 = rw (at.sp, at.mem)
+        (word 192 omega ∙ rw shape.sp saved.0) in
+    let link : Mem-read64 pre.mem (pre.sp + 456 # 64) ≡ map_return = rw (at.sp, at.mem)
+        (word 456 omega ∙ rw shape.sp saved.1) in
+    let headers = header_admission l ok req pre a ready page' free text' stack0 at.sp at.mem in
+    let fp = at.fp ∙ shape.fp ∙ sym (ap (λ b. b + 448 # 64) at.sp) in
+    let done = arbitrary_map_body_returns {svc = NoSvc} l ok pre a at.pc at.running at.raw_base
+        (at.x21 ∙ shape.scale) fp positive (aligned_at k64 req a page' free.0)
+        (omega free.1) pre_text stack1 headers raw link in
+    let outer_sp = done.4 ∙ ap (λ b. b + frame_size # 64) at.sp in
+    let pos : toNat done.0.sp ≡ toNat req.sp + frame_size = grind (ap toNat outer_sp, total_roof) in
+    let addr = λ (i : ℕ) (small : i < outer_frame).
+        BitVec.ext (done.0.sp + i # 64) (req.sp + (frame_size + i) # 64)
+            (grind (pos, small, total_roof)) in
+    let fp_old : Mem-read64 pre.mem (pre.sp + 448 # 64) ≡ s.sp - 16 # 64 = rw (at.sp, at.mem) (word 448 omega ∙ saved_outer_fp l ok s text frame) in
+    let fp_new : s.sp - 16 # 64 ≡ done.0.sp + 480 # 64 =
+        BitVec.ext _ _ (grind (pos, ap toNat shape.sp, frame.space, frame.cap)) in
+    let q_word = read64_agree done.0.mem req.mem (done.0.sp + 488 # 64) (λ i small.
+        let sum : done.0.sp + 488 # 64 + i # 64 ≡ req.sp + (952 + i) # 64 =
+            BitVec.ext _ _ (grind (pos, total_roof, small)) in
+        let b = req.sp + (952 + i) # 64 in
+        let used = writable_was_used req b (raw_small (952 + i) (omega small)) in
+        let apart = was_used_outside req a b free used in
+        let far : toNat pre.sp + 232 ≤ toNat b = grind (ap toNat at.sp, total_roof, small) in
+        rw sum (done.12 b (inr far) apart.0 apart.1 ∙ ap (λ m. m.cells b) at.mem ∙ reply_old b used)) in
+    let q_lr : Mem-read64 done.0.mem (done.0.sp + 488 # 64) ≡ outer_return =
+        q_word ∙ ap (Mem-read64 req.mem) (addr 488 omega) ∙ rw shape.sp saved.2 in
+    (done.0, _, procSteps_trans run.2 (lift_pure_running mask done.1 done.3).1,
+        record {pc = done.2; running = done.3; sp = outer_sp;
+            payload = done.5; base_word = done.7; end_word = done.8;
+            outer_aligned = grind (pos, shape.aligned); outer_space = omega (pos, shape.room);
+            outer_cap = omega (pos, total_roof);
+            outer_stack = λ i small.
+              let coordinate = frame_size + i in
+              let b = req.sp + coordinate # 64 in
+              let used = raw_small coordinate (omega small) in
+              done.10 (done.0.sp + i # 64) ∙ ap (Mem-perm pre.mem) (addr i small)
+                ∙ ap cellPerm (ap (λ m. m.cells b) at.mem ∙ byte_old coordinate (omega small)) ∙ used;
+            outer_fp = done.11 ∙ fp_old ∙ fp_new; outer_lr = q_lr;
+            old_cells = λ b outer used.
+              let apart = was_used_outside req a b free used in
+              let away : ZipGraceHeapMapAny.StackEffects.OutsideScratch pre b = elim outer [
+                  inl low ↦ inl (grind (ap toNat at.sp, low))
+                | inr high ↦ inr (grind (ap toNat at.sp, high))
+              ] in
+              done.12 b away apart.0 apart.1 ∙ ap (λ m. m.cells b) at.mem ∙ reply_old b used;
+            new_permissions = λ b lo hi. done.10 b ∙
+              ap cellPerm (ap (λ m. m.cells b) at.mem ∙ mapped_zeroed req a b ready page' free lo hi);
+
+        }, done.9)

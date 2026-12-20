@@ -151,12 +151,16 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   source execution uses explicit memory replies at that boundary.
 - The growth checks follow a full first read to the linked allocation
   request for 268,959,744 payload bytes. They cover the cache-miss
-  call to the zeroed allocator and the native copy of the initialized
-  512 KiB prefix after a successful return. Once the old buffer has
-  been released, the checked descriptor installation leads to a new
-  blocking request at the new payload pointer plus 524,288 bytes.
-  Connecting the allocator and release fragments to the entire
-  growth trace remains open.
+  call to the zeroed allocator, the modeled mapping, and the return
+  of its payload to main after success. Separate checks cover the
+  native copy of the initialized 512 KiB prefix and the dispatch of
+  the old buffer to the linked cache routine. After the release
+  returns, the checked descriptor installation leads to a new
+  blocking read at the new payload pointer plus 524,288 bytes.
+  The captured source growth path checks the size calculation, bulk
+  copy and grown vector installation, and the next read at the same
+  payload offset. The full trace still needs to connect the native
+  cache return and match source and native states across allocation.
 - `zip-write-call-check` checks the linked stdout request, the bytes
   offered to Linux, and the return from a modeled reply with SIGPIPE
   ignored. It records the bytes written on success and preserves the
