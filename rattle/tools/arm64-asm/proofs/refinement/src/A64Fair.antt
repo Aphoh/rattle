@@ -1,0 +1,159 @@
+-- A fair Linux/AArch64 run that no signal kills gives a fair run of the shared machine, so MIR
+-- allows what it shows.
+
+from AArch64.Linux.Threads use Dead, FutexWait, KernelEvent, ProcStep, ProcessState, Ready, WaitState, nthThread, threadAt
+from Arm64Refinement.A64Bridge use Matches, TaskIs, regs_of, steps_append
+from Arm64Refinement.A64ExecStep use opt_cases
+from Arm64Refinement.A64Explain use Explains, app_nil_k, looks_of, step_running
+from AArch64.State use Running
+from Arm64Refinement.MultiLinux use is_running, MultiRun, RunStep, actor, history, is_runnable, may_step, moves, multi_snapshot, was_killed_by_signal
+from Arm64Refinement.Processor use Abi, Registers, aarch64
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls
+from RattleInstances.Behavior use Allows, Source
+from RattleLanguage.Options use any, is_some
+from RattleThreads.Machine use Host, Label, Process, Task
+from RattleThreads.Runs use FairRun, FollowsSource, ProcessSteps, is_advance_of, is_landing_of, may_stay, stays
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub first_true : (a b c : Bool) → a ≡ true → (a || b || c) ≡ true
+first_true true _ _ _ = refl
+first_true false _ _ h = absurd (false≢true h)
+
+pub mid_true : (a b c : Bool) → b ≡ true → (a || b || c) ≡ true
+mid_true true _ _ _ = refl
+mid_true false b c h = rw (h) refl
+
+pub last_true : (a b c : Bool) → c ≡ true → (a || b || c) ≡ true
+last_true true _ _ _ = refl
+last_true false true _ _ = refl
+last_true false false c h = h
+
+pub none_of : {A : Type 0} (o : Option A) → is_some o ≡ false → o ≡ none
+none_of none _ = refl
+none_of (some a) h = absurd (false≢true (sym h))
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- The labels show thread `i` advancing, when the Linux step is `i`'s.
+  abbrev pub Advances : Option ℕ → List Label → Type 0
+  Advances none _ = zero ≡ zero
+  Advances (some i) labels = any (is_advance_of i) labels ≡ true
+
+  -- `StepSim`, where the shared steps also advance the Linux step's thread.
+  abbrev pub FairSim : Process (aarch64 abi) → Type 0
+  FairSim m0 = (p q : ProcessState) (ev : KernelEvent) (evs : List KernelEvent) (m : Process (aarch64 abi))
+      → (before : List Label) → ProcessSteps host m0 before m → Explains host p evs m → p.status ≡ Running
+      → (h : ProcStep p ev q)
+      → (labels : List Label) × (next : Process (aarch64 abi))
+        × ProcessSteps host m labels next × Explains host q (evs ++ [ ev ]) next × Advances (actor h) labels
+
+  pub next_chunk : {m0 : Process (aarch64 abi)} → FairSim m0
+      → {p q : ProcessState} {pre evs : List KernelEvent} {l : Option ℕ} {m : Process (aarch64 abi)}
+      → (before : List Label) → ProcessSteps host m0 before m → Explains host p pre m → RunStep p evs l q
+      → (labels : List Label) × (next : Process (aarch64 abi))
+        × ProcessSteps host m labels next × Explains host q (pre ++ evs) next × Advances l labels
+  next_chunk sim {p = p} {pre = pre} {m = m} _ _ e (Arm64Refinement.MultiLinux.stays _) =
+      ([], m, stays, subst (λ xs. Explains host p xs m) (sym (app_nil_k pre)) e, refl)
+  next_chunk sim {p = p} {q = q} {pre = pre} {m = m} before sofar e (moves {ev = ev} h) =
+      sim p q ev pre m before sofar e (step_running h) h
+
+  abbrev pub Chunk : Process (aarch64 abi) → (first : ProcessState) → MultiRun first → ℕ → Type 0
+  Chunk m0 first run t = (before : List Label) × (m : Process (aarch64 abi))
+      × ProcessSteps host m0 before m × Explains host (run.state t) (history run.events t) m
+
+  -- The shared state that explains the Linux run's state at each time.
+  pub chunk : {m0 : Process (aarch64 abi)} → FairSim m0 → {first : ProcessState}
+      → Explains host first [] m0 → (run : MultiRun first) → (t : ℕ) → Chunk m0 first run t
+  chunk {m0} sim e run zero = ([], m0, stays, subst (λ p. Explains host p [] m0) (sym run.starts) e)
+  chunk {m0} sim e run (suc t) =
+      let c = chunk sim e run t in
+      let n = next_chunk sim c.0 c.2 c.3 (run.steps t) in
+      (c.0 ++ n.0, n.1, steps_append host c.2 n.2, n.3)
+
+  pub task_idle : (may_hang : HangingCalls) (w : WaitState) (r : Registers) (task : Task (aarch64 abi))
+      → TaskIs host w r task → may_step w ≡ false → may_stay may_hang task ≡ true
+  task_idle _ Ready _ _ _ ns = absurd (false≢true (sym ns))
+  task_idle _ (FutexWait a timed) r task is ns = rw (is.3, none_of is.1 (is.5 ∙ ns)) refl
+  task_idle _ Dead _ task is _ = rw (is) refl
+
+  -- A thread Linux can't run is one the shared machine may leave alone.
+  pub idle_ok : {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)}
+      (may_hang : HangingCalls) (id : ℕ)
+      → Explains host p evs m → was_killed_by_signal evs ≡ false → is_runnable p id ≡ false
+      → (is_some m.ended ≡ true) ⊎ (may_stay may_hang (m.tasks id) ≡ true)
+  unfolding threadAt
+  idle_ok {p} {evs} {m} may_hang id e alive nr =
+      opt_cases m.ended
+        (λ none_e. elim e.state [
+            inl s ↦
+              let run : is_running p.status ≡ true = s.0.ended none_e in
+              opt_cases (nthThread p.threads id)
+                (λ gone. inr (rw (s.0.beyond id gone) refl))
+                (λ t found.
+                  let eq : is_runnable p id ≡ may_step t.wait = rw (run, found) refl in
+                  inr (task_idle may_hang t.wait (regs_of t) (m.tasks id) (s.0.tasks id t found) (sym eq ∙ nr)))
+          | inr h ↦ elim h [
+              inl s ↦ absurd (false≢true (sym alive ∙ s.1))
+            | inr s ↦ absurd (none-ne-some _ (sym none_e ∙ s.0))
+            ]
+          ])
+        (λ s some_e. inl (rw (some_e) refl))
+
+  -- Every store is flushed at once, so no buffer is ever left waiting.
+  pub stores_ok : {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)}
+      (id : ℕ) (ls : List Label)
+      → Explains host p evs m → was_killed_by_signal evs ≡ false
+      → (is_some m.ended || any (is_landing_of id) ls || eqb (length (m.memory.buffers id)) 0) ≡ true
+  stores_ok {p} {evs} {m} id ls e alive = elim e.state [
+      inl s ↦ last_true (is_some m.ended) (any (is_landing_of id) ls) (eqb (length (m.memory.buffers id)) 0) (rw (s.0.drained id) refl)
+    | inr h ↦ elim h [
+        inl s ↦ absurd (false≢true (sym alive ∙ s.1))
+      | inr s ↦ first_true (is_some m.ended) (any (is_landing_of id) ls) (eqb (length (m.memory.buffers id)) 0)
+          (rw (s.0) refl)
+      ]
+    ]
+
+  pub fair_run : {m0 : Process (aarch64 abi)} → FairSim m0 → {first : ProcessState}
+      → Explains host first [] m0 → (may_hang : HangingCalls) (run : MultiRun first)
+      → ((time : ℕ) → was_killed_by_signal (history run.events time) ≡ false)
+      → FairRun host may_hang
+  unfolding chunk
+  fair_run sim e may_hang run alive =
+      let c = λ (t : ℕ). chunk sim e run t in
+      let n = λ (t : ℕ). next_chunk sim (c t).0 (c t).2 (c t).3 (run.steps t) in
+      record {
+        state = λ t. (c t).1;
+        labels = λ t. (n t).0;
+        steps = λ t. (n t).2;
+        to_threads = λ id now.
+            let f = run.is_fair id now in
+            (f.0, f.1, elim f.2 [
+                inl lab ↦ mid_true (is_some (c f.0).1.ended) (any (is_advance_of id) (n f.0).0) (may_stay may_hang ((c f.0).1.tasks id))
+                  (subst (λ l. Advances l (n f.0).0) lab (n f.0).4)
+              | inr nr ↦ elim (idle_ok may_hang id (c f.0).3 (alive f.0) nr) [
+                    inl h ↦ first_true (is_some (c f.0).1.ended) (any (is_advance_of id) (n f.0).0) (may_stay may_hang ((c f.0).1.tasks id)) h
+                  | inr h ↦ last_true (is_some (c f.0).1.ended) (any (is_advance_of id) (n f.0).0) (may_stay may_hang ((c f.0).1.tasks id)) h
+                  ]
+              ]);
+        to_stores = λ id now. (now, grind, stores_ok id (n now).0 (c now).3 (alive now));
+      }
+
+  -- Every fair Linux/AArch64 run that no signal kills shows what MIR allows (stated for the
+  -- instances' `Source`, as `A64Explain.multi_explained` is).
+  pub fair_allowed : {m0 : Process (aarch64 abi)} → FairSim m0
+      → {source : Source} {first : ProcessState}
+      → FollowsSource host source m0 → Explains host first [] m0
+      → (may_hang : HangingCalls) (run : MultiRun first)
+      → ((time : ℕ) → was_killed_by_signal (history run.events time) ≡ false)
+      → Allows source may_hang (λ time. multi_snapshot (run.state time) (history run.events time))
+  unfolding chunk fair_run
+  fair_allowed sim follows e may_hang run alive =
+      follows.is_allowed may_hang (fair_run sim e may_hang run alive)
+        (λ time. multi_snapshot (run.state time) (history run.events time)) refl
+        (λ time. looks_of host (chunk sim e run time).3)
