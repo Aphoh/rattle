@@ -1,0 +1,711 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- All-schedules safety and fair-schedule termination proofs for `two_thread.elf` under the
+-- multi-threaded AArch64 Linux process model (`AArch64.Linux.Threads` / `MultiRun`), for both
+-- 4 KiB and 64 KiB pages.
+use AArch64.Decode.{decode}
+use AArch64.Eval.{execInstPure}
+use AArch64.Linux.Abi.{PageSize, k4, k64, pageBytes}
+use AArch64.Linux.Load.{Image, Launch, start}
+use AArch64.Linux.MultiRun.{Fair, runFun, runFun_sound, stepAt, stepThread}
+use AArch64.Linux.Process.{LinuxState, Proc, inRange, isFree, pages, unmap}
+use AArch64.Linux.Threads.{
+    Dead, FutexWait, KernelEvent, ProcSteps, ProcessState, Ready, ThreadState, WaitState,
+    singleProc, startProcess, threadAt, tx
+}
+use AArch64.Memory.{
+    Mem, Mem-allPerm, Mem-canExec, Mem-canRead, Mem-canWrite, Mem-perm, Mem-read32, Mem-read8,
+    Mem-write32, Mem-write8, Option-mapped, Option-r, Option-w, Option-x, Perm, Perm-rw, vmMetaUnit
+}
+use AArch64.Proofs.Mem.{add_one_add, add_zero, toNat_add}
+use AArch64.Semantics.{fetchMem}
+use AArch64.State.{ExecStatus, Exited, Running}
+use AArch64.Syntax.{Instr}
+use Arm64.TwoThreadImage
+use Arm64.TwoThreadProcess.{launch}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+    Bool, List, Nat, Option, [], addBits, addNat, eqBits, false, if◌then◌else◌, modNat, none,
+    refl, some, suc, true, zero, !◌, ◌#◌, ◌%◌, ◌&&◌, ◌+++◌, ◌+◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+}
+use X86.Std.BitVec
+from native.Bool use eqb, leb, ltb
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+-- ## Shared-memory invariant
+
+unfoldable pub initMem : PageSize → Mem (Unit {0})
+initMem p = (startProcess p TwoThreadImage.image launch).mem
+
+unfoldable pub futexAddr : Bits 64
+futexAddr = 0x411fe8 # 64
+
+unfoldable pub resAddr : Bits 64
+resAddr = 0x411fec # 64
+
+-- What both threads rely on in shared memory after `clone`:
+-- the code range `[0x400180, 0x400ba0)` matches the ELF image, and the two shared 32-bit words
+-- (`shared_futex` at `0x411fe8`, `shared_result` at `0x411fec`) stay readable/writable with
+-- exact values `futexVal` and `resVal`.
+pub record MemInv (p : PageSize) (m : Mem (Unit {0})) (futexVal resVal : Bits 32) : Type 0 where
+  pub code : (a : Bits 64) → 0x400180 ≤ Bits.toNat a → Bits.toNat a < 0x400ba0
+      → m.cells a ≡ (initMem p).cells a
+  pub futex_rw : Mem-canWrite m futexAddr 4 ≡ true
+  pub futex_rd : Mem-canRead m futexAddr 4 ≡ true
+  pub futex_val : Mem-read32 m futexAddr ≡ futexVal
+  pub res_rw : Mem-canWrite m resAddr 4 ≡ true
+  pub res_rd : Mem-canRead m resAddr 4 ≡ true
+  pub res_val : Mem-read32 m resAddr ≡ resVal
+
+-- Pointwise agreement on 4 bytes implies identical `Mem-read32`, `Mem-allPerm`, and `fetchMem`.
+read8_eq : (m1 m2 : Mem (Unit {0})) (a : Bits 64) → m1.cells a ≡ m2.cells a
+    → Mem-read8 m1 a ≡ Mem-read8 m2 a
+unfolding Mem-read8
+read8_eq m1 m2 a e = rw e refl
+
+pub read32_eq : (m1 m2 : Mem (Unit {0})) (a : Bits 64)
+    → ((k : Nat) → k < 4 → m1.cells (a + k # 64) ≡ m2.cells (a + k # 64))
+    → Mem-read32 m1 a ≡ Mem-read32 m2 a
+unfolding Mem-read32
+read32_eq m1 m2 a h =
+    rw (read8_eq m1 m2 (a + 3 # 64) (h 3 omega),
+        read8_eq m1 m2 (a + 2 # 64) (h 2 omega),
+        read8_eq m1 m2 (a + 1 # 64) (h 1 omega),
+        read8_eq m1 m2 (a + 0 # 64) (h 0 omega)) refl
+
+pub allPerm_eq : (m1 m2 : Mem (Unit {0})) (q : Option Perm → Bool) (a : Bits 64) (n : Nat)
+    → ((k : Nat) → k < n → m1.cells (a + k # 64) ≡ m2.cells (a + k # 64))
+    → Mem-allPerm m1 q a n ≡ Mem-allPerm m2 q a n
+unfolding Mem-allPerm Mem-perm
+allPerm_eq _ _ _ _ zero _ = refl
+allPerm_eq m1 m2 q a (suc n) h =
+    let first : m1.cells a ≡ m2.cells a = subst (λ x. m1.cells x ≡ m2.cells x) (add_zero a) (h 0 omega) in
+    let rest = allPerm_eq m1 m2 q (a + 1 # 64) n (λ k lt. rw (add_one_add a k) (h (suc k) omega)) in
+    rw (first, rest) refl
+
+pub metaReadable_eq : (m1 m2 : Mem (Unit {0})) (a : Bits 64) (n : Nat)
+    → ((k : Nat) → k < n → m1.cells (a + k # 64) ≡ m2.cells (a + k # 64))
+    → AArch64.Memory.Mem-allMetaReadable m1 a n ≡ AArch64.Memory.Mem-allMetaReadable m2 a n
+unfolding AArch64.Memory.Mem-allMetaReadable AArch64.Memory.Mem-metaReadable
+metaReadable_eq _ _ _ zero _ = refl
+metaReadable_eq m1 m2 a (suc n) h =
+    let first : m1.cells a ≡ m2.cells a = subst (λ x. m1.cells x ≡ m2.cells x) (add_zero a) (h 0 omega) in
+    let rest = metaReadable_eq m1 m2 (a + 1 # 64) n (λ k lt. rw (add_one_add a k) (h (suc k) omega)) in
+    rw (first, rest) refl
+
+pub fetch_agree : (m1 m2 : Mem (Unit {0})) (pc : Bits 64)
+    → ((k : Nat) → k < 4 → m1.cells (pc + k # 64) ≡ m2.cells (pc + k # 64))
+    → fetchMem {OsExt = Proc} m1 pc ≡ fetchMem {OsExt = Proc} m2 pc
+unfolding fetchMem Mem-canExec
+fetch_agree m1 m2 pc h =
+    rw (allPerm_eq m1 m2 Option-x pc 4 h, read32_eq m1 m2 pc h) refl
+
+pub fetch_from_inv : {p : PageSize} {m : Mem (Unit {0})} {fv rv : Bits 32}
+    → MemInv p m fv rv → (pc : Bits 64)
+    → 0x400180 ≤ Bits.toNat pc → Bits.toNat pc + 4 ≤ 0x400ba0
+    → fetchMem {OsExt = Proc} m pc ≡ fetchMem {OsExt = Proc} (initMem p) pc
+fetch_from_inv {p} {m} inv pc lo hi =
+    fetch_agree m (initMem p) pc (λ k lt.
+      let nat_eq : Bits.toNat (pc + k # 64) ≡ Bits.toNat pc + k =
+          grind (toNat_add pc (k # 64), BitVec.toNat_ofNat 64 k, hi) in
+      inv.code (pc + k # 64) (omega (nat_eq, lo)) (omega (nat_eq, hi, lt)))
+
+-- Writing a single byte at `addr` keeps cells at all other addresses identical, and preserves
+-- permissions (`Mem-perm` and `Mem-metaReadable`) everywhere.
+write8_other : (m : Mem (Unit {0})) (addr a : Bits 64) (v : Bits 8)
+    → (a == addr) ≡ false → (Mem-write8 m addr v).cells a ≡ m.cells a
+unfolding Mem-write8
+write8_other m addr a v neq = rw neq refl
+
+write8_perm : (m : Mem (Unit {0})) (addr a : Bits 64) (v : Bits 8)
+    → Mem-perm (Mem-write8 m addr v) a ≡ Mem-perm m a
+unfolding Mem-write8 Mem-perm AArch64.Memory.cellPerm AArch64.Memory.cellOnWrite
+write8_perm m addr a v = go (a == addr) refl
+  where
+    go : (b : Bool) → (a == addr) ≡ b
+        → AArch64.Memory.cellPerm (if a == addr then some (AArch64.Memory.cellOnWrite (m.cells addr), v) else m.cells a)
+          ≡ AArch64.Memory.cellPerm (m.cells a)
+    go false neq = rw neq refl
+    go true eq =
+        let ea : a ≡ addr = X86.Proofs.Basics.eq_of_beq a addr eq in
+        rw (eq, ea) (goCell (m.cells addr) refl)
+      where
+        goCell : (c : Option (Option (Perm × Unit {0}) × Bits 8)) → m.cells addr ≡ c
+            → AArch64.Memory.cellPerm (some (AArch64.Memory.cellOnWrite (m.cells addr), v))
+              ≡ AArch64.Memory.cellPerm (m.cells addr)
+        goCell none ec = rw ec refl
+        goCell (some (none, _)) ec = rw ec refl
+        goCell (some (some (_, _), _)) ec = rw ec refl
+
+write8_allPerm : (m : Mem (Unit {0})) (q : Option Perm → Bool) (addr a : Bits 64) (n : Nat) (v : Bits 8)
+    → Mem-allPerm (Mem-write8 m addr v) q a n ≡ Mem-allPerm m q a n
+unfolding Mem-allPerm
+write8_allPerm _ _ _ _ zero _ = refl
+write8_allPerm m q addr a (suc n) v =
+    rw (write8_perm m addr a v, write8_allPerm m q addr (a + 1 # 64) n v) refl
+
+write8_meta : (m : Mem (Unit {0})) (addr a : Bits 64) (v : Bits 8)
+    → AArch64.Memory.Mem-metaReadable (Mem-write8 m addr v) a ≡ true
+unfolding AArch64.Memory.Mem-metaReadable AArch64.Memory.cellReadable vmMetaUnit
+write8_meta m addr a v = go ((Mem-write8 m addr v).cells a) refl
+  where
+    go : (c : Option (Option (Perm × Unit {0}) × Bits 8)) → (Mem-write8 m addr v).cells a ≡ c
+        → AArch64.Memory.cellReadable ((Mem-write8 m addr v).cells a) ≡ true
+    go none ec = rw ec refl
+    go (some (none, _)) ec = rw ec refl
+    go (some (some (_, _), _)) ec = rw ec refl
+
+allMeta_unit : (m : Mem (Unit {0})) (a : Bits 64) (n : Nat)
+    → AArch64.Memory.Mem-allMetaReadable m a n ≡ true
+unfolding AArch64.Memory.Mem-allMetaReadable AArch64.Memory.Mem-metaReadable AArch64.Memory.cellReadable vmMetaUnit
+allMeta_unit _ _ zero = refl
+allMeta_unit m a (suc n) =
+    let h0 : AArch64.Memory.cellReadable (m.cells a) ≡ true =
+        elim (m.cells a) as (λ c. AArch64.Memory.cellReadable c ≡ true) [
+          | none ↦ refl
+          | some p ↦ elim p.0 as (λ o. elim o [ none ↦ true | some _ ↦ true ] ≡ true) [
+              | none ↦ refl | some _ ↦ refl
+            ]
+        ] in
+    rw (h0, allMeta_unit m (a + 1 # 64) n) refl
+
+write32_canWrite : (m : Mem (Unit {0})) (addr a : Bits 64) (n : Nat) (v : Bits 32)
+    → Mem-canWrite (Mem-write32 m addr v) a n ≡ Mem-canWrite m a n
+unfolding Mem-write32 Mem-canWrite
+write32_canWrite m addr a n v =
+    rw (write8_allPerm _ _ _ a n _, write8_allPerm _ _ _ a n _,
+        write8_allPerm _ _ _ a n _, write8_allPerm _ _ _ a n _) refl
+
+write32_canRead : (m : Mem (Unit {0})) (addr a : Bits 64) (n : Nat) (v : Bits 32)
+    → Mem-canRead (Mem-write32 m addr v) a n ≡ Mem-canRead m a n
+unfolding Mem-write32 Mem-canRead
+write32_canRead m addr a n v =
+    rw (write8_allPerm _ _ _ a n _, write8_allPerm _ _ _ a n _,
+        write8_allPerm _ _ _ a n _, write8_allPerm _ _ _ a n _,
+        allMeta_unit (Mem-write32 m addr v) a n, allMeta_unit m a n) refl
+
+write32_other : (m : Mem (Unit {0})) (addr a : Bits 64) (v : Bits 32)
+    → (a == addr + 0 # 64) ≡ false → (a == addr + 1 # 64) ≡ false
+    → (a == addr + 2 # 64) ≡ false → (a == addr + 3 # 64) ≡ false
+    → (Mem-write32 m addr v).cells a ≡ m.cells a
+unfolding Mem-write32
+write32_other m addr a v e0 e1 e2 e3 =
+    write8_other _ _ a _ e3 ∙ write8_other _ _ a _ e2 ∙ write8_other _ _ a _ e1 ∙ write8_other _ _ a _ e0
+
+write32_read32_self : (m : Mem (Unit {0})) (addr : Bits 64) (v : Bits 32)
+    → Bits.toNat addr + 4 < 2 ^ 64
+    → Mem-read32 (Mem-write32 m addr v) addr ≡ v
+unfolding Mem-write32 Mem-read32 Mem-read8 Mem-write8 Bits.zext BitVec.setWidth BitVec.◌>>>◌
+write32_read32_self m addr v bd =
+    let t0 : Bits.toNat (addr + 0 # 64) ≡ Bits.toNat addr =
+        grind (toNat_add addr (0 # 64), BitVec.toNat_ofNat 64 0, bd) in
+    let t1 : Bits.toNat (addr + 1 # 64) ≡ Bits.toNat addr + 1 =
+        grind (toNat_add addr (1 # 64), BitVec.toNat_ofNat 64 1, bd) in
+    let t2 : Bits.toNat (addr + 2 # 64) ≡ Bits.toNat addr + 2 =
+        grind (toNat_add addr (2 # 64), BitVec.toNat_ofNat 64 2, bd) in
+    let t3 : Bits.toNat (addr + 3 # 64) ≡ Bits.toNat addr + 3 =
+        grind (toNat_add addr (3 # 64), BitVec.toNat_ofNat 64 3, bd) in
+    let n03 : ((addr + 0 # 64) == (addr + 3 # 64)) ≡ false = grind (t0, t3) in
+    let n02 : ((addr + 0 # 64) == (addr + 2 # 64)) ≡ false = grind (t0, t2) in
+    let n01 : ((addr + 0 # 64) == (addr + 1 # 64)) ≡ false = grind (t0, t1) in
+    let n13 : ((addr + 1 # 64) == (addr + 3 # 64)) ≡ false = grind (t1, t3) in
+    let n12 : ((addr + 1 # 64) == (addr + 2 # 64)) ≡ false = grind (t1, t2) in
+    let n23 : ((addr + 2 # 64) == (addr + 3 # 64)) ≡ false = grind (t2, t3) in
+    let e0 : ((addr + 0 # 64) == (addr + 0 # 64)) ≡ true = grind in
+    let e1 : ((addr + 1 # 64) == (addr + 1 # 64)) ≡ true = grind in
+    let e2 : ((addr + 2 # 64) == (addr + 2 # 64)) ≡ true = grind in
+    let e3 : ((addr + 3 # 64) == (addr + 3 # 64)) ≡ true = grind in
+    rw (e3, n23, e2, n13, n12, e1, n03, n02, n01, e0)
+      (BitVec.ext _ _ (unfold BitVec.append BitVec.toNat BitVec.ofNat Bits.slice in omega (BitVec.toNat_lt v)))
+
+pub memInv_write_res : {p : PageSize} {m : Mem (Unit {0})} {fv rv : Bits 32}
+    → MemInv p m fv rv
+    → MemInv p (Mem-write32 m resAddr (42 # 32)) fv (42 # 32)
+unfolding resAddr futexAddr BitVec.toNat BitVec.ofNat BitVec.add
+memInv_write_res {p} {m} inv = record {
+  code = λ a lo hi.
+      write32_other m (0x411fec # 64) a (42 # 32)
+        (grind (lo, hi)) (grind (lo, hi)) (grind (lo, hi)) (grind (lo, hi))
+      ∙ inv.code a lo hi;
+  futex_rw = write32_canWrite m (0x411fec # 64) (0x411fe8 # 64) 4 (42 # 32) ∙ inv.futex_rw;
+  futex_rd = write32_canRead m (0x411fec # 64) (0x411fe8 # 64) 4 (42 # 32) ∙ inv.futex_rd;
+  futex_val =
+      read32_eq (Mem-write32 m (0x411fec # 64) (42 # 32)) m (0x411fe8 # 64)
+        (λ k lt. write32_other m (0x411fec # 64) ((0x411fe8 # 64) + k # 64) (42 # 32)
+          (grind lt) (grind lt) (grind lt) (grind lt))
+      ∙ inv.futex_val;
+  res_rw = write32_canWrite m (0x411fec # 64) (0x411fec # 64) 4 (42 # 32) ∙ inv.res_rw;
+  res_rd = write32_canRead m (0x411fec # 64) (0x411fec # 64) 4 (42 # 32) ∙ inv.res_rd;
+  res_val = write32_read32_self m (0x411fec # 64) (42 # 32) omega;
+}
+
+pub memInv_write_futex : {p : PageSize} {m : Mem (Unit {0})} {fv rv : Bits 32}
+    → MemInv p m fv rv
+    → MemInv p (Mem-write32 m futexAddr (1 # 32)) (1 # 32) rv
+unfolding resAddr futexAddr BitVec.toNat BitVec.ofNat BitVec.add
+memInv_write_futex {p} {m} inv = record {
+  code = λ a lo hi.
+      write32_other m (0x411fe8 # 64) a (1 # 32)
+        (grind (lo, hi)) (grind (lo, hi)) (grind (lo, hi)) (grind (lo, hi))
+      ∙ inv.code a lo hi;
+  futex_rw = write32_canWrite m (0x411fe8 # 64) (0x411fe8 # 64) 4 (1 # 32) ∙ inv.futex_rw;
+  futex_rd = write32_canRead m (0x411fe8 # 64) (0x411fe8 # 64) 4 (1 # 32) ∙ inv.futex_rd;
+  futex_val = write32_read32_self m (0x411fe8 # 64) (1 # 32) omega;
+  res_rw = write32_canWrite m (0x411fe8 # 64) (0x411fec # 64) 4 (1 # 32) ∙ inv.res_rw;
+  res_rd = write32_canRead m (0x411fe8 # 64) (0x411fec # 64) 4 (1 # 32) ∙ inv.res_rd;
+  res_val =
+      read32_eq (Mem-write32 m (0x411fe8 # 64) (1 # 32)) m (0x411fec # 64)
+        (λ k lt. write32_other m (0x411fe8 # 64) ((0x411fec # 64) + k # 64) (1 # 32)
+          (grind lt) (grind lt) (grind lt) (grind lt))
+      ∙ inv.res_val;
+}
+
+unmap_below : (m : Mem (Unit {0})) (base : Bits 64) (len : Nat) (b : Bits 64)
+    → Bits.toNat b < Bits.toNat base
+    → (unmap m base len).cells b ≡ m.cells b
+unfolding unmap inRange
+unmap_below m base len b lt =
+    let e : leb (Bits.toNat base) (Bits.toNat b) ≡ false = grind in
+    rw e refl
+
+pub memInv_unmap_stack : {p : PageSize} {m : Mem (Unit {0})} {fv rv : Bits 32}
+    → (base : Bits 64) (len : Nat) → 0x412000 ≤ Bits.toNat base
+    → MemInv p m fv rv
+    → MemInv p (unmap m base len) fv rv
+unfolding resAddr futexAddr Mem-canWrite Mem-canRead
+memInv_unmap_stack {p} {m} base len hi inv = record {
+  code = λ a lo lt. unmap_below m base len a (omega (lt, hi)) ∙ inv.code a lo lt;
+  futex_rw =
+      allPerm_eq (unmap m base len) m _ (0x411fe8 # 64) 4
+        (λ k lt. unmap_below m base len ((0x411fe8 # 64) + k # 64)
+          (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi)))
+      ∙ inv.futex_rw;
+  futex_rd =
+      rw (allPerm_eq (unmap m base len) m _ (0x411fe8 # 64) 4
+            (λ k lt. unmap_below m base len ((0x411fe8 # 64) + k # 64)
+              (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi))),
+          metaReadable_eq (unmap m base len) m (0x411fe8 # 64) 4
+            (λ k lt. unmap_below m base len ((0x411fe8 # 64) + k # 64)
+              (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi))))
+        inv.futex_rd;
+  futex_val =
+      read32_eq (unmap m base len) m (0x411fe8 # 64)
+        (λ k lt. unmap_below m base len ((0x411fe8 # 64) + k # 64)
+          (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi)))
+      ∙ inv.futex_val;
+  res_rw =
+      allPerm_eq (unmap m base len) m _ (0x411fec # 64) 4
+        (λ k lt. unmap_below m base len ((0x411fec # 64) + k # 64)
+          (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi)))
+      ∙ inv.res_rw;
+  res_rd =
+      rw (allPerm_eq (unmap m base len) m _ (0x411fec # 64) 4
+            (λ k lt. unmap_below m base len ((0x411fec # 64) + k # 64)
+              (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi))),
+          metaReadable_eq (unmap m base len) m (0x411fec # 64) 4
+            (λ k lt. unmap_below m base len ((0x411fec # 64) + k # 64)
+              (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi))))
+        inv.res_rd;
+  res_val =
+      read32_eq (unmap m base len) m (0x411fec # 64)
+        (λ k lt. unmap_below m base len ((0x411fec # 64) + k # 64)
+          (unfold BitVec.toNat BitVec.ofNat BitVec.add in omega (lt, hi)))
+      ∙ inv.res_val;
+}
+
+-- ## Thread phases and joint invariant
+
+pub data MainPhase : Type 0 where
+  M0 M1 M2 M3 M4 M5z M5o M6 M7 M8 M9 M10 M11 M12 M13 MWait M14 M15 M16 M17 M18 M19 M20 M21 : MainPhase
+
+pub data WorkerPhase : Type 0 where
+  W0 W1 W2 W3 W4 W5 W6 W7 W8 W9 W10 W11 W12 W13 W14 W15 W16 W17 W18 W19 W20 W21 W22 W23 W24 W25 W26 W27 : WorkerPhase
+
+-- Remaining steps of the worker thread (strictly decreases by 1 on every worker step).
+unfoldable pub wRank : WorkerPhase → Nat
+wRank W0 = 27
+wRank W1 = 26
+wRank W2 = 25
+wRank W3 = 24
+wRank W4 = 23
+wRank W5 = 22
+wRank W6 = 21
+wRank W7 = 20
+wRank W8 = 19
+wRank W9 = 18
+wRank W10 = 17
+wRank W11 = 16
+wRank W12 = 15
+wRank W13 = 14
+wRank W14 = 13
+wRank W15 = 12
+wRank W16 = 11
+wRank W17 = 10
+wRank W18 = 9
+wRank W19 = 8
+wRank W20 = 7
+wRank W21 = 6
+wRank W22 = 5
+wRank W23 = 4
+wRank W24 = 3
+wRank W25 = 2
+wRank W26 = 1
+wRank W27 = 0
+
+-- Remaining steps of the main thread once `shared_futex = 1` and main is not waiting.
+unfoldable pub mRank : MainPhase → Nat
+mRank M0 = 22
+mRank M1 = 21
+mRank M5z = 20
+mRank M6 = 19
+mRank M7 = 18
+mRank M8 = 17
+mRank M9 = 16
+mRank M10 = 15
+mRank M11 = 14
+mRank M12 = 13
+mRank M13 = 12
+mRank MWait = 12
+mRank M14 = 11
+mRank M15 = 10
+mRank M2 = 9
+mRank M3 = 8
+mRank M4 = 7
+mRank M5o = 6
+mRank M16 = 5
+mRank M17 = 4
+mRank M18 = 3
+mRank M19 = 2
+mRank M20 = 1
+mRank M21 = 0
+
+-- Expected values of `shared_futex` and `shared_result` as a function of the worker's phase.
+unfoldable pub wFutex : WorkerPhase → Bits 32
+wFutex W0 = 0 # 32
+wFutex W1 = 0 # 32
+wFutex W2 = 0 # 32
+wFutex W3 = 0 # 32
+wFutex W4 = 0 # 32
+wFutex W5 = 0 # 32
+wFutex W6 = 0 # 32
+wFutex W7 = 0 # 32
+wFutex W8 = 0 # 32
+wFutex W9 = 0 # 32
+wFutex _ = 1 # 32
+
+unfoldable pub wRes : WorkerPhase → Bits 32
+wRes W0 = 0 # 32
+wRes W1 = 0 # 32
+wRes W2 = 0 # 32
+wRes W3 = 0 # 32
+wRes W4 = 0 # 32
+wRes W5 = 0 # 32
+wRes _ = 42 # 32
+
+-- Whether main is on the post-futex exit path (`M5o`, `M16..M21`).
+unfoldable pub mOnExit : MainPhase → Bool
+mOnExit M5o = true
+mOnExit M16 = true
+mOnExit M17 = true
+mOnExit M18 = true
+mOnExit M19 = true
+mOnExit M20 = true
+mOnExit M21 = true
+mOnExit _ = false
+
+unfoldable pub mIsWait : MainPhase → Bool
+mIsWait MWait = true
+mIsWait _ = false
+
+-- Exact register/pc/wait facts for main (slot 0) at each phase.
+abbrev pub MainHolds : MainPhase → ThreadState → Type 0
+MainHolds M0 t = (t.wait ≡ Ready) × (t.pc ≡ 0x40018c # 64) × (tx t 0 ≡ 2 # 64)
+MainHolds M1 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400190 # 64) × (tx t 0 ≡ 2 # 64)
+MainHolds M2 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400194 # 64)
+MainHolds M3 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400198 # 64) × (tx t 9 ≡ 0x411000 # 64)
+MainHolds M4 t = (t.wait ≡ Ready) × (t.pc ≡ 0x40019c # 64) × (tx t 9 ≡ 0x411fe8 # 64)
+MainHolds M5z t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001a0 # 64) × (tx t 9 ≡ 0x411fe8 # 64) × (tx t 10 ≡ 0 # 64)
+MainHolds M5o t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001a0 # 64) × (tx t 10 ≡ 1 # 64)
+MainHolds M6 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001a4 # 64) × (tx t 9 ≡ 0x411fe8 # 64)
+MainHolds M7 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001a8 # 64) × (tx t 9 ≡ 0x411fe8 # 64) × (tx t 10 ≡ 0 # 64)
+MainHolds M8 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b84 # 64) × (tx t 9 ≡ 0x411fe8 # 64) × (tx t 10 ≡ 0 # 64) × (tx t 30 ≡ 0x4001ac # 64)
+MainHolds M9 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b88 # 64) × (tx t 3 ≡ 0 # 64) × (tx t 9 ≡ 0x411fe8 # 64) × (tx t 10 ≡ 0 # 64) × (tx t 30 ≡ 0x4001ac # 64)
+MainHolds M10 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b8c # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 3 ≡ 0 # 64) × (tx t 10 ≡ 0 # 64) × (tx t 30 ≡ 0x4001ac # 64)
+MainHolds M11 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b90 # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 1 ≡ 128 # 64) × (tx t 3 ≡ 0 # 64) × (tx t 10 ≡ 0 # 64) × (tx t 30 ≡ 0x4001ac # 64)
+MainHolds M12 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b94 # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 1 ≡ 128 # 64) × (tx t 2 ≡ 0 # 64) × (tx t 3 ≡ 0 # 64) × (tx t 30 ≡ 0x4001ac # 64)
+MainHolds M13 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b98 # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 1 ≡ 128 # 64) × (tx t 2 ≡ 0 # 64) × (tx t 3 ≡ 0 # 64) × (tx t 8 ≡ 98 # 64) × (tx t 30 ≡ 0x4001ac # 64)
+MainHolds MWait t = (t.wait ≡ FutexWait futexAddr false) × (t.pc ≡ 0x400b98 # 64) × (tx t 30 ≡ 0x4001ac # 64)
+MainHolds M14 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b9c # 64) × (tx t 30 ≡ 0x4001ac # 64)
+MainHolds M15 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001ac # 64)
+MainHolds M16 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001b0 # 64)
+MainHolds M17 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001b4 # 64) × (tx t 9 ≡ 0x411000 # 64)
+MainHolds M18 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001b8 # 64) × (tx t 9 ≡ 0x411fec # 64)
+MainHolds M19 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001bc # 64) × (tx t 0 ≡ 42 # 64)
+MainHolds M20 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001c0 # 64) × (tx t 0 ≡ 42 # 64)
+MainHolds M21 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001c4 # 64) × (tx t 0 ≡ 42 # 64) × (tx t 8 ≡ 94 # 64)
+
+-- Page-aligned stack base above `0x412000` for worker's `munmap`.
+unfoldable pub stackBase : PageSize → Bits 64
+stackBase k4 = 0xffffff7ef000 # 64
+stackBase k64 = 0xffffff7e0000 # 64
+
+-- Exact register/pc/wait facts for worker (slot 1) at each phase.
+abbrev pub WorkerHolds : PageSize → WorkerPhase → ThreadState → Type 0
+WorkerHolds p W0 t = (t.wait ≡ Ready) × (t.pc ≡ 0x40018c # 64) × (tx t 0 ≡ 0 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W1 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001dc # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W2 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001e0 # 64) × (tx t 1 ≡ 17 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W3 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001e4 # 64) × (tx t 1 ≡ 42 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W4 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001e8 # 64) × (tx t 1 ≡ 42 # 64) × (tx t 2 ≡ 0x411000 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W5 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001ec # 64) × (tx t 1 ≡ 42 # 64) × (tx t 2 ≡ 0x411fec # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W6 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001f0 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W7 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001f4 # 64) × (tx t 9 ≡ 0x411000 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W8 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001f8 # 64) × (tx t 9 ≡ 0x411fe8 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W9 t = (t.wait ≡ Ready) × (t.pc ≡ 0x4001fc # 64) × (tx t 1 ≡ 1 # 64) × (tx t 9 ≡ 0x411fe8 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W10 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400200 # 64) × (tx t 9 ≡ 0x411fe8 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W11 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400204 # 64) × (tx t 9 ≡ 0x411fe8 # 64) × (tx t 10 ≡ 1 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W12 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b64 # 64) × (tx t 9 ≡ 0x411fe8 # 64) × (tx t 10 ≡ 1 # 64) × (tx t 15 ≡ stackBase p) × (tx t 30 ≡ 0x400208 # 64)
+WorkerHolds p W13 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b68 # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 10 ≡ 1 # 64) × (tx t 15 ≡ stackBase p) × (tx t 30 ≡ 0x400208 # 64)
+WorkerHolds p W14 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b6c # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 1 ≡ 129 # 64) × (tx t 10 ≡ 1 # 64) × (tx t 15 ≡ stackBase p) × (tx t 30 ≡ 0x400208 # 64)
+WorkerHolds p W15 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b70 # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 1 ≡ 129 # 64) × (tx t 2 ≡ 0x7fffffff # 64) × (tx t 10 ≡ 1 # 64) × (tx t 15 ≡ stackBase p) × (tx t 30 ≡ 0x400208 # 64)
+WorkerHolds p W16 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b74 # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 1 ≡ 129 # 64) × (tx t 2 ≡ 0x7fffffff # 64) × (tx t 10 ≡ 1 # 64) × (tx t 15 ≡ stackBase p) × (tx t 30 ≡ 0x400208 # 64) × (t.pstate.c ≡ false) × (t.pstate.z ≡ false)
+WorkerHolds p W17 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b78 # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 1 ≡ 129 # 64) × (tx t 2 ≡ 1 # 64) × (tx t 15 ≡ stackBase p) × (tx t 30 ≡ 0x400208 # 64)
+WorkerHolds p W18 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b7c # 64) × (tx t 0 ≡ 0x411fe8 # 64) × (tx t 1 ≡ 129 # 64) × (tx t 2 ≡ 1 # 64) × (tx t 8 ≡ 98 # 64) × (tx t 15 ≡ stackBase p) × (tx t 30 ≡ 0x400208 # 64)
+WorkerHolds p W19 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400b80 # 64) × (tx t 15 ≡ stackBase p) × (tx t 30 ≡ 0x400208 # 64)
+WorkerHolds p W20 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400208 # 64) × (tx t 15 ≡ stackBase p)
+WorkerHolds p W21 t = (t.wait ≡ Ready) × (t.pc ≡ 0x40020c # 64) × (tx t 0 ≡ stackBase p)
+WorkerHolds p W22 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400210 # 64) × (tx t 0 ≡ stackBase p) × (tx t 1 ≡ 0x1000 # 64)
+WorkerHolds p W23 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400214 # 64) × (tx t 0 ≡ stackBase p) × (tx t 1 ≡ 0x1000 # 64) × (tx t 8 ≡ 215 # 64)
+WorkerHolds p W24 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400218 # 64)
+WorkerHolds p W25 t = (t.wait ≡ Ready) × (t.pc ≡ 0x40021c # 64) × (tx t 0 ≡ 0 # 64)
+WorkerHolds p W26 t = (t.wait ≡ Ready) × (t.pc ≡ 0x400220 # 64) × (tx t 0 ≡ 0 # 64) × (tx t 8 ≡ 93 # 64)
+WorkerHolds _ W27 t = t.wait ≡ Dead
+
+pub record JointInv (p : PageSize) (q : ProcessState) : Type 0 where
+  pub mp : MainPhase
+  pub wp : WorkerPhase
+  pub t0 : ThreadState
+  pub t1 : ThreadState
+  pub status : q.status ≡ Running
+  pub threads : q.threads ≡ [ t0, t1 ]
+  pub page : q.os.page ≡ p
+  pub out : q.os.out ≡ []
+  pub mem : MemInv p q.mem (wFutex wp) (wRes wp)
+  pub mainH : MainHolds mp t0
+  pub workerH : WorkerHolds p wp t1
+  -- Main only enters the exit path once worker has published `shared_futex = 1` (and `shared_result = 42`).
+  pub exit_after_pub : mOnExit mp ≡ true → wRank wp ≤ 17
+  -- Main cannot be blocked in `FutexWait` after worker has executed `FUTEX_WAKE` at `W18`.
+  pub no_lost_wake : mIsWait mp ≡ true → 9 ≤ wRank wp
+
+-- ## Startup prefix (steps 0..32 of thread 0 up to post-`clone` state `S0`)
+
+unfoldable pub preState : PageSize → Nat → ProcessState
+preState p zero = startProcess p TwoThreadImage.image launch
+preState p (suc k) = stepAt 0 (preState p k)
+
+unfoldable pub S0 : PageSize → ProcessState
+S0 p = preState p 32
+
+wrap_mapAnon_below : (m : Mem (Unit {0})) (base : Bits 64) (len : Nat) (a : Bits 64)
+    → Bits.toNat a < Bits.toNat base
+    → (if AArch64.Memory.Option-frozen (Mem-perm m a) then m.cells a
+       else (AArch64.Linux.Process.mapAnon m base len).cells a) ≡ m.cells a
+unfolding AArch64.Linux.Process.mapAnon inRange
+wrap_mapAnon_below m base len a lt =
+    let e : leb (Bits.toNat base) (Bits.toNat a) ≡ false = grind in
+    elim (AArch64.Memory.Option-frozen (Mem-perm m a)) as (λ b. (if b then m.cells a else if leb (Bits.toNat base) (Bits.toNat a) && ltb (Bits.toNat a) (Bits.toNat base + len) then some (some (Perm-rw, tt), 0 # 8) else m.cells a) ≡ m.cells a) [
+      | true ↦ refl
+      | false ↦ rw e refl
+    ]
+
+unfoldable pub s0Mem : PageSize → Mem (Unit {0})
+s0Mem p =
+    let m1 : Mem (Unit {0}) = record {
+      cells = λ a. if AArch64.Memory.Option-frozen (Mem-perm (initMem p) a) then (initMem p).cells a else (initMem p).cells a
+    } in
+    record {
+      cells = λ a. if AArch64.Memory.Option-frozen (Mem-perm m1 a) then m1.cells a
+                   else (AArch64.Linux.Process.mapAnon m1 (stackBase p) (pageBytes p)).cells a
+    }
+
+wrap_id : (m : Mem (Unit {0})) (a : Bits 64)
+    → (if AArch64.Memory.Option-frozen (Mem-perm m a) then m.cells a else m.cells a) ≡ m.cells a
+wrap_id m a =
+    elim (AArch64.Memory.Option-frozen (Mem-perm m a)) as (λ b. (if b then m.cells a else m.cells a) ≡ m.cells a) [
+      | true ↦ refl
+      | false ↦ refl
+    ]
+
+s0Mem_below : (p : PageSize) (a : Bits 64) → Bits.toNat a < Bits.toNat (stackBase p)
+    → (s0Mem p).cells a ≡ (initMem p).cells a
+unfolding s0Mem
+s0Mem_below p a lt =
+    let m1 : Mem (Unit {0}) = record {
+      cells = λ b. if AArch64.Memory.Option-frozen (Mem-perm (initMem p) b) then (initMem p).cells b else (initMem p).cells b
+    } in
+    wrap_mapAnon_below m1 (stackBase p) (pageBytes p) a lt ∙ wrap_id (initMem p) a
+
+S0_mem_eq : (p : PageSize) → (S0 p).mem ≡ s0Mem p
+unfolding AArch64.Unfold.all AArch64.Linux.Abi.pageBytes AArch64.Linux.Process.pages
+    AArch64.Linux.Load.pageDown AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt
+    AArch64.Linux.Load.vector AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers AArch64.Linux.Load.cStrings
+    AArch64.Linux.Load.runsByte AArch64.Linux.Load.segCell AArch64.Linux.Process.wordByte
+    AArch64.Linux.Load.stackByte AArch64.Linux.Load.cell AArch64.Linux.Load.start
+    AArch64.Linux.Abi.AT_PHDR AArch64.Linux.Abi.AT_PHENT AArch64.Linux.Abi.AT_PHNUM AArch64.Linux.Abi.AT_PAGESZ
+    AArch64.Linux.Abi.AT_ENTRY AArch64.Linux.Abi.AT_RANDOM AArch64.Linux.Abi.AT_NULL
+    AArch64.Linux.Abi.sys_exit AArch64.Linux.Abi.sys_exit_group AArch64.Linux.Abi.sys_clone
+    AArch64.Linux.Abi.sys_write AArch64.Linux.Abi.sys_futex AArch64.Linux.Abi.sys_sched_yield
+    AArch64.Linux.Abi.sys_rt_sigaction AArch64.Linux.Abi.sys_rt_sigprocmask AArch64.Linux.Abi.sys_sysinfo
+    AArch64.Linux.Abi.sys_mremap AArch64.Linux.Abi.sys_mprotect AArch64.Linux.Abi.sys_prlimit64
+    AArch64.Linux.Abi.sys_mmap AArch64.Linux.Abi.sys_munmap AArch64.Linux.Abi.sys_ppoll
+    AArch64.Linux.Abi.CLONE_VM AArch64.Linux.Abi.CLONE_FS AArch64.Linux.Abi.CLONE_FILES
+    AArch64.Linux.Abi.CLONE_SIGHAND AArch64.Linux.Abi.CLONE_THREAD AArch64.Linux.Abi.CLONE_SYSVSEM
+    AArch64.Linux.Abi.CLONE_SETTLS
+    AArch64.Linux.Abi.SIGKILL AArch64.Linux.Abi.SIGSTOP AArch64.Linux.Abi.SIGPIPE AArch64.Linux.Abi.SIG_DFL
+    AArch64.Linux.Abi.SIG_IGN AArch64.Linux.Abi.sigaction_size AArch64.Linux.Abi.sysinfo_size
+    AArch64.Linux.Abi.rlimits AArch64.Linux.Abi.timespec_size
+    AArch64.Linux.Abi.FUTEX_WAIT AArch64.Linux.Abi.FUTEX_WAKE AArch64.Linux.Abi.FUTEX_WAIT_PRIVATE
+    AArch64.Linux.Abi.FUTEX_WAKE_PRIVATE AArch64.Linux.Abi.prot_rw AArch64.Linux.Abi.map_private_anon
+    AArch64.Linux.Abi.EAGAIN AArch64.Linux.Abi.EINVAL AArch64.Linux.Abi.ENOMEM
+    AArch64.Linux.Process.x AArch64.Linux.Process.exited AArch64.Linux.Process.written
+    AArch64.Linux.Process.readBytes AArch64.Linux.Process.writeBytes
+    AArch64.Linux.Process.allFree AArch64.Linux.Process.isFree AArch64.Linux.Process.allMapped
+    AArch64.Linux.Process.mapAnon AArch64.Linux.Process.unmap AArch64.Linux.Process.handled
+    AArch64.Linux.Process.canCatch AArch64.Linux.Process.isSignal AArch64.Linux.Process.isWake
+    AArch64.Linux.Process.isWait AArch64.Linux.Process.futexHolds AArch64.Linux.Process.le64
+    AArch64.Linux.Process.ret AArch64.Linux.Process.setOs AArch64.Linux.Process.aligned
+    AArch64.Linux.Process.inRange AArch64.Linux.Process.protOf AArch64.Linux.Process.reprotect
+    AArch64.Linux.Process.protect AArch64.Linux.Process.withMeta AArch64.Linux.Process.neg
+    AArch64.Linux.Run.answerLinux AArch64.Linux.Run.orElse AArch64.Linux.Run.check
+    AArch64.Linux.Run.rExitGroup AArch64.Linux.Run.rExit AArch64.Linux.Run.rWrite
+    AArch64.Linux.Run.rSigaction AArch64.Linux.Run.rSigactionQuery AArch64.Linux.Run.rPrlimit
+    AArch64.Linux.Run.rSysinfo AArch64.Linux.Run.rYield AArch64.Linux.Run.rWake AArch64.Linux.Run.rAgain
+    AArch64.Linux.Run.rMmap AArch64.Linux.Run.rMunmap AArch64.Linux.Run.rMprotect
+    AArch64.Linux.Run.rMprotectWith AArch64.Linux.Run.below AArch64.Linux.Run.mapLength
+    AArch64.Linux.Run.info AArch64.Linux.Run.softLimit AArch64.Linux.Run.hardLimit
+    AArch64.Linux.Threads.startProcess AArch64.Linux.Threads.singleProc AArch64.Linux.Threads.mainThread
+    AArch64.Linux.Threads.threadCpu AArch64.Linux.Threads.fromCpu AArch64.Linux.Threads.nthThread
+    AArch64.Linux.Threads.setThread AArch64.Linux.Threads.isAlive AArch64.Linux.Threads.anyAlive
+    AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.updateThread AArch64.Linux.Threads.applyCpu
+    AArch64.Linux.Threads.tx AArch64.Linux.Threads.retThread AArch64.Linux.Threads.hasFlag
+    AArch64.Linux.Threads.requiredThreadFlags AArch64.Linux.Threads.allowedThreadFlags
+    AArch64.Linux.Threads.isThreadClone AArch64.Linux.Threads.spawnedChild
+    AArch64.Linux.Threads.isPlainSvc AArch64.Linux.Threads.svcEvent
+    AArch64.Linux.MultiRun.stepAt AArch64.Linux.MultiRun.stepThread AArch64.Linux.MultiRun.stepSvc
+    AArch64.Linux.MultiRun.pcheck AArch64.Linux.MultiRun.porElse
+    AArch64.Linux.MultiRun.hExitGroup AArch64.Linux.MultiRun.hExitThread
+    AArch64.Linux.MultiRun.hClone AArch64.Linux.MultiRun.hCloneInvalid AArch64.Linux.MultiRun.hFutexWake
+    AArch64.Linux.MultiRun.hFutexWaitUntimed AArch64.Linux.MultiRun.hFutexWaitTimed
+    AArch64.Linux.MultiRun.hFutexAgain AArch64.Linux.MultiRun.hPlainSvc
+    AArch64.Linux.MultiRun.wakeFifo AArch64.Linux.MultiRun.wakeCount
+    Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments Arm64.TwoThreadImage.runs launch
+    preState S0 initMem stackBase s0Mem
+S0_mem_eq k4 = refl
+S0_mem_eq k64 = refl
+
+-- Unfolding bundle for concrete evaluation of `preState` and `initMem`.
+pub S0_inv : (p : PageSize) → JointInv p (S0 p)
+unfolding AArch64.Unfold.all AArch64.Linux.Abi.pageBytes AArch64.Linux.Process.pages
+    AArch64.Linux.Load.pageDown AArch64.Linux.Load.spAt AArch64.Linux.Load.rndAt AArch64.Linux.Load.strAt
+    AArch64.Linux.Load.vector AArch64.Linux.Load.auxv AArch64.Linux.Load.pointers AArch64.Linux.Load.cStrings
+    AArch64.Linux.Load.runsByte AArch64.Linux.Load.segCell AArch64.Linux.Process.wordByte
+    AArch64.Linux.Load.stackByte AArch64.Linux.Load.cell AArch64.Linux.Load.start
+    AArch64.Linux.Abi.AT_PHDR AArch64.Linux.Abi.AT_PHENT AArch64.Linux.Abi.AT_PHNUM AArch64.Linux.Abi.AT_PAGESZ
+    AArch64.Linux.Abi.AT_ENTRY AArch64.Linux.Abi.AT_RANDOM AArch64.Linux.Abi.AT_NULL
+    AArch64.Linux.Abi.sys_exit AArch64.Linux.Abi.sys_exit_group AArch64.Linux.Abi.sys_clone
+    AArch64.Linux.Abi.sys_write AArch64.Linux.Abi.sys_futex AArch64.Linux.Abi.sys_sched_yield
+    AArch64.Linux.Abi.sys_rt_sigaction AArch64.Linux.Abi.sys_rt_sigprocmask AArch64.Linux.Abi.sys_sysinfo
+    AArch64.Linux.Abi.sys_mremap AArch64.Linux.Abi.sys_mprotect AArch64.Linux.Abi.sys_prlimit64
+    AArch64.Linux.Abi.sys_mmap AArch64.Linux.Abi.sys_munmap AArch64.Linux.Abi.sys_ppoll
+    AArch64.Linux.Abi.CLONE_VM AArch64.Linux.Abi.CLONE_FS AArch64.Linux.Abi.CLONE_FILES
+    AArch64.Linux.Abi.CLONE_SIGHAND AArch64.Linux.Abi.CLONE_THREAD AArch64.Linux.Abi.CLONE_SYSVSEM
+    AArch64.Linux.Abi.CLONE_SETTLS
+    AArch64.Linux.Abi.SIGKILL AArch64.Linux.Abi.SIGSTOP AArch64.Linux.Abi.SIGPIPE AArch64.Linux.Abi.SIG_DFL
+    AArch64.Linux.Abi.SIG_IGN AArch64.Linux.Abi.sigaction_size AArch64.Linux.Abi.sysinfo_size
+    AArch64.Linux.Abi.rlimits AArch64.Linux.Abi.timespec_size
+    AArch64.Linux.Abi.FUTEX_WAIT AArch64.Linux.Abi.FUTEX_WAKE AArch64.Linux.Abi.FUTEX_WAIT_PRIVATE
+    AArch64.Linux.Abi.FUTEX_WAKE_PRIVATE AArch64.Linux.Abi.prot_rw AArch64.Linux.Abi.map_private_anon
+    AArch64.Linux.Abi.EAGAIN AArch64.Linux.Abi.EINVAL AArch64.Linux.Abi.ENOMEM
+    AArch64.Linux.Process.x AArch64.Linux.Process.exited AArch64.Linux.Process.written
+    AArch64.Linux.Process.readBytes AArch64.Linux.Process.writeBytes
+    AArch64.Linux.Process.allFree AArch64.Linux.Process.isFree AArch64.Linux.Process.allMapped
+    AArch64.Linux.Process.mapAnon AArch64.Linux.Process.unmap AArch64.Linux.Process.handled
+    AArch64.Linux.Process.canCatch AArch64.Linux.Process.isSignal AArch64.Linux.Process.isWake
+    AArch64.Linux.Process.isWait AArch64.Linux.Process.futexHolds AArch64.Linux.Process.le64
+    AArch64.Linux.Process.ret AArch64.Linux.Process.setOs AArch64.Linux.Process.aligned
+    AArch64.Linux.Process.inRange AArch64.Linux.Process.protOf AArch64.Linux.Process.reprotect
+    AArch64.Linux.Process.protect AArch64.Linux.Process.withMeta AArch64.Linux.Process.neg
+    AArch64.Linux.Run.answerLinux AArch64.Linux.Run.orElse AArch64.Linux.Run.check
+    AArch64.Linux.Run.rExitGroup AArch64.Linux.Run.rExit AArch64.Linux.Run.rWrite
+    AArch64.Linux.Run.rSigaction AArch64.Linux.Run.rSigactionQuery AArch64.Linux.Run.rPrlimit
+    AArch64.Linux.Run.rSysinfo AArch64.Linux.Run.rYield AArch64.Linux.Run.rWake AArch64.Linux.Run.rAgain
+    AArch64.Linux.Run.rMmap AArch64.Linux.Run.rMunmap AArch64.Linux.Run.rMprotect
+    AArch64.Linux.Run.rMprotectWith AArch64.Linux.Run.below AArch64.Linux.Run.mapLength
+    AArch64.Linux.Run.info AArch64.Linux.Run.softLimit AArch64.Linux.Run.hardLimit
+    AArch64.Linux.Threads.startProcess AArch64.Linux.Threads.singleProc AArch64.Linux.Threads.mainThread
+    AArch64.Linux.Threads.threadCpu AArch64.Linux.Threads.fromCpu AArch64.Linux.Threads.nthThread
+    AArch64.Linux.Threads.setThread AArch64.Linux.Threads.isAlive AArch64.Linux.Threads.anyAlive
+    AArch64.Linux.Threads.threadAt AArch64.Linux.Threads.updateThread AArch64.Linux.Threads.applyCpu
+    AArch64.Linux.Threads.tx AArch64.Linux.Threads.retThread AArch64.Linux.Threads.hasFlag
+    AArch64.Linux.Threads.requiredThreadFlags AArch64.Linux.Threads.allowedThreadFlags
+    AArch64.Linux.Threads.isThreadClone AArch64.Linux.Threads.spawnedChild
+    AArch64.Linux.Threads.isPlainSvc AArch64.Linux.Threads.svcEvent
+    AArch64.Linux.MultiRun.stepAt AArch64.Linux.MultiRun.stepThread AArch64.Linux.MultiRun.stepSvc
+    AArch64.Linux.MultiRun.pcheck AArch64.Linux.MultiRun.porElse
+    AArch64.Linux.MultiRun.hExitGroup AArch64.Linux.MultiRun.hExitThread
+    AArch64.Linux.MultiRun.hClone AArch64.Linux.MultiRun.hCloneInvalid AArch64.Linux.MultiRun.hFutexWake
+    AArch64.Linux.MultiRun.hFutexWaitUntimed AArch64.Linux.MultiRun.hFutexWaitTimed
+    AArch64.Linux.MultiRun.hFutexAgain AArch64.Linux.MultiRun.hPlainSvc
+    AArch64.Linux.MultiRun.wakeFifo AArch64.Linux.MultiRun.wakeCount
+    Arm64.TwoThreadImage.image Arm64.TwoThreadImage.segments Arm64.TwoThreadImage.runs launch
+    preState S0 initMem futexAddr resAddr stackBase wFutex wRes mOnExit mIsWait
+S0_inv k4 = record {
+  mp = M0;
+  wp = W0;
+  t0 = _;
+  t1 = _;
+  status = refl;
+  threads = refl;
+  page = refl;
+  out = refl;
+  mem = record {
+    code = λ a lo hi.
+        ap (λ (m : Mem (Unit {0})). m.cells a) (S0_mem_eq k4)
+        ∙ s0Mem_below k4 a omega;
+    futex_rw = refl;
+    futex_rd = refl;
+    futex_val = refl;
+    res_rw = refl;
+    res_rd = refl;
+    res_val = refl;
+  };
+  mainH = (refl, refl, refl);
+  workerH = (refl, refl, refl, refl);
+  exit_after_pub = λ h. absurd cc;
+  no_lost_wake = λ h. absurd cc;
+}
+S0_inv k64 = record {
+  mp = M0;
+  wp = W0;
+  t0 = _;
+  t1 = _;
+  status = refl;
+  threads = refl;
+  page = refl;
+  out = refl;
+  mem = record {
+    code = λ a lo hi.
+        ap (λ (m : Mem (Unit {0})). m.cells a) (S0_mem_eq k64)
+        ∙ s0Mem_below k64 a omega;
+    futex_rw = refl;
+    futex_rd = refl;
+    futex_val = refl;
+    res_rw = refl;
+    res_rd = refl;
+    res_val = refl;
+  };
+  mainH = (refl, refl, refl);
+  workerH = (refl, refl, refl, refl);
+  exit_after_pub = λ h. absurd cc;
+  no_lost_wake = λ h. absurd cc;
+}
