@@ -1,0 +1,335 @@
+-- SPDX-License-Identifier: Apache-2.0
+pub mod Reply
+pub mod Return
+pub mod Effects
+pub mod Process
+from AArch64.Eval use execInstPure, shift64
+from AArch64.Linux.Abi use k64, map_private_anon, prot_rw, sys_mmap
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use AnonMap, LinuxState, Proc, pages, x
+from AArch64.Memory use Mem-allPerm, Mem-canWrite, Mem-perm, Mem-read64, Mem-readSized,
+    Option-r, Perm-rw, vmMetaUnit
+from AArch64.Ops use AddWithCarry64, CS, ConditionHolds, X64
+from AArch64.Proofs.Insn use lsl_zero
+from AArch64.Proofs.Loop use pinR
+from AArch64.Proofs.Mem use add_zero
+from AArch64.Proofs.Sym use AllKnown, AllOut, AllRo, AllRw, Fits, Plan, Sym, extF, ext_ok, fetch_ok, gam,
+    jump, lit, look, look_ok, rel, run_ok, step_by, steps_app, symTo, tls, val
+from AArch64.Semantics use Steps, fetchMem, stay, step
+from AArch64.State use Running, setPC
+from AArch64.Syntax use SUBS, gpr, sp, system
+from Arm64.Args use get
+from Arm64Refinement.Claim use pinV
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from GraceZipElf.Raw use packed_at, raw_byte
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌^◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ~~~◌
+use X86.Std.BitVec
+from native.Bool use leb, leb-eq-true_iff
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceFirstHeapMap use heap_gate, helper_return, mmap_pc
+from ZipGraceMainEntry use TextIntact, fresh_cpu
+from ZipGraceMainLimit use loaded_code_in
+from ZipGraceMainFirstCall use branch_stack, check_stack
+from ZipGraceStart use words_at
+
+abbrev pub allocation_bytes : ℕ
+allocation_bytes = 268959744
+
+abbrev pub raw_bytes : ℕ
+raw_bytes = 0x10101000
+
+abbrev pub mapped_bytes : ℕ
+mapped_bytes = 0x10110000
+
+abbrev pub call_site : Bits 64
+call_site = 0x411cac # 64
+
+abbrev pub outer_return : Bits 64
+outer_return = 0x411cb8 # 64
+
+abbrev pub map_target : Bits 64
+map_target = 0x414384 # 64
+
+abbrev pub map_return : Bits 64
+map_return = 0x416620 # 64
+
+abbrev pub outer_frame : ℕ
+outer_frame = 496
+
+abbrev pub all_frames : ℕ
+all_frames = 960
+
+pub record AllocationFrame (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub space : 0x490000 + all_frames ≤ toNat s.sp
+    pub cap : toNat s.sp + 128 < 2 ^ 64
+    pub limit : toNat (s.regs (28 # 5)) ≤ toNat s.sp - all_frames
+    pub writable : (i : ℕ) → i < all_frames + 128 → Mem-perm s.mem (s.sp - all_frames # 64 + i # 64) ≡ some Perm-rw
+    pub size : Mem-read64 s.mem (s.sp + 120 # 64) ≡ allocation_bytes # 64
+
+pub record EmptyRuntime (s : LinuxState) : Type 0 where
+    pub thread : s.tpidrEl0 ≡ 0x47eff0 # 64
+    pub tls_readable : Mem-allPerm s.mem Option-r (0x47f008 # 64) 8 ≡ true
+    pub no_handler : Mem-read64 s.mem (0x47f008 # 64) ≡ 0 # 64
+    pub gate : Mem-read64 s.mem heap_gate ≡ 0 # 64
+    pub gate_w : Mem-canWrite s.mem heap_gate 8 ≡ true
+    pub gate_r : Mem-allPerm s.mem Option-r heap_gate 8 ≡ true
+
+unfoldable pub stack_plan : ℕ → ℕ → Plan
+stack_plan a n = record {
+  below = all_frames; above = 128; low = 0x490000; floor = 0x410000;
+  code = a # 64; words = words_at a n;
+  rws = []; ros = []; known = (rel (120 # 64), X64, allocation_bytes # 64) ∷ [];
+  fixed = []; tls_below = 0; tls_size = 0;
+}
+
+unfoldable pub map_plan : ℕ → ℕ → Plan
+map_plan a n = record (stack_plan a n) {
+    rws = (heap_gate, 8) ∷ []; ros = (0x47f008 # 64, 8) ∷ [];
+    known = (rel (120 # 64), X64, allocation_bytes # 64) ∷
+      (lit (0x47f008 # 64), X64, 0 # 64) ∷ (lit heap_gate, X64, 0 # 64) ∷ [];
+}
+
+stack_fits : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    AllocationFrame s → (a n : ℕ) → 0x410000 ≤ a → a + 4 * n ≤ 0x4383f0 → Fits (stack_plan a n) s
+unfolding stack_plan AllKnown AllRw AllRo Mem-readSized val
+stack_fits l ok s text f a n lo hi = record {
+    aligned = f.aligned; base = omega f.space; low_lt = omega; room = inr (omega f.space);
+    roof = f.cap; frame = λ i small. f.writable i (omega small);
+    code = loaded_code_in l ok s text a n lo hi; rws = tt; ros = tt; known = (f.size, tt);
+    tls_roof = grind (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+    tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+}
+
+map_fits : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    AllocationFrame s → EmptyRuntime s → (a n : ℕ) → 0x410000 ≤ a → a + 4 * n ≤ 0x4383f0 → Fits (map_plan a n) s
+unfolding map_plan stack_plan AllKnown AllRw AllRo AllOut Mem-readSized val BitVec.ofNat BitVec.toNat
+map_fits l ok s text f env a n lo hi = record {
+    aligned = f.aligned; base = omega f.space; low_lt = omega; room = inr (omega f.space);
+    roof = f.cap; frame = λ i small. f.writable i (omega small);
+    code = loaded_code_in l ok s text a n lo hi; rws = (env.gate_w, env.gate_r, tt); ros = (env.tls_readable, tt);
+    known = (f.size, (env.no_handler, (env.gate, tt)));
+    tls_roof = grind (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+    tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+}
+
+abbrev pub rt_f11 : Bits 64
+rt_f11 = 0x416474 # 64
+
+unfoldable pub outer_entry : Sym
+outer_entry = get (symTo (stack_plan 0x411cac 3) 3 rt_f11 (freshAt call_site))
+
+unfoldable pub before_outer_guard : Sym
+before_outer_guard = get (symTo (stack_plan 0x416474 12) 8 (0x416494 # 64) outer_entry)
+
+abbrev outer_compare : LinuxState → Sym
+outer_compare s = extF s before_outer_guard SUBS sp (gpr (28 # 5))
+
+abbrev outer_passed : LinuxState → Sym
+outer_passed s = jump (outer_compare s) (0x4164a0 # 64)
+
+unfoldable pub in_map : LinuxState → Sym
+in_map s = get (symTo (stack_plan 0x4164a0 96) 70 map_target (outer_passed s))
+
+unfoldable pub before_map_guard : LinuxState → Sym
+before_map_guard s = get (symTo (map_plan 0x414384 12) 8 (0x4143a4 # 64) (in_map s))
+
+abbrev map_compare : LinuxState → Sym
+map_compare s = extF s (before_map_guard s) SUBS sp (gpr (28 # 5))
+
+abbrev map_passed : LinuxState → Sym
+map_passed s = jump (map_compare s) (0x4143b0 # 64)
+
+unfoldable pub read_tp : LinuxState → Sym
+read_tp s = get (symTo (map_plan 0x4143b0 28) 35 (0x41441c # 64) (map_passed s))
+
+abbrev pinned_tp : LinuxState → Sym
+pinned_tp s = pinR (read_tp s) (9 # 5) (lit (0x47eff0 # 64))
+
+unfoldable pub before_gate : LinuxState → Sym
+before_gate s = get (symTo (map_plan 0x41441c 65) 65 (0x41451c # 64) (pinned_tp s))
+
+unfoldable pub before_size : LinuxState → Sym
+before_size s = get (symTo (map_plan 0x41451c 122) 25 (0x414704 # 64) (before_gate s))
+
+unfoldable pub before_request : LinuxState → Sym
+before_request s = get (symTo (map_plan 0x414704 42) 38 (0x4147ac # 64) (before_size s))
+
+unfoldable pub before_helper : LinuxState → Sym
+before_helper s = get (symTo (map_plan 0x4147ac 59) 68 (0x410b30 # 64) (before_request s))
+
+unfoldable pub at_mmap : LinuxState → Sym
+at_mmap s = get (symTo (map_plan 0x410b30 9) 8 mmap_pc (before_helper s))
+
+unfoldable pub evaluate : Unit {0}
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run stack_plan map_plan words_at packed_at raw_byte freshAt get
+    outer_entry before_outer_guard extF in_map before_map_guard read_tp pinR before_gate before_size before_request before_helper at_mmap
+evaluate = tt
+
+carry_ge : (a b : Bits 64) → ConditionHolds CS (AddWithCarry64 a (~~~ b) true).1 ≡ leb (toNat b) (toNat a)
+unfolding ConditionHolds AddWithCarry64 BitVec.toNat BitVec.ofNat Bits.msb BitVec.~~~◌ BitVec.add Bits.bit Bits.zext
+    BitVec.getLsbD BitVec.setWidth BitVec.◌>>>◌
+carry_ge a b = grind (BitVec.toNat_lt a, BitVec.toNat_lt b)
+
+guard_value : (a b : Bits 64) → toNat b ≤ toNat a → ConditionHolds CS
+    (AddWithCarry64 a (~~~ (BitVec.◌<<<◌ b 0)) true).1 ≡ true
+unfolding BitVec.◌<<<◌ shift64
+guard_value a b ge = ap (λ z. ConditionHolds CS (AddWithCarry64 a (~~~ z) true).1) (lsl_zero b)
+    ∙ carry_ge a b ∙ (leb-eq-true_iff _ _).1 ge
+
+taken : (s : LinuxState) → ConditionHolds CS s.pstate ≡ true →
+    execInstPure branch_stack s ≡ setPC s (s.pc + 8 # 64)
+unfolding execInstPure setPC
+taken s guard_pass = rw guard_pass refl
+
+pub record MapArguments (q : LinuxState) : Type 0 where
+    pub pc : q.pc ≡ map_target
+    pub running : q.status ≡ Running
+    pub heaps : q.regs (0 # 5) ≡ 0x4600b0 # 64
+    pub size : q.regs (1 # 5) ≡ allocation_bytes # 64
+    pub align : q.regs (2 # 5) ≡ 1 # 64
+    pub extra : q.regs (3 # 5) ≡ 4096 # 64
+    pub link : q.regs (30 # 5) ≡ map_return
+
+enters_from_outer_entry : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) →
+    launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s → AllocationFrame s →
+    Steps svc (gam s outer_entry) (gam s (in_map s)) × MapArguments (gam s (in_map s))
+unfolding evaluate setPC
+enters_from_outer_entry {svc} l ok s text frame =
+    let f = λ (a n : ℕ) (lo : 0x410000 ≤ a) (hi : a + 4 * n ≤ 0x4383f0). stack_fits l ok s text frame a n lo hi in
+    let body = f 0x416474 12 omega omega in
+    let intro = run_ok body svc 8 (0x416494 # 64) outer_entry before_outer_guard refl in
+    let cmp = step_by body svc before_outer_guard (outer_compare s) check_stack refl refl (ext_ok s before_outer_guard SUBS sp (gpr (28 # 5))) in
+    let cur = s.sp + 0xfffffffffffffe10 # 64 in
+    let yes = guard_value cur (s.regs (28 # 5)) (grind (frame.limit, frame.space, AArch64.Proofs.Mem.toNat_add s.sp (0xfffffffffffffe10 # 64), BitVec.toNat_lt s.sp)) in
+    let tr = step_by body svc (outer_compare s) (outer_passed s) branch_stack refl refl (taken (gam s (outer_compare s)) yes) in
+    let args = run_ok (f 0x4164a0 96 omega omega) svc 70 map_target (outer_passed s) (in_map s) refl in
+    (steps_app intro (step cmp (step tr args)),
+      record {pc = refl; running = refl; heaps = refl; size = refl; align = refl; extra = refl; link = refl;})
+
+pub enters_heaps_map : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) →
+    launchOk k64 image l ≡ true → (s : LinuxState) → s.pc ≡ call_site → s.status ≡ Running →
+    TextIntact l s → AllocationFrame s →
+    Steps svc s (gam s (in_map s)) × MapArguments (gam s (in_map s))
+unfolding evaluate setPC
+enters_heaps_map {svc} l ok s pc running text frame =
+    let e = ap (λ p. gam s (freshAt p)) (sym pc) ∙ fresh_cpu s running in
+    let fit = stack_fits l ok s text frame 0x411cac 3 omega omega in
+    let outer = subst (λ q. Steps svc q (gam s outer_entry)) e
+        (run_ok fit svc 3 rt_f11 (freshAt call_site) outer_entry refl) in
+    let rest = enters_from_outer_entry {svc = svc} l ok s text frame in
+    (steps_app outer rest.0, rest.1)
+
+pub record ZeroedEntry (s : LinuxState) : Type 0 where
+    pub pc : s.pc ≡ rt_f11
+    pub running : s.status ≡ Running
+    pub size : s.regs (0 # 5) ≡ allocation_bytes # 64
+    pub alignment : s.regs (1 # 5) ≡ 1 # 64
+    pub link : s.regs (30 # 5) ≡ outer_return
+
+enters_at_rt_f11 : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) →
+    launchOk k64 image l ≡ true → (s : LinuxState) → ZeroedEntry s →
+    TextIntact l s → AllocationFrame s →
+    Steps svc s (gam s (in_map s)) × MapArguments (gam s (in_map s))
+unfolding evaluate
+enters_at_rt_f11 {svc} l ok s at text frame =
+    let x0 = pinR (freshAt rt_f11) (0 # 5) (lit (allocation_bytes # 64)) in
+    let x1 = pinR x0 (1 # 5) (lit (1 # 64)) in
+    let state : gam s outer_entry ≡ s =
+        sym (pinV s x1 (30 # 5) (lit outer_return) at.link)
+          ∙ sym (pinV s x0 (1 # 5) (lit (1 # 64)) at.alignment)
+          ∙ sym (pinV s (freshAt rt_f11) (0 # 5) (lit (allocation_bytes # 64)) at.size)
+          ∙ ap (λ p. gam s (freshAt p)) (sym at.pc) ∙ fresh_cpu s at.running in
+    let rest = enters_from_outer_entry {svc = svc} l ok s text frame in
+    (subst (λ t. Steps svc t (gam s (in_map s))) state rest.0, rest.1)
+
+pub record GrowthMmap (q : LinuxState) : Type 0 where
+    pub pc : q.pc ≡ mmap_pc
+    pub running : q.status ≡ Running
+    pub trap : fetchMem {OsExt = Proc} q.mem q.pc ≡ some (system false (0 # 16))
+    pub args : AnonMap q
+    pub raw : x q 1 ≡ raw_bytes # 64
+    pub link : q.regs (30 # 5) ≡ helper_return
+
+issues_growth_mmap : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) →
+    launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s → AllocationFrame s → EmptyRuntime s →
+    Steps svc (gam s (in_map s)) (gam s (at_mmap s)) × GrowthMmap (gam s (at_mmap s))
+unfolding evaluate setPC x sys_mmap map_private_anon prot_rw
+issues_growth_mmap {svc} l ok s text frame env =
+    let f = λ (a n : ℕ) (lo : 0x410000 ≤ a) (hi : a + 4 * n ≤ 0x4383f0). map_fits l ok s text frame env a n lo hi in
+    let body = f 0x414384 12 omega omega in
+    let intro = run_ok body svc 8 (0x4143a4 # 64) (in_map s) (before_map_guard s) refl in
+    let cmp = step_by body svc (before_map_guard s) (map_compare s) check_stack refl refl (ext_ok s (before_map_guard s) SUBS sp (gpr (28 # 5))) in
+    let cur = s.sp + 0xfffffffffffffc40 # 64 in
+    let yes = guard_value cur (s.regs (28 # 5)) (grind (frame.limit, frame.space, AArch64.Proofs.Mem.toNat_add s.sp (0xfffffffffffffc40 # 64), BitVec.toNat_lt s.sp)) in
+    let tr = step_by body svc (map_compare s) (map_passed s) branch_stack refl refl (taken (gam s (map_compare s)) yes) in
+    let thread = run_ok (f 0x4143b0 28 omega omega) svc 35 (0x41441c # 64) (map_passed s) (read_tp s) refl in
+    let pinned = pinV s (read_tp s) (9 # 5) (lit (0x47eff0 # 64)) (add_zero s.tpidrEl0 ∙ env.thread) in
+    let branch = subst (λ q. Steps svc q (gam s (before_gate s))) (sym pinned)
+        (run_ok (f 0x41441c 65 omega omega) svc 65 (0x41451c # 64) (pinned_tp s) (before_gate s) refl) in
+    let gate = run_ok (f 0x41451c 122 omega omega) svc 25 (0x414704 # 64) (before_gate s) (before_size s) refl in
+    let size = run_ok (f 0x414704 42 omega omega) svc 38 (0x4147ac # 64) (before_size s) (before_request s) refl in
+    let helper = run_ok (f 0x4147ac 59 omega omega) svc 68 (0x410b30 # 64) (before_request s) (before_helper s) refl in
+    let last = f 0x410b30 9 omega omega in
+    let req = run_ok last svc 8 mmap_pc (before_helper s) (at_mmap s) refl in
+    (steps_app intro (step cmp (step tr
+        (steps_app thread (steps_app branch (steps_app gate (steps_app size (steps_app helper req))))))),
+     record {pc = refl; running = refl; trap = fetch_ok last (at_mmap s).ws mmap_pc _ refl;
+       args = (refl, refl, refl, refl, refl, refl); raw = refl; link = refl;})
+
+pub reaches_growth_mmap : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) →
+    launchOk k64 image l ≡ true → (s : LinuxState) → s.pc ≡ call_site → s.status ≡ Running →
+    TextIntact l s → AllocationFrame s → EmptyRuntime s →
+    Steps svc s (gam s (at_mmap s)) × GrowthMmap (gam s (at_mmap s))
+reaches_growth_mmap {svc} l ok s pc running text frame env =
+    let call = enters_heaps_map {svc = svc} l ok s pc running text frame in
+    let request = issues_growth_mmap {svc = svc} l ok s text frame env in
+    (steps_app call.0 request.0, request.1)
+
+pub rt_f11_reaches_growth_mmap : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) →
+    launchOk k64 image l ≡ true → (s : LinuxState) → ZeroedEntry s →
+    TextIntact l s → AllocationFrame s → EmptyRuntime s →
+    Steps svc s (gam s (at_mmap s)) × GrowthMmap (gam s (at_mmap s))
+rt_f11_reaches_growth_mmap {svc} l ok s at text frame env =
+    let call = enters_at_rt_f11 {svc = svc} l ok s at text frame in
+    let request = issues_growth_mmap {svc = svc} l ok s text frame env in
+    (steps_app call.0 request.0, request.1)
+
+abbrev frame_offset : ℕ → Bits 64
+frame_offset i = 0 # 64 - (all_frames - i) # 64
+
+frame_address : (s : LinuxState) → AllocationFrame s → (i : ℕ) → i < all_frames →
+    val s (rel (frame_offset i)) ≡ s.sp - all_frames # 64 + i # 64
+unfolding val BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub
+frame_address s f i below = BitVec.ext _ _ (grind (below, f.space, BitVec.toNat_lt s.sp))
+
+slot_facts : (s : LinuxState) → let plan = map_plan 0x410b30 9 in let ws = (at_mmap s).ws in
+    (look plan ws X64 (rel (frame_offset 192)) ≡ some (lit (raw_bytes # 64)))
+      × (look plan ws X64 (rel (frame_offset 456)) ≡ some (lit map_return))
+      × (look plan ws X64 (rel (frame_offset 952)) ≡ some (lit outer_return))
+unfolding evaluate
+slot_facts s = (refl, refl, refl)
+
+pub saved_request_words : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → AllocationFrame s → EmptyRuntime s →
+    let m = (gam s (at_mmap s)).mem in let base = s.sp - all_frames # 64 in
+    (Mem-read64 m (base + 192 # 64) ≡ raw_bytes # 64)
+      × (Mem-read64 m (base + 456 # 64) ≡ map_return)
+      × (Mem-read64 m (base + 952 # 64) ≡ outer_return)
+unfolding gam Mem-readSized val
+saved_request_words l ok s text frame env =
+    let fit = map_fits l ok s text frame env 0x410b30 9 omega omega in
+    let saved = slot_facts s in let ws = (at_mmap s).ws in
+    (rw (sym (frame_address s frame 192 omega)) (look_ok fit ws X64 (rel (frame_offset 192)) (lit (raw_bytes # 64)) saved.0),
+     rw (sym (frame_address s frame 456 omega)) (look_ok fit ws X64 (rel (frame_offset 456)) (lit map_return) saved.1),
+     rw (sym (frame_address s frame 952 omega)) (look_ok fit ws X64 (rel (frame_offset 952)) (lit outer_return) saved.2))

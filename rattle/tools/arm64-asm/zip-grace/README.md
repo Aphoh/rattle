@@ -144,6 +144,19 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   EOF on that read enters the decoder with the accumulated length.
   The read-prefix lemma proves that successful replies append bytes
   under the stated address-range and frame disjointness premises.
+- `zip-main-read-mir-check` follows the optimized source main from
+  the nonnull mapping return to the same first read as the native
+  process. It checks the source vector store and read request, and the
+  update of the accumulated length after a positive reply. The
+  source execution uses explicit memory replies at that boundary.
+- The growth checks follow a full first read to the linked allocation
+  request for 268,959,744 payload bytes. They cover the cache-miss
+  call to the zeroed allocator and the native copy of the initialized
+  512 KiB prefix after a successful return. Once the old buffer has
+  been released, the checked descriptor installation leads to a new
+  blocking request at the new payload pointer plus 524,288 bytes.
+  Connecting the allocator and release fragments to the entire
+  growth trace remains open.
 - `zip-write-call-check` checks the linked stdout request, the bytes
   offered to Linux, and the return from a modeled reply with SIGPIPE
   ignored. It records the bytes written on success and preserves the
@@ -250,3 +263,9 @@ PY
 python3 fixture/trace-arguments.py /path/to/decompress input.zlib decoded empty
 cmp decoded expected
 ```
+
+Pass `--vm` after `empty` to record mapping and unmapping arguments.
+The [Grace growth log](fixture/input-growth-grace.log) shows the raw
+`0x10101000` mapping request, the new 64 KiB-aligned mapping, and the
+read into the grown buffer. The model rounds the raw request to
+`0x10110000` on a 64 KiB host.

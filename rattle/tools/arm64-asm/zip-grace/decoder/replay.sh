@@ -44,6 +44,7 @@ python3 -B repeat/check-repeat.py "$work/fixture" "$source/rattle/examples/zlib"
 python3 -B mir26/quote.py "$work/fixture/decompress.mir.gz"
 python3 -B caller/quote.py "$work/fixture/decompress.mir.gz"
 python3 -B dispatch/quote.py "$work/fixture/decompress.mir.gz"
+python3 -B far-loop/quote.py "$work/fixture/decompress.mir.gz"
 
 mv lowering check-lowering
 mv bindings check-bindings
@@ -61,7 +62,7 @@ fi
 
 ANTT_CACHE_DIR="$work/cache"
 export ANTT_CACHE_DIR
-for project in ref zero effect history caller unit caller-full inline dispatch lookup table far all; do
+for project in ref zero effect history caller unit caller-full inline dispatch lookup table far all far-loop; do
     (cd "$project" && antt check -j 4 src)
 done
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
@@ -82,4 +83,5 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show GraceZipLookup.dispatch_match \
     --show GraceZipTable.execute \
     --show GraceZipAll.execute \
+    --show GraceZipFarLoop.valid \
     "$ANTT_CACHE_DIR"

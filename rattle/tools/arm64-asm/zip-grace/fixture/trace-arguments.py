@@ -88,7 +88,7 @@ def expected_stack_top(pid, sp):
     raise AssertionError("missing final string terminator")
 
 
-def trace(exe, stream, output, populated):
+def trace(exe, stream, output, populated, trace_vm=False):
     with open(exe, "rb") as binary:
         assert hashlib.sha256(binary.read()).hexdigest() == (
             "3fd7c2daf0bfa247db0a6507f3d36dc71f3064c8dc75b565eb44dedf96d2a866"
@@ -158,6 +158,8 @@ def trace(exe, stream, output, populated):
         if op == PTRACE_SYSCALL_INFO_ENTRY:
             number, *args = struct.unpack_from("=7Q", info, 24)
             pending = number
+            if trace_vm and number in [215, 216, 222]:
+                print(f"vm call {number} pc={pc - 4:#x} args={[hex(a) for a in args]}")
             if pc - 4 == 0x4103e4 and number == 261:
                 # The query makes a 16-byte frame beneath the original launch SP.
                 sp = _sp + 16
@@ -216,9 +218,13 @@ def trace(exe, stream, output, populated):
                     assert ptrace(PTRACE_PEEKDATA, pid, base - 16) == input_mapping
                     assert ptrace(PTRACE_PEEKDATA, pid, base - 8) == input_mapping + (1 << 20)
                     print(f"initial read buffer={base:#x}, mapping header checked")
+                if trace_vm:
+                    print(f"read buffer address={base:#x}")
                 read_calls += 1
         elif op == PTRACE_SYSCALL_INFO_EXIT:
             result, is_error = struct.unpack_from("=qB", info, 24)
+            if trace_vm and pending in [215, 216, 222]:
+                print(f"vm reply {pending} result={result:#x}")
             if pc - 4 == 0x4103e4 and pending == 261:
                 assert result == 0 and not is_error, (result, is_error)
             if pc - 4 == 0x410578 and pending == 261:
@@ -253,4 +259,4 @@ def trace(exe, stream, output, populated):
             raise ValueError(f"unexpected syscall trace operation {op}")
 
 
-sys.exit(trace(*sys.argv[1:4], sys.argv[4] == "populated"))
+sys.exit(trace(*sys.argv[1:4], sys.argv[4] == "populated", trace_vm="--vm" in sys.argv[5:]))

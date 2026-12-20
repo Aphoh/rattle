@@ -73,5 +73,8 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
 - [All match paths](projects/all/src/Lib.antt) includes the far-copy
   loop and proves the final native length and copied bytes for all
   admitted matches. The shared path resolves the table load and enters
-  the selected MIR branch. The far MIR loop body and the remaining
+  the selected MIR branch. The [shared far-loop proof](projects/far-loop/src/Lib.antt)
+  follows the emitted MIR through the far loop and result assignments,
+  matching the native output and five result fields at the join.
+  Establishing the entry assumptions and verifying the remaining
   decoder continuation are open.

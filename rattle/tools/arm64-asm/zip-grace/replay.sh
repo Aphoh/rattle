@@ -45,7 +45,30 @@ python3 -B "$bundle/decoder/fixture/quote-pointer-tail.py" \
 python3 -B "$bundle/decoder/fixture/quote-map-success.py" \
     "$bundle/proofs/zip-map-mir-check/src/Capture.antt" |
     cmp - "$bundle/proofs/zip-map-full-mir-check/src/Quote.antt"
+python3 -B "$bundle/decoder/fixture/quote-main-read.py" "$bundle/decoder/fixture/decompress.mir.gz" |
+    cmp - "$bundle/proofs/zip-main-read-mir-check/src/Types.antt"
 bash rattle/bootstrap/mounts/generate.sh
+
+# Make the decoder's existing copy proof available against the same ELF
+# and model used by the runtime proof.
+copy_projects="$source/zip-growth-copy/projects"
+mkdir -p "$copy_projects"
+ln -s "$source" "$source/zip-growth-copy/proof-base"
+for project in copy fill lowering bindings; do
+    cp -R "$bundle/decoder/projects/$project" "$copy_projects/$project"
+done
+mv "$copy_projects/lowering" "$copy_projects/check-lowering"
+mv "$copy_projects/bindings" "$copy_projects/check-bindings"
+sed -i -e 's@"../../../../../arm64-model/@"../../proof-base/arm64-model/@g' \
+    -e 's@"../../../../compiler/@"../../proof-base/rattle/compiler/@g' \
+    -e 's@"../../../../antt/@"../../proof-base/rattle/antt/@g' \
+    -e 's@"../../../../logic/@"../../proof-base/rattle/logic/@g' \
+    -e 's@"../mir"@"../../proof-base/rattle/tools/arm64-asm/proofs/mir"@' \
+    "$copy_projects/check-lowering/antt-project.json"
+sed -i 's@"../lowering"@"../check-lowering"@' "$copy_projects/check-bindings/antt-project.json"
+for project in copy fill check-bindings; do
+    sed -i 's@"../../elf"@"../../proof-base/elf-raw"@' "$copy_projects/$project/antt-project.json"
+done
 
 cache=$(mktemp -d)
 trap 'rm -rf "$cache"' EXIT
@@ -57,7 +80,8 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-null-keep-check zip-keep-bridge-check zip-map-success-bridge-check zip-map-full-mir-check \
     zip-heap-map-frame-check zip-map-live-gate-check zip-deterministic-prefix-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check \
-    zip-write-call-check zip-heap-map-refusal-scan-check; do
+    zip-write-call-check zip-heap-map-refusal-scan-check zip-main-read-mir-check \
+    zip-growth-alloc-check zip-growth-prefix-copy-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
@@ -74,6 +98,15 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceHeapMapFrame.ReadPath.launch_first_eof_enters_decoder \
     --show ZipGraceHeapMapFrame.ReadPath.short_first_reply_requests_again \
     --show ZipGraceHeapMapFrame.ReadPath.short_read_then_eof_enters_decoder \
+    --show ZipGraceMainReadMir.Pair.first_requests_agree \
+    --show ZipGraceMainReadMir.Success.receives_positive_read \
+    --show ZipGraceHeapMapFrame.ReadPath.full_first_reply_requests_growth \
+    --show ZipGraceReadArgs.Growth.cache_miss_calls_zeroed \
+    --show ZipGraceReadArgs.GrowthCopy.successful_growth_calls_copy \
+    --show ZipGraceReadArgs.GrowthInstall.replacement_vector_requests_read \
+    --show ZipGraceGrowthAlloc.Process.process_rt_f11_maps_growth \
+    --show ZipGraceGrowthAlloc.Return.returns_zeroed_allocation \
+    --show ZipGraceGrowthPrefixCopy.copies_initialized_prefix \
     --show ZipGraceReadArgs.Process.appends_read_reply \
     --show ZipGraceWriteCall.Process.process_requests_stdout \
     --show ZipGraceWriteCall.Process.process_resumes_stdout \

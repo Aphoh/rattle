@@ -1,0 +1,93 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Apply the existing linked copy-loop proof at main's growth call.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, readBytes
+from AArch64.Memory use Mem, Mem-perm, Mem-read8, Mem-canWrite, Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Apart, Outside, add_one_add, add_zero, allPerm_of, canRead_unit
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipBindings use at_launch
+from GraceZipCopy use rt_copy
+from GraceZipCopy.Stream use Ready
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌
+use X86.Std.BitVec
+from std.Bool use not, true, ◌&&◌
+from std.List use ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceMainEntry use TextIntact
+from ZipGraceReadArgs.GrowthCopy use CopyCall
+from ZipGraceStart use launch_cpu
+
+read_equal : (m n : Mem (Unit {0})) → (dest source : Bits 64) → (len : ℕ) →
+    ((i : ℕ) → i < len → Mem-read8 m (dest + i # 64) ≡ Mem-read8 n (source + i # 64)) →
+    readBytes m dest len ≡ readBytes n source len
+unfolding readBytes
+read_equal m n dest source zero agreement = refl
+read_equal m n dest source (suc len) agreement =
+    let head = ap (Mem-read8 m) (sym (add_zero dest)) ∙ agreement 0 omega
+        ∙ ap (Mem-read8 n) (add_zero source) in
+    let tail = read_equal m n (dest + 1 # 64) (source + 1 # 64) len (λ i small.
+        ap (Mem-read8 m) (add_one_add dest i) ∙ agreement (suc i) (omega small)
+        ∙ ap (Mem-read8 n) (sym (add_one_add source i))) in
+    ap (λ b. b ∷ readBytes m (dest + 1 # 64) len) head
+        ∙ ap (λ bytes. Mem-read8 n source ∷ bytes) tail
+
+pub record PrefixAdmission (s : LinuxState) (old new : Bits 64) : Type 0 where
+    pub stack : 0x438400 ≤ toNat s.sp
+    pub roof : toNat s.sp + 1816 < 2 ^ 64
+    pub separated : Apart new 524288 old 524288
+    pub source : (i : ℕ) → i < 524288 → Mem-perm s.mem (old + i # 64) ≡ some Perm-rw
+    pub destination : (i : ℕ) → i < 524288 → Mem-perm s.mem (new + i # 64) ≡ some Perm-rw
+    pub outside_frame : (i : ℕ) → i < 524288 → Outside s.sp 1816 (old + i # 64)
+
+pub record PrefixCopied (s out : LinuxState) (old new : Bits 64) : Type 0 where
+    pub pc : out.pc ≡ 0x411e20 # 64
+    pub running : out.status ≡ Running
+    pub sp : out.sp ≡ s.sp
+    pub bytes : readBytes out.mem new 524288 ≡ readBytes s.mem old 524288
+    pub perms : (a : Bits 64) → Mem-perm out.mem a ≡ Mem-perm s.mem a
+    pub outside : (a : Bits 64) → Outside new 524288 a → Outside s.sp 1816 a →
+        out.mem.cells a ≡ s.mem.cells a
+
+pub copies_initialized_prefix :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s entry : LinuxState) →
+    TextIntact l s → (old new : Bits 64) → CopyCall s entry old new → PrefixAdmission s old new →
+    (out : LinuxState) × Steps svc entry out × PrefixCopied s out old new
+unfolding Perm-rw Option-r Option-w Option-x Mem-canWrite BitVec.toNat BitVec.ofNat
+copies_initialized_prefix {svc} l ok s entry text old new call admit =
+    let n = ap toNat call.size in
+    let code = λ (a : Bits 64) (lo : 0x410000 ≤ toNat a) (hi : toNat a < 0x4383f0).
+        call.outside a (grind (admit.stack, admit.roof, hi, lo, BitVec.toNat_lt s.sp))
+            ∙ text a lo hi ∙ at_launch l ok a lo hi in
+    let ready : Ready entry = record {
+        running = call.running; text = code;
+        read = rw (call.source, n) (canRead_unit entry.mem old 524288 ∙
+          allPerm_of entry.mem Option-r old 524288
+            (λ i small. rw (call.perms (old + i # 64), admit.source i small) refl));
+        write = rw (call.dest, n) (allPerm_of entry.mem (λ p. Option-w p && not (Option-x p)) new 524288
+            (λ i small. rw (call.perms (new + i # 64), admit.destination i small) refl));
+    } in
+    let apart : Apart (entry.regs (12 # 5)) (toNat (entry.regs (14 # 5))) (entry.regs (13 # 5))
+            (toNat (entry.regs (14 # 5))) = rw (call.dest, call.source, n) admit.separated in
+    let copied = rt_copy svc entry ready call.pc apart in
+    let result = copied.2 in
+    let out = copied.0 in
+    let bytes = read_equal out.mem s.mem new old 524288 (λ i small.
+        let size : i < toNat (entry.regs (14 # 5)) = rw n small in
+        ap (λ a. Mem-read8 out.mem (a + i # 64)) (sym call.dest)
+            ∙ result.memory.inside i size
+            ∙ ap (λ a. Mem-read8 entry.mem (a + i # 64)) call.source
+            ∙ read8_agree entry.mem s.mem (old + i # 64)
+                (call.outside (old + i # 64) (admit.outside_frame i small))) in
+    (out, copied.1, record {
+        pc = result.pc ∙ call.link; running = result.running; sp = result.stack ∙ call.sp; bytes = bytes;
+        perms = λ a. result.memory.rights a ∙ call.perms a;
+        outside = λ a separate frame. result.memory.outside a (rw (call.dest, n) separate) ∙ call.outside a frame;
+    })

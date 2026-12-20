@@ -121,6 +121,15 @@ byte-specific proofs and rerun the native tests on the new file.
    proof checks the linked syscall request, offered bytes, and return
    with SIGPIPE ignored. The write loop and the decoder-to-output
    handoff remain open.
+   The optimized source main now requests the same first read as the
+   native process and updates its accumulated length on a positive
+   reply. The source trace states its memory replies explicitly.
+   On a full first read, the linked program computes the growth size,
+   prepares the copy, and copies all initialized bytes under the
+   buffer permission and disjointness premises. The replacement
+   descriptor then leads to a read with 256 MiB available. The
+   allocation and old-buffer release proofs still need to be joined
+   to the full growth trace.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated
@@ -184,8 +193,9 @@ byte-specific proofs and rerun the native tests on the new file.
    matches the decoded entry to the native word, given the enclosing
    layouts and initialized table memory. The native dispatch proof
    includes the far-copy loop and its overlapping matches. The shared
-   proof reaches the initialized far MIR loop, whose body and later
-   decoder continuation remain open.
+   proof follows the far MIR loop and its result assignments, matching
+   the output bytes and five result fields at the native join. The
+   entry assumptions and later decoder continuation remain open.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the
    first direct allocator call now has a native proof from an admitted
    first-growth launch, given stack-limit headroom. A checked MIR
