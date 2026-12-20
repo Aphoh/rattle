@@ -43,6 +43,22 @@ __rt_stack:
 __rt_key:
     .zero 8
 
+// The default stack's size, from __rt_stack_default, or 0 before it runs.
+.balign 8
+__rt_default_stack:
+    .zero 8
+
+// Two slots for thread regions of the default size, as on x86-64, which the
+// shared proofs describe. Nothing fills them here, as a thread unmaps its own
+// region, but __rt_map still empties them before it gives up.
+.balign 8
+.globl __rt_slots
+.hidden __rt_slots
+.type __rt_slots,%object
+__rt_slots:
+    .zero 16
+.size __rt_slots,.-__rt_slots
+
 // An address at or above the top of the main thread's stack.
 .balign 8
 __rt_stack_top:
@@ -74,6 +90,7 @@ _start:
     .cfi_undefined 30
     mov x29,xzr
     mov x30,xzr
+    bl __rt_stack_default
     ldr x10,[sp]
     add x11,sp,#8
     add x12,x11,x10,lsl #3
@@ -103,6 +120,7 @@ function main
     bl __rt_find_top
     bl __rt_copy_inputs
     bl __rt_arguments
+    bl __rt_stack_default
     // The auxiliary vector follows the variables that Linux gave, after the
     // arguments' list, which libc leaves.
     ldp x10,x12,[sp,#16]
@@ -379,9 +397,14 @@ function __rt_main_tls
 1:  brk #0
 end __rt_main_tls
 
-// Gives in x10 RLIMIT_STACK, or the linked stack size if it is above 4 GiB or unknown.
+// Gives in x10 RLIMIT_STACK, or the linked stack size if it is above 4 GiB or
+// unknown, as Linux gave it when the program started, as x86-64 keeps it.
 function __rt_stack_default
-    sub sp,sp,#16
+    adrp x10,__rt_default_stack
+    ldr x10,[x10,:lo12:__rt_default_stack]
+    cbz x10,3f
+    ret
+3:  sub sp,sp,#16
     .cfi_adjust_cfa_offset 16
     mov x0,xzr
     mov x1,#3
@@ -397,7 +420,9 @@ function __rt_stack_default
     cmp x10,x0
     b.ls 2f
 1:  ldr x10,=__rt_stack_bytes
-2:  ret
+2:  adrp x0,__rt_default_stack
+    str x10,[x0,:lo12:__rt_default_stack]
+    ret
 end __rt_stack_default
 
 // Rewrites the AArch64 `struct stat` at x9 as x86-64's, which the standard
@@ -501,16 +526,23 @@ function __rt_set_stack
 end __rt_set_stack
 
 // Checks the limit if the caller is on its thread's own stack, and not
-// otherwise. Changes only x9 to x11.
+// otherwise. As in __rt_from_c, the reserve and guard below the limit are
+// part of that stack: a caller just below the limit is still on it, and has
+// overflowed. Changes only x9 to x11.
 function __rt_stack_enter
     mrs x9,tpidr_el0
     add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
     add x9,x9,#:tprel_lo12_nc:__rt_stack
-    ldp x10,x11,[x9,#8]
+    ldr x10,[x9,#8]
+    ldr x11,=__rt_reserve_bytes
+    sub x10,x10,x11
+    sub x10,x10,#0x10000
     cmp sp,x10
     b.lo 1f
+    ldr x11,[x9,#16]
     cmp sp,x11
     b.hi 1f
+    ldr x10,[x9,#8]
     str x10,[x9]
     ret
 1:  str xzr,[x9]
@@ -705,15 +737,16 @@ function __rt_spawn
     mov x1,#0x10000
     bl pthread_attr_setguardsize
     // libc keeps the thread's locals at the top of its stack. The stack's
-    // limit leaves 64 KiB more than __rt_reserve_bytes, less those, above
+    // limit leaves __rt_reserve_bytes, and what rounding adds, above
     // libc's guard for the runtime and C.
     bl __rt_tls_size
     ldr x1,[x29,#32]
     add x1,x1,x10
     ldr x2,=__rt_reserve_bytes
     add x1,x1,x2
-    // 128 KiB more, rounded up to 64 KiB.
-    add x1,x1,#0x2f,lsl #12
+    // 16 KiB more for libc's own records, rounded up to 64 KiB, so that C
+    // has about as much room as on x86-64 before it reaches libc's guard.
+    add x1,x1,#0x13,lsl #12
     add x1,x1,#0xfff
     and x1,x1,#-0x10000
     mov x0,sp
@@ -978,9 +1011,12 @@ end __rt_pthread_entry
 
 // Rattle's mapping primitives return null on an error. Linux rounds
 // lengths to its own page size. No 4 KiB page arithmetic is needed.
+// The routines below follow x86-64's in pages.rt, which the shared proofs
+// describe. Linux refuses to map 0 bytes, so that maps 1.
 function __rt_map
     mov x0,xzr
-    mov x1,x9
+    cmp x9,#0
+    csinc x1,x9,xzr,ne
     mov x2,#3
     mov x3,#0x22
     mov x4,#-1
@@ -988,11 +1024,67 @@ function __rt_map
     mov x8,#222
     svc #0
     cmp x0,#0
-    csel x9,x0,xzr,ge
+    b.lt 1f
+    mov x9,x0
     ret
+    // On a refusal it first unmaps any regions in the slots, slot 0 then 1.
+1:  stp x29,x30,[sp,#-32]!
+    .cfi_def_cfa_offset 32
+    .cfi_offset 29,-32
+    .cfi_offset 30,-24
+    mov x29,sp
+    bl __rt_stack_default
+    add x10,x10,#0xfff
+    and x10,x10,#-4096
+    ldr x12,=__rt_reserve_bytes
+    add x10,x10,x12
+    add x10,x10,#0x10000
+    str x10,[sp,#16]
+    bl __rt_tls_size
+    ldr x13,[sp,#16]
+    add x13,x13,x11
+    add x13,x13,x10
+    str x13,[sp,#16]
+    adrp x14,__rt_slots
+    add x14,x14,:lo12:__rt_slots
+    swpal xzr,x0,[x14]
+    cbz x0,2f
+    ldr x1,[sp,#16]
+    mov x8,#215
+    svc #0
+2:  add x14,x14,#8
+    swpal xzr,x0,[x14]
+    cbz x0,3f
+    ldr x1,[sp,#16]
+    mov x8,#215
+    svc #0
+3:  mov x9,xzr
+    ldp x29,x30,[sp],#32
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+    .ltorg
 end __rt_map
 
+// Gives null without asking Linux unless 0 < x10 <= x11 <= USABLE_BYTES and
+// x9 <= min(USABLE_BYTES - x11, sp).
 function __rt_remap
+    cbz x10,1f
+    cmp x10,x11
+    b.hi 1f
+    // USABLE_BYTES, 2^47 less two pages.
+    movz x12,#0xe000
+    movk x12,#0xffff,lsl #16
+    movk x12,#0x7fff,lsl #32
+    cmp x11,x12
+    b.hi 1f
+    sub x12,x12,x11
+    mov x13,sp
+    cmp x12,x13
+    csel x12,x12,x13,lo
+    cmp x9,x12
+    b.hi 1f
     mov x0,x9
     mov x1,x10
     mov x2,x11
@@ -1002,16 +1094,18 @@ function __rt_remap
     cmp x0,#0
     csel x9,x0,xzr,ge
     ret
+1:  mov x9,xzr
+    ret
 end __rt_remap
 
+// Unmapping 0 bytes asks Linux nothing. Gives Linux's answer in x0.
 function __rt_unmap
+    cbz x10,1f
     mov x0,x9
     mov x1,x10
     mov x8,#215
     svc #0
-    cbnz x0,1f
-    ret
-1:  brk #0
+1:  ret
 end __rt_unmap
 
 // The standard library's lock paths use private futexes even in programs
