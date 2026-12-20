@@ -23,7 +23,15 @@ use AArch64.Syntax.{gpr, sysReg}
 from RattleFunction.Processor use Image
 from Arm64Refinement.Run use Fixed, Model
 from Arm64.RtSpawnChild use inWin, inWinW, childN, child_fits, cn_cbz, cn_msr
-from Arm64.RtSpawn use atB
+from Arm64.RtSpawn use atB, cC, cc_run, cc_lits, cc_blr, cc_x28, cc_x0, cc_x19, cc_x20
+from Arm64.RtSpawnChild use cc_win, cc_lit4
+from AArch64.Syntax use Reg-lr
+use AArch64.Proofs.Sym.{wrv, lit}
+from Arm64Refinement.RunsSym use runs_sym
+from RattleThreads.Stubs use knows_image
+from RattleThreads.Buffers use Holds
+from Arm64Refinement.ArithLoop1 use stands_byte
+from std.Option use Option, none
 use AArch64.Proofs.Sym.{fetch_ok, fetchV, gam, jump}
 from Arm64Refinement.Run use Stands, advance, shape_of
 from Arm64Refinement.RunsSym use Unwritten, runs_step, step_unwritten
@@ -225,3 +233,83 @@ mod _ {room : Routine → ℕ} (build : Build (arm64 room))
         let m = (a.1 next step).1 [] in
         k next (ap (λ (z : Model). z.pc) m) (ap (λ (z : Model). z.regs) m) (ap (λ (z : Model). z.sp) m)
           (ap (λ (z : Model). z.tpidrEl0) m) (step_unwritten image rights cpu next step)
+
+-- A byte outside what the model wrote is the same before and after.
+kept_byte : (image : Image) (rights : Rights) (cpu last : Cpu Registers) (s1 s2 : Model)
+    → Stands image rights cpu s1 → Stands image rights last s2
+    → ((a : ℕ) → cpu.bytes a < 256) → Holds cpu.bytes image.bytes
+    → ((a : ℕ) → last.bytes a < 256) → Holds last.bytes image.bytes
+    → (n : ℕ) → n < 2 ^ 64 → Mem-read8 s2.mem (n # 64) ≡ Mem-read8 s1.mem (n # 64)
+    → (o : Option ℕ) → image.bytes n ≡ o → last.bytes n ≡ cpu.bytes n
+kept_byte image rights cpu last s1 s2 st1 st2 lo1 im1 lo2 im2 n lt same none e =
+    stands_byte image rights last s2 st2 n e lt (lo2 n)
+      ∙ ap Bits.toNat same
+      ∙ sym (stands_byte image rights cpu s1 st1 n e lt (lo1 n))
+kept_byte image rights cpu last s1 s2 st1 st2 lo1 im1 lo2 im2 n lt same (some v) e = im2 n v e ∙ sym (im1 n v e)
+
+mod _ {room : Routine → ℕ} (build : Build (arm64 room))
+    (spawn_code : (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+        → AllCode (lift build.host.image rights cpu fails).mem (0x4102fc # 64) spawnWords) where
+
+  -- From after the `msr` to the thread's function: `__rt_set_stack` fills the runtime words and sets
+  -- x28, then `blr x16` with x0 = the argument, x19/x20 = the region, x30 = 0x410818.
+  pub call_runs : {Then : Condition build} (readable writable : ℕ → Bool) (cpu : Cpu Registers)
+      → cpu.registers.pc ≡ 0x4107ec # 64 → Bits.toNat cpu.registers.sp % 16 ≡ 0
+      → 0x440490 + 64 ≤ Bits.toNat cpu.registers.tpidr
+      → Bits.toNat cpu.registers.sp + 64 ≡ Bits.toNat cpu.registers.tpidr
+      → ((n : ℕ) → Bits.toNat cpu.registers.tpidr - 64 ≤ n → n < Bits.toNat cpu.registers.tpidr
+          → (is_code build.host.image n ≡ false) × (writable n ≡ true))
+      → ((i : ℕ) → i < 8 → readable (0x410840 + i) ≡ true)
+      → ((last : Cpu Registers)
+          → last.registers.pc ≡ cpu.registers.regs (16 # 5)
+          → last.registers.regs (30 # 5) ≡ 0x410818 # 64
+          → last.registers.regs (28 # 5) ≡ cpu.registers.regs (15 # 5) + 0x30000 # 64
+          → last.registers.regs (0 # 5) ≡ cpu.registers.regs (17 # 5)
+          → last.registers.regs (19 # 5) ≡ cpu.registers.regs (15 # 5)
+          → last.registers.regs (20 # 5) ≡ cpu.registers.regs (14 # 5)
+          → last.registers.sp ≡ cpu.registers.sp
+          → last.registers.tpidr ≡ cpu.registers.tpidr
+          → ((n : ℕ) → (ltb n (Bits.toNat cpu.registers.tpidr - 64) || leb (Bits.toNat cpu.registers.tpidr) n) ≡ true
+              → last.bytes n ≡ cpu.bytes n)
+          → Unwritten (plain readable writable) cpu last
+          → RunsTo build (plain readable writable) Then last)
+      → RunsTo build (plain readable writable) Then cpu
+  unfolding lift gam val jump AArch64.Proofs.Sym.wrv AArch64.Syntax.Reg-lr BitVec.ofNat BitVec.toNat BitVec.add
+  call_runs readable writable cpu pc al tp_room sp_eq tw rd k =
+      let image = build.host.image in
+      let rights = plain readable writable in
+      let r = cpu.registers.regs in
+      let b = lift image rights cpu [] in
+      let F = fits_c {room = room} build spawn_code readable writable cpu tp_room sp_eq al tw rd in
+      let S = shape_of image rights {s = b} (λ _. refl) in
+      let safe = safe_c {room = room} build spawn_code readable writable cpu tp_room sp_eq al tw rd in
+      knows_image λ hi0.
+      runs_sym build readable writable F S safe 20 (0x410814 # 64) (atB r (0x4107ec # 64)) (cC r)
+        (st_b {room = room} build spawn_code rights cpu (0x4107ec # 64) pc) (cc_run r) λ l1 st1 u1.
+      runs_step build readable writable F S safe (cC r) _ st1 (cc_blr r) λ last st2 u2.
+      knows_image λ hi1.
+      let m = st2 [] in
+      let lits = cc_lit4 r in
+      let cl = cc_lits r in
+      let tp = Bits.toNat cpu.registers.tpidr in
+      let kept : (n : ℕ) → (ltb n (tp - 64) || leb tp n) ≡ true → last.bytes n ≡ cpu.bytes n =
+          λ n o. by_test (ltb n (2 ^ 64))
+            (λ lt.
+              let lt2 : n < 2 ^ 64 = grind_qf only lt in
+              let o2 : (ltb (Bits.toNat (n # 64)) (Bits.toNat b.tpidrEl0 - 64) || leb (Bits.toNat b.tpidrEl0) (Bits.toNat (n # 64))) ≡ true =
+                  grind (o, lt2) in
+              kept_byte image rights cpu last b (gam b (jump (wrv (cC r) Reg-lr (lit (0x410818 # 64))) (r (16 # 5)))) (λ _. refl) st2 hi0.0 hi0.1 hi1.0 hi1.1 n lt2
+                (win_out b (cC r).ws (n # 64) (cc_win r) (grind tp_room) o2)
+                (image.bytes n) refl)
+            (λ ge. u2 n (grind_qf only ge) ∙ u1 n (grind_qf only ge)) in
+      k last
+        (ap (λ (z : Model). z.pc) m)
+        (ap (λ (z : Model). z.regs (30 # 5)) m)
+        (ap (λ (z : Model). z.regs (28 # 5)) m ∙ ap (val b) lits.3 ∙ cc_x28 r)
+        (ap (λ (z : Model). z.regs (0 # 5)) m ∙ ap (val b) lits.0 ∙ cc_x0 r)
+        (ap (λ (z : Model). z.regs (19 # 5)) m ∙ ap (val b) lits.1 ∙ cc_x19 r)
+        (ap (λ (z : Model). z.regs (20 # 5)) m ∙ ap (val b) lits.2 ∙ cc_x20 r)
+        (ap (λ (z : Model). z.sp) m ∙ ap (val b) cl.3 ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt cpu.registers.sp)))
+        (ap (λ (z : Model). z.tpidrEl0) m)
+        kept
+        (λ n nw. u2 n nw ∙ u1 n nw)
