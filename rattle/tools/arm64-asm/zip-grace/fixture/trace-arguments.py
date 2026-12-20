@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the linked argument stores against the actual launch stack."""
+"""Check the linked startup against the actual launch stack."""
 import ctypes
 import hashlib
 import os
@@ -19,6 +19,7 @@ PTRACE_O_EXITKILL = 1 << 20
 PTRACE_SYSCALL_INFO_ENTRY = 1
 PTRACE_SYSCALL_INFO_EXIT = 2
 NT_ARM_TLS = 0x401
+NT_PRSTATUS = 1
 
 libc = ctypes.CDLL(None, use_errno=True)
 raw_ptrace = libc.ptrace
@@ -44,6 +45,14 @@ def tls_pointer(pid):
     ptrace(PTRACE_GETREGSET, pid, NT_ARM_TLS, ctypes.byref(buffer))
     assert buffer.length == ctypes.sizeof(value), buffer.length
     return value.value
+
+
+def general_registers(pid):
+    values = (ctypes.c_uint64 * 34)()
+    buffer = Iovec(ctypes.addressof(values), ctypes.sizeof(values))
+    ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, ctypes.byref(buffer))
+    assert buffer.length == ctypes.sizeof(values), buffer.length
+    return values
 
 
 def stack_mapping(pid):
@@ -93,6 +102,7 @@ def trace(exe, stream, output, populated):
     sizing_buffer = soft = expected_probe = None
     before_probe = None
     probe_answered = False
+    sigpipe_ignored = False
     pid = os.fork()
     if pid == 0:
         try:
@@ -124,6 +134,7 @@ def trace(exe, stream, output, populated):
             assert (argc, envc) == ((4, 2) if populated else (1, 0)), (argc, envc)
             assert tls == 0x47eff0, tls
             assert probe_answered and expected_probe is not None
+            assert sigpipe_ignored
             print(f"argc={argc} envc={envc} stack-top={selected:#x} argv={argv:#x} envp={envp:#x} tls={tls:#x} exit={os.WEXITSTATUS(status)}")
             return os.WEXITSTATUS(status)
         if os.WIFSIGNALED(status):
@@ -164,6 +175,20 @@ def trace(exe, stream, output, populated):
             if pc - 4 == 0x410618 and number == 135:
                 assert args[:4] == [3, expected_probe, 0, 8], (args, expected_probe)
                 before_probe = stack_mapping(pid)
+            if pc - 4 == 0x4104ec:
+                assert probe_answered and _sp == sp
+                assert number == 134 and args[:4] == [signal.SIGPIPE, 0x440000, 0, 8]
+                assert ptrace(PTRACE_PEEKDATA, pid, args[1]) == 1
+                limit_register = expected_probe + 0x31000
+                registers = general_registers(pid)
+                assert registers[28] == limit_register, (registers[28], limit_register)
+                assert registers[30] == 0x410030
+                assert tls_pointer(pid) == tls
+                stack_top = max(selected, sp)
+                contents = [ptrace(PTRACE_PEEKDATA, pid, address)
+                            for address in range(0x47efb0, 0x47efe0, 8)]
+                assert contents == [limit_register, limit_register, stack_top, 1,
+                                    limit_register, stack_top], contents
         elif op == PTRACE_SYSCALL_INFO_EXIT:
             result, is_error = struct.unpack_from("=qB", info, 24)
             if pc - 4 == 0x4103e4 and pending == 261:
@@ -185,6 +210,10 @@ def trace(exe, stream, output, populated):
                 assert after_probe == (start, before_probe[1]), (before_probe, after_probe, expected_probe)
                 probe_answered = True
                 print(f"prlimit={soft} clamp={limit} probe={expected_probe:#x} result={result} stack={before_probe[0]:#x}->{start:#x}")
+            if pc - 4 == 0x4104ec and pending == 134:
+                assert result == 0 and not is_error, (result, is_error)
+                sigpipe_ignored = True
+                print(f"SIGPIPE ignored at {pc - 4:#x}, restored SP={sp:#x}, stack TLS checked")
             pending = None
         else:
             raise ValueError(f"unexpected syscall trace operation {op}")

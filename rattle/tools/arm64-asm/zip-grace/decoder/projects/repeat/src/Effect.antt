@@ -1,0 +1,128 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The four unaligned stores must reflect the original 32 bytes, even
+-- though the destination overwrites part of the source.
+use AArch64.Memory.{Mem-read64, Mem-read8, Mem-write64, Mem-writeSized, Mem-perm, vmMetaUnit}
+use AArch64.Ops.{X64, MemWidth-bytes}
+use AArch64.Proofs.Area.{cells_writeSized_away}
+use AArch64.Proofs.Mem.{Outside, ne_of_outside, add_add}
+use AArch64.Proofs.Sym.{
+    Val, rel, lit, arg, tls, Wr, gam, applyW, val, inFrame, extF, perm_ws, and_true
+}
+use AArch64.State.{CpuState}
+use GraceZipFill.Memory.{M}
+use GraceZipCopy.Memory.{Written, append, word}
+use GraceZipRepeat.Body.{window, plan, get, last}
+use GraceZipRepeat.Loaded.{Ready}
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{
+  Nat, Bool, List, [], ◌∷◌, true, false, ◌&&◌, addBits, addNat, subBits, refl,
+  ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌
+}
+from std.Path use ◌∙◌
+from native.List use drop
+
+abbrev pub dst : Bits 64
+dst = window + 3 # 64
+
+unfoldable stack : Val → Nat → Bool
+stack (rel c) n = inFrame plan c n
+stack (lit v) n = false
+stack (arg v) n = false
+stack (tls v) n = false
+
+unfoldable private : List Wr → Bool
+private [] = true
+private (x ∷ xs) = stack x.a (MemWidth-bytes x.w) && private xs
+
+mod _ {Os : Type 0} (s : CpuState Os (Unit {0})) where
+  abbrev off : Bits 64 → Type 0
+  off p = Outside (s.sp - 768 # 64) 768 p
+
+  away : (a : Val) (n : Nat) → stack a n ≡ true → (p : Bits 64) → off p → Outside (val s a) n p
+  unfolding stack val inFrame BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+  away (rel c) n h p hp = grind (BitVec.toNat_lt c, BitVec.toNat_lt p, BitVec.toNat_lt s.sp)
+  away (lit v) n h p hp = absurd cc
+  away (arg v) n h p hp = absurd cc
+  away (tls v) n h p hp = absurd cc
+
+  untouched : (xs : List Wr) → private xs ≡ true → (p : Bits 64) → off p →
+    (applyW s xs).cells p ≡ s.mem.cells p
+  unfolding applyW private
+  untouched [] h p hp = refl
+  untouched (x ∷ xs) h p hp =
+    let pair = and_true _ _ h in
+    cells_writeSized_away (applyW s xs) x.w (val s x.a) (val s x.v) p
+       (λ i lt. ne_of_outside _ p _ i (away x.a _ pair.0 p hp) lt)
+       ∙ untouched xs pair.1 p hp
+
+  rights : (xs : List Wr) (p : Bits 64) → Mem-perm (applyW s xs) p ≡ Mem-perm s.mem p
+  unfolding applyW
+  rights [] p = refl
+  rights (x ∷ xs) p = perm_ws (applyW s xs) x.w (val s x.a) (val s x.v) p ∙ rights xs p
+
+  abbrev before : List Wr
+  before = drop 5 (last s).ws
+
+  frame_only : private before ≡ true
+  unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run get extF private stack
+  frame_only = refl
+
+  abbrev put : M → Nat → M
+  put m n = Mem-write64 m (dst + n # 64) (Mem-read64 s.mem (window + n # 64))
+
+  abbrev m0 : M
+  m0 = applyW s before
+
+  abbrev moved : M
+  moved = put (put (put (put m0 0) 8) 16) 24
+
+  abbrev to : Bits 64
+  to = s.sp + 0xfffffffffffffdb8 # 64
+
+  abbrev pub final : CpuState Os (Unit {0})
+  final = gam s (last s)
+
+  writes : final.mem ≡ Mem-write64 moved to (6 # 64)
+  unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run get extF gam val applyW
+  writes = refl
+
+  pub perms : (p : Bits 64) → Mem-perm final.mem p ≡ Mem-perm s.mem p
+  unfolding gam
+  perms p = rights (last s).ws p
+
+  abbrev original : Nat → Bits 8
+  original j = Mem-read8 s.mem (window + j # 64)
+
+  copy32 : Written m0 moved dst 32 original
+  unfolding BitVec.add BitVec.ofNat BitVec.toNat
+  copy32 =
+    append (append (append
+      (word m0 s.mem dst window original (λ j lt. refl))
+      (word _ s.mem (dst + 8 # 64) (window + 8 # 64) (λ j. original (8 + j))
+         (λ j lt. rw (add_add window 8 j) refl)) omega)
+      (word _ s.mem (dst + 16 # 64) (window + 16 # 64) (λ j. original (16 + j))
+         (λ j lt. rw (add_add window 16 j) refl)) omega)
+      (word _ s.mem (dst + 24 # 64) (window + 24 # 64) (λ j. original (24 + j))
+         (λ j lt. rw (add_add window 24 j) refl)) omega
+
+  last_store : (p : Bits 64) → off p → final.mem.cells p ≡ moved.cells p
+  unfolding Mem-writeSized MemWidth-bytes BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+  last_store p hp =
+    rw writes (cells_writeSized_away moved X64 to (6 # 64) p
+      (λ i lt. ne_of_outside to p 8 i (omega (BitVec.toNat_lt p, BitVec.toNat_lt s.sp)) lt))
+
+  pub outside : (p : Bits 64) → off p → Outside dst 32 p →
+      final.mem.cells p ≡ s.mem.cells p
+  outside p hp out =
+    last_store p hp ∙ copy32.outside p out ∙ untouched before frame_only p hp
+
+  pub inside : Ready s → (j : Nat) → j < 32 →
+      Mem-read8 final.mem (dst + j # 64) ≡ Mem-read8 s.mem (window + j # 64)
+  unfolding Mem-read8 BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+  inside h j lt = rw (last_store (dst + j # 64) (omega (h.high, BitVec.toNat_lt s.sp))) (copy32.inside j lt)
+
+  pub prefix : Ready s → (j : Nat) → j < 3 →
+      Mem-read8 final.mem (window + j # 64) ≡ Mem-read8 s.mem (window + j # 64)
+  unfolding Mem-read8 BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+  prefix h j lt = rw (outside (window + j # 64) (omega (h.high, BitVec.toNat_lt s.sp)) omega) refl

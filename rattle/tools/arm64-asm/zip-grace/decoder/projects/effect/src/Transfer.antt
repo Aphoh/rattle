@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A successful iteration for the MIR memory model. The load runs before the
+-- store. The same block can supply both accesses even when they overlap.
+from GraceZipEffect.Guard use guard
+from GraceZipEffect.Memory use Footprint, ask, scope, save, offset
+from GraceZipEffect.Run use Run, local
+from GraceZipEffect.Storage use Room, opened
+from GraceZipEffect.Trace use copy32
+use GraceZipEffect.Pair as Pair
+from GraceZipMir26.Empty use arm
+from Prim.Native.Nat use ℕ, suc
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use choose_nans, or_fault
+from RattleFunction.Operations use MayFollow, touched_after
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Syntax use non_null, generic
+from RattleLanguage.Value use Pointer, Value, ptr, has_nan
+from RattleMachine.Thread use Computation, Caller
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use done
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from std.Bool use true, false
+from std.List use List
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+pub record Reads (s : Setting) (m : Memory) (src : Pointer) : Type 0 where
+  pub visible : MayFollow s m src
+  pub bytes : Bytes
+  pub loaded : load_bytes m src 32 1 ≡ done bytes
+
+pub record Writes (s : Setting) (m : Memory) (dst : Pointer) (bs : Bytes) : Type 0 where
+  pub visible : MayFollow s m dst
+  pub changed : Memory
+  pub stored : store_bytes m dst 32 1 bs ≡ done changed
+
+mod _ (p : Processor) (s : Setting) (callers : List Caller) (Goal : State p → Type 0) where
+  abbrev pub read : State p → Pointer → Bytes → State p
+  read x src bs = record x {
+    steps = suc x.steps;
+    touched = touched_after (plain_access (load src 32 1) bs) x.touched
+  }
+
+  abbrev pub written : State p → Pointer → Bytes → Memory → State p
+  written x dst bs m = record x {
+    steps = suc x.steps; memory = m;
+    touched = touched_after (plain_access (store dst 32 1 bs) tt) x.touched
+  }
+
+  pub fetch : (x : State p) (src : Pointer) (r : Reads s x.memory src) (k : Bytes → Computation) →
+      Run p s callers Goal (read x src r.bytes) (k r.bytes) →
+      Run p s callers Goal x (ask (load src 32 1) k)
+  fetch x src r k h = local p s callers Goal x (load src 32 1) k tt r.visible
+      (λ _. (r.bytes, x.memory)) (λ _. rw r.loaded refl) (λ _. h)
+
+  pub emit : (x : State p) (dst : Pointer) (bs : Bytes) (w : Writes s x.memory dst bs) (t : Computation) →
+      Run p s callers Goal (written x dst bs w.changed) t →
+      Run p s callers Goal x (ask (store dst 32 1 bs) (λ _. t))
+  emit x dst bs w t h = local p s callers Goal x (store dst 32 1 bs) (λ _. t) tt w.visible
+      (λ _. (tt, w.changed)) (λ _. rw w.stored refl) (λ _. h)
+
+  mod _ (c : Context) (f : Footprint (arm c)) (a b : ℕ) where
+    abbrev size : ℕ
+    size = f.slot.size
+    abbrev align : ℕ
+    align = f.slot.align
+
+    pub record Space (x : State p) : Type 0 where
+      pub first : Room s x.memory size align a
+      pub second : (j : ℕ) → Room s (opened x.memory j size a) size align b
+
+    abbrev pub skip : State p → ℕ → ℕ → State p
+    skip x = Pair.after p s callers Goal c f x a b
+
+    mod _ (q : Pointer) (src dst : ℕ) (x : State p) where
+      abbrev src_ptr : Pointer
+      src_ptr = offset q src
+      abbrev to : Pointer
+      to = offset q dst
+
+      pub record Plan : Type 0 where
+        pub valid : has_type (arm c) (ptr q) non_null ≡ true
+        pub opening : Space x
+        pub input : (j k : ℕ) → Reads s (skip x j k).memory src_ptr
+        pub v : Value
+        pub decode : (j k : ℕ) → f.block.decode (input j k).bytes ≡ some v
+        pub typed : has_type (arm c) v (generic 9) ≡ true
+        pub ordinary : has_nan v ≡ false
+        pub out : Bytes
+        pub encode : f.block.encode 0 v ≡ some out
+        pub reopen : (j k : ℕ) → Space (read (skip x j k) src_ptr (input j k).bytes)
+        pub output : (j k l m : ℕ) →
+          Writes s (skip (read (skip x j k) src_ptr (input j k).bytes) l m).memory to out
+
+      mod _ (h : Plan) where
+        abbrev received : ℕ → ℕ → State p
+        received j k = read (skip x j k) src_ptr (h.input j k).bytes
+
+        abbrev pub result : ℕ → ℕ → ℕ → ℕ → State p
+        result j k l m = written (skip (received j k) l m) to h.out (h.output j k l m).changed
+
+        pub run : (t : Computation) →
+            ((j k l m : ℕ) → Run p s callers Goal (result j k l m) t) →
+            Run p s callers Goal x (copy32 c f q src dst t)
+        run t next =
+          let put = λ (v : Value). choose_nans (some v) >>= λ n. save (arm c) f to (f.block.encode n v) t in
+          let apply_value = λ (v : Value). guard (has_type (arm c) v (generic 9)) (scope (arm c) f (put v)) in
+          let take = λ (bs : Bytes). or_fault (f.block.decode bs) >>= apply_value in
+          rw h.valid (
+            Pair.run p s callers Goal c f x a b (ask (load src_ptr 32 1) take)
+              h.opening.first h.opening.second λ j k.
+            fetch (skip x j k) src_ptr (h.input j k) take (
+              simp (h.decode j k, pure-bind, h.typed) (
+                Pair.run p s callers Goal c f (received j k) a b (put h.v)
+                  (h.reopen j k).first (h.reopen j k).second λ l m.
+                simp (h.ordinary, pure-bind, h.encode)
+                  (emit (skip (received j k) l m) to h.out (h.output j k l m) t (next j k l m)))))

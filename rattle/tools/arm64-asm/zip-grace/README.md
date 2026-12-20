@@ -33,6 +33,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
 - `stack-probe.patch` adds the native process step for the single-threaded
   64 KiB stack probe and checks its simulation. The simulation has explicit
   premises for the native stack layout and the shared stack claim.
+- `spanning-probe.patch` admits a 64 KiB probe whose eight-byte read crosses
+  a page boundary if the full read succeeds after growth. It checks the
+  executable runner and the process relation, and preserves the 4 KiB rule.
 - `zip-argtail-check` checks a native modeled startup path from every accepted
   launch through `__rt_arguments` to entry of `__rt_find_tls` at `0x410258`.
   It covers empty and nonempty argument and environment vectors and checks
@@ -49,18 +52,41 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   on the computed stack reservation. It covers every modeled 112-byte
   `sysinfo` reply. When the checked stack-size comparison takes the probe
   branch, `reaches_probe` follows the actual instructions to the syscall.
+- `zip-startup-return-check` continues a launch through the first successful
+  growth probe and restores the call frame at `_start` address `0x41002c`.
+  The stack comparison, lowest mapping address, and Linux soft-limit checks
+  are explicit premises. The theorem preserves code and the read-only
+  signal action data used by the next call.
+- `zip-launch-main-check` composes the launch and successful growth path
+  with the linked SIGPIPE syscall. It reaches `__rt_main` at `0x410dd0`
+  with the restored launch SP, initialized TLS, and link register
+  `0x410034`, and fetches its first stack instruction.
+- `zip-probe-retry-check` checks the linked `EFAULT` loop, its capped
+  halving rule, and the `BRK` endpoint. The relational refusal requires
+  an unreadable probe. In the executable runner, the growth attempt
+  also needs to fail for the refusal to be selected.
 - `zip-svc-check` checks all 49,152 aligned words in the executable mapping
   and proves that a finite modeled process trace stays single threaded if
   each executed `RET` targets a continuation of a certified direct call.
   The checked PC cover accounts for both ordinary and blocking syscall
   replies and the 64 KiB stack probe.
+- `zip-return-slot-syscalls-check` checks the saved link word across
+  process steps, given the actual store, syscall buffer, or mapping
+  exclusions. Its linked instruction inventory classifies 95 return
+  sites. Establishing those exclusions for the complete program is open.
+- `zip-exit-check` follows the exact continuation at `0x410034` through
+  masking `x0` and `exit_group` at `0x41003c`, given a returned byte
+  and intact text.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer
 represents the file bytes as integers, and ELF parsing is in AnTT. The final
-process proof still needs to compose startup through the stack claim,
-connect the program's MIR and runtime calls to the native steps, and prove
-the syscall reachability invariant for every execution.
+process proof still needs to compose startup retry paths, connect the
+program's MIR and runtime calls to the native steps, and prove the syscall
+reachability invariant for every execution.
+
+The [decoder replay](decoder/) checks the leaf and repeat routines,
+their captured optimized MIR, and the linked memory helpers.
 
 The [native logs](fixture/) record runs of the same ELF on a Grace CPU with
 65,536-byte pages. The independent fixture uses Python's zlib to generate
@@ -71,6 +97,8 @@ inputs. To rerun those and the stdin and stdout error cases on Grace, use
 The native startup trace also checks the stored auxiliary-vector address,
 the thread pointer at `0x47eff0`, its zeroed TLS region, and the probe and
 stack mapping derived from the native `prlimit64` and `sysinfo` replies.
+It checks the restored SP, updated TLS words, and successful SIGPIPE
+installation after stack growth.
 Given a valid compressed file, run
 `python3 fixture/trace-arguments.py /path/to/decompress /path/to/zlib-stream /tmp/decoded empty`.
 Pass `populated` in place of `empty` for the populated argument and

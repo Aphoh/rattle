@@ -1,0 +1,96 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Local writes to a bounded part of the frame. These checks depend only
+-- on offsets, even when the values being written are symbolic pointers.
+use AArch64.Memory.{Mem-perm, Mem-read64, Mem-read8, Mem-readSized, vmMetaUnit}
+use AArch64.Ops.{X64, MemWidth-bytes}
+use AArch64.Proofs.Area.{cells_writeSized_away}
+use AArch64.Proofs.Mem.{Outside, Apart, ne_of_outside, outside_shift}
+use AArch64.Proofs.Sym.{
+    Val, rel, lit, arg, tls, Wr, gam, applyW, val, perm_ws, and_true, look_ok
+}
+use AArch64.State.{Running}
+use GraceZipFill.Memory.{M}
+use GraceZipFill.State.{Cpu}
+use GraceZipRepeat.Body.{get}
+use GraceZipNear.Setup.{Frame, fits, prep, mid, slot}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{
+  Nat, Bool, List, [], ◌∷◌, true, false, ◌&&◌, addBits, addNat, refl,
+  ◌#◌, ◌+◌, ◌≤◌, ◌≡◌
+}
+from native.Bool use leb
+from std.Path use ◌∙◌
+
+pub record Area (m m' : M) (a : Bits 64) (n : Nat) : Type 0 where
+  pub rights : (p : Bits 64) → Mem-perm m' p ≡ Mem-perm m p
+  pub outside : (p : Bits 64) → Outside a n p → m'.cells p ≡ m.cells p
+
+mod _ {m m' : M} {a : Bits 64} {n : Nat} (h : Area m m' a n) where
+  pub read : (b : Bits 64) → Apart a n b 8 → Mem-read64 m' b ≡ Mem-read64 m b
+  unfolding Mem-read8 Mem-read64
+  read b sep =
+    rw (h.outside _ (outside_shift a b n 8 0 sep omega), h.outside _ (outside_shift a b n 8 1 sep omega),
+        h.outside _ (outside_shift a b n 8 2 sep omega), h.outside _ (outside_shift a b n 8 3 sep omega),
+        h.outside _ (outside_shift a b n 8 4 sep omega), h.outside _ (outside_shift a b n 8 5 sep omega),
+        h.outside _ (outside_shift a b n 8 6 sep omega), h.outside _ (outside_shift a b n 8 7 sep omega)) refl
+
+mod _ (j n : Nat) where
+  unfoldable pub stack : Val → Nat → Bool
+  stack (rel c) k = leb j (Bits.toNat c) && leb (Bits.toNat c + k) (j + n)
+  stack (lit v) k = false
+  stack (arg v) k = false
+  stack (tls v) k = false
+
+  unfoldable pub private : List Wr → Bool
+  private [] = true
+  private (x ∷ xs) = stack x.a (MemWidth-bytes x.w) && private xs
+
+  mod _ {Os : Type 0} (s : Cpu Os) where
+    away : (a : Val) (k : Nat) → stack a k ≡ true → (p : Bits 64) →
+        Outside (s.sp + j # 64) n p → Outside (val s a) k p
+    unfolding stack val BitVec.toNat BitVec.ofNat BitVec.add
+    away (rel c) k h p hp = grind (BitVec.toNat_lt c, BitVec.toNat_lt p, BitVec.toNat_lt s.sp)
+    away (lit v) k h p hp = absurd cc
+    away (arg v) k h p hp = absurd cc
+    away (tls v) k h p hp = absurd cc
+
+    pub effect : (xs : List Wr) → private xs ≡ true → Area s.mem (applyW s xs) (s.sp + j # 64) n
+    unfolding applyW private
+    effect [] h = record {rights = λ p. refl; outside = λ p off. refl}
+    effect (x ∷ xs) h =
+      let pair = and_true _ _ h in
+      let prev = effect xs pair.1 in
+      record {
+        rights = λ p. perm_ws (applyW s xs) x.w (val s x.a) (val s x.v) p ∙ prev.rights p;
+        outside = λ p hp.
+          cells_writeSized_away (applyW s xs) x.w (val s x.a) (val s x.v) p
+            (λ i lt. ne_of_outside _ p _ i (away x.a _ pair.0 p hp) lt)
+            ∙ prev.outside p hp
+      }
+
+mod _ {Os : Type 0} (s : Cpu Os) where
+  pub prep_writes : Area s.mem (gam s (prep s)).mem (s.sp + 192 # 64) 40
+  unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run get gam private stack
+  prep_writes = effect 192 40 s (prep s).ws refl
+
+  pub mid_writes : Area s.mem (gam s (mid s)).mem (s.sp + 264 # 64) 24
+  unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run get gam private stack
+  mid_writes = effect 264 24 s (mid s).ws refl
+
+  pub saved_ptr : Frame s → Mem-read64 (gam s (prep s)).mem (s.sp + 200 # 64) ≡ slot s 0
+  unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run get gam val Mem-readSized
+  saved_ptr h = look_ok (fits s h) (prep s).ws X64 (rel (200 # 64)) (lit (slot s 0)) refl
+
+  pub renew : (t : Cpu Os) (j n : Nat) → Frame s → t.status ≡ Running → t.sp ≡ s.sp → j + n ≤ 768 →
+      Area s.mem t.mem (s.sp + j # 64) n → Frame t
+  unfolding BitVec.toNat BitVec.ofNat BitVec.add
+  renew t j n h r sp small area =
+    let a = h.high in
+    let b = h.roof in
+    record {
+      intact = λ p lo hi. area.outside p omega ∙ h.intact p lo hi;
+      room = λ i lt. area.rights _ ∙ rw sp (h.room i lt);
+      aligned = rw sp h.aligned; high = rw sp h.high; roof = rw sp h.roof; running = r
+    }

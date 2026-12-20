@@ -1,0 +1,480 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Process use LinuxState, LinuxSvc, Proc, inRange, mapAnon, ret, setOs
+from AArch64.Memory use
+    Mem, Mem-canExec, Mem-canRead, Mem-perm, Mem-read8, Mem-read32, Mem-readSized, Mem-write8, Mem-write64,
+    Mem-writeSized, Option-frozen, Option-r, Option-x, Perm-rw, vmMetaUnit
+from AArch64.Ops use X64, MemWidth-bytes
+from AArch64.Proofs.Area use allPerm_same, readSized_same
+from AArch64.Proofs.Mem use Outside, add_add, allPerm_of, canRead_unit, ne_of_outside, perm_write64, toNat_add
+from AArch64.Proofs.Sym use AllCode, Fits, HasWord, Sym, applyW, arg, flagsOf, gam, lit, rel, run_ok, steps_app, symTo, val
+from AArch64.Semantics use Steps, exec_svc, fetchMem, step, wrapSvcState
+from AArch64.Syntax use system
+from AArch64.State use Running
+from Arm64.AddStart use add0
+from AArch64.State use setMem
+from Arm64Refinement.A64MapSim use anon_in, anon_out
+from Arm64Refinement.ArithPreClaim use claimAfterSvc, claim2Words, claim2_einval_run, einvalP
+from Arm64Refinement.PostClaim use freshAt, post1_run, postClaimP, setStackInit
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌, zero, suc
+from X86.Base.Bits use Bits, toNat
+from X86.Init use eqBits, ◌#◌, ◌==◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from std.Bool use false, true
+from native.Bool use ltb
+from std.List use List, [], ◌∷◌
+from native.List use length
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, subst, ◌≡◌, ◌∙◌
+from ZipGraceProbeOutput use grace_set_stack_plan, grace_set_stack_run, grown_answer
+from ZipGraceStart use launch_cpu, loaded_code, words_at
+from AArch64.Linux.Abi use k64, pageBytes
+from AArch64.Linux.Load use Launch, cell, launchOk, pageDown, segCell, start
+from AArch64.Linux.Process use pages
+from GraceZipElf.Fresh use image, image_of, parsed, segment_of, stack_above_image
+from Arm64Refinement.PostClaim use postClaimWords
+
+cells_write8_else : (m : Mem Unit) (a b : Bits 64) (v : Bits 8) → (b == a) ≡ false
+    → (Mem-write8 m a v).cells b ≡ m.cells b
+unfolding Mem-write8
+cells_write8_else m a b v h = rw (h) refl
+
+pub cells_write64_outside : (m : Mem Unit) (a b : Bits 64) (v : Bits 64) → Outside a 8 b
+    → (Mem-write64 m a v).cells b ≡ m.cells b
+unfolding Mem-write64
+cells_write64_outside m a b v h =
+    simp (cells_write8_else, ne_of_outside a b 8 0 h omega, ne_of_outside a b 8 1 h omega,
+      ne_of_outside a b 8 2 h omega, ne_of_outside a b 8 3 h omega,
+      ne_of_outside a b 8 4 h omega, ne_of_outside a b 8 5 h omega,
+      ne_of_outside a b 8 6 h omega, ne_of_outside a b 8 7 h omega) refl
+
+-- The six actual stores in execution order, at the pinned TLS pointer.
+abbrev pub stack_tls_memory : Mem Unit → (limit top : Bits 64) → Mem Unit
+stack_tls_memory m limit top =
+    let m1 = Mem-write64 m (0x47efd0 # 64) limit in
+    let m2 = Mem-write64 m1 (0x47efd8 # 64) top in
+    let m3 = Mem-write64 m2 (0x47efb0 # 64) limit in
+    let m4 = Mem-write64 m3 (0x47efb8 # 64) limit in
+    let m5 = Mem-write64 m4 (0x47efc0 # 64) top in
+    Mem-write64 m5 (0x47efc8 # 64) (1 # 64)
+
+pub stack_tls_frame : (m : Mem Unit) (limit top b : Bits 64)
+    → (toNat b < 0x47efb0) ⊎ (0x47efe0 ≤ toNat b)
+    → (stack_tls_memory m limit top).cells b ≡ m.cells b
+unfolding BitVec.ofNat BitVec.toNat
+stack_tls_frame m limit top b outside =
+    let m1 = Mem-write64 m (0x47efd0 # 64) limit in
+    let m2 = Mem-write64 m1 (0x47efd8 # 64) top in
+    let m3 = Mem-write64 m2 (0x47efb0 # 64) limit in
+    let m4 = Mem-write64 m3 (0x47efb8 # 64) limit in
+    let m5 = Mem-write64 m4 (0x47efc0 # 64) top in
+    let side : (a : Bits 64) → 0x47efb0 ≤ toNat a → toNat a + 8 ≤ 0x47efe0 → Outside a 8 b =
+        λ a lo hi. elim outside [
+          inl left ↦ grind (left, lo, hi, BitVec.toNat_lt b)
+        | inr right ↦ grind (right, lo, hi, BitVec.toNat_lt b)
+        ] in
+    cells_write64_outside m5 (0x47efc8 # 64) b (1 # 64) (side _ omega omega)
+      ∙ cells_write64_outside m4 (0x47efc0 # 64) b top (side _ omega omega)
+      ∙ cells_write64_outside m3 (0x47efb8 # 64) b limit (side _ omega omega)
+      ∙ cells_write64_outside m2 (0x47efb0 # 64) b limit (side _ omega omega)
+      ∙ cells_write64_outside m1 (0x47efd8 # 64) b top (side _ omega omega)
+      ∙ cells_write64_outside m (0x47efd0 # 64) b limit (side _ omega omega)
+
+pub pinned_tls_writes : (s : LinuxState) → s.tpidrEl0 ≡ 0x47eff0 # 64
+    → applyW s (grace_set_stack_run (s.regs (12 # 5)) (s.regs (13 # 5))).0.ws
+      ≡ stack_tls_memory s.mem (s.regs (12 # 5)) (s.regs (13 # 5))
+unfolding applyW val Mem-writeSized BitVec.add BitVec.ofNat BitVec.toNat
+pinned_tls_writes s tp = rw ((grace_set_stack_run (s.regs (12 # 5)) (s.regs (13 # 5))).5, tp) refl
+
+-- Only the touched stack slice and TLS slot permissions are required.
+pub record ReturnFrame (s : LinuxState) (saved_fp : Bits 64) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub low : 0x490000 ≤ toNat s.sp
+    pub high : toNat s.sp + 128 < 2 ^ 64
+    pub tp : s.tpidrEl0 ≡ 0x47eff0 # 64
+    pub stack_rw : (i : ℕ) → i < 16 → Mem-perm s.mem (BitVec.add s.sp (i # 64)) ≡ some Perm-rw
+    pub tls_rw : (i : ℕ) → i < 64 → Mem-perm s.mem ((0x47efb0 + i) # 64) ≡ some Perm-rw
+    pub fp : Mem-readSized s.mem X64 false s.sp ≡ saved_fp
+    pub lr : Mem-readSized s.mem X64 false (BitVec.add s.sp (8 # 64)) ≡ 0x41002c # 64
+    pub claim_code : AllCode s.mem (0x4105fc # 64) claim2Words
+    pub return_code : AllCode s.mem (0x41063c # 64) postClaimWords
+    pub setup_code : AllCode s.mem (0x4104f4 # 64) (words_at 0x4104f4 8)
+
+claim_return_fits : (s : LinuxState) (fp : Bits 64) → ReturnFrame s fp → Fits einvalP s
+unfolding einvalP AArch64.Proofs.Sym.AllRw AArch64.Proofs.Sym.AllRo AArch64.Proofs.Sym.AllKnown AArch64.Proofs.Sym.AllOut
+claim_return_fits s fp frame = record {
+    aligned = frame.aligned; base = omega; low_lt = omega;
+    room = inr (omega frame.low); roof = omega (frame.high);
+    frame = λ _ bound. absurd (omega bound); code = frame.claim_code;
+    rws = tt; ros = tt; known = tt;
+    tls_roof = omega (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ bound. absurd (omega bound); tls_rw = λ _ bound. absurd (omega bound);
+    tls_low = λ bound. absurd (omega bound); tls_frame = λ bound. absurd (omega bound); tls_out = λ _. tt;
+}
+
+post_claim_fits : (s : LinuxState) (fp : Bits 64) → ReturnFrame s fp → Fits (postClaimP fp (0x41002c # 64)) s
+unfolding postClaimP AArch64.Proofs.Sym.AllRw AArch64.Proofs.Sym.AllRo AArch64.Proofs.Sym.AllOut AArch64.Proofs.Sym.AllKnown val BitVec.sub BitVec.ofNat BitVec.toNat
+post_claim_fits s fp frame = record {
+    aligned = frame.aligned; base = omega; low_lt = omega;
+    room = inr (omega frame.low); roof = omega (frame.high);
+    frame = λ i bound.
+        let sub0 : BitVec.sub s.sp (0 # 64) ≡ s.sp = BitVec.ext _ _ (grind (BitVec.toNat_lt s.sp)) in
+        subst (λ b. Mem-perm s.mem (BitVec.add b (i # 64)) ≡ some Perm-rw) (sym sub0) (frame.stack_rw i bound);
+    code = frame.return_code; rws = tt; ros = tt;
+    known = (rw (add0 s.sp) frame.fp, (frame.lr, tt));
+    tls_roof = omega (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ bound. absurd (omega bound); tls_rw = λ _ bound. absurd (omega bound);
+    tls_low = λ bound. absurd (omega bound); tls_frame = λ bound. absurd (omega bound); tls_out = λ _. tt;
+}
+
+setup_fits : (s : LinuxState) (fp : Bits 64) → ReturnFrame s fp → Fits grace_set_stack_plan s
+unfolding grace_set_stack_plan Arm64Refinement.PostClaim.pipeSetP AArch64.Proofs.Sym.AllRw AArch64.Proofs.Sym.AllRo AArch64.Proofs.Sym.AllKnown AArch64.Proofs.Sym.AllOut BitVec.sub BitVec.add BitVec.ofNat BitVec.toNat
+setup_fits s fp frame = record {
+    aligned = frame.aligned; base = omega; low_lt = omega;
+    room = inr (omega frame.low); roof = omega (frame.high);
+    frame = λ _ bound. absurd (omega bound); code = frame.setup_code;
+    rws = tt; ros = tt; known = tt;
+    tls_roof = rw (frame.tp) omega;
+    tls_base = λ _. rw (frame.tp) omega;
+    tls_rw = λ i bound. rw (frame.tp)
+        (subst (λ address. Mem-perm s.mem address ≡ some Perm-rw)
+          (BitVec.ext _ _ (grind bound)) (frame.tls_rw i bound));
+    tls_low = λ _. inr (rw (frame.tp) omega);
+    tls_frame = λ _. inl (rw (frame.tp) (omega frame.low));
+    tls_out = λ _. tt;
+}
+
+word_read_same : (m n : Mem Unit) (a : Bits 64)
+    → ((i : ℕ) → i < 4 → m.cells (BitVec.add a (i # 64)) ≡ n.cells (BitVec.add a (i # 64)))
+    → Mem-read32 m a ≡ Mem-read32 n a
+unfolding Mem-read32 Mem-read8
+word_read_same m n a same =
+    rw (same 0 omega, same 1 omega, same 2 omega, same 3 omega) refl
+
+code_same : (m n : Mem Unit) (a : Bits 64) (ws : List (Option (Bits 32)))
+    → ((i : ℕ) → i < 4 * length ws → m.cells (BitVec.add a (i # 64)) ≡ n.cells (BitVec.add a (i # 64)))
+    → AllCode n a ws → AllCode m a ws
+unfolding AllCode HasWord Mem-canExec Mem-perm
+code_same m n a [] same proof = tt
+code_same m n a (w ∷ ws) same proof =
+    let x = allPerm_same m n Option-x a 4 (λ i lt. ap (λ cell. Option-x (AArch64.Memory.cellPerm cell)) (same i (omega lt))) in
+    let word : HasWord m a w = elim w as (λ expected. HasWord n a expected → HasWord m a expected) [
+        none ↦ λ _. tt
+      | some value ↦ λ equation. word_read_same m n a (λ i lt. same i (omega lt)) ∙ equation
+      ] proof.1 in
+    let rest = code_same m n (BitVec.add a (4 # 64)) ws
+        (λ i lt. rw (add_add a 4 i) (same (4 + i) (omega lt))) proof.2 in
+    (x ∙ proof.0, word, rest)
+
+code_after_setup : (m : Mem Unit) (limit top a : Bits 64) (ws : List (Option (Bits 32)))
+    → toNat a + 4 * length ws ≤ 0x47efb0 → AllCode m a ws
+    → AllCode (stack_tls_memory m limit top) a ws
+code_after_setup m limit top a ws low ok =
+    code_same (stack_tls_memory m limit top) m a ws
+      (λ i lt.
+        let addr = BitVec.add a (i # 64) in
+        let fits : toNat addr < 0x47efb0 =
+            grind (toNat_add a (i # 64), BitVec.toNat_ofNat 64 i, low, lt) in
+        stack_tls_frame m limit top addr (inl fits)) ok
+
+saved_word_after_setup : (m : Mem Unit) (limit top a : Bits 64)
+    → 0x490000 ≤ toNat a → toNat a + 8 < 2 ^ 64
+    → Mem-readSized (stack_tls_memory m limit top) X64 false a ≡ Mem-readSized m X64 false a
+unfolding MemWidth-bytes Mem-read8
+saved_word_after_setup m limit top a lo hi =
+    readSized_same (stack_tls_memory m limit top) m X64 false a (λ i lt.
+      let addr = BitVec.add a (i # 64) in
+      let above : 0x47efe0 ≤ toNat addr =
+          grind (toNat_add a (i # 64), BitVec.toNat_ofNat 64 i, lo, hi, lt) in
+      rw (stack_tls_frame m limit top addr (inr above)) refl)
+
+pub stack_tls_permissions : (m : Mem Unit) (limit top a : Bits 64)
+    → Mem-perm (stack_tls_memory m limit top) a ≡ Mem-perm m a
+stack_tls_permissions m limit top a = simp (perm_write64) refl
+
+unchanged_frame : (s q : LinuxState) (fp : Bits 64)
+    → ReturnFrame s fp → q.sp ≡ s.sp → q.tpidrEl0 ≡ s.tpidrEl0 → q.mem ≡ s.mem → ReturnFrame q fp
+unchanged_frame s q fp f sp tp mem = record {
+    aligned = rw (sp) f.aligned; low = rw (sp) f.low; high = rw (sp) f.high;
+    tp = tp ∙ f.tp; stack_rw = λ i lt. rw (sp, mem) (f.stack_rw i lt);
+    tls_rw = λ i lt. rw (mem) (f.tls_rw i lt);
+    fp = rw (sp, mem) f.fp; lr = rw (sp, mem) f.lr;
+    claim_code = rw (mem) f.claim_code; return_code = rw (mem) f.return_code; setup_code = rw (mem) f.setup_code;
+}
+
+after_setup_frame : (s q : LinuxState) (fp limit top : Bits 64)
+    → ReturnFrame s fp → q.sp ≡ s.sp → q.tpidrEl0 ≡ s.tpidrEl0
+    → q.mem ≡ stack_tls_memory s.mem limit top → ReturnFrame q fp
+unfolding claim2Words postClaimWords words_at BitVec.toNat BitVec.ofNat
+after_setup_frame s q fp limit top f sp tp mem =
+    let keep = stack_tls_permissions s.mem limit top in
+    let e8 = toNat_add s.sp (8 # 64) in
+    record {
+      aligned = rw (sp) f.aligned; low = rw (sp) f.low; high = rw (sp) f.high;
+      tp = tp ∙ f.tp; stack_rw = λ i lt. rw (sp, mem) (keep _ ∙ f.stack_rw i lt);
+      tls_rw = λ i lt. rw (mem) (keep _ ∙ f.tls_rw i lt);
+      fp = rw (sp, mem) (saved_word_after_setup s.mem limit top s.sp f.low (omega f.high) ∙ f.fp);
+      lr = rw (sp, mem) (saved_word_after_setup s.mem limit top (BitVec.add s.sp (8 # 64))
+          (grind (e8, f.low, f.high, BitVec.toNat_ofNat 64 8))
+          (grind (e8, f.high, BitVec.toNat_ofNat 64 8)) ∙ f.lr);
+      claim_code = rw (mem) (code_after_setup s.mem limit top _ _ omega f.claim_code);
+      return_code = rw (mem) (code_after_setup s.mem limit top _ _ omega f.return_code);
+      setup_code = rw (mem) (code_after_setup s.mem limit top _ _ omega f.setup_code);
+    }
+
+restore_run : (fp : Bits 64)
+    → (s : Sym)
+      × (symTo (postClaimP fp (0x41002c # 64)) 2 (0x41002c # 64) (freshAt (0x410640 # 64)) ≡ some s)
+      × (s.pc ≡ 0x41002c # 64) × (s.sp ≡ rel (128 # 64)) × (s.ws ≡ [])
+      × (s.regs (29 # 5) ≡ lit fp) × (s.regs (30 # 5) ≡ lit (0x41002c # 64))
+      × (s.regs (28 # 5) ≡ arg (28 # 5))
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run postClaimP postClaimWords freshAt
+restore_run fp = (_, refl, refl, refl, refl, refl, refl, refl)
+
+-- From the real -EINVAL reply PC, run the success branch, setup and return.
+-- The first sixteen bytes of the frame stay intact across TLS setup and restore.
+pub returns_to_start : (s : LinuxState) (saved_fp : Bits 64)
+    → s.pc ≡ 0x41061c # 64 → s.status ≡ Running → s.regs (0 # 5) ≡ 0xffffffffffffffea # 64
+    → ReturnFrame s saved_fp
+    → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x41002c # 64)
+      × (q.sp ≡ BitVec.add s.sp (128 # 64)) × (q.tpidrEl0 ≡ 0x47eff0 # 64)
+      × (q.regs (29 # 5) ≡ saved_fp) × (q.regs (30 # 5) ≡ 0x41002c # 64)
+      × (q.regs (28 # 5) ≡ s.regs (12 # 5))
+      × (q.mem ≡ stack_tls_memory s.mem (s.regs (12 # 5)) (s.regs (13 # 5)))
+      × (q.os ≡ s.os) × (q.status ≡ Running)
+unfolding gam claimAfterSvc freshAt setStackInit applyW flagsOf val
+returns_to_start s fp pc running result frame =
+    let branch_start = claimAfterSvc s.regs (0xffffffffffffffea # 64) in
+    let initial_regs : (i : Bits 5) → val s (branch_start.regs i) ≡ s.regs i = λ i.
+        by_cases (i == 0 # 5)
+          (λ y. rw (y) (sym result ∙ sym (ap s.regs (eq_of_beq i (0 # 5) y))))
+          (λ n. rw (n) refl) in
+    let initial : gam s branch_start ≡ s =
+        rw (fun_ext initial_regs, add0 s.sp, sym pc, sym running) refl in
+    let branch = claim2_einval_run s.regs in
+    let u = gam s branch.0 in
+    let first = subst (λ b. Steps LinuxSvc b u) initial
+        (run_ok (claim_return_fits s fp frame) LinuxSvc 2 (0x41063c # 64) branch_start branch.0 branch.1) in
+    let usp = ap (val s) branch.3 ∙ add0 s.sp in
+    let umem = ap (applyW s) branch.7 in
+    let uf = unchanged_frame s u fp frame usp refl umem in
+    let call = post1_run fp (0x41002c # 64) in
+    let call_start = freshAt (0x41063c # 64) in
+    let call_initial : gam u call_start ≡ u = rw (add0 u.sp, sym branch.2) refl in
+    let v = gam u call.0 in
+    let second = subst (λ b. Steps LinuxSvc b v) call_initial
+        (run_ok (post_claim_fits u fp uf) LinuxSvc 1 (0x4104f4 # 64) call_start call.0 call.1) in
+    let vsp = ap (val u) call.6 ∙ add0 u.sp in
+    let vmem = ap (applyW u) call.7 in
+    let vf = unchanged_frame u v fp uf vsp refl vmem in
+    let link : v.regs (30 # 5) ≡ 0x410640 # 64 = ap (val u) call.3 in
+    let set_start = setStackInit (v.regs (12 # 5)) (v.regs (13 # 5)) in
+    let set_regs : (i : Bits 5) → val v (set_start.regs i) ≡ v.regs i = λ i.
+        by_cases (i == 30 # 5)
+          (λ y. rw (y) (sym link ∙ sym (ap v.regs (eq_of_beq i (30 # 5) y))))
+          (λ n30. by_cases (i == 12 # 5)
+            (λ y. rw (n30, y) (sym (ap v.regs (eq_of_beq i (12 # 5) y))))
+            (λ n12. by_cases (i == 13 # 5)
+              (λ y. rw (n30, n12, y) (sym (ap v.regs (eq_of_beq i (13 # 5) y))))
+              (λ n13. rw (n30, n12, n13) refl))) in
+    let set_initial : gam v set_start ≡ v = rw (fun_ext set_regs, add0 v.sp, sym call.2) refl in
+    let install = grace_set_stack_run (v.regs (12 # 5)) (v.regs (13 # 5)) in
+    let w = gam v install.0 in
+    let third = subst (λ b. Steps LinuxSvc b w) set_initial
+        (run_ok (setup_fits v fp vf) LinuxSvc 8 (0x410640 # 64) set_start install.0 install.1) in
+    let wsp = ap (val v) install.4 ∙ add0 v.sp in
+    let wmem = pinned_tls_writes v vf.tp in
+    let wf = after_setup_frame v w fp (v.regs (12 # 5)) (v.regs (13 # 5)) vf wsp refl wmem in
+    let restore_start = freshAt (0x410640 # 64) in
+    let restore_initial : gam w restore_start ≡ w = rw (add0 w.sp, sym install.2) refl in
+    let restore = restore_run fp in
+    let q = gam w restore.0 in
+    let fourth = subst (λ b. Steps LinuxSvc b q) restore_initial
+        (run_ok (post_claim_fits w fp wf) LinuxSvc 2 (0x41002c # 64) restore_start restore.0 restore.1) in
+    let limit = ap (val u) call.4 ∙ ap (val s) branch.4 in
+    let top = ap (val u) call.5 ∙ ap (val s) branch.5 in
+    (q, steps_app first (steps_app second (steps_app third fourth)), restore.2,
+      ap (val w) restore.3 ∙ ap (λ b. BitVec.add b (128 # 64)) (wsp ∙ vsp ∙ usp), frame.tp,
+      ap (val w) restore.5, ap (val w) restore.6, ap (val w) restore.7 ∙ ap (val v) install.3 ∙ limit,
+      ap (applyW w) restore.4 ∙ wmem ∙
+        ap (λ m. stack_tls_memory m (v.regs (12 # 5)) (v.regs (13 # 5))) (vmem ∙ umem) ∙
+        ap (λ l. stack_tls_memory s.mem l (v.regs (13 # 5))) limit ∙
+        ap (stack_tls_memory s.mem (s.regs (12 # 5))) top,
+      refl, refl)
+
+pub grown_cells_outside : (s : LinuxState) (base b : Bits 64)
+    → (toNat b < toNat base) ⊎ (s.os.stack ≤ toNat b)
+    → (wrapSvcState s (grown_answer s base)).mem.cells b ≡ s.mem.cells b
+unfolding wrapSvcState ret setMem setOs inRange
+grown_cells_outside s base b outside =
+    let unchanged = anon_out s.mem base b (s.os.stack - toNat base)
+        (elim outside [
+           inl lo ↦ grind lo
+         | inr hi ↦ grind hi
+         ]) in
+    by_cases (Option-frozen (Mem-perm s.mem b)) (λ yes. rw (yes) refl) (λ no. rw (no) unchanged)
+
+read_cell_eq : (m n : Mem Unit) (b : Bits 64) → m.cells b ≡ n.cells b → Mem-read8 m b ≡ Mem-read8 n b
+unfolding Mem-read8
+read_cell_eq m n b equality = rw (equality) refl
+
+growth_frame : (s : LinuxState) (base fp : Bits 64)
+    → ReturnFrame s fp → 0x490000 ≤ toNat base → s.os.stack ≤ toNat s.sp
+    → ReturnFrame (wrapSvcState s (grown_answer s base)) fp
+unfolding wrapSvcState ret setMem setOs claim2Words postClaimWords words_at BitVec.toNat BitVec.ofNat MemWidth-bytes Mem-perm
+growth_frame s base fp f below_frame above_stack =
+    let q = wrapSvcState s (grown_answer s base) in
+    let text : (a : Bits 64) (ws : List (Option (Bits 32)))
+            → toNat a + 4 * length ws ≤ 0x490000 → AllCode s.mem a ws → AllCode q.mem a ws =
+        λ a ws room h. code_same q.mem s.mem a ws
+            (λ i small. grown_cells_outside s base (BitVec.add a (i # 64))
+              (inl (grind (toNat_add a (i # 64), BitVec.toNat_ofNat 64 i, room, small, below_frame)))) h in
+    let frame_perm : (i : ℕ) → i < 16 → Mem-perm q.mem (BitVec.add s.sp (i # 64)) ≡ some Perm-rw =
+        λ i lt. ap AArch64.Memory.cellPerm
+            (grown_cells_outside s base (BitVec.add s.sp (i # 64))
+              (inr (grind (toNat_add s.sp (i # 64), BitVec.toNat_ofNat 64 i, f.high, above_stack, lt))))
+          ∙ f.stack_rw i lt in
+    let saved : (a : Bits 64) → s.os.stack ≤ toNat a → toNat a + 8 < 2 ^ 64
+            → Mem-readSized q.mem X64 false a ≡ Mem-readSized s.mem X64 false a =
+        λ a lo hi. readSized_same q.mem s.mem X64 false a
+          (λ i lt. read_cell_eq q.mem s.mem (BitVec.add a (i # 64))
+            (grown_cells_outside s base (BitVec.add a (i # 64))
+              (inr (grind (toNat_add a (i # 64), BitVec.toNat_ofNat 64 i, lo, hi, lt))))) in
+    let e8 = toNat_add s.sp (8 # 64) in
+    record {
+      aligned = f.aligned; low = f.low; high = f.high; tp = f.tp;
+      stack_rw = frame_perm;
+      tls_rw = λ i lt. ap AArch64.Memory.cellPerm
+          (grown_cells_outside s base ((0x47efb0 + i) # 64) (inl (grind (lt, below_frame))))
+          ∙ f.tls_rw i lt;
+      fp = saved s.sp above_stack (omega f.high) ∙ f.fp;
+      lr = saved (BitVec.add s.sp (8 # 64)) (grind (e8, above_stack, f.high))
+          (grind (e8, f.high)) ∙ f.lr;
+      claim_code = text _ _ omega f.claim_code;
+      return_code = text _ _ omega f.return_code;
+      setup_code = text _ _ omega f.setup_code;
+    }
+
+-- Include the native success SVC as well as the return path.
+pub grown_probe_returns : (s : LinuxState) (base saved_fp : Bits 64)
+    → s.pc ≡ 0x410618 # 64 → s.status ≡ Running
+    → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
+    → LinuxSvc s (grown_answer s base)
+    → ReturnFrame s saved_fp → 0x490000 ≤ toNat base → s.os.stack ≤ toNat s.sp
+    → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x41002c # 64)
+      × (q.sp ≡ BitVec.add s.sp (128 # 64)) × (q.tpidrEl0 ≡ 0x47eff0 # 64)
+      × (q.regs (29 # 5) ≡ saved_fp) × (q.regs (30 # 5) ≡ 0x41002c # 64)
+      × (q.regs (28 # 5) ≡ s.regs (12 # 5))
+      × (q.mem ≡ stack_tls_memory (wrapSvcState s (grown_answer s base)).mem
+          (s.regs (12 # 5)) (s.regs (13 # 5)))
+      × (q.os ≡ record s.os { stack = toNat base }) × (q.status ≡ Running)
+unfolding wrapSvcState ret setMem setOs AArch64.Linux.Process.neg AArch64.Linux.Abi.EINVAL
+    BitVec.add BitVec.sub BitVec.ofNat BitVec.toNat
+grown_probe_returns s base fp pc running fetch native frame image_below stack_above =
+    let reply = wrapSvcState s (grown_answer s base) in
+    let tail = returns_to_start reply fp (rw (pc) refl) running refl (growth_frame s base fp frame image_below stack_above) in
+    (tail.0, step (exec_svc running fetch (grown_answer s base, native, refl)) tail.1,
+      tail.2, tail.3, tail.4, tail.5, tail.6, tail.7, tail.8, tail.9, tail.10)
+
+unfoldable forget_word : ℕ → List (Option (Bits 32)) → List (Option (Bits 32))
+forget_word _ [] = []
+forget_word zero (_ ∷ rest) = none ∷ rest
+forget_word (suc i) (word ∷ rest) = word ∷ forget_word i rest
+
+forget_word_checked : (m : Mem Unit) (a : Bits 64) (i : ℕ) (words : List (Option (Bits 32)))
+    → AllCode m a words → AllCode m a (forget_word i words)
+unfolding AllCode HasWord forget_word
+forget_word_checked m a i [] code = tt
+forget_word_checked m a zero (word ∷ rest) code = (code.0, tt, code.2)
+forget_word_checked m a (suc i) (word ∷ rest) code =
+    (code.0, code.1, forget_word_checked m (BitVec.add a (4 # 64)) i rest code.2)
+
+claim_code_words : forget_word 7 (words_at 0x4105fc 15) ≡ claim2Words
+unfolding forget_word words_at claim2Words GraceZipElf.Raw.raw_byte GraceZipElf.Raw.packed_at
+    BitVec.append BitVec.ofNat BitVec.toNat BitVec.add
+claim_code_words = refl
+
+return_code_words : words_at 0x41063c 3 ≡ postClaimWords
+unfolding words_at postClaimWords GraceZipElf.Raw.raw_byte GraceZipElf.Raw.packed_at
+    BitVec.append BitVec.ofNat BitVec.toNat BitVec.add
+return_code_words = refl
+
+launch_tls_writable : (l : Launch) → launchOk k64 image l ≡ true → (i : ℕ) → i < 64
+    → Mem-perm (launch_cpu l).mem ((0x47efb0 + i) # 64) ≡ some Perm-rw
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all
+    start cell segCell image image_of segment_of parsed pageDown pages pageBytes
+    Mem-perm AArch64.Memory.cellPerm
+launch_tls_writable l ok i lt =
+    let a = 0x47efb0 + i in
+    let cast : toNat (a # 64) ≡ a = BitVec.toNat_ofNat 64 a ∙ grind lt in
+    rw (cast) (grind_qf (lt, stack_above_image l ok))
+
+-- Only the three fetch windows, TLS permission slice and the first two
+-- frame words need to be threaded out of the preceding main-limit proof.
+pub return_frame_from_launch : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) (fp : Bits 64)
+    → toNat s.sp % 16 ≡ 0 → 0x490000 ≤ toNat s.sp → toNat s.sp + 128 < 2 ^ 64
+    → s.tpidrEl0 ≡ 0x47eff0 # 64
+    → ((i : ℕ) → i < 16 → Mem-perm s.mem (BitVec.add s.sp (i # 64)) ≡ some Perm-rw)
+    → ((i : ℕ) → i < 64 → Mem-perm s.mem ((0x47efb0 + i) # 64)
+        ≡ Mem-perm (launch_cpu l).mem ((0x47efb0 + i) # 64))
+    → ((a : Bits 64) → 0x410000 ≤ toNat a → toNat a < 0x4383f0
+        → s.mem.cells a ≡ (launch_cpu l).mem.cells a)
+    → Mem-readSized s.mem X64 false s.sp ≡ fp
+    → Mem-readSized s.mem X64 false (BitVec.add s.sp (8 # 64)) ≡ 0x41002c # 64
+    → ReturnFrame s fp
+unfolding words_at
+return_frame_from_launch l ok s fp aligned low high tp stack_rw tls_perms text saved_fp saved_lr =
+    let code : (a n : ℕ) → 0x410000 ≤ a → a + 4 * n ≤ 0x4383f0
+            → AllCode s.mem (a # 64) (words_at a n) =
+        λ a n lo hi.
+          let nwords : length (words_at a n) ≡ n = words_length a n in
+          code_same s.mem (launch_cpu l).mem (a # 64) (words_at a n)
+            (λ i lt.
+              let address = BitVec.add (a # 64) (i # 64) in
+              let lower : 0x410000 ≤ toNat address =
+                  grind (toNat_add (a # 64) (i # 64), BitVec.toNat_ofNat 64 a, BitVec.toNat_ofNat 64 i, nwords, lo, hi, lt) in
+              let upper : toNat address < 0x4383f0 =
+                  grind (toNat_add (a # 64) (i # 64), BitVec.toNat_ofNat 64 a, BitVec.toNat_ofNat 64 i, nwords, hi, lt) in
+              text address lower upper)
+            (loaded_code l a n ok lo hi) in
+    record {
+      aligned = aligned; low = low; high = high; tp = tp; stack_rw = stack_rw;
+      tls_rw = λ i lt. tls_perms i lt ∙ launch_tls_writable l ok i lt;
+      fp = saved_fp; lr = saved_lr;
+      claim_code = subst (λ words. AllCode s.mem (0x4105fc # 64) words) claim_code_words
+          (forget_word_checked s.mem (0x4105fc # 64) 7 _ (code 0x4105fc 15 omega omega));
+      return_code = subst (λ words. AllCode s.mem (0x41063c # 64) words) return_code_words (code 0x41063c 3 omega omega);
+      setup_code = code 0x4104f4 8 omega omega;
+    }
+  where
+    words_length : (a n : ℕ) → length (words_at a n) ≡ n
+    words_length a zero = refl
+    words_length a (suc n) = ap suc (words_length (a + 4) n)
+
+-- The eight-byte read can span a page boundary. Every byte is either in
+-- the growth interval or in the existing stack, where it was already readable.
+pub grown_probe_can_read : (s : LinuxState) (base probe : Bits 64)
+    → toNat base ≤ toNat probe → toNat base ≤ s.os.stack
+    → toNat probe + 8 ≤ s.os.stackTop → s.os.stackTop ≤ 2 ^ 48
+    → ((b : Bits 64) → s.os.stack ≤ toNat b → toNat b < s.os.stackTop
+        → Option-r (Mem-perm s.mem b) ≡ true)
+    → Mem-canRead (mapAnon s.mem base (s.os.stack - toNat base)) probe 8 ≡ true
+unfolding inRange Mem-perm AArch64.Memory.cellPerm Option-r Perm-rw
+grown_probe_can_read s base probe low nonempty high roof old_stack =
+    let bytes = s.os.stack - toNat base in
+    let m = mapAnon s.mem base bytes in
+    let perms : (i : ℕ) → i < 8 → Option-r (Mem-perm m (BitVec.add probe (i # 64))) ≡ true =
+        λ i small.
+          let b = BitVec.add probe (i # 64) in
+          let addr : toNat b ≡ toNat probe + i =
+              grind (toNat_add probe (i # 64), BitVec.toNat_ofNat 64 i, high, roof, small) in
+          by_cases (ltb (toNat b) s.os.stack)
+            (λ grows.
+              let inside : inRange base bytes b ≡ true = grind (grows, addr, low, nonempty) in
+              rw (anon_in s.mem base b bytes inside) refl)
+            (λ existing.
+              let outside : inRange base bytes b ≡ false = grind (existing, nonempty) in
+              rw (anon_out s.mem base b bytes outside)
+                (old_stack b (grind existing) (omega (addr, small, high)))) in
+    canRead_unit m probe 8 ∙ allPerm_of m Option-r probe 8 perms

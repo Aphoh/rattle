@@ -23,6 +23,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/stack-probe.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/auxv.patch"
 cp -R "$bundle/elf-raw" elf-raw
 cp -R "$bundle/proofs/." rattle/tools/arm64-asm/proofs/
+patch --batch --forward --fuzz=0 -p1 < "$bundle/spanning-probe.patch"
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
 bash rattle/bootstrap/mounts/generate.sh
 
@@ -30,10 +31,19 @@ cache=$(mktemp -d)
 trap 'rm -rf "$cache"' EXIT
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
-for project in refinement zip-argv-memory-check zip-limit-main-check zip-svc-check; do
+for project in refinement zip-argv-memory-check zip-launch-main-check \
+    zip-probe-span-check zip-probe-retry-check zip-exit-check \
+    zip-svc-check zip-return-slot-syscalls-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
     )
 done
-antt-core --kernel both -j 4 --allow-native-ext nat,char,string "$ANTT_CACHE_DIR"
+antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
+    --show ZipGraceLaunchMain.launch_reaches_main \
+    --show ZipGraceSpanningProbe.runner_grows_spanning_probe \
+    --show ZipGraceProbeRetry.first_probe_refuses_and_retries \
+    --show ZipGraceExit.exits_from_main \
+    --show GraceZipWholeSvc.Single.single_from_launch \
+    --show GraceZipReturnSlotSyscalls.Connect.returns_after_saved_pair \
+    "$ANTT_CACHE_DIR"

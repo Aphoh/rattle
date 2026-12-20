@@ -1,0 +1,131 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two stack-resident 64-bit operands, ADD and a stack destination. The destination can
+-- alias either input. Each instance supplies the four linked words and offsets plus
+-- proofs from the decoder, independently of the proofs about execution.
+use AArch64.Decode.{decode}
+use AArch64.Memory.{
+    Mem, Mem-canExec, Mem-canRead, Mem-canWrite, Mem-perm, Mem-read32, Mem-read64, Mem-read8,
+    Mem-write64, vmMetaUnit
+}
+use AArch64.Ops.{W64, X64}
+use AArch64.Proofs.Add.{go}
+use AArch64.Proofs.Insn.{add_reg, ldr_sp, str_sp}
+use AArch64.Proofs.Mem.{Outside, perm_write64, read64_write64, read8_write64_outside, toNat_add}
+use AArch64.Semantics.{Steps, SvcRel, fetchMem, isSvc0, stay}
+use AArch64.State.{CpuState, Running, advancePC, readReg64, setMem, spAligned, writeReg64, writeRegs, writeSp}
+use AArch64.Syntax.{ADD, LSL, Offset, addSubShift, gpr, ldr, sp, str}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{
+    addBits, addNat, eqBits, eqNat, false, modNat, refl, some, true, ◌!=◌, ◌#◌, ◌%◌, ◌+◌, ◌==◌, ◌≡◌
+}
+from Arm64Mir use unsigned, wrapping_add
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Syntax use add, wrapping
+from std.Path use ap, sym, ◌∙◌
+
+pub record Block : Type 0 where
+  pub left : Bits 64
+  pub right : Bits 64
+  pub dest : Bits 64
+  pub w0 : Bits 32
+  pub w1 : Bits 32
+  pub w2 : Bits 32
+  pub w3 : Bits 32
+  pub first : decode w0 ≡ some (ldr W64 X64 false (gpr (9 # 5)) (Offset sp left))
+  pub second : decode w1 ≡ some (ldr W64 X64 false (gpr (10 # 5)) (Offset sp right))
+  pub third : decode w2 ≡ some (addSubShift W64 ADD (gpr (9 # 5)) (gpr (9 # 5)) (gpr (10 # 5)) LSL 0)
+  pub fourth : decode w3 ≡ some (str X64 (gpr (9 # 5)) (Offset sp dest))
+
+abbrev pub Word : Mem (Unit {0}) → Bits 64 → Bits 32 → Type 0
+Word m p w = ((Bits.toNat p % 4 != 0) ≡ false) × (Mem-canExec m p 4 ≡ true) × (Mem-read32 m p ≡ w)
+
+pub fetch_word : {Os : Type 0} (m : Mem (Unit {0})) (p : Bits 64) (w : Bits 32) →
+    Word m p w → fetchMem {OsExt = Os} m p ≡ decode w
+unfolding fetchMem
+fetch_word m p w h = rw (h.0, h.1, h.2) refl
+
+abbrev pub next : Bits 64 → Bits 64
+next p = p + 4 # 64
+
+abbrev pub Loaded : Block → Mem (Unit {0}) → Bits 64 → Type 0
+Loaded b m p =
+  Word m p b.w0 × Word m (next p) b.w1 × Word m (next (next p)) b.w2 × Word m (next (next (next p))) b.w3
+
+abbrev pub Cpu : Type 0 → Type 0
+Cpu os = CpuState os (Unit {0})
+
+pub record Ready {Os : Type 0} (b : Block) (s : Cpu Os) : Type 0 where
+  pub running : s.status ≡ Running
+  pub aligned : spAligned s ≡ true
+  pub read_left : Mem-canRead s.mem (s.sp + b.left) 8 ≡ true
+  pub read_right : Mem-canRead s.mem (s.sp + b.right) 8 ≡ true
+  pub write_dest : Mem-canWrite s.mem (s.sp + b.dest) 8 ≡ true
+
+abbrev pub slot : {Os : Type 0} → Cpu Os → Bits 64 → Bits 64
+slot s k = Mem-read64 s.mem (s.sp + k)
+
+pub record Effect {Os : Type 0} (b : Block) (s t : Cpu Os) : Type 0 where
+  pub result : slot t b.dest ≡ slot s b.left + slot s b.right
+  pub agrees :
+      binary_value (add wrapping) (unsigned (Bits.toNat (slot s b.left))) (unsigned (Bits.toNat (slot s b.right)))
+      ≡ some (unsigned (Bits.toNat (slot t b.dest)))
+  pub pc : t.pc ≡ next (next (next (next s.pc)))
+  pub running : t.status ≡ Running
+  pub sp_same : t.sp ≡ s.sp
+  pub flags : t.pstate ≡ s.pstate
+  pub kept : (i : Bits 5) → (i == 9 # 5) ≡ false → (i == 10 # 5) ≡ false → t.regs i ≡ s.regs i
+  pub outside : (a : Bits 64) → Outside (s.sp + b.dest) 8 a → Mem-read8 t.mem a ≡ Mem-read8 s.mem a
+  pub perms : (a : Bits 64) → Mem-perm t.mem a ≡ Mem-perm s.mem a
+
+module _ {Os : Type 0} (b : Block) (s : Cpu Os) where
+  abbrev pub one : Cpu Os
+  one = advancePC (writeReg64 s (gpr (9 # 5)) (slot s b.left))
+
+  abbrev pub two : Cpu Os
+  two = advancePC (writeReg64 one (gpr (10 # 5)) (slot s b.right))
+
+  abbrev pub three : Cpu Os
+  three = advancePC (writeReg64 two (gpr (9 # 5)) (slot s b.left + slot s b.right))
+
+  abbrev pub after : Cpu Os
+  after = advancePC (setMem three (Mem-write64 s.mem (s.sp + b.dest) (slot s b.left + slot s b.right)))
+
+  pub trace : (svc : SvcRel Os (Unit {0})) → Ready b s → Loaded b s.mem s.pc → Steps svc s after
+  unfolding advancePC writeReg64 writeRegs writeSp readReg64 setMem isSvc0 spAligned BitVec.toNat BitVec.ofNat
+  trace svc r loaded =
+    go svc {s1 = s} {s2 = one} r.running
+      (fetch_word {Os = Os} s.mem s.pc b.w0 loaded.0 ∙ b.first) refl
+      (ldr_sp s (gpr (9 # 5)) b.left r.aligned r.read_left)
+    (go svc {s1 = one} {s2 = two} r.running
+      (fetch_word {Os = Os} s.mem one.pc b.w1 loaded.1 ∙ b.second) refl
+      (ldr_sp one (gpr (10 # 5)) b.right r.aligned r.read_right)
+    (go svc {s1 = two} {s2 = three} r.running
+      (fetch_word {Os = Os} s.mem two.pc b.w2 loaded.2 ∙ b.third) refl
+      (add_reg two (gpr (9 # 5)) (gpr (9 # 5)) (gpr (10 # 5)))
+    (go svc {s1 = three} {s2 = after} r.running
+      (fetch_word {Os = Os} s.mem three.pc b.w3 loaded.3 ∙ b.fourth) refl
+      (str_sp three (gpr (9 # 5)) b.dest r.aligned r.write_dest)
+      (stay after))))
+
+  pub effect : Ready b s → Effect b s after
+  unfolding advancePC writeReg64 writeRegs writeSp setMem BitVec.toNat BitVec.ofNat
+  effect r =
+    let a = slot s b.left in
+    let c = slot s b.right in
+    let stored = read64_write64 s.mem (s.sp + b.dest) (a + c) in
+    let number = ap Bits.toNat stored ∙ toNat_add a c in
+    record {
+      result = stored;
+      agrees = wrapping_add (Bits.toNat a) (Bits.toNat c) ∙ ap (λ n. some (unsigned n)) (sym number);
+      pc = refl; running = r.running; sp_same = refl; flags = refl;
+      kept = λ i h9 h10. grind_qf (h9, h10);
+      outside = λ p. read8_write64_outside s.mem (s.sp + b.dest) p (a + c);
+      perms = λ p. perm_write64 s.mem (s.sp + b.dest) p (a + c)
+    }
+
+  pub lower : (svc : SvcRel Os (Unit {0})) → Ready b s → Loaded b s.mem s.pc →
+      (t : Cpu Os) × Steps svc s t × Effect b s t
+  lower svc r loaded = (after, trace svc r loaded, effect r)

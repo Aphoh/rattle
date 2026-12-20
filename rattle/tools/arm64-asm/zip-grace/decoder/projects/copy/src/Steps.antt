@@ -1,0 +1,135 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Exact traces for the linked pair and byte loops.
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem-read8, Mem-write8, vmMetaUnit}
+use AArch64.Ops.{PState, ConditionHolds, CS, CC, NE, W64}
+use AArch64.Proofs.Add.{go}
+use AArch64.Proofs.Insn.{awc_sub, sub_imm}
+use AArch64.Proofs.Mem.{add_add}
+use AArch64.Semantics.{Steps, SvcRel, stay, fetchMem}
+use AArch64.State.{setPC, advancePC, writeReg64}
+use AArch64.Syntax.{bCond, cbz, gpr}
+use GraceZipFill.State.{Cpu, flags, size, left, cursor, source, dest}
+use GraceZipFill.Steps.{test, cs, nonzero, ne}
+use GraceZipFill.Memory.{M}
+use GraceZipCopy.Linked.{code}
+use GraceZipCopy.Memory.{Bytes, append, pair, store}
+use GraceZipCopy.Stream.{Ready, Prefix, Stream, read_at, intact, can_read, can_write}
+use GraceZipCopy.State.{Temps, state, initial, init, pair_regs, byte_regs, advance16, advance1, t16, t1}
+use X86.Base.Bits
+use X86.Std.BitVec
+use X86.Init.{
+    Nat, addBits, addNat, subNat, false, refl, if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌
+}
+use X86.Proofs.Basics.{by_cases}
+from native.Bool use leb, ltb
+from std.Path use ap, ◌∙◌
+
+mod _ {Os : Type 0} (s : Cpu Os) where
+  abbrev pub big : Nat → Nat
+  big i = if leb 16 (size s - i) then 0x410d44 else 0x410d58
+
+  abbrev pub small : Nat → Nat
+  small i = if ltb i (size s) then 0x410d5c else 0x410d6c
+
+  bcc : execInstPure (bCond CC (24 # 64)) (state s 0 s.mem (initial s) 0x410d40 (test s 0)) ≡
+      state s 0 s.mem (initial s) (big 0) (test s 0)
+  unfolding execInstPure ConditionHolds advancePC setPC BitVec.ofNat BitVec.add BitVec.toNat
+  bcc =
+    rw (cs s 0) (by_cases (leb 16 (size s - 0)) (λ y. rw y refl) (λ n. rw n refl))
+
+  bcs : (i : Nat) (m : M) (t : Temps) →
+      execInstPure (bCond CS (0xfffffffffffffff0 # 64)) (state s i m t 0x410d54 (test s i)) ≡
+      state s i m t (big i) (test s i)
+  unfolding execInstPure advancePC setPC BitVec.ofNat BitVec.add BitVec.toNat
+  bcs i m t =
+    rw (cs s i) (by_cases (leb 16 (size s - i)) (λ y. rw y refl) (λ n. rw n refl))
+
+  pub bz : (i : Nat) (m : M) (t : Temps) (ps : PState) →
+      execInstPure (cbz W64 false (gpr (14 # 5)) (20 # 64)) (state s i m t 0x410d58 ps) ≡
+      state s i m t (small i) ps
+  unfolding AArch64.Unfold.all
+  bz i m t ps =
+    rw (nonzero s i) (by_cases (ltb i (size s)) (λ y. rw y refl) (λ n. rw n refl))
+
+  bne : (i : Nat) (m : M) (t : Temps) → i < size s →
+      let ps = flags (left s i) (1 # 64) in
+      execInstPure (bCond NE (0xfffffffffffffff4 # 64)) (state s (i + 1) m t 0x410d68 ps) ≡
+      state s (i + 1) m t (small (i + 1)) ps
+  unfolding execInstPure advancePC setPC BitVec.ofNat BitVec.add BitVec.toNat
+  bne i m t hi =
+    rw (ne s i hi) (by_cases (ltb (i + 1) (size s)) (λ y. rw y refl) (λ n. rw n refl))
+
+  pub first : (svc : SvcRel Os (Unit {0})) → Ready s → s.pc ≡ 0x410d3c # 64 →
+      Steps svc s (state s 0 s.mem (initial s) (big 0) (test s 0))
+  unfolding AArch64.Unfold.all
+  first svc h pc =
+    let c = code Os s.mem h.text in
+    let a = state s 0 s.mem (initial s) 0x410d40 (test s 0) in
+    go svc {s1 = s} {s2 = a} h.running (ap (fetchMem {OsExt = Os} s.mem) pc ∙ c.cmp) refl
+      (λ j. record a {regs = init s j; pstate = flags (init s j (14 # 5)) (16 # 64); pc = pc j + 4 # 64})
+      (go svc {s1 = a} h.running c.cc refl bcc (stay _))
+
+  abbrev pub qmem : Nat → M → M
+  qmem i m = store m (cursor s i) (read_at s i)
+
+  abbrev pub bmem : Nat → M → M
+  bmem i m = Mem-write8 m (cursor s i) (Mem-read8 m (read_at s i))
+
+  pub quad : (svc : SvcRel Os (Unit {0})) (h : Ready s) (out : Bytes) → Stream s out 16 →
+      (i : Nat) (m : M) (t : Temps) → Prefix s out i m → i + 16 ≤ size s →
+      Prefix s out (i + 16) (qmem i m) ×
+      Steps svc (state s i m t 0x410d44 (test s i))
+        (state s (i + 16) (qmem i m) (t16 s i m t) (big (i + 16)) (test s (i + 16)))
+  unfolding AArch64.Unfold.all
+  quad svc h out stream i m t p bound =
+    let more = pair m (cursor s i) (read_at s i) (λ j. out (i + j))
+        (λ j lt. stream i m p j lt omega) in
+    let next = append p more (omega (BitVec.toNat_lt (s.regs (14 # 5)))) in
+    let c = code Os m (intact h {i = i} omega p) in
+    let d = code Os (qmem i m) (intact h bound next) in
+    let a = state s i m t 0x410d44 (test s i) in
+    let b = record a {pc = 0x410d48 # 64; regs = pair_regs s i m t} in
+    let e = writeReg64 (record b {pc = 0x410d4c # 64; mem = qmem i m})
+        (gpr (12 # 5)) (cursor s i + 16 # 64) in
+    let f = state s (i + 16) (qmem i m) (t16 s i m t) 0x410d50 (test s i) in
+    let g = record f {pc = 0x410d54 # 64; pstate = test s (i + 16)} in
+    (next,
+      go svc {s1 = a} {s2 = b} h.running c.load_pair refl
+        (rw (can_read h p i 8 omega, ap (λ a. AArch64.Memory.Mem-canRead m a 8) (add_add (source s) i 8) ∙ can_read h p (i + 8) 8 omega) refl)
+      (go svc {s1 = b} {s2 = e} h.running c.store_pair refl
+        (rw (can_write h p i 8 omega, ap (λ a. AArch64.Memory.Mem-canWrite m a 8) (add_add (dest s) i 8) ∙ can_write h p (i + 8) 8 omega) refl)
+      (go svc {s1 = e} {s2 = f} h.running d.qsub refl
+        (sub_imm e (gpr (14 # 5)) (gpr (14 # 5)) (16 # 12) ∙
+         (λ j. record f {regs = advance16 s i m t bound j}))
+      (go svc {s1 = f} {s2 = g} h.running d.qcmp refl refl
+      (go svc {s1 = g} h.running d.cs refl (bcs (i + 16) _ _) (stay _))))))
+
+  pub byte : (svc : SvcRel Os (Unit {0})) (h : Ready s) (out : Bytes) → Stream s out 1 →
+      (i : Nat) (m : M) (t : Temps) (ps : PState) → Prefix s out i m → i < size s →
+      Prefix s out (i + 1) (bmem i m) ×
+      Steps svc (state s i m t 0x410d5c ps)
+        (state s (i + 1) (bmem i m) (t1 s i m t) (small (i + 1)) (flags (left s i) (1 # 64)))
+  unfolding AArch64.Unfold.all
+  byte svc h out stream i m t ps p bound =
+    let got = Mem-read8 m (read_at s i) in
+    let read : got ≡ out (i + 0) = rw (AArch64.Proofs.Mem.add_zero (read_at s i)) at (stream i m p 0 omega omega) in
+    let more = GraceZipCopy.Memory.byte m (cursor s i) got (λ j. out (i + j)) read in
+    let next = append p more (omega (BitVec.toNat_lt (s.regs (14 # 5)))) in
+    let c = code Os m (intact h {i = i} omega p) in
+    let d = code Os (bmem i m) (intact h {i = i + 1} omega next) in
+    let a = state s i m t 0x410d5c ps in
+    let b = record a {pc = 0x410d60 # 64; regs = byte_regs s i m t} in
+    let e = writeReg64 (record b {pc = 0x410d64 # 64; mem = bmem i m})
+        (gpr (12 # 5)) (cursor s i + 1 # 64) in
+    let f = state s (i + 1) (bmem i m) (t1 s i m t) 0x410d68 (flags (left s i) (1 # 64)) in
+    let small8 = BitVec.toNat_lt got in
+    let ext32 : Bits.zext 64 (Bits.zext 32 (Bits.zext 64 got)) ≡ Bits.zext 64 got = BitVec.ext _ _ omega in
+    let ext8 : Bits.zext 8 (Bits.zext 64 got) ≡ got = BitVec.ext _ _ omega in
+    (next,
+      go svc {s1 = a} {s2 = b} h.running c.load refl (rw (can_read h p i 1 omega, ext32) refl)
+      (go svc {s1 = b} {s2 = e} h.running c.store refl (rw (can_write h p i 1 omega, ext8) refl)
+      (go svc {s1 = e} {s2 = f} h.running d.dec refl
+        (rw (awc_sub (left s i) (1 # 64))
+          (λ j. record f {regs = advance1 s i m t (omega bound) j}))
+      (go svc {s1 = f} h.running d.ne refl (bne i _ _ bound) (stay _)))))

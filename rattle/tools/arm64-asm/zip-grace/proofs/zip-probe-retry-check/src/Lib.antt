@@ -1,0 +1,383 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from AArch64.Linux.Abi use EFAULT, SIGTRAP, sys_rt_sigprocmask
+from AArch64.Linux.Process use LinuxState, LinuxSvc, Proc, neg, ret, stack_refused, x
+from AArch64.Linux.Threads use KernelEvent, ProcStep, ProcessState, Ready, ThreadState, applyCpu, claimProbeArguments, ev_none, isClaimProbe64, p_brk0, p_stack_probe, threadAt, threadCpu
+from AArch64.Memory use Mem-canExec, Mem-canRead, Mem-read32, vmMetaUnit
+from AArch64.Ops use AddWithCarry64, ConditionHolds, LS
+from AArch64.Proofs.Sym use Fits, applyW, flagsOf, gam, lit, run_ok, steps_app, symTo, val
+from AArch64.Semantics use Steps, exec, exec_svc, fetchMem, isSvc0, step, stay, wrapSvcState
+from AArch64.State use Halted, Running, Signaled
+from AArch64.Eval use execInstPure, execSystem
+from AArch64.Syntax use system
+from Arm64.AddStart use add0
+from Arm64.Answers use wrap_ret
+from Arm64.Args use get
+from Arm64Refinement.ArithPreClaim use claim1P, claim1Start, claim1_run, claim1_x14, claimAfterSvc, claim2P, claim2Start, claim2Words, claim2_brk_run, claim2_efault_run, claim2_svc_run
+from Prim.Native.Nat use ℕ, min, ◌+◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌, zero, suc
+from native.Nat use min-eq_left, min-eq_right, min-le_left, min-le_right
+from X86.Base.Bits use Bits, toNat
+from X86.Init use eqBits, ◌#◌, ◌==◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from native.Bool use eqb
+from AArch64.Decode use decode
+from AArch64.Linux.Abi use PageSize
+from Arm64Refinement.A64Bridge use TaskIsAt, assigned_own, regs_of, steps_append_at
+from Arm64Refinement.A64Explain use ExplainsAt
+from Arm64Refinement.A64Plain use x_tx
+from Arm64Refinement.A64StackSim use StackReplyAt, probe_event, refused_claim_at
+from Arm64Refinement.A64Steps use matched_at
+from Arm64Refinement.A64Kernel use Resumes
+from RattleIntegers.Integer use ℤ
+from Arm64Refinement.Processor use Abi, Registers, aarch64
+from RattleBehavior.Budget use MappingBudget, Resource
+from RattleInstances.Behavior use Source
+from RattleLanguage.Bytes use is_inside, range
+from RattleThreads.Kernel use claims_stack
+from RattleThreads.Machine use
+    Host, Label, Process, absent, advancing, by_user, cost_at, entered, enters, in_kernel, ready, with_task
+from RattleThreads.Runs use FollowsSourceAt, ProcessStepsAt, service_of, stays, then_steps
+from ZipGraceStart use word_at
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, sym, subst, ◌≡◌, ◌∙◌
+
+abbrev pub retry_size : ℕ → ℕ
+retry_size old = min (old / 2) 0x800000
+
+-- Use the checked run for its output state. Inverting the two decoding
+-- outcomes fixes the requested length exactly, not merely by a bound.
+pub retry_register_exact : (r : Bits 5 → Bits 64)
+    → let run = claim2_efault_run r in
+      toNat run.5.0 ≡ retry_size (toNat (r (10 # 5)))
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run claim2P claim2Words claimAfterSvc AArch64.Proofs.Sym.ldrLitV get
+retry_register_exact r =
+    let run = claim2_efault_run r in
+    let half : Bits 64 = BitVec.◌>>>◌ (r (10 # 5)) 1 in
+    let cap : Bits 64 = 0x800000 # 64 in
+    let hi = toNat (r (10 # 5)) / 2 in
+    let end = get (symTo claim2P 7 (0x4105dc # 64) (claimAfterSvc r (0xfffffffffffffff2 # 64))) in
+    let same : end ≡ run.0 = ap get run.1 in
+    by_cases (ConditionHolds LS (AddWithCarry64 half (BitVec.~~~◌ (BitVec.◌<<<◌ cap 0)) true).1)
+      (λ use_half.
+        let value : end.regs (10 # 5) ≡ lit half = rw (use_half) refl in
+        let word : lit half ≡ lit run.5.0 = sym value ∙ ap (λ s. s.regs (10 # 5)) same ∙ run.5.1 in
+        let eq : half ≡ run.5.0 = cc word in
+        let exact : toNat half ≡ hi = grind (BitVec.toNat_lt (r (10 # 5))) in
+        sym (ap toNat eq) ∙ exact ∙ sym (min-eq_left (grind (use_half, exact, BitVec.toNat_lt (r (10 # 5))))))
+      (λ use_cap.
+        let value : end.regs (10 # 5) ≡ lit cap = rw (use_cap) refl in
+        let word : lit cap ≡ lit run.5.0 = sym value ∙ ap (λ s. s.regs (10 # 5)) same ∙ run.5.1 in
+        let eq : cap ≡ run.5.0 = cc word in
+        sym (ap toNat eq) ∙ sym (min-eq_right (grind (use_cap, BitVec.toNat_lt (r (10 # 5))))))
+
+-- Execute the exact EFAULT branch, reusing the old symbolic execution proof.
+pub retry_after_fault : (s : LinuxState)
+    → s.pc ≡ 0x41061c # 64 → s.status ≡ Running → s.regs (0 # 5) ≡ 0xfffffffffffffff2 # 64
+    → Fits claim2P s
+    → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x4105dc # 64)
+      × (q.status ≡ Running) × (q.sp ≡ s.sp) × (q.mem ≡ s.mem)
+      × (q.tpidrEl0 ≡ s.tpidrEl0) × (q.os ≡ s.os)
+      × (q.regs (13 # 5) ≡ s.regs (13 # 5))
+      × (toNat (q.regs (10 # 5)) ≡ retry_size (toNat (s.regs (10 # 5))))
+unfolding gam claimAfterSvc applyW flagsOf val
+retry_after_fault s pc running retcode fits =
+    let r = claim2_efault_run s.regs in
+    let init = claimAfterSvc s.regs (0xfffffffffffffff2 # 64) in
+    let regs : (i : Bits 5) → val s (init.regs i) ≡ s.regs i = λ i.
+        by_cases (i == 0 # 5)
+          (λ yes. rw (yes) (sym retcode ∙ sym (ap s.regs (eq_of_beq i (0 # 5) yes))))
+          (λ no. rw (no) refl) in
+    let start : gam s init ≡ s = rw (fun_ext regs, add0 s.sp, sym pc, sym running) refl in
+    let q = gam s r.0 in
+    let trace = subst (λ base. Steps LinuxSvc base q) start
+        (run_ok fits LinuxSvc 7 (0x4105dc # 64) init r.0 r.1) in
+    (q, trace, r.2, refl, ap (val s) r.3 ∙ add0 s.sp, ap (applyW s) r.6,
+      refl, refl, ap (val s) r.4, ap (λ a. toNat (val s a)) r.5.1 ∙ retry_register_exact s.regs)
+
+-- Include the actual native fault reply, given the failed eight-byte read.
+pub native_probe_refuses_and_retries : (s : LinuxState)
+    → s.pc ≡ 0x410618 # 64 → s.status ≡ Running
+    → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
+    → x s 8 ≡ sys_rt_sigprocmask → x s 0 ≡ 3 # 64 → x s 2 ≡ 0 # 64 → x s 3 ≡ 8 # 64
+    → Mem-canRead s.mem (x s 1) 8 ≡ false
+    → Fits claim2P (ret s (neg EFAULT))
+    → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x4105dc # 64)
+      × (q.status ≡ Running) × (q.sp ≡ s.sp) × (q.mem ≡ s.mem)
+      × (q.tpidrEl0 ≡ s.tpidrEl0) × (q.os ≡ s.os)
+      × (q.regs (13 # 5) ≡ s.regs (13 # 5))
+      × (toNat (q.regs (10 # 5)) ≡ retry_size (toNat (s.regs (10 # 5))))
+unfolding ret neg EFAULT BitVec.add BitVec.sub BitVec.ofNat BitVec.toNat
+native_probe_refuses_and_retries s pc running svc k8 how oldset size unread fit =
+    let reply = ret s (neg EFAULT) in
+    let refused = stack_refused k8 how oldset size unread in
+    let first = exec_svc running svc (reply, refused, sym (wrap_ret s (neg EFAULT))) in
+    let tail = retry_after_fault reply (rw (pc) refl) running refl fit in
+    (tail.0, step first tail.1, tail.2, tail.3, tail.4, tail.5, tail.6, tail.7, tail.8, tail.9)
+
+pub retry_half_bound : (n : ℕ) → retry_size n ≤ n / 2
+retry_half_bound n = min-le_left (n / 2) 0x800000
+
+pub retry_cap : (n : ℕ) → retry_size n ≤ 0x800000
+retry_cap n = min-le_right (n / 2) 0x800000
+
+pub retry_decreases : (n : ℕ) → 0 < n → retry_size n < n
+retry_decreases n positive = omega (positive, retry_half_bound n)
+
+unfoldable pub after_faults : ℕ → ℕ → ℕ
+after_faults zero n = n
+after_faults (suc k) n = retry_size (after_faults k n)
+
+-- One capped retry followed by six halves is already below the startup margin.
+pub seven_refusals_bound : (n : ℕ) → after_faults 7 n ≤ 0x20000
+unfolding after_faults
+seven_refusals_bound n =
+    let p1 = retry_cap n in
+    let p2 : after_faults 2 n ≤ 0x400000 = omega (p1, retry_half_bound (after_faults 1 n)) in
+    let p3 : after_faults 3 n ≤ 0x200000 = omega (p2, retry_half_bound (after_faults 2 n)) in
+    let p4 : after_faults 4 n ≤ 0x100000 = omega (p3, retry_half_bound (after_faults 3 n)) in
+    let p5 : after_faults 5 n ≤ 0x80000 = omega (p4, retry_half_bound (after_faults 4 n)) in
+    let p6 : after_faults 6 n ≤ 0x40000 = omega (p5, retry_half_bound (after_faults 5 n)) in
+    omega (p6, retry_half_bound (after_faults 6 n))
+
+-- In the branch test, x16 is the probe plus 0x31010. If the requested
+-- amount is too small, x16 lies above SP and b.hi necessarily selects BRK.
+pub small_request_breaks : (r : Bits 5 → Bits 64) (spv : Bits 64)
+    → toNat (r (10 # 5)) ≤ 0x31000
+    → toNat (r (10 # 5)) ≤ toNat (r (13 # 5))
+    → toNat spv ≤ toNat (r (13 # 5))
+    → toNat (r (13 # 5)) + 0x31010 < 2 ^ 64
+    → toNat spv < toNat (claim1_run r (r (10 # 5)) (r (13 # 5))).7.3
+unfolding BitVec.toNat BitVec.ofNat
+small_request_breaks r spv request no_underflow sp_below no_wrap =
+    let bounds = claim1_x14 r (r (10 # 5)) (r (13 # 5)) no_underflow in
+    let plan = (claim1_run r (r (10 # 5)) (r (13 # 5))).7 in
+    let next : toNat plan.3 ≡ toNat plan.0 + 0x31010 =
+        grind (ap toNat plan.8, ap toNat plan.9, ap toNat plan.10,
+          AArch64.Proofs.Mem.toNat_add plan.0 (4096 # 64),
+          AArch64.Proofs.Mem.toNat_add plan.1 (0x20000 # 64),
+          AArch64.Proofs.Mem.toNat_add (BitVec.add plan.1 (0x20000 # 64)) (0x10000 # 64),
+          AArch64.Proofs.Mem.toNat_add plan.2 (16 # 64), bounds.1, no_wrap) in
+    omega (sp_below, request, no_underflow, next, bounds.0)
+
+pub seven_refusals_force_break : (n : ℕ) (r : Bits 5 → Bits 64) (spv : Bits 64)
+    → toNat (r (10 # 5)) ≡ after_faults 7 n
+    → toNat (r (10 # 5)) ≤ toNat (r (13 # 5))
+    → toNat spv ≤ toNat (r (13 # 5))
+    → toNat (r (13 # 5)) + 0x31010 < 2 ^ 64
+    → toNat spv < toNat (claim1_run r (r (10 # 5)) (r (13 # 5))).7.3
+seven_refusals_force_break n r spv size no_underflow sp_below no_wrap =
+    small_request_breaks r spv (omega (size, seven_refusals_bound n)) no_underflow sp_below no_wrap
+
+-- Run the common prefix up to the unsigned comparison.
+claim_comparison : (s : LinuxState)
+    → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
+    → let c1 = claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+      (u : LinuxState) × Steps LinuxSvc s u × (u.pc ≡ 0x4105fc # 64)
+      × (u.status ≡ Running) × (u.sp ≡ s.sp) × (u.mem ≡ s.mem)
+      × (u.tpidrEl0 ≡ s.tpidrEl0) × (u.os ≡ s.os)
+      × (u.regs (10 # 5) ≡ s.regs (10 # 5)) × (u.regs (13 # 5) ≡ s.regs (13 # 5))
+      × (u.regs (14 # 5) ≡ c1.7.0) × (u.regs (16 # 5) ≡ c1.7.3) × (u.regs (17 # 5) ≡ s.sp)
+unfolding gam claim1Start applyW flagsOf val
+claim_comparison s pc running fits1 =
+    let c1 = claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+    let from1 = claim1Start s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+    let regs1 : (i : Bits 5) → val s (from1.regs i) ≡ s.regs i = λ i.
+        by_cases (i == 10 # 5)
+          (λ y. rw (y) (sym (ap s.regs (eq_of_beq i (10 # 5) y))))
+          (λ n. by_cases (i == 13 # 5)
+            (λ y. rw (n, y) (sym (ap s.regs (eq_of_beq i (13 # 5) y))))
+            (λ no. rw (n, no) refl)) in
+    let start1 : gam s from1 ≡ s = rw (fun_ext regs1, add0 s.sp, sym pc, sym running) refl in
+    let u = gam s c1.0 in
+    let sp1 : u.sp ≡ s.sp = ap (val s) c1.3 ∙ add0 s.sp in
+    let mem1 : u.mem ≡ s.mem = ap (applyW s) c1.8 in
+    let run1 = subst (λ old. Steps LinuxSvc old u) start1
+        (run_ok fits1 LinuxSvc 8 (0x4105fc # 64) from1 c1.0 c1.1) in
+    (u, run1, c1.2, refl, sp1, mem1, refl, refl, ap (val s) c1.4, ap (val s) c1.5,
+      ap (val s) c1.7.4, ap (val s) c1.7.7, ap (val s) c1.6 ∙ add0 s.sp)
+
+compare_seed : (u : LinuxState) (x16v spv : Bits 64)
+    → u.pc ≡ 0x4105fc # 64 → u.status ≡ Running
+    → u.regs (16 # 5) ≡ x16v → u.regs (17 # 5) ≡ spv
+    → gam u (claim2Start u.regs x16v spv) ≡ u
+unfolding gam claim2Start applyW flagsOf val
+compare_seed u x16v spv pc running r16 r17 =
+    let from2 = claim2Start u.regs x16v spv in
+    let regs2 : (i : Bits 5) → val u (from2.regs i) ≡ u.regs i = λ i.
+        by_cases (i == 16 # 5)
+          (λ y. rw (y) (sym r16 ∙ sym (ap u.regs (eq_of_beq i (16 # 5) y))))
+          (λ n. by_cases (i == 17 # 5)
+            (λ y. rw (n, y) (sym r17 ∙ sym (ap u.regs (eq_of_beq i (17 # 5) y))))
+            (λ no. rw (n, no) refl)) in
+    rw (fun_ext regs2, add0 u.sp, sym pc, sym running) refl
+
+-- Compose the exact loop instructions on the failing unsigned comparison.
+pub reaches_native_brk : (s : LinuxState)
+    → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
+    → ((q : LinuxState) → q.sp ≡ s.sp → q.mem ≡ s.mem → Fits claim2P q)
+    → toNat s.sp < toNat (claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5))).7.3
+    → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x410638 # 64)
+      × (q.status ≡ Running) × (q.mem ≡ s.mem) × (q.tpidrEl0 ≡ s.tpidrEl0) × (q.os ≡ s.os)
+unfolding gam applyW flagsOf val
+reaches_native_brk s pc running fits1 fits2 bad =
+    let c1 = claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+    let cmp = claim_comparison s pc running fits1 in
+    let u = cmp.0 in
+    let c2 = claim2_brk_run u.regs c1.7.3 s.sp bad in
+    let from2 = claim2Start u.regs c1.7.3 s.sp in
+    let start2 = compare_seed u c1.7.3 s.sp cmp.2 cmp.3 cmp.11 cmp.12 in
+    let q = gam u c2.0 in
+    let run2 = subst (λ old. Steps LinuxSvc old q) start2
+        (run_ok (fits2 u cmp.4 cmp.5) LinuxSvc 2 (0x410638 # 64) from2 c2.0 c2.1) in
+    (q, steps_app cmp.1 run2, c2.2, refl, ap (applyW u) c2.3 ∙ cmp.5, cmp.6, cmp.7)
+
+pub pinned_probe_svc_word : word_at 0x10618 ≡ 0xd4000001 # 32
+unfolding GraceZipElf.Raw.raw_byte GraceZipElf.Raw.packed_at BitVec.append BitVec.ofNat BitVec.toNat BitVec.add
+pinned_probe_svc_word = refl
+
+-- A refusal leaves the old memory and stack in place. The next iteration
+-- uses the exact capped half of the original request.
+pub first_probe_refuses_and_retries : (s : LinuxState)
+    → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
+    → ((q : LinuxState) → q.sp ≡ s.sp → q.mem ≡ s.mem → Fits claim2P q)
+    → let c1 = claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+      toNat c1.7.3 ≤ toNat s.sp
+      → Mem-canRead s.mem c1.7.0 8 ≡ false
+      → Mem-canExec s.mem (0x410618 # 64) 4 ≡ true
+      → Mem-read32 s.mem (0x410618 # 64) ≡ word_at 0x10618
+      → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x4105dc # 64)
+        × (q.status ≡ Running) × (q.sp ≡ s.sp) × (q.mem ≡ s.mem)
+        × (q.tpidrEl0 ≡ s.tpidrEl0) × (q.os ≡ s.os)
+        × (q.regs (13 # 5) ≡ s.regs (13 # 5))
+        × (toNat (q.regs (10 # 5)) ≡ retry_size (toNat (s.regs (10 # 5))))
+unfolding AArch64.Unfold.all fetchMem BitVec.toNat BitVec.ofNat gam applyW flagsOf val ret x sys_rt_sigprocmask
+first_probe_refuses_and_retries s pc running fits1 fits2 good unread executable raw_word =
+    let c1 = claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+    let cmp = claim_comparison s pc running fits1 in
+    let u = cmp.0 in
+    let c2 = claim2_svc_run u.regs c1.7.3 s.sp good in
+    let from2 = claim2Start u.regs c1.7.3 s.sp in
+    let start2 = compare_seed u c1.7.3 s.sp cmp.2 cmp.3 cmp.11 cmp.12 in
+    let v = gam u c2.0 in
+    let run2 = subst (λ old. Steps LinuxSvc old v) start2
+        (run_ok (fits2 u cmp.4 cmp.5) LinuxSvc 7 (0x410618 # 64) from2 c2.0 c2.1) in
+    let vsp : v.sp ≡ s.sp = ap (val u) c2.3 ∙ add0 u.sp ∙ cmp.4 in
+    let vmem : v.mem ≡ s.mem = ap (applyW u) c2.13 ∙ cmp.5 in
+    let addr : x v 1 ≡ c1.7.0 = ap (val u) c2.6 ∙ cmp.10 in
+    let decoded : decode (0xd4000001 # 32) ≡ some (system false (0 # 16)) = refl in
+    let svc : fetchMem {OsExt = Proc} v.mem v.pc ≡ some (system false (0 # 16)) =
+        rw (c2.2, vmem, executable) (ap decode (raw_word ∙ pinned_probe_svc_word) ∙ decoded) in
+    let tail = native_probe_refuses_and_retries v c2.2 refl svc
+        (ap (val u) c2.4) (ap (val u) c2.5) (ap (val u) c2.7) (ap (val u) c2.8)
+        (rw (vmem, addr) unread) (fits2 _ vsp vmem) in
+    (tail.0, steps_app (steps_app cmp.1 run2) tail.1, tail.2, tail.3,
+      tail.4 ∙ vsp, tail.5 ∙ vmem, tail.6 ∙ cmp.6, tail.7 ∙ cmp.7,
+      tail.8 ∙ ap (val u) c2.10 ∙ cmp.9,
+      tail.9 ∙ ap (λ w. retry_size (toNat w)) (ap (val u) c2.9 ∙ cmp.8))
+
+-- The instruction-level CPU abstraction halts. ProcStep supplies Linux's SIGTRAP.
+pub native_brk_halts : (s : LinuxState) → s.status ≡ Running
+    → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system true (0 # 16))
+    → Steps LinuxSvc s (record s { status = Halted })
+unfolding execInstPure execSystem isSvc0 AArch64.State.setStatus X86.Std.BitVec.ofNat X86.Std.BitVec.toNat
+native_brk_halts s running fetch = step (exec running fetch refl) (stay _)
+
+pub linux_brk_traps : (p : ProcessState) (i : ℕ) (t : ThreadState)
+    → p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ Ready
+    → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system true (0 # 16))
+    → ProcStep p ev_none (record p { status = Signaled (SIGTRAP # 7) })
+linux_brk_traps p i t running found wr fetch = p_brk0 i running found wr fetch
+
+pub pinned_brk_word : word_at 0x10638 ≡ 0xd4200000 # 32
+unfolding GraceZipElf.Raw.raw_byte GraceZipElf.Raw.packed_at BitVec.append BitVec.ofNat BitVec.toNat BitVec.add
+pinned_brk_word = refl
+
+pub first_probe_breaks : (s : LinuxState)
+    → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
+    → ((q : LinuxState) → q.sp ≡ s.sp → q.mem ≡ s.mem → Fits claim2P q)
+    → toNat s.sp < toNat (claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5))).7.3
+    → Mem-canExec s.mem (0x410638 # 64) 4 ≡ true
+    → Mem-read32 s.mem (0x410638 # 64) ≡ word_at 0x10638
+    → (q : LinuxState) × Steps LinuxSvc s q × (q.status ≡ Halted)
+      × (q.mem ≡ s.mem) × (q.tpidrEl0 ≡ s.tpidrEl0) × (q.os ≡ s.os)
+unfolding AArch64.Unfold.all fetchMem BitVec.toNat BitVec.ofNat
+first_probe_breaks s pc running fit1 fit2 compare exec_ok raw_word =
+    let stage = reaches_native_brk s pc running fit1 fit2 compare in
+    let b = stage.0 in
+    let decoded : decode (0xd4200000 # 32) ≡ some (system true (0 # 16)) = refl in
+    let fetch : fetchMem {OsExt = Proc} b.mem b.pc ≡ some (system true (0 # 16)) =
+        rw (stage.2, stage.4, exec_ok) (ap decode (raw_word ∙ pinned_brk_word) ∙ decoded) in
+    (record b { status = Halted }, steps_app stage.1 (native_brk_halts b stage.3 fetch),
+      refl, stage.4, stage.5, stage.6)
+
+pub stack_claim_uncharged : (mapping : MappingBudget) (address : ℕ) (resource : Resource)
+    → cost_at mapping (claims_stack address) resource ≡ 0
+stack_claim_uncharged mapping address resource = refl
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) (pg : PageSize) (mapping : MappingBudget)
+    {source : Source} {m0 : Process (aarch64 abi)} (follows : FollowsSourceAt host mapping source m0) where
+  -- Each entry is covered by the same startup ownership facts. A refusal
+  -- leaves has_stack false, so it need not consume an additional resource.
+  pub hosted_probe_admission :
+      {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
+      (i : ℕ) (before : List Label) (probe : ℕ)
+      → ProcessStepsAt host mapping m0 before m
+      → ExplainsAt host pg mapping p evs m → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → host.kernel.service_at (regs_of t) ≡ some (claims_stack probe)
+      → (m.has_stack ≡ false) × (is_inside (range probe 8) host.stack_room ≡ true)
+        × ((other : ℕ) → (other ≡ i) ⊎ (m.tasks other ≡ absent))
+  unfolding threadAt
+  hosted_probe_admission {p} {evs} {m} {t} i before probe steps e st found wait svc =
+      let r = regs_of t in
+      let mt = matched_at host pg mapping e st in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready r = subst (λ w. TaskIsAt host mapping w r (m.tasks i)) wait (mt.tasks i t found) in
+      let task = in_kernel r (claims_stack probe) entered in
+      let m1 = with_task m i task in
+      let next = steps_append_at host mapping steps (then_steps i ended (by_user at (enters svc)) stays) in
+      let sound = follows.is_sound (before ++ [ advancing i ]) m1 next ended i in
+      let own = assigned_own m.tasks i task in
+      let claim = sound.claims_once r probe own in
+      (claim.0, claim.1, λ other. elim (sound.claims_alone probe other (ap service_of own)) [
+          inl same ↦ inl same
+        | inr missing ↦ by_cases (eqb other i)
+            (λ same. inl (grind same))
+            (λ different. inr (rw (different) at missing))
+        ])
+
+-- Project the exact Linux EFAULT transition to the process dispatcher and
+-- then to the hosted kernel. Both models retain their existing ownership.
+mod _ {abi : Abi} (host : Host (aarch64 abi)) (pg : PageSize) (mapping : MappingBudget) where
+  pub native_refusal_stack_reply :
+      {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
+      (i : ℕ)
+      → ExplainsAt host pg mapping p evs m → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → isClaimProbe64 p t ≡ true
+      → host.kernel.service_at (regs_of t) ≡ some (claims_stack (toNat (x (threadCpu p t) 1)))
+      → toNat (regs_of t).pc + 4 < 2 ^ 64
+      → ((r : Registers) (z : ℤ) (r' : Registers) → Resumes r z r' → host.kernel.Resumes r z r')
+      → (let s = threadCpu p t in
+         let raw = ret s (neg EFAULT) in
+         let done = applyCpu p i t (wrapSvcState s raw) in
+         Mem-canRead s.mem (x s 1) 8 ≡ false
+           → (ProcStep p ev_none done)
+             × StackReplyAt host pg mapping p done ev_none evs m i m.has_stack m.main_stack m.mapped)
+  unfolding threadCpu
+  native_refusal_stack_reply {p} {evs} {m} {t} i e st found wait fetch probe svc room resume unread =
+      let s = threadCpu p t in
+      let args = claimProbeArguments p t probe in
+      let k8 = x_tx p t 8 ∙ args.0 in
+      let raw = ret s (neg EFAULT) in
+      let reply = wrapSvcState s raw in
+      let native = stack_refused k8 (x_tx p t 0 ∙ args.1) (x_tx p t 2 ∙ args.2) (x_tx p t 3 ∙ args.3) unread in
+      let out = refused_claim_at host pg mapping i e st found wait svc room resume k8 in
+      (p_stack_probe i st found wait fetch probe (raw, native, refl),
+        subst (λ ev. StackReplyAt host pg mapping p (applyCpu p i t reply) ev evs m i m.has_stack m.main_stack m.mapped)
+          (probe_event t.tid s reply k8) out)

@@ -1,0 +1,225 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use EINVAL, PageSize, k64, pageBytes, sys_rt_sigprocmask
+from AArch64.Linux.Load use pageDown
+from AArch64.Linux.Threads use KernelEvent, ProcStep, ProcessState, Ready, ThreadState, applyCpu, claimProbeArguments, ev_none, isClaimProbe64, p_stack_probe, threadAt, threadCpu
+from Arm64Refinement.A64StackSim use StackReplyAt, grown_claim_at, probe_event
+from Arm64Refinement.PostClaim use pipeSetP, postClaimWords, setStackInit, startPipeWords
+from Arm64Refinement.Processor use Abi, Registers, aarch64
+from RattleBehavior.Budget use MappingBudget
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use end_of, in_range
+from RattleThreads.Machine use Host, Process, stack_above_at
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from X86.Init use eqBits, ◌#◌, ◌==◌
+use X86.Std.BitVec
+from native.Bool use ltb
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from ZipGraceStart use word_at, words_at
+from AArch64.Linux.Process use Free, LinuxState, LinuxSvc, Proc, mapAnon, neg, ret, setOs, x
+from AArch64.Memory use vmMetaUnit
+from AArch64.Semantics use Steps, fetchMem, wrapSvcState
+from AArch64.State use Running, setMem
+from AArch64.Syntax use system
+from Arm64.Answers use claim_answers_with_placement
+from Arm64Refinement.A64Bridge use regs_of
+from Arm64Refinement.A64Explain use ExplainsAt
+from Arm64Refinement.A64Kernel use Resumes
+from Arm64Refinement.A64Plain use x_tx
+from RattleIntegers.Integer use ℤ
+from RattleThreads.Kernel use claims_stack
+from X86.Base.Bits use Bits, toNat
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from AArch64.Ops use X64
+from AArch64.Proofs.Sym use Fits, Plan, Sym, applyW, flagsOf, gam, lit, rel, run_ok, symTo, tls, val
+from Arm64.RtRun use or_lsl
+from Arm64Refinement.ArithPreClaim use claimAfterSvc, claim2_einval_run, einvalP
+from std.Logic use inl, inr
+from std.Option use some
+
+-- The three post-claim instructions and the call from _start agree with the
+-- older plan. Stack setup is checked independently of the relocated signal action.
+pub post_claim_words :
+    (words_at 0x41063c 3 ≡ postClaimWords)
+    × (words_at 0x41002c 1 ≡ startPipeWords)
+    × (word_at 0x104f4 ≡ 0xd53bd04b # 32)
+    × (word_at 0x104f8 ≡ 0xd101016b # 32)
+    × (word_at 0x104fc ≡ 0xa902356c # 32)
+    × (word_at 0x10500 ≡ 0xa900316c # 32)
+    × (word_at 0x10504 ≡ 0xaa0c03fc # 32)
+    × (word_at 0x10508 ≡ 0xd280002c # 32)
+    × (word_at 0x1050c ≡ 0xa901316d # 32)
+    × (word_at 0x10510 ≡ 0xd65f03c0 # 32)
+unfolding words_at postClaimWords startPipeWords GraceZipElf.Raw.raw_byte
+    GraceZipElf.Raw.packed_at BitVec.append BitVec.ofNat BitVec.toNat BitVec.add
+post_claim_words = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub observed_x15_below_claim :
+    0xffffea5923eb + 4096 < pageDown k64 0xffffea5923eb + pageBytes k64
+unfolding pageDown pageBytes
+observed_x15_below_claim = omega
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) (mapping : MappingBudget) where
+  -- x12 = probe + 0x31000, the limit installed into x28 by __rt_set_stack.
+  pub runtime_limit_above_claim_start : (probe : ℕ) → mapping.page_bytes ≡ 65536
+      → (stack_above_at host mapping probe).start ≤ probe + 0x31000
+  runtime_limit_above_claim_start probe width = rw (width) (grind)
+
+  -- The launch stack covers the bytes above old_base. The successful claim
+  -- covers the interval below old_base and above the probe page. x12 lies at
+  -- or above the shared start, independently of the probe's page offset.
+  pub runtime_stack_writable :
+      {p q : ProcessState} {ev : KernelEvent} {trace : List KernelEvent} {m : Process (aarch64 abi)}
+      (i probe old_base top : ℕ)
+      → mapping.page_bytes ≡ 65536
+      → end_of host.stack_room ≡ old_base
+      → ((a : ℕ) → old_base ≤ a → a < top → host.is_loaded_writable a ≡ true)
+      → (out : StackReplyAt host k64 mapping p q ev trace m i true
+          (stack_above_at host mapping probe) (in_range (stack_above_at host mapping probe)))
+      → (a : ℕ) → probe + 0x31000 ≤ a → a < top
+      → host.is_loaded_writable a || out.0.1.mapped a ≡ true
+  runtime_stack_writable i probe old_base top width ceiling old_writable out a low high =
+      by_test (ltb a old_base)
+        (λ below.
+          let start = runtime_limit_above_claim_start probe width in
+          let mapped : in_range (stack_above_at host mapping probe) a ≡ true =
+              grind (start, low, below, ceiling) in
+          grind (out.3 a ∙ mapped))
+        (λ above. grind (old_writable a (grind above) high))
+
+abbrev pub grown_answer : LinuxState → Bits 64 → LinuxState
+grown_answer s a =
+    ret (setOs (setMem s (mapAnon s.mem a (s.os.stack - toNat a))) (record s.os { stack = toNat a })) (neg EINVAL)
+
+-- An actual lower stack base distinguishes the growth answer from either
+-- unchanged-memory answer. Recover the exact aligned placement witnessed by Linux.
+pub growth_placement : (s : LinuxState) (a : Bits 64)
+    → x s 8 ≡ sys_rt_sigprocmask → x s 0 ≡ 3 # 64 → x s 2 ≡ 0 # 64 → x s 3 ≡ 8 # 64
+    → toNat a < s.os.stack → LinuxSvc s (grown_answer s a)
+    → (toNat a ≤ toNat (x s 1))
+      × (toNat (x s 1) + 8 ≤ toNat a + pageBytes s.os.page)
+      × Free s a (s.os.stack - toNat a)
+unfolding ret setOs setMem
+growth_placement s a k8 how oldset size lower native =
+    let answers = claim_answers_with_placement k8 how oldset size native in
+    let stack = λ (q : LinuxState). q.os.stack in
+    elim answers [
+      inl g ↦
+        let base : a ≡ g.0 = BitVec.ext a g.0 (ap stack g.5) in
+        subst (λ b. (toNat b ≤ toNat (x s 1))
+            × (toNat (x s 1) + 8 ≤ toNat b + pageBytes s.os.page)
+            × Free s b (s.os.stack - toNat b)) (sym base) (g.1, g.2, g.4)
+    | inr (inl r) ↦ absurd (omega (lower, ap stack r.1))
+    | inr (inr f) ↦ absurd (omega (lower, ap stack f))
+    ]
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) (pg : PageSize) (mapping : MappingBudget) where
+  -- Unlike the sum over possible replies, the known growth result exposes
+  -- the exact shared interval and all bytewise ownership from StackReplyAt.
+  pub native_growth_stack_reply :
+      {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
+      (i : ℕ) (a : Bits 64)
+      → ExplainsAt host pg mapping p evs m → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → isClaimProbe64 p t ≡ true
+      → mapping.page_bytes ≡ pageBytes pg
+      → host.kernel.service_at (regs_of t) ≡ some (claims_stack (toNat (x (threadCpu p t) 1)))
+      → end_of host.stack_room ≤ p.os.stack → toNat a < p.os.stack
+      → toNat (regs_of t).pc + 4 < 2 ^ 64
+      → ((r : Registers) (z : ℤ) (r' : Registers) → Resumes r z r' → host.kernel.Resumes r z r')
+      → (let s = threadCpu p t in
+         let raw = grown_answer s a in
+         let done = applyCpu p i t (wrapSvcState s raw) in
+         let part = stack_above_at host mapping (toNat (x s 1)) in
+         LinuxSvc s raw → (ProcStep p ev_none done)
+           × StackReplyAt host pg mapping p done ev_none evs m i true part (in_range part))
+  unfolding threadCpu
+  native_growth_stack_reply {p} {evs} {m} {t} i a e st found wait fetch probe geom svc top low room resume native =
+      let s = threadCpu p t in
+      let args = claimProbeArguments p t probe in
+      let k8 = x_tx p t 8 ∙ args.0 in
+      let raw = grown_answer s a in
+      let reply = wrapSvcState s raw in
+      let g = growth_placement s a k8 (x_tx p t 0 ∙ args.1) (x_tx p t 2 ∙ args.2) (x_tx p t 3 ∙ args.3) low native in
+      let out = grown_claim_at host pg mapping i a geom e st found wait svc room resume k8 g.0 g.1 low top g.2 in
+      let part = stack_above_at host mapping (toNat (x s 1)) in
+      (p_stack_probe i st found wait fetch probe (raw, native, refl),
+        subst (λ ev. StackReplyAt host pg mapping p (applyCpu p i t reply) ev evs m i true part (in_range part))
+          (probe_event t.tid s reply k8) out)
+
+pub after_grown_probe_branches : (s : LinuxState)
+    → s.pc ≡ 0x41061c # 64 → s.status ≡ Running → s.regs (0 # 5) ≡ 0xffffffffffffffea # 64
+    → Fits einvalP s
+    → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x41063c # 64)
+      × (q.sp ≡ s.sp) × (q.mem ≡ s.mem) × (q.os ≡ s.os)
+      × (q.regs (12 # 5) ≡ s.regs (12 # 5))
+      × (q.regs (13 # 5) ≡ s.regs (13 # 5))
+      × (q.regs (15 # 5) ≡ s.regs (15 # 5))
+unfolding gam claimAfterSvc applyW flagsOf val
+after_grown_probe_branches s pc running value fits =
+    let start = claimAfterSvc s.regs (0xffffffffffffffea # 64) in
+    let regs : (i : Bits 5) → val s (start.regs i) ≡ s.regs i = λ i.
+        by_cases (i == 0 # 5)
+          (λ y. rw (y) (sym value ∙ sym (ap s.regs (eq_of_beq i (0 # 5) y))))
+          (λ n. rw (n) refl) in
+    let original : gam s start ≡ s =
+        rw (std.Path.fun_ext regs, Arm64.AddStart.add0 s.sp, sym pc, sym running) refl in
+    let r = claim2_einval_run s.regs in
+    let q = gam s r.0 in
+    let run = subst (λ state. Steps LinuxSvc state q) original
+        (run_ok fits LinuxSvc 2 (0x41063c # 64) start r.0 r.1) in
+    (q, run, r.2, ap (val s) r.3 ∙ Arm64.AddStart.add0 s.sp, ap (applyW s) r.7, refl,
+      ap (val s) r.4, ap (val s) r.5, ap (val s) r.6)
+
+-- Only the eight setup instructions are in this plan; the signal-action
+-- address in the preceding routine was relocated for the decompressor.
+unfoldable pub grace_set_stack_plan : Plan
+grace_set_stack_plan = record pipeSetP { code = 0x4104f4 # 64; words = words_at 0x4104f4 8 }
+
+pub grace_set_stack_run : (x12v x13v : Bits 64)
+    → (s : Sym) × (symTo grace_set_stack_plan 8 (0x410640 # 64) (setStackInit x12v x13v) ≡ some s)
+      × (s.pc ≡ 0x410640 # 64)
+      × (s.regs (28 # 5) ≡ lit x12v)
+      × (s.sp ≡ rel (0 # 64))
+      × (s.ws ≡ [
+          record { w = X64; a = tls (0xffffffffffffffd8 # 64); v = lit (1 # 64) },
+          record { w = X64; a = tls (0xffffffffffffffd0 # 64); v = lit x13v },
+          record { w = X64; a = tls (0xffffffffffffffc8 # 64); v = lit x12v },
+          record { w = X64; a = tls (0xffffffffffffffc0 # 64); v = lit x12v },
+          record { w = X64; a = tls (0xffffffffffffffe8 # 64); v = lit x13v },
+          record { w = X64; a = tls (0xffffffffffffffe0 # 64); v = lit x12v }
+        ])
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run grace_set_stack_plan pipeSetP
+    words_at GraceZipElf.Raw.raw_byte GraceZipElf.Raw.packed_at
+    BitVec.append BitVec.ofNat BitVec.toNat BitVec.add setStackInit
+grace_set_stack_run x12v x13v = (_, refl, refl, ap lit (or_lsl x12v), refl, refl)
+
+-- Execute the pinned stack setup with its actual return link. The memory
+-- projection exposes the writes certified by grace_set_stack_run.
+pub grace_set_stack_at : (s : LinuxState)
+    → s.pc ≡ 0x4104f4 # 64 → s.status ≡ Running → s.regs (30 # 5) ≡ 0x410640 # 64
+    → Fits grace_set_stack_plan s
+    → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x410640 # 64)
+      × (q.sp ≡ s.sp) × (q.tpidrEl0 ≡ s.tpidrEl0) × (q.os ≡ s.os)
+      × (q.regs (28 # 5) ≡ s.regs (12 # 5))
+      × (q.mem ≡ applyW s (grace_set_stack_run (s.regs (12 # 5)) (s.regs (13 # 5))).0.ws)
+unfolding gam setStackInit applyW flagsOf val
+grace_set_stack_at s pc running link fits =
+    let start = setStackInit (s.regs (12 # 5)) (s.regs (13 # 5)) in
+    let regs : (i : Bits 5) → val s (start.regs i) ≡ s.regs i = λ i.
+        by_cases (i == 30 # 5)
+          (λ y. rw (y) (sym link ∙ sym (ap s.regs (eq_of_beq i (30 # 5) y))))
+          (λ n30. by_cases (i == 12 # 5)
+            (λ y. rw (n30, y) (sym (ap s.regs (eq_of_beq i (12 # 5) y))))
+            (λ n12. by_cases (i == 13 # 5)
+              (λ y. rw (n30, n12, y) (sym (ap s.regs (eq_of_beq i (13 # 5) y))))
+              (λ n13. rw (n30, n12, n13) refl))) in
+    let original : gam s start ≡ s =
+        rw (std.Path.fun_ext regs, Arm64.AddStart.add0 s.sp, sym pc, sym running) refl in
+    let r = grace_set_stack_run (s.regs (12 # 5)) (s.regs (13 # 5)) in
+    let q = gam s r.0 in
+    let run = subst (λ state. Steps LinuxSvc state q) original
+        (run_ok fits LinuxSvc 8 (0x410640 # 64) start r.0 r.1) in
+    (q, run, r.2, ap (val s) r.4 ∙ Arm64.AddStart.add0 s.sp, refl, refl, ap (val s) r.3, refl)

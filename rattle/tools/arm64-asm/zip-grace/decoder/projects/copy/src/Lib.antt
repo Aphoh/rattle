@@ -1,0 +1,221 @@
+-- SPDX-License-Identifier: Apache-2.0
+pub mod Memory
+pub mod Stream
+pub mod Linked
+pub mod State
+pub mod Steps
+pub mod Loops
+pub mod Dispatch
+
+use AArch64.Memory.{Mem-canRead, Mem-read8, vmMetaUnit}
+use AArch64.Proofs.Mem.{add_zero, Apart}
+use AArch64.Proofs.Sym.{steps_app}
+use AArch64.Semantics.{SvcRel}
+use AArch64.State.{Running, setPC}
+use GraceZipBindings.{Intact}
+use GraceZipFill.{repeat_one}
+use GraceZipFill.State.{Cpu, size, source, dest, cursor}
+use GraceZipCopy.Dispatch.{distance, delta, exact, full, tail, to_copy, to_tail}
+use GraceZipCopy.Memory.{Bytes, Written, empty}
+use GraceZipCopy.Loops.{Done, returned, run, run_tail}
+use GraceZipCopy.Stream.{Prefix, Ready, disjoint, snapshot, cycle, periodic, read_at, intact, can_read}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{Nat, addBits, addNat, eqBits, false, true, refl, ◌==◌, ◌#◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌, ◌≡◌}
+use X86.Proofs.Basics.{by_cases}
+from RattleLanguage.Value use Pointer, ptr, int
+from RattleDenotation.Context use Context
+from RattleDenotation.Bulk use bulk_transfer, loading, storing
+from RattleLanguage.Target use unsigned_word
+from RattleLanguage.Syntax use u64, copy_bytes
+from RattleIntegers.Integer use pos
+from std.List use [], ◌∷◌
+from std.Option use some
+from native.Bool use ltb
+from native.Nat use mod-one
+from std.Path use ap, sym, subst, ◌∙◌
+
+-- Common postcondition of all three repeat arms. Only the one-byte
+-- distance uses V0. X15..X17 are temporaries in the copy code.
+pub record Effect {Os : Type 0} (s t : Cpu Os) (out : Bytes) : Type 0 where
+  pub memory : Prefix s out (size s) t.mem
+  pub text : Intact t.mem
+  pub pc : t.pc ≡ s.regs (30 # 5)
+  pub running : t.status ≡ Running
+  pub end : t.regs (12 # 5) ≡ cursor s (size s)
+  pub count : t.regs (14 # 5) ≡ 0 # 64
+  pub preserved : (r : Bits 5) →
+      (r == 12 # 5) ≡ false → (r == 13 # 5) ≡ false → (r == 14 # 5) ≡ false →
+      (r == 15 # 5) ≡ false → (r == 16 # 5) ≡ false → (r == 17 # 5) ≡ false → t.regs r ≡ s.regs r
+  pub vectors : (r : Bits 5) → (r == 0 # 5) ≡ false → t.vregs r ≡ s.vregs r
+  pub stack : t.sp ≡ s.sp
+  pub tls : t.tpidrEl0 ≡ s.tpidrEl0
+  pub fpsr : t.fpsr ≡ s.fpsr
+  pub dit : t.dit ≡ s.dit
+  pub schedule : t.exclFails ≡ s.exclFails
+  pub os : t.os ≡ s.os
+
+abbrev pub CopyResult : {Os : Type 0} → SvcRel Os (Unit {0}) → Cpu Os → Bytes → Type 0
+CopyResult {Os} svc s out =
+    (t : Cpu Os) × AArch64.Semantics.Steps svc s t × Effect s t out ×
+    (t.regs (13 # 5) ≡ read_at s (size s)) × (t.vregs ≡ s.vregs)
+
+abbrev pub RepeatResult : {Os : Type 0} → SvcRel Os (Unit {0}) → Cpu Os → Type 0
+RepeatResult {Os} svc s =
+    (t : Cpu Os) × AArch64.Semantics.Steps svc s t × Effect s t (cycle s (distance s))
+
+mod _ {Os : Type 0} (svc : SvcRel Os (Unit {0})) (s : Cpu Os) (h : Ready s) where
+  finish : (out : Bytes) → Done svc s h out s → CopyResult svc s out
+  unfolding setPC BitVec.toNat BitVec.ofNat
+  finish out q = (returned svc s h out q.0 q.1 q.2, q.4, record {
+      memory = q.3; text = intact h {i = size s} omega q.3; pc = refl; running = h.running;
+      end = refl; count = BitVec.ext _ _ omega;
+      preserved = λ r h12 h13 h14 h15 h16 h17. rw (h12, h13, h14, h15, h16, h17) refl;
+      vectors = λ r h0. refl; stack = refl; tls = refl; fpsr = refl;
+      dit = refl; schedule = refl; os = refl
+    }, refl, refl)
+
+  pub rt_copy : s.pc ≡ 0x410d3c # 64 → Apart (dest s) (size s) (source s) (size s) →
+      CopyResult svc s (snapshot s)
+  rt_copy pc off = finish _ (run svc s h (snapshot s) pc (disjoint s off 16))
+
+  pub copy_repeating : s.pc ≡ 0x410d3c # 64 → 16 ≤ distance s → distance s + size s ≤ 2 ^ 64 →
+      CopyResult svc s (cycle s (distance s))
+  copy_repeating pc large room = finish _
+      (run svc s h _ pc (periodic s (distance s) 16 (exact s) room large))
+
+  pub interior : s.pc ≡ 0x410d58 # 64 → 1 ≤ distance s → distance s + size s ≤ 2 ^ 64 →
+      CopyResult svc s (cycle s (distance s))
+  interior pc positive room = finish _
+      (run_tail svc s h _ pc (periodic s (distance s) 1 (exact s) room positive))
+
+mod _ {Os : Type 0} (svc : SvcRel Os (Unit {0})) (s : Cpu Os) (h : Ready s)
+    (pc : s.pc ≡ 0x410d20 # 64) where
+  -- Both copy arms change only PC, PSTATE and X15 before the loop entry.
+  via_copy : 16 ≤ distance s → distance s + size s ≤ 2 ^ 64 → RepeatResult svc s
+  unfolding AArch64.Unfold.all
+  via_copy large room =
+    let valid : Ready (full s) = record {
+        running = h.running; text = h.text; read = h.read; write = h.write
+      } in
+    let q = copy_repeating svc (full s) valid refl large room in
+    (q.0, steps_app (to_copy s svc h pc large) q.1, record {
+       memory = q.2.memory; text = q.2.text; pc = q.2.pc; running = q.2.running;
+       end = q.2.end; count = q.2.count;
+       preserved = λ r h12 h13 h14 h15 h16 h17.
+         q.2.preserved r h12 h13 h14 h15 h16 h17 ∙ rw h15 refl;
+       vectors = q.2.vectors; stack = q.2.stack; tls = q.2.tls; fpsr = q.2.fpsr;
+       dit = q.2.dit; schedule = q.2.schedule; os = q.2.os
+    })
+
+  via_tail : 1 < distance s → distance s < 16 → distance s + size s ≤ 2 ^ 64 → RepeatResult svc s
+  unfolding AArch64.Unfold.all
+  via_tail more less room =
+    let valid : Ready (tail s) = record {
+        running = h.running; text = h.text; read = h.read; write = h.write
+      } in
+    let q = interior svc (tail s) valid refl (omega more) room in
+    (q.0, steps_app (to_tail s svc h pc more less) q.1, record {
+       memory = q.2.memory; text = q.2.text; pc = q.2.pc; running = q.2.running;
+       end = q.2.end; count = q.2.count;
+       preserved = λ r h12 h13 h14 h15 h16 h17.
+         q.2.preserved r h12 h13 h14 h15 h16 h17 ∙ rw h15 refl;
+       vectors = q.2.vectors; stack = q.2.stack; tls = q.2.tls; fpsr = q.2.fpsr;
+       dit = q.2.dit; schedule = q.2.schedule; os = q.2.os
+    })
+
+  via_fill : distance s ≡ 1 → Mem-canRead s.mem (source s) 1 ≡ true → RepeatResult svc s
+  unfolding AArch64.Unfold.all
+  via_fill unit rd =
+    let q = repeat_one svc s (record {
+      entry = pc; running = h.running; text = h.text;
+      delta = exact s ∙ ap (λ d. d # 64) unit;
+      read = rd; write = h.write
+    }) in
+    let mem : Prefix s (cycle s (distance s)) (size s) q.0.mem = record {
+      inside = λ j hi. q.2.inside j hi ∙ rw (unit, mod-one j, add_zero (source s)) refl;
+      outside = q.2.outside; rights = q.2.rights
+    } in
+    (q.0, q.1, record {
+       memory = mem; text = q.6.text; pc = q.3; running = q.6.running;
+       end = q.4; count = q.5;
+       preserved = λ r h12 h13 h14 h15 h16 h17. q.6.preserved r h12 h14 ∙ rw (h13, h15) refl;
+       vectors = q.6.vectors; stack = q.6.stack; tls = q.6.tls; fpsr = q.6.fpsr;
+       dit = q.6.dit; schedule = q.6.schedule; os = q.6.os
+    })
+
+  -- At distance 1 the dispatch reads even if the length is zero.
+  pub repeat_any : 0 < distance s → distance s + size s ≤ 2 ^ 64 →
+      (distance s ≡ 1 → Mem-canRead s.mem (source s) 1 ≡ true) → RepeatResult svc s
+  repeat_any positive room first =
+    by_cases (ltb (distance s) 16)
+      (λ small. by_cases (ltb 1 (distance s))
+        (λ more. via_tail (grind more) (grind small) room)
+        (λ no. let eq : distance s ≡ 1 = grind no in via_fill eq (first eq)))
+      (λ large. via_copy (grind large) room)
+
+  pub rt_repeat : 0 < distance s → 0 < size s → distance s + size s ≤ 2 ^ 64 → RepeatResult svc s
+  rt_repeat positive length room =
+    repeat_any positive room (λ _.
+      rw (← add_zero (source s))
+        (can_read h (empty s.mem (dest s) (snapshot s)) 0 1 omega))
+
+-- Exercise the actual launch memory at unaligned offsets. The whole 32 KiB
+-- distance range and every positive length up to 258 fit this witness.
+abbrev pub probe : Nat → Nat → AArch64.Linux.Process.LinuxState
+probe d n = record (GraceZipFill.probe n) {
+    pc = 0x410d20 # 64;
+    regs = λ r. X86.Init.if◌then◌else◌ (r == 12 # 5) ((0xfffffffc0001 + d) # 64)
+      (X86.Init.if◌then◌else◌ (r == 13 # 5) (0xfffffffc0001 # 64) ((GraceZipFill.probe n).regs r))
+  }
+
+pub probe_ready : (d n : Nat) → d ≤ 32768 → n ≤ 258 → Ready (probe d n)
+unfolding AArch64.Linux.Load.start AArch64.Linux.Load.cell GraceZipElf.Fresh.launch AArch64.Unfold.all
+probe_ready d n window bound = record {
+    running = refl; text = λ p lo hi. refl;
+    read = AArch64.Proofs.Mem.canRead_unit (probe d n).mem (source (probe d n)) (size (probe d n))
+      ∙ AArch64.Proofs.Mem.allPerm_of (probe d n).mem AArch64.Memory.Option-r
+          (source (probe d n)) (size (probe d n)) (λ i lt. grind);
+    write = AArch64.Proofs.Mem.allPerm_of (probe d n).mem
+      (λ x. std.Bool.◌&&◌ (AArch64.Memory.Option-w x) (X86.Init.Basic.!◌ (AArch64.Memory.Option-x x)))
+        (dest (probe d n)) (size (probe d n)) (λ i lt. grind)
+  }
+
+pub probe_repeat : (d n : Nat) → 0 < d → d ≤ 32768 → 0 < n → n ≤ 258 →
+    (svc : SvcRel AArch64.Linux.Process.Proc (Unit {0})) →
+    RepeatResult svc (probe d n)
+unfolding AArch64.Unfold.all
+probe_repeat d n positive window length bound svc =
+    rt_repeat svc (probe d n) (probe_ready d n window bound) refl omega omega omega
+
+-- The public pair loop also preserves a source snapshot for forward-safe
+-- overlap. This is the guard at the start of __rt_move.
+pub copy_forward : {Os : Type 0} (svc : SvcRel Os (Unit {0})) (s : Cpu Os) (h : Ready s) →
+    s.pc ≡ 0x410d3c # 64 → size s ≤ distance s → CopyResult svc s (snapshot s)
+unfolding Mem-read8 BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+copy_forward svc s h pc safe =
+    let stream : GraceZipCopy.Stream.Stream s (snapshot s) 16 = λ i m p j lt hi.
+      let off : AArch64.Proofs.Mem.Outside (dest s) i (read_at s (i + j)) =
+          omega (BitVec.toNat_lt (source s), BitVec.toNat_lt (dest s)) in
+      rw (AArch64.Proofs.Mem.add_add (source s) i j, p.outside _ off) refl in
+    finish svc s h _ (run svc s h _ pc stream)
+
+-- Snapshot corresponds to the bytes loaded by MIR copy_bytes, including
+-- source/destination address conversion. Provenance is a separate relation.
+pub at_pointers : {Os : Type 0} (s t : Cpu Os) → Effect s t (snapshot s) →
+    (to from_ptr : Pointer) →
+    to.address ≡ Bits.toNat (dest s) → from_ptr.address ≡ Bits.toNat (source s) →
+    (i : Nat) → i < size s →
+    Mem-read8 t.mem (to.address # 64 + i # 64) ≡ Mem-read8 s.mem (from_ptr.address # 64 + i # 64)
+unfolding BitVec.toNat BitVec.ofNat
+at_pointers s t result to from_ptr loc src i hi =
+    let a : to.address # 64 ≡ dest s = BitVec.ext _ _ (omega (BitVec.toNat_lt (dest s))) in
+    let b : from_ptr.address # 64 ≡ source s = BitVec.ext _ _ (omega (BitVec.toNat_lt (source s))) in
+    rw (a, b) (result.memory.inside i hi)
+
+pub transfer : {Os : Type 0} (s : Cpu Os) (context : Context) (to from_ptr : Pointer) →
+    unsigned_word context.declarations.target ≡ u64 →
+    bulk_transfer context copy_bytes (ptr to ∷ ptr from_ptr ∷ int u64 (pos (size s)) ∷ [])
+      ≡ some (loading from_ptr (size s) (storing to (size s)))
+transfer s context to from_ptr width = rw width refl

@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Eval use execInstPure
+from AArch64.Memory use Mem-canRead, Mem-canWrite, Mem-read64, Mem-write64, vmMetaUnit
+from AArch64.Ops use W64
+from AArch64.Proofs.Insn use ldp_post_sp, stp_pre_sp
+from AArch64.Proofs.Mem use Apart, read64_write64, read64_write64_apart
+from AArch64.Semantics use Step, SvcRel, fetchMem
+from AArch64.State use Running, spAligned
+from AArch64.Syntax use Instr, PostIndex, PreIndex, gpr, ldp, ret, sp, stp
+from GraceZipNoThread.Execute use Cpu
+from GraceZipWholeSvc.Cover use CallReturn
+from GraceZipWholeSvc.Enter use exact_instruction_step
+from X86.Base.Bits use Bits
+use X86.Std.BitVec
+from X86.Init use addBits, ◌#◌, ◌+◌
+from std.Bool use false, true
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+abbrev pub save_pair : Bits 64 → Instr
+save_pair off = stp W64 (gpr (29 # 5)) (gpr (30 # 5)) (PreIndex sp off)
+
+abbrev pub restore_pair : Bits 64 → Instr
+restore_pair off = ldp W64 false (gpr (29 # 5)) (gpr (30 # 5)) (PostIndex sp off)
+
+abbrev pub link_slot : Bits 64 → Bits 64
+link_slot frame = frame + 8 # 64
+
+abbrev pub return_instr : Instr
+return_instr = ret (gpr (30 # 5))
+
+pub record Saved {Os : Type 0} (s t : Cpu Os) (off : Bits 64) : Type 0 where
+    pub sp : t.sp ≡ s.sp + off
+    pub pc : t.pc ≡ s.pc + 4 # 64
+    pub regs : t.regs ≡ s.regs
+    pub fp : Mem-read64 t.mem t.sp ≡ s.regs (29 # 5)
+    pub link : Mem-read64 t.mem (link_slot t.sp) ≡ s.regs (30 # 5)
+    pub memory : t.mem ≡ Mem-write64 (Mem-write64 s.mem (s.sp + off) (s.regs (29 # 5)))
+        (link_slot (s.sp + off)) (s.regs (30 # 5))
+
+pub record Restored {Os : Type 0} (s t : Cpu Os) (off : Bits 64) : Type 0 where
+    pub sp : t.sp ≡ s.sp + off
+    pub pc : t.pc ≡ s.pc + 4 # 64
+    pub memory : t.mem ≡ s.mem
+    pub fp : t.regs (29 # 5) ≡ Mem-read64 s.mem s.sp
+    pub link : t.regs (30 # 5) ≡ Mem-read64 s.mem (link_slot s.sp)
+
+-- Faulting pair saves and restores cannot continue as a running CPU.
+pub save_ready : {Os : Type 0} (s : Cpu Os) (off : Bits 64) →
+    (execInstPure (save_pair off) s).status ≡ Running →
+    (spAligned s ≡ true) × (Mem-canWrite s.mem (s.sp + off) 8 ≡ true)
+      × (Mem-canWrite s.mem (link_slot (s.sp + off)) 8 ≡ true)
+unfolding AArch64.Unfold.all
+save_ready s off active = grind_qf (active)
+
+pub restore_ready : {Os : Type 0} (s : Cpu Os) (off : Bits 64) →
+    (execInstPure (restore_pair off) s).status ≡ Running →
+    (spAligned s ≡ true) × (Mem-canRead s.mem s.sp 8 ≡ true)
+      × (Mem-canRead s.mem (link_slot s.sp) 8 ≡ true)
+unfolding AArch64.Unfold.all
+restore_ready s off active = grind_qf (active)
+
+pub save_effect : {Os : Type 0} (s : Cpu Os) (off : Bits 64) →
+    (execInstPure (save_pair off) s).status ≡ Running → Saved s (execInstPure (save_pair off) s) off
+unfolding AArch64.Unfold.all
+save_effect s off active =
+    let ready = save_ready s off active in
+    let eq = stp_pre_sp s (gpr (29 # 5)) (gpr (30 # 5)) off ready.0 ready.1 ready.2 in
+    let base = s.sp + off in let a = link_slot base in
+    let old = Mem-write64 s.mem base (s.regs (29 # 5)) in
+    let apart : Apart a 8 base 8 = grind (BitVec.toNat_lt base) in
+    rw eq (record { sp = refl; pc = refl; regs = refl;
+        fp = read64_write64_apart old a base (s.regs (30 # 5)) apart
+             ∙ read64_write64 s.mem base (s.regs (29 # 5));
+        link = read64_write64 old a (s.regs (30 # 5)); memory = refl })
+
+pub restore_effect : {Os : Type 0} (s : Cpu Os) (off : Bits 64) →
+    (execInstPure (restore_pair off) s).status ≡ Running → Restored s (execInstPure (restore_pair off) s) off
+unfolding AArch64.Unfold.all
+restore_effect s off active =
+    let ready = restore_ready s off active in
+    let eq = ldp_post_sp s (gpr (29 # 5)) (gpr (30 # 5)) off ready.0 ready.1 ready.2 in
+    rw eq (record { sp = refl; pc = refl; memory = refl; fp = refl; link = refl })
+
+pub saved_by_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} (off : Bits 64) →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some (save_pair off) → Step svc s t →
+    t.status ≡ Running → Saved s t off
+saved_by_step {s} off fetch step active =
+    let eq = exact_instruction_step (save_pair off) (λ x. cc x) fetch step in
+    subst (λ u. Saved s u off) (sym eq) (save_effect s off (sym (ap (λ u. u.status) eq) ∙ active))
+
+pub restored_by_step : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} (off : Bits 64) →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some (restore_pair off) → Step svc s t →
+    t.status ≡ Running → Restored s t off
+restored_by_step {s} off fetch step active =
+    let eq = exact_instruction_step (restore_pair off) (λ x. cc x) fetch step in
+    subst (λ u. Restored s u off) (sym eq) (restore_effect s off (sym (ap (λ u. u.status) eq) ∙ active))
+
+-- A disjoint store pair preserves a return slot belonging to any caller.
+pub older_link_slot : {Os : Type 0} {s t : Cpu Os} {off : Bits 64} (a : Bits 64) → Saved s t off →
+    Apart (s.sp + off) 8 a 8 → Apart (link_slot (s.sp + off)) 8 a 8 →
+    Mem-read64 t.mem a ≡ Mem-read64 s.mem a
+older_link_slot {s} {off = off} a saved first second =
+    let base = s.sp + off in
+    let old = Mem-write64 s.mem base (s.regs (29 # 5)) in
+    ap (λ m. Mem-read64 m a) saved.memory
+        ∙ read64_write64_apart old (link_slot base) a (s.regs (30 # 5)) second
+        ∙ read64_write64_apart s.mem base a (s.regs (29 # 5)) first
+
+-- The caller need only show that the epilogue uses the same frame and that
+-- intervening steps preserved the saved word at that frame's link slot.
+pub matching_epilogue : {Os : Type 0} {entry frame before after : Cpu Os} {push pop : Bits 64} →
+    Saved entry frame push → Restored before after pop → before.sp ≡ frame.sp →
+    (Mem-read64 before.mem (link_slot frame.sp) ≡ Mem-read64 frame.mem (link_slot frame.sp)) →
+    CallReturn (entry.regs (30 # 5)) → CallReturn (after.regs (30 # 5))
+matching_epilogue {entry} {frame} {before} saved restored same unchanged known =
+    let eq = restored.link ∙ ap (λ a. Mem-read64 before.mem (link_slot a)) same ∙ unchanged ∙ saved.link in
+    subst CallReturn (sym eq) known
+
+pub return_pc : {Os : Type 0} {svc : SvcRel Os (Unit {0})} {s t : Cpu Os} →
+    fetchMem {OsExt = Os} s.mem s.pc ≡ some return_instr → Step svc s t → t.pc ≡ s.regs (30 # 5)
+unfolding AArch64.Unfold.all
+return_pc fetch step =
+    ap (λ u. u.pc) (exact_instruction_step return_instr (λ x. cc x) fetch step)

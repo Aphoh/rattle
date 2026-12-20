@@ -1,0 +1,121 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Fresh stack slots and dead padding for concurrent block identifiers.
+from GraceZipEffect.Memory use Footprint, begin, end
+from GraceZipEffect.Run use Run, local
+from GraceZipMir26.Empty use arm
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌%◌, ◌^◌, ◌<◌
+from RattleDenotation.Context use Context, has_type
+from RattleFunction.Agreement use lies_on
+from RattleFunction.Frames use storage_frame
+from RattleFunction.Operations use perform_local, IsLocal, touched_after
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Proofs.Blocks use unknown_block
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use range, is_inside
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Options use all, repeat
+from RattleLanguage.Syntax use non_null
+from RattleLanguage.Value use Pointer, ptr, uninit
+from RattleMachine.Thread use Computation, Caller
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Block, Memory, new_block, pointer_into, is_clear_of, stack
+from RattleMemory.Result use done
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set, drop
+from std.Bool use true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌≡◌
+
+abbrev pub slot : ℕ → ℕ → Block
+slot size a = new_block stack (range a size) (λ _. uninit)
+
+abbrev pub pad : Memory → ℕ → Memory
+pad m skip = m ++ repeat skip unknown_block
+
+abbrev pub fresh : Memory → ℕ → ℕ → Pointer
+fresh m skip a = pointer_into (length (pad m skip)) a
+
+abbrev pub opened : Memory → ℕ → ℕ → ℕ → Memory
+opened m skip size a = pad m skip ++ [ slot size a ]
+
+abbrev pub closed : Memory → ℕ → ℕ → ℕ → Memory
+closed m id size a = set m id (record (slot size a) {live = false})
+
+pub record Room (setting : Setting) (m : Memory) (size align a : ℕ) : Type 0 where
+  pub place : lies_on setting.stack (range a size) ≡ true
+  pub positive : 0 < a
+  pub aligned : a % align ≡ 0
+  pub fits : a + size < 2 ^ 64
+  pub clear : all (is_clear_of (range a size)) m ≡ true
+
+pad_clear : (size a : ℕ) (m : Memory) (skip : ℕ) →
+    all (is_clear_of (range a size)) (pad m skip) ≡ all (is_clear_of (range a size)) m
+pad_clear size a [] zero = refl
+pad_clear size a [] (suc n) = pad_clear size a [] n
+pad_clear size a (b ∷ m) skip = ap (λ x. is_clear_of (range a size) b && x) (pad_clear size a m skip)
+
+pub allocates : (s : Setting) (m : Memory) (size align a : ℕ) → Room s m size align a → (skip : ℕ) →
+    perform_local m (allocate_stack size align) a skip ≡ done (fresh m skip a, opened m skip size a)
+allocates s m size align a h skip =
+    let first : ltb 0 a && eqb (a % align) 0 ≡ true = grind_qf (h.positive, h.aligned) in
+    let second : ltb (a + size) (2 ^ 64) ≡ true = grind_qf (h.fits) in
+    rw (first, second, pad_clear size a m skip, h.clear) refl
+
+mod _ (s : Setting) (m : Memory) (id size a : ℕ)
+      (place : lies_on s.stack (range a size) ≡ true)
+      (here : get_elem? m id ≡ some (slot size a)) where
+  pub own : IsLocal s m (free_stack (pointer_into id a) size) tt
+  own = ((λ j e. rw (sym (some-injective id j e), here) (grind_qf place)), place)
+
+  pub frees : (skip : ℕ) → perform_local m (free_stack (pointer_into id a) size) tt skip ≡ done (tt, closed m id size a)
+  frees skip =
+      let within : is_inside (range a size) (range a size) ≡ true = grind_qf in
+      let same : eqb size size ≡ true = grind_qf in
+      rw (here, within, same) refl
+
+mod _ (p : Processor) where
+  abbrev pub push : State p → ℕ → ℕ → ℕ → ℕ → State p
+  push x size align a skip = record x {
+    memory = opened x.memory skip size a;
+    frames = storage_frame size align ∷ x.frames;
+    touched = touched_after (plain_access (allocate_stack size align) (fresh x.memory skip a)) x.touched;
+    steps = suc x.steps
+  }
+
+  abbrev pub pop : State p → ℕ → ℕ → ℕ → State p
+  pop x id size a = record x {
+    memory = closed x.memory id size a;
+    frames = drop 1 x.frames;
+    touched = touched_after (plain_access (free_stack (pointer_into id a) size) tt) x.touched;
+    steps = suc x.steps
+  }
+
+  mod _ (s : Setting) (callers : List Caller) (Goal : State p → Type 0)
+      (c : Context) (f : Footprint (arm c)) (x : State p) where
+    abbrev size : ℕ
+    size = f.slot.size
+    abbrev align : ℕ
+    align = f.slot.align
+
+    pub enter : (a : ℕ) (next : Pointer → Computation) → Room s x.memory size align a →
+        ((skip : ℕ) → Run p s callers Goal (push x size align a skip) (next (fresh x.memory skip a))) →
+        Run p s callers Goal x (begin (arm c) f next)
+    enter a next h k =
+        local p s callers Goal x (allocate_stack size align)
+          (λ q. GraceZipEffect.Guard.guard (has_type (arm c) (ptr q) non_null) (next q))
+          a h.place (λ skip. (fresh x.memory skip a, opened x.memory skip size a))
+          (allocates s x.memory size align a h) λ skip.
+          let valid : has_type (arm c) (ptr (fresh x.memory skip a)) non_null ≡ true =
+              grind_qf (h.positive, h.fits) in
+          rw valid (k skip)
+
+    pub leave : (id a : ℕ) (t : Computation) →
+        lies_on s.stack (range a size) ≡ true →
+        get_elem? x.memory id ≡ some (slot size a) →
+        Run p s callers Goal (pop x id size a) t →
+        Run p s callers Goal x (end (arm c) f (pointer_into id a) t)
+    leave id a t place here k =
+        local p s callers Goal x (free_stack (pointer_into id a) size) (λ _. t)
+          tt (own s x.memory id size a place here) (λ _. (tt, closed x.memory id size a))
+          (frees s x.memory id size a place here) (λ _. k)

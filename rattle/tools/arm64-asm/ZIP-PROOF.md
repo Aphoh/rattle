@@ -49,8 +49,18 @@ byte-specific proofs and rerun the native tests on the new file.
    `mmap`, `munmap`, and `mremap` simulations are checked against the same
    model as stdin, given the host classification and ownership premises.
    The 64 KiB stack-probe step has separate native and shared-model checks.
-   The remaining startup and per-step ownership proofs
-   are open.
+   The native path now returns to `_start` at `0x41002c` after successful
+   growth, with SP, x29, and x30 restored and the six TLS writes accounted for.
+   The growth proof exposes the stack comparison, lowest mapping address,
+   and soft-limit checks. The 64 KiB model also allows the full eight-byte
+   read across adjacent pages when the post-growth memory permits it.
+   The composed launch path installs `SIG_IGN` for SIGPIPE from the linked
+   read-only action record and enters `__rt_main` at `0x410dd0` with the
+   original SP, thread pointer, and installed stack register. A separate
+   checked path takes a modeled `EFAULT` response and retries with half
+   the request capped at 8 MiB. Seven refusals reach the `BRK` size
+   threshold under the stated stack bounds. Successful retries still need
+   composition with startup and per-step ownership.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
    short reads, EOF, errors, and calls that wait. Reuse the existing
@@ -68,7 +78,13 @@ byte-specific proofs and rerun the native tests on the new file.
    through the helper returns, given the required arguments and memory.
    The linked `rt_f26` routine has a machine-checked entry-to-return result
    for all distances 1–31 and every legal run length, with the caller's
-   window and stack conditions. Its shared `Implements` proof is open.
+   window and stack conditions. Both kernels checked a shared entry-to-return
+   simulation for a zero run at distances 2–31. For positive runs at those
+   distances, a separate adapter constructs the actual MIR allocations,
+   loads, stores, frees, and loop steps from an explicit access plan.
+   Instantiating that plan and proving agreement of every visible byte,
+   including the last 32-byte store's padding, remain open.
+   The arbitrary-call `Implements` proof is open.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -85,16 +101,22 @@ byte-specific proofs and rerun the native tests on the new file.
    blocking syscall replies and stack probes. The remaining obligation is
    to prove that the emitted code preserves those return targets across
    every execution, including returns that reload a saved link register.
+   The replay covers all 95 linked return forms and proves that a frame
+   restores its original continuation when ordinary stores and kernel
+   updates avoid the saved word.
 7. **Compose and replay.** Connect the existing codec contract to the
    ELF theorem. Replay both AnTT kernels from a fresh cache. Run the same
    ELF on Grace and record the assumptions and results.
+   The exit fragment checks the linked continuation from a returned byte
+   in `x0` through the actual `exit_group` instruction. Connecting the
+   decompressor's MIR return to this fragment is open.
 
 ## Coverage for this ELF
 
 | Obligation | Checked |
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
-| Optimized repeat routine | Native entry-to-return and both source copy clauses checked, with explicit window and stack premises |
+| Optimized repeat routine | Native entry-to-return and both source copy clauses checked, plus a shared zero-run simulation. Positive-run shared memory is open. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |
@@ -124,13 +146,16 @@ input and EOF, and errors on both stdin and stdout. A traced run with a
 stored the 8 MiB fallback. Both decoded the same valid input correctly.
 Two further traces checked the stack-top value against the actual launch
 stack, with an empty environment and with populated arguments and
-environment. The linked `argv` and `envp` stores also matched the launch
-vector in both cases.
+environment. Both traces matched the linked `argv` and `envp` stores to
+the launch vector and checked stack growth, six TLS words, the restored SP,
+and the successful SIGPIPE syscall.
 
 ## Proof artifacts
 
 The [replay bundle](zip-grace/) contains the ELF packer, loader and startup
 proofs, the combined stdin and mapping patches, and native test scripts.
+The [decoder replay](zip-grace/decoder/) checks the captured optimized MIR
+and its correspondence to the linked leaf and repeat routines.
 Additional proof work and full replay logs live in the ignored local
 work directory `rattle/build/zip-proof/`.
 

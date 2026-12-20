@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: Apache-2.0
+pub mod Vector
+pub mod Memory
+pub mod Linked
+pub mod State
+pub mod Steps
+pub mod Loops
+pub mod Repeat
+
+-- All paths in __rt_fill, including the no-write return at length zero.
+use AArch64.Linux.Abi.{k64}
+use AArch64.Linux.Load.{cell, start}
+use AArch64.Linux.Process.{LinuxState}
+use AArch64.Memory.{Mem-read8, Option-w, Option-x, vmMetaUnit}
+use AArch64.Proofs.Mem.{allPerm_of}
+use AArch64.Semantics.{SvcRel}
+use AArch64.State.{Running, setPC, writeVRegs}
+use GraceZipBindings.{Intact}
+use GraceZipElf.Fresh.{image, launch}
+use GraceZipFill.State.{Cpu, Prefix, Ready, cursor, dest, intact, size, source}
+use GraceZipFill.Vector.{repeated, value}
+use GraceZipFill.Loops.{run}
+use GraceZipFill.Memory.{Filled}
+use GraceZipFill.Repeat.{DistanceOne, enter, load, prepared, ready}
+use AArch64.Proofs.Sym.{steps_app}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{
+    Nat, [], addBits, addNat, eqBits, false, refl, some, !◌, ◌&&◌, if◌then◌else◌,
+    ◌==◌, ◌#◌, ◌+◌, ◌∷◌, ◌≤◌, ◌<◌, ◌≡◌
+}
+from RattleDenotation.Bulk use bulk_transfer, storing
+from RattleDenotation.Context use Context
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use fill_bytes, u8, u64
+from RattleLanguage.Target use unsigned_word
+from RattleLanguage.Value use Pointer, byte, int, no_provenance, ptr
+from std.Path use ap, subst
+
+-- The source-side transfer is a store of n bytes. Bytes are compared at every
+-- offset in the store's range. Bytes beyond n are not arguments to the store.
+abbrev pub payload : {Os : Type 0} → Cpu Os → Bytes
+payload s = λ _. byte (Bits.toNat (value (source s))) no_provenance
+
+pub transfer : {Os : Type 0} (s : Cpu Os) (context : Context) (p : Pointer) →
+    unsigned_word context.declarations.target ≡ u64 →
+    bulk_transfer context fill_bytes
+      (ptr p ∷ int u8 (pos (Bits.toNat (value (source s)))) ∷ int u64 (pos (size s)) ∷ [])
+      ≡ some (storing p (size s) (payload s))
+transfer s context p width = rw width refl
+
+pub record Effect {Os : Type 0} (s t : Cpu Os) : Type 0 where
+  pub memory : Prefix s (size s) t.mem
+  pub matches : (i : Nat) → i < size s →
+      byte (Bits.toNat (Mem-read8 t.mem (cursor s i))) no_provenance ≡ payload s i
+  pub text : Intact t.mem
+  pub pc : t.pc ≡ s.regs (30 # 5)
+  pub running : t.status ≡ Running
+  pub end : t.regs (12 # 5) ≡ cursor s (size s)
+  pub count : t.regs (14 # 5) ≡ 0 # 64
+  pub preserved : (r : Bits 5) → (r == 12 # 5) ≡ false → (r == 14 # 5) ≡ false → t.regs r ≡ s.regs r
+  pub v0 : t.vregs (0 # 5) ≡ repeated (source s)
+  pub vectors : (r : Bits 5) → (r == 0 # 5) ≡ false → t.vregs r ≡ s.vregs r
+  pub stack : t.sp ≡ s.sp
+  pub tls : t.tpidrEl0 ≡ s.tpidrEl0
+  pub fpsr : t.fpsr ≡ s.fpsr
+  pub dit : t.dit ≡ s.dit
+  pub schedule : t.exclFails ≡ s.exclFails
+  pub os : t.os ≡ s.os
+
+pub rt_fill : {Os : Type 0} (svc : SvcRel Os (Unit {0})) (s : Cpu Os) →
+    Ready s → (t : Cpu Os) × AArch64.Semantics.Steps svc s t × Effect s t
+unfolding setPC writeVRegs BitVec.toNat BitVec.ofNat
+rt_fill svc s h =
+  let q = run svc s h in
+  (GraceZipFill.Loops.returned svc s h q.0 q.1, q.3, record {
+    memory = q.2;
+    matches = λ i hi. ap (λ b. byte (Bits.toNat b) no_provenance) (q.2.inside i hi);
+    text = intact h {i = size s} omega q.2;
+    pc = refl; running = h.running; end = refl; count = BitVec.ext _ _ omega;
+    preserved = λ r r12 r14. rw (r12, r14) refl;
+    v0 = refl; vectors = λ r r0. rw r0 refl;
+    stack = refl; tls = refl; fpsr = refl; dit = refl; schedule = refl; os = refl
+  })
+
+-- A test call on the loaded image. The unaligned range begins at the second
+-- stack byte. X13 has high bits set so truncation to one byte is observable.
+abbrev pub probe : Nat → LinuxState
+probe n = record (start k64 image launch) {
+  pc = 0x410d70 # 64;
+  regs = λ r. if r == 12 # 5 then 0xfffffffc0001 # 64 else
+      if r == 13 # 5 then 0x1234abcd # 64 else if r == 14 # 5 then n # 64 else 0 # 64
+}
+
+pub probe_ok : (n : Nat) → n ≤ 258 → Ready (probe n)
+unfolding start cell launch AArch64.Unfold.all
+probe_ok n bound = record {
+  entry = refl; running = refl; text = λ p lo hi. refl;
+  write = allPerm_of (probe n).mem (λ x. Option-w x && ! Option-x x) (dest (probe n)) (size (probe n)) (λ i lt. grind)
+}
+
+-- Source-side offsets are relative to the address in X12.
+pub at_pointer : {Os : Type 0} (s t : Cpu Os) → Effect s t → (p : Pointer) →
+    p.address ≡ Bits.toNat (dest s) → (i : Nat) → i < size s →
+    byte (Bits.toNat (Mem-read8 t.mem (p.address # 64 + i # 64))) no_provenance ≡ payload s i
+unfolding BitVec.toNat BitVec.ofNat
+at_pointer s t e p addr i hi =
+    let eq : p.address # 64 ≡ dest s = BitVec.ext _ _ (omega (BitVec.toNat_lt (dest s))) in
+    rw eq (e.matches i hi)
+
+-- The distance-one path loads the preceding byte once, then repeats it.
+pub repeat_one : {Os : Type 0} (svc : SvcRel Os (Unit {0})) (s : Cpu Os) →
+    DistanceOne s → (t : Cpu Os) × AArch64.Semantics.Steps svc s t ×
+    Filled s.mem t.mem (dest s) (size s) (Mem-read8 s.mem (source s)) ×
+    (t.pc ≡ s.regs (30 # 5)) × (t.regs (12 # 5) ≡ cursor s (size s)) ×
+    (t.regs (14 # 5) ≡ 0 # 64) × Effect (prepared s) t
+unfolding AArch64.Unfold.all
+repeat_one svc s h =
+    let q = rt_fill svc (prepared s) (ready s h) in
+    (q.0, steps_app (enter s svc h) q.1,
+      subst (Filled s.mem q.0.mem (dest s) (size s)) (load s) q.2.memory,
+      q.2.pc, q.2.end, q.2.count, q.2)
+
+abbrev pub repeat_probe : Nat → LinuxState
+repeat_probe n = record (probe n) {
+  pc = 0x410d20 # 64;
+  regs = λ r. if r == 13 # 5 then 0xfffffffc0000 # 64 else (probe n).regs r
+}
+
+pub repeat_probe_ok : (n : Nat) → n ≤ 258 → DistanceOne (repeat_probe n)
+unfolding start cell launch AArch64.Unfold.all
+repeat_probe_ok n bound = record {
+  entry = refl; running = refl; text = λ p lo hi. refl;
+  delta = refl; read = refl; write = (probe_ok n bound).write
+}

@@ -1,0 +1,738 @@
+--- a/arm64-model/antt/AArch64/Linux/Process.antt
++++ b/arm64-model/antt/AArch64/Linux/Process.antt
+@@ -6,7 +6,7 @@
+ -- other processes, untimed waits that block, and handlers that Linux would run.
+ use AArch64.Linux.Abi.{
+     EAGAIN, EBADF, EDQUOT, EFAULT, EFBIG, EINTR, EINVAL, EIO, ENOMEM, ENOSPC, EPIPE, ETIMEDOUT, FUTEX_WAIT,
+-    FUTEX_WAIT_PRIVATE, FUTEX_WAKE, FUTEX_WAKE_PRIVATE, MREMAP_MAYMOVE, PageSize, RLIMIT_STACK, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL,
++    FUTEX_WAIT_PRIVATE, FUTEX_WAKE, FUTEX_WAKE_PRIVATE, MREMAP_MAYMOVE, PageSize, k64, RLIMIT_STACK, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL,
+     SIG_IGN, map_private_anon, pageBytes, pollfd_size, prot_rw, rlimits, sigaction_size, sys_exit, sys_exit_group,
+     sys_futex, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_ppoll, sys_prlimit64, sys_rt_sigaction,
+     sys_rt_sigprocmask, sys_sched_yield, sys_sysinfo, sys_read, sys_write, sysinfo_size, timespec_size
+@@ -14,6 +14,7 @@
+ use AArch64.Memory.{Mem, Mem-canRead, Mem-canWrite, Mem-read32, Mem-read64, Mem-read8, Mem-write8, Perm, Perm-ro, Perm-rw, Perm-rx, vmMetaUnit}
+ use AArch64.State.{CpuState, Exited, Signaled, setMem, setStatus}
+ use X86.Base.Bits
++use std.Logic.{inl, inr}
+ use X86.Base.Bits.{Bits}
+ use X86.Init.{
+     Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBits, false, if◌then◌else◌, modNat, mulNat, none, some, subBits,
+@@ -205,7 +206,20 @@
+ -- Linux caps a read at INT_MAX rounded down to a page boundary.
+ abbrev pub maxReadCount : PageSize → Nat
+ maxReadCount page = (2 ^ 31 - 1) / pageBytes page * pageBytes page
++
++-- The original page-local probe remains valid. On 64 KiB Linux the copy can
++-- also cross into the next page, provided the resulting stack covers the read.
++abbrev pub StackProbeRead : LinuxState → Bits 64 → Type 0
++StackProbeRead s a =
++    (Bits.toNat (x s 1) + 8 ≤ Bits.toNat a + pageBytes s.os.page)
++    ⊎ ((s.os.page ≡ k64) × (Bits.toNat (x s 1) < Bits.toNat a + pageBytes s.os.page)
++      × (Mem-canRead (mapAnon s.mem a (s.os.stack - Bits.toNat a)) (x s 1) 8 ≡ true))
+ 
++pub stack_probe_starts_in_page : (s : LinuxState) (a : Bits 64) → StackProbeRead s a
++    → Bits.toNat (x s 1) < Bits.toNat a + pageBytes s.os.page
++stack_probe_starts_in_page s a (inl one_page) = omega one_page
++stack_probe_starts_in_page s a (inr spans) = spans.1
++
+ pub data LinuxSvc : LinuxState → LinuxState → Type 0 where
+   -- One thread, so `exit` ends the process too. The parent sees the low byte.
+   exit_group : {s : LinuxState} → x s 8 ≡ sys_exit_group
+@@ -331,7 +345,7 @@
+   -- `a` when nothing is mapped in between, unless Linux refuses (`RLIMIT_STACK`, the guard gap).
+   stack_grown : {s : LinuxState} (a : Bits 64) → x s 8 ≡ sys_rt_sigprocmask → x s 0 ≡ 3 # 64
+       → x s 2 ≡ 0 # 64 → x s 3 ≡ 8 # 64
+-      → Bits.toNat a ≤ Bits.toNat (x s 1) → Bits.toNat (x s 1) + 8 ≤ Bits.toNat a + pageBytes s.os.page
++      → Bits.toNat a ≤ Bits.toNat (x s 1) → StackProbeRead s a
+       → Bits.toNat a < s.os.stack → Free s a (s.os.stack - Bits.toNat a)
+       → s.os.stackTop - Bits.toNat a ≤ Bits.toNat s.os.stackSoft
+       → stackGuardGap s.os.page ≤ Bits.toNat a
+--- a/arm64-model/antt/AArch64/Linux/Run.antt
++++ b/arm64-model/antt/AArch64/Linux/Run.antt
+@@ -3,13 +3,13 @@
+ -- of a `write`, limits of 8 MiB and none, a machine with 4 GiB, and a mapping just below the last.
+ -- It declines the rest, so every run with it is a trace of `LinuxSvc`.
+ use AArch64.Linux.Abi.{
+-    EAGAIN, EFAULT, EINVAL, RLIMIT_STACK, map_private_anon, pageBytes, prot_rw, rlimits, sigaction_size, sys_exit, sys_exit_group, sys_futex, sys_mmap,
++    EAGAIN, EFAULT, EINVAL, PageSize, k4, k16, k64, RLIMIT_STACK, map_private_anon, pageBytes, prot_rw, rlimits, sigaction_size, sys_exit, sys_exit_group, sys_futex, sys_mmap,
+     sys_mprotect, sys_munmap, sys_prlimit64, sys_rt_sigaction, sys_rt_sigprocmask, sys_sched_yield, sys_sysinfo, sys_write, sysinfo_size
+ }
+ use AArch64.Linux.Process.{
+     LinuxState, LinuxSvc, aligned, allFree, allFreePages, allMapped, canCatch, exit, exit_group, exited, futexHolds, futex_again,
+     futex_wake, handled, isSignal, isWait, isWake, le64, mapAnon, mmap, mprotect, munmap, neg, pages, protOf, prlimit,
+-    reprotect, ret, sched_yield, stackGuardGap, stackGuardPages, stack_grown, stack_readable, stack_refused, setOs, sigaction, sigaction_query, sysinfo, unmap, write, writeBytes, written, x
++    reprotect, ret, sched_yield, stackGuardGap, stackGuardPages, StackProbeRead, stack_grown, stack_readable, stack_refused, setOs, sigaction, sigaction_query, sysinfo, unmap, write, writeBytes, written, x
+ }
+ use AArch64.Memory.{Mem-canRead, Mem-canWrite, Perm, vmMetaUnit}
+ use AArch64.Proofs.Run.{Answers, runWith, runWith_sound}
+@@ -19,9 +19,9 @@
+ use X86.Base.Bits.{Bits}
+ use X86.Init.{
+     Bool, List, Nat, Option, [], addNat, divNat, eqBits, false, if◌then◌else◌, modNat, mulNat, none, refl, some, subNat, suc, true, zero, !◌, ◌#◌,
+-    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
++    ◌%◌, ◌&&◌, ◌||◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+ }
+-use X86.Proofs.Basics.{eq_of_beq}
++use X86.Proofs.Basics.{by_cases, eq_of_beq}
+ use X86.Std.List
+ use std.Logic.{inl, inr}
+ use std.Path.{subst}
+@@ -342,13 +342,39 @@
+ -- The stack scan bound used by the existing single-thread evaluator.
+ unfoldable pub growMax : Nat
+ growMax = 0x40000
++
++-- Select a page by the first byte. The eight-byte copy is checked in the
++-- post-growth memory when the dedicated evaluator permits crossing a page.
++abbrev pub stackProbeFits : Bool → LinuxState → Bits 64 → Bool
++stackProbeFits false s a = leb (Bits.toNat (x s 1) + 8) (Bits.toNat a + pageBytes s.os.page)
++stackProbeFits true s a =
++    leb (Bits.toNat (x s 1) + 8) (Bits.toNat a + pageBytes s.os.page)
++    || (eqb (pageBytes s.os.page) 65536
++      && ltb (Bits.toNat (x s 1)) (Bits.toNat a + pageBytes s.os.page)
++      && Mem-canRead (mapAnon s.mem a (s.os.stack - Bits.toNat a)) (x s 1) 8)
+ 
++size64 : (p : PageSize) → eqb (pageBytes p) 65536 ≡ true → p ≡ k64
++unfolding pageBytes
++size64 k4 yes64 = absurd (cc yes64)
++size64 k16 yes64 = absurd (cc yes64)
++size64 k64 _ = refl
++
++pub stackProbeFits_sound : (spanning : Bool) (s : LinuxState) (a : Bits 64)
++    → stackProbeFits spanning s a ≡ true → StackProbeRead s a
++stackProbeFits_sound false s a accepted = inl (grind accepted)
++stackProbeFits_sound true s a accepted =
++    by_cases (leb (Bits.toNat (x s 1) + 8) (Bits.toNat a + pageBytes s.os.page))
++      (λ one_page. inl (grind one_page))
++      (λ across.
++        let width : eqb (pageBytes s.os.page) 65536 ≡ true = grind (across, accepted) in
++        inr (size64 s.os.page width, grind (across, accepted), grind (across, accepted)))
++
+ -- A stack claim below the stack grows it down to the probe's page when that much is free.
+-abbrev pub rStackGrowBounded : Nat → LinuxState → Option LinuxState
+-rStackGrowBounded max_growth s =
++abbrev pub rStackGrowWith : Bool → Nat → LinuxState → Option LinuxState
++rStackGrowWith spanning max_growth s =
+     check (x s 8 == sys_rt_sigprocmask) (check (x s 0 == 3 # 64) (check (x s 2 == 0 # 64) (check (x s 3 == 8 # 64)
+       (check (leb (Bits.toNat (growTo s)) (Bits.toNat (x s 1)))
+-      (check (leb (Bits.toNat (x s 1) + 8) (Bits.toNat (growTo s) + pageBytes s.os.page))
++      (check (stackProbeFits spanning s (growTo s))
+       (check (ltb (Bits.toNat (growTo s)) s.os.stack)
+       (check (leb (s.os.stack - Bits.toNat (growTo s)) max_growth)
+       (check (aligned s (growTo s))
+@@ -361,8 +387,8 @@
+         (some (ret (setOs (setMem s (mapAnon s.mem (growTo s) (s.os.stack - Bits.toNat (growTo s))))
+             (record s.os { stack = Bits.toNat (growTo s) })) (neg EINVAL)))))))))))))))))
+ 
+-rStackGrowBounded_sound : (max_growth : Nat) → Answers LinuxSvc (rStackGrowBounded max_growth)
+-rStackGrowBounded_sound max_growth s u e =
++rStackGrowWith_sound : (spanning : Bool) (max_growth : Nat) → Answers LinuxSvc (rStackGrowWith spanning max_growth)
++rStackGrowWith_sound spanning max_growth s u e =
+   let e1 = check_rest _ _ u e in
+   let e2 = check_rest _ _ u e1 in
+   let e3 = check_rest _ _ u e2 in
+@@ -379,12 +405,19 @@
+   let e14 = check_rest _ _ u e13 in
+   done s _ u
+     (stack_grown (growTo s) (beq _ _ (check_true _ _ u e)) (beq _ _ (check_true _ _ u e1)) (beq _ _ (check_true _ _ u e2))
+-      (beq _ _ (check_true _ _ u e3)) (grind (check_true _ _ u e4)) (grind (check_true _ _ u e5))
++      (beq _ _ (check_true _ _ u e3)) (grind (check_true _ _ u e4))
++      (stackProbeFits_sound spanning s (growTo s) (check_true _ _ u e5))
+       (grind (check_true _ _ u e6))
+       (check_true _ _ u e8, grind (check_true _ _ u e9), check_true _ _ u e11, grind (check_true _ _ u e10))
+       (grind (check_true _ _ u e12)) (grind (check_true _ _ u e13)) (check_true _ _ u e14))
+     (check_rest _ _ u e14)
+ 
++abbrev pub rStackGrowBounded : Nat → LinuxState → Option LinuxState
++rStackGrowBounded = rStackGrowWith false
++
++rStackGrowBounded_sound : (max_growth : Nat) → Answers LinuxSvc (rStackGrowBounded max_growth)
++rStackGrowBounded_sound = rStackGrowWith_sound false
++
+ unfoldable pub rStackGrow : LinuxState → Option LinuxState
+ rStackGrow = rStackGrowBounded growMax
+ 
+@@ -413,13 +446,13 @@
+ -- The older evaluator's scan bound can reject a successful Grace stack growth.
+ unfoldable pub answerStackProbe64 : LinuxState → Option LinuxState
+ answerStackProbe64 s =
+-    orElse (rStackRead s) (orElse (rStackGrowBounded (2 ^ 48) s) (rStackFault s))
++    orElse (rStackRead s) (orElse (rStackGrowWith true (2 ^ 48) s) (rStackFault s))
+ 
+ pub stackProbe64_sound : Answers LinuxSvc answerStackProbe64
+ unfolding answerStackProbe64
+ stackProbe64_sound s u e =
+     orElse_sound s _ _ u (rStackRead_sound s)
+-      (λ t. orElse_sound s _ _ t (rStackGrowBounded_sound (2 ^ 48) s) (rStackFault_sound s)) e
++      (λ t. orElse_sound s _ _ t (rStackGrowWith_sound true (2 ^ 48) s) (rStackFault_sound s)) e
+ 
+ unfoldable pub answerLinux : LinuxState → Option LinuxState
+ answerLinux s =
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/A64StackSim.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/A64StackSim.antt
+@@ -49,13 +49,18 @@
+ 
+ -- The complete eight-byte probe lies in the Linux growth page. Its containing
+ -- page is the aligned native base. The shared allocation starts one page above it.
++pub probe_start_page : (pg : PageSize) (base probe : ℕ)
++    → base % pageBytes pg ≡ 0 → base ≤ probe → probe < base + pageBytes pg
++    → pageDown pg probe ≡ base
++unfolding pageDown pageBytes
++probe_start_page k4 base probe al low high = grind (al, low, high)
++probe_start_page k16 base probe al low high = grind (al, low, high)
++probe_start_page k64 base probe al low high = grind (al, low, high)
++
+ pub probe_page : (pg : PageSize) (base probe : ℕ)
+     → base % pageBytes pg ≡ 0 → base ≤ probe → probe + 8 ≤ base + pageBytes pg
+     → pageDown pg probe ≡ base
+-unfolding pageDown pageBytes
+-probe_page k4 base probe al low high = grind (al, low, high)
+-probe_page k16 base probe al low high = grind (al, low, high)
+-probe_page k64 base probe al low high = grind (al, low, high)
++probe_page pg base probe al low high = probe_start_page pg base probe al low (omega high)
+ 
+ pub next_probe_page : (pg : PageSize) (probe : ℕ)
+     → (probe / pageBytes pg + 1) * pageBytes pg ≡ pageDown pg probe + pageBytes pg
+@@ -97,12 +102,18 @@
+         × (out.1.has_stack ≡ has_stack) × (out.1.main_stack ≡ main_stack)
+         × ((address : ℕ) → out.1.mapped address ≡ mapped address)
+ 
++  pub claim_start_range : (base probe : ℕ) → mapping.page_bytes ≡ pageBytes pg
++      → base % pageBytes pg ≡ 0 → base ≤ probe → probe < base + pageBytes pg
++      → (stack_above_at host mapping probe).start ≡ base + pageBytes pg
++  claim_start_range base probe geom aligned_base lo hi =
++      ap (λ width. (probe / width + 1) * width) geom
++        ∙ next_probe_page pg probe ∙ ap (λ addr. addr + pageBytes pg) (probe_start_page pg base probe aligned_base lo hi)
++
+   pub claim_range_start : (base probe : ℕ) → mapping.page_bytes ≡ pageBytes pg
+       → base % pageBytes pg ≡ 0 → base ≤ probe → probe + 8 ≤ base + pageBytes pg
+       → (stack_above_at host mapping probe).start ≡ base + pageBytes pg
+   claim_range_start base probe geom aligned_base lo hi =
+-      ap (λ width. (probe / width + 1) * width) geom
+-        ∙ next_probe_page pg probe ∙ ap (λ addr. addr + pageBytes pg) (probe_page pg base probe aligned_base lo hi)
++      claim_start_range base probe geom aligned_base lo (omega hi)
+ 
+   -- At startup the end of the host's claimable room lies at or below the old native
+   -- stack base. An address owned by the claim is therefore in the native growth
+@@ -117,7 +128,7 @@
+   -- Linux maps a zeroed interval and returns EINVAL after reading the probe.
+   -- The caller supplies Linux's successful-placement premises and the stack-room
+   -- ceiling. The shared allocation contains the bytes the program may own.
+-  pub grown_claim_at :
++  pub grown_claim_start_at :
+       {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
+       (i : ℕ) (a : Bits 64)
+       → mapping.page_bytes ≡ pageBytes pg
+@@ -128,7 +139,7 @@
+       → ((r : Registers) (z : ℤ) (r' : Registers) → Resumes r z r' → host.kernel.Resumes r z r')
+       → x (threadCpu p t) 8 ≡ sys_rt_sigprocmask
+       → toNat a ≤ toNat (x (threadCpu p t) 1)
+-      → toNat (x (threadCpu p t) 1) + 8 ≤ toNat a + pageBytes p.os.page
++      → toNat (x (threadCpu p t) 1) < toNat a + pageBytes p.os.page
+       → toNat a < p.os.stack → end_of host.stack_room ≤ p.os.stack
+       → Free (threadCpu p t) a (p.os.stack - toNat a)
+       → (let s = threadCpu p t in
+@@ -138,7 +149,7 @@
+          StackReplyAt p (applyCpu p i t (wrapSvcState s raw))
+            (svcEvent t.tid s (wrapSvcState s raw)) evs m i true W (in_range W))
+   unfolding threadAt threadCpu ret setOs setMem EINVAL inRange
+-  grown_claim_at {p} {evs} {m} {t} i a geom e st found wait svc room resume k8 probe_lo probe_hi base_lo top free =
++  grown_claim_start_at {p} {evs} {m} {t} i a geom e st found wait svc room resume k8 probe_lo probe_hi base_lo top free =
+       let s = threadCpu p t in
+       let r = regs_of t in
+       let mt = matched_at host pg mapping e st in
+@@ -149,8 +160,8 @@
+       let o = record s.os { stack = toNat a } in
+       let hi : toNat a + n ≤ 2 ^ 48 = free.1 in
+       let hf : Hf a n p.mem = hf_of p.mem n a (grind (hi)) free.2 in
+-      let start = claim_range_start (toNat a) probe geom (aligned_at pg s a mt.page free.0)
+-          probe_lo (subst (λ page. probe + 8 ≤ toNat a + pageBytes page) mt.page probe_hi) in
++      let start = claim_start_range (toNat a) probe geom (aligned_at pg s a mt.page free.0)
++          probe_lo (subst (λ page. probe < toNat a + pageBytes page) mt.page probe_hi) in
+       let grows : (b : Bits 64) → in_range W (toNat b) ≡ true → inRange a n b ≡ true =
+           λ b y. let ins = claim_in_growth (toNat a) probe p.os.stack (toNat b) start top y in
+               grind (ins.0, ins.1, base_lo) in
+@@ -237,6 +248,30 @@
+       subst (λ z. StackReplyAt p (applyCpu p i t z) (svcEvent t.tid s z) evs m i true W (in_range W))
+         (sym wrapped) core
+ 
++  pub grown_claim_at :
++      {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
++      (i : ℕ) (a : Bits 64)
++      → mapping.page_bytes ≡ pageBytes pg
++      → ExplainsAt host pg mapping p evs m → p.status ≡ Running
++      → threadAt p i ≡ some t → t.wait ≡ Ready
++      → host.kernel.service_at (regs_of t) ≡ some (claims_stack (toNat (x (threadCpu p t) 1)))
++      → toNat (regs_of t).pc + 4 < 2 ^ 64
++      → ((r : Registers) (z : ℤ) (r' : Registers) → Resumes r z r' → host.kernel.Resumes r z r')
++      → x (threadCpu p t) 8 ≡ sys_rt_sigprocmask
++      → toNat a ≤ toNat (x (threadCpu p t) 1)
++      → toNat (x (threadCpu p t) 1) + 8 ≤ toNat a + pageBytes p.os.page
++      → toNat a < p.os.stack → end_of host.stack_room ≤ p.os.stack
++      → Free (threadCpu p t) a (p.os.stack - toNat a)
++      → (let s = threadCpu p t in
++         let W = stack_above_at host mapping (toNat (x s 1)) in
++         let raw = ret (setOs (setMem s (mapAnon s.mem a (s.os.stack - toNat a)))
++             (record s.os { stack = toNat a })) (neg EINVAL) in
++         StackReplyAt p (applyCpu p i t (wrapSvcState s raw))
++           (svcEvent t.tid s (wrapSvcState s raw)) evs m i true W (in_range W))
++  unfolding threadCpu
++  grown_claim_at i a geom e st found wait svc room resume k8 lo hi base_lo top free =
++      grown_claim_start_at i a geom e st found wait svc room resume k8 lo (omega hi) base_lo top free
++
+   -- Linux could not read the probe and leaves memory and ownership unchanged.
+   pub refused_claim_at :
+       {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
+@@ -398,7 +433,7 @@
+       let matched_reply : OutAt host pg mapping p (applyCpu p i t s') ev_none evs m (some i) =
+           elim outcome [
+             inl g ↦
+-              let row = grown_claim_at i g.0 geom e st found wait svc room resume k8
++              let row = grown_claim_start_at i g.0 geom e st found wait svc room resume k8
+                   g.1 g.2 g.3 top g.4 in
+               matching _ g.5 row.0
+           | inr (inl r) ↦
+--- a/rattle/tools/arm64-asm/proofs/src/Answers.antt
++++ b/rattle/tools/arm64-asm/proofs/src/Answers.antt
+@@ -7,7 +7,7 @@
+     mremap, mremap_refused, read_stdin, read_stdin_failed, write, write_failed, write_broken, write_killed, sigaction, sigaction_query,
+     sigaction_invalid, sigaction_fault, prlimit, prlimit_query, prlimit_invalid, prlimit_fault, sysinfo,
+     sysinfo_fault, sched_yield, futex_wake, futex_again, futex_timed_out, futex_fault, ppoll, ppoll_failed,
+-    stack_grown, stack_readable, stack_refused}
++    stack_grown, stack_probe_starts_in_page, stack_readable, stack_refused}
+ use AArch64.Memory.{Mem-canRead, Mem-canWrite, Mem-perm, Option-frozen, vmMetaUnit}
+ use AArch64.Linux.Abi.{EPIPE, RLIMIT_STACK, SIGPIPE, SIG_DFL, SIG_IGN, EFAULT, rlimits, sigaction_size, sysinfo_size}
+ use AArch64.Linux.Process.{canCatch, handled, writeError, written, isSignal, le64, writeBytes}
+@@ -565,7 +565,7 @@
+     → LinuxSvc u raw
+     → ((a : Bits 64)
+         × (Bits.toNat a ≤ Bits.toNat (x u 1))
+-        × (Bits.toNat (x u 1) + 8 ≤ Bits.toNat a + pageBytes u.os.page)
++        × (Bits.toNat (x u 1) < Bits.toNat a + pageBytes u.os.page)
+         × (Bits.toNat a < u.os.stack) × Free u a (u.os.stack - Bits.toNat a)
+         × (raw ≡ ret (setOs (setMem u (mapAnon u.mem a (u.os.stack - Bits.toNat a))) (record u.os { stack = Bits.toNat a })) (neg EINVAL)))
+       ⊎ (((Mem-canRead u.mem (x u 1) 8 ≡ true) × (raw ≡ ret u (neg EINVAL))) ⊎ (raw ≡ ret u (neg EFAULT)))
+@@ -605,7 +605,8 @@
+ claim_answers_with_placement k r0 r2 r3 (futex_fault e _ _ _) = absurd (differs k e refl refl)
+ claim_answers_with_placement k r0 r2 r3 (ppoll _ _ e _ _ _ _ _ _ _) = absurd (differs k e refl refl)
+ claim_answers_with_placement k r0 r2 r3 (ppoll_failed _ e _) = absurd (differs k e refl refl)
+-claim_answers_with_placement k r0 r2 r3 (stack_grown a _ _ _ _ lo hi lt fr _ _ _) = inl (a, lo, hi, lt, fr, refl)
++claim_answers_with_placement {u} k r0 r2 r3 (stack_grown a _ _ _ _ lo access lt fr _ _ _) =
++    inl (a, lo, stack_probe_starts_in_page u a access, lt, fr, refl)
+ claim_answers_with_placement k r0 r2 r3 (stack_readable _ _ _ _ rd) = inr (inl (rd, refl))
+ claim_answers_with_placement k r0 r2 r3 (stack_refused _ _ _ _ _) = inr (inr refl)
+ 
+--- a/rattle/tools/arm64-asm/proofs/zip-probe-geometry-check/src/Lib.antt
++++ b/rattle/tools/arm64-asm/proofs/zip-probe-geometry-check/src/Lib.antt
+@@ -1,7 +1,7 @@
+ -- SPDX-License-Identifier: Apache-2.0
+ from AArch64.Decode use decode
+ from AArch64.Eval use execInstPure
+-from AArch64.Memory use Mem-allPerm, Mem-canExec, Mem-canRead, Mem-perm, Mem-read32, Option-r, cellPerm, vmMetaUnit
++from AArch64.Memory use Mem-allPerm, Mem-canExec, Mem-canRead, Mem-perm, Mem-read32, Option-r, Perm-rw, cellPerm, vmMetaUnit
+ from AArch64.Ops use X64
+ from AArch64.Proofs.Sym use Fits, Plan, Sym, applyW, gam, lit, run_ok, steps_app, symTo, val
+ from AArch64.Semantics use Steps, exec, fetchMem, step, stay
+@@ -24,12 +24,14 @@
+ from std.Bool use false, true
+ from std.List use List, [], ◌++◌, ◌∷◌
+ from std.Option use Option, none, some
++from std.Logic use inr
+ from std.Path use ap, fun_ext, refl, sym, subst, ◌≡◌, ◌∙◌
+ from ZipGraceStart use launch_cpu, word_at, words_at
+ from AArch64.Linux.Facts use room
+ from AArch64.Linux.Threads use allFree_interval
+ from AArch64.State use Running, setMem
+-from Arm64Refinement.A64MapSim use nat_bits
++from Arm64Refinement.A64MapSim use anon_in, nat_bits
++from AArch64.Proofs.Mem use allPerm_of, canRead_unit
+ 
+ -- The nonrelocated plans, including the instruction immediately before svc,
+ -- are reused only after checking their bytes in the pinned file.
+@@ -146,9 +148,9 @@
+         guard_pages_free l s free (BitVec.add a (65536 # 64)) n (omega (moved, lo)) (omega (moved, hi)) roof) refl
+ 
+ -- A successful Linux reply follows from exact guard geometry at the probe.
+--- The model asks for all eight bytes to stay in one page. The stack limit,
+--- lowest mapping address and the unchanged gap are explicit state premises.
+-pub admit_probe_growth : (l : Launch) → launchOk k64 image l ≡ true
++-- With all eight bytes below the old base, growth supplies the full copy.
++-- The stack limit, lowest address and unchanged gap remain state premises.
++pub admit_probe_growth_readable : (l : Launch) → launchOk k64 image l ≡ true
+     → (s : LinuxState) → s.os.page ≡ k64 → s.os.stack ≡ l.top - l.size
+     → x s 8 ≡ sys_rt_sigprocmask → x s 0 ≡ 3 # 64 → x s 2 ≡ 0 # 64 → x s 3 ≡ 8 # 64
+     → ((a : Bits 64) → 0x490000 ≤ toNat a → toNat a < l.top - l.size
+@@ -156,20 +158,21 @@
+     → (let probe = toNat (x s 1) in
+         let base = pageDown k64 probe in
+         0x490000 + 0x1000000 ≤ base → probe + 8 ≤ l.top - l.size
+-        → probe % 65536 ≤ 65528 → s.os.lowest ≤ base
++        → s.os.lowest ≤ base
+         → s.os.stackTop - base ≤ toNat s.os.stackSoft
+         → let a = base # 64 in
+           LinuxSvc s (ret (setOs (setMem s (mapAnon s.mem a (s.os.stack - toNat a)))
+               (record s.os { stack = toNat a })) (neg EINVAL)))
+-unfolding pageDown pageBytes aligned stackGuardPages inRange
+-admit_probe_growth l ok s pg stack h8 h0 h2 h3 same margin old fits lowest lim =
++unfolding pageDown pageBytes aligned stackGuardPages inRange Mem-perm Option-r cellPerm Perm-rw
++admit_probe_growth_readable l ok s pg stack h8 h0 h2 h3 same margin old lowest lim =
+     let probe = toNat (x s 1) in
+     let base = pageDown k64 probe in
+-    let bounds = probe_page_fits probe fits in
++    let base_lo : base ≤ probe = grind in
++    let page_end : probe < base + 65536 = grind in
+     let r = room k64 image l ok in
+     let a = base # 64 in
+-    let exact : toNat a ≡ base = nat_bits base (omega (bounds.0, old, r.roof)) in
+-    let low : toNat a < s.os.stack = omega (bounds.0, old, exact, stack) in
++    let exact : toNat a ≡ base = nat_bits base (omega (base_lo, old, r.roof)) in
++    let low : toNat a < s.os.stack = omega (base_lo, old, exact, stack) in
+     let hi : toNat a + (s.os.stack - toNat a) ≤ 2 ^ 48 = omega (low, stack, r.roof) in
+     let free = gap_free l s same in
+     let has_free : allFree s.mem a (s.os.stack - toNat a) ≡ true =
+@@ -181,17 +184,42 @@
+     let guard_base = (toNat a - 0x1000000) # 64 in
+     let guard_exact : toNat guard_base ≡ toNat a - 0x1000000 = nat_bits (toNat a - 0x1000000) (omega hi) in
+     let guard = guard_pages_free l s free guard_base 256 (omega (guard_exact, exact, margin))
+-        (omega (guard_exact, exact, margin, bounds.0, old)) r.roof in
++        (omega (guard_exact, exact, margin, base_lo, old)) r.roof in
+     let guard_bytes : stackGuardGap s.os.page ≡ 0x1000000 = ap stackGuardGap pg ∙ grace_guard_size in
+-    stack_grown a h8 h0 h2 h3
+-      (omega (exact, bounds.0))
+-      (subst (λ page. probe + 8 ≤ toNat a + pageBytes page) (sym pg) (omega (exact, bounds.1))) low
++    let M = mapAnon s.mem a (s.os.stack - toNat a) in
++    let read : Mem-canRead M (x s 1) 8 ≡ true =
++        canRead_unit M (x s 1) 8 ∙ allPerm_of M Option-r (x s 1) 8
++          (λ i small.
++            let b = BitVec.add (x s 1) (i # 64) in
++            let address : toNat b ≡ probe + i =
++                grind (AArch64.Proofs.Mem.toNat_add (x s 1) (i # 64), BitVec.toNat_ofNat 64 i, old, r.roof, small) in
++            let inside : inRange a (s.os.stack - toNat a) b ≡ true =
++                grind (address, exact, base_lo, stack, old, small, low) in
++            rw (anon_in s.mem a b (s.os.stack - toNat a) inside) refl) in
++    let starts = subst (λ page. probe < toNat a + pageBytes page) (sym pg) (omega (page_end, exact)) in
++    stack_grown a h8 h0 h2 h3 (omega (exact, base_lo)) (inr (pg, starts, read)) low
+       (aligned_a, hi, has_free, omega (exact, lowest))
+       (subst (λ b. s.os.stackTop - b ≤ toNat s.os.stackSoft) (sym exact) lim)
+       (omega (guard_bytes, exact, margin))
+       (subst (λ size. allFreePages s.os.page s.mem ((toNat a - size) # 64) 256 ≡ true)
+         (sym guard_bytes) (subst (λ page. allFreePages page s.mem guard_base 256 ≡ true) (sym pg) guard))
+ 
++pub admit_probe_growth : (l : Launch) → launchOk k64 image l ≡ true
++    → (s : LinuxState) → s.os.page ≡ k64 → s.os.stack ≡ l.top - l.size
++    → x s 8 ≡ sys_rt_sigprocmask → x s 0 ≡ 3 # 64 → x s 2 ≡ 0 # 64 → x s 3 ≡ 8 # 64
++    → ((a : Bits 64) → 0x490000 ≤ toNat a → toNat a < l.top - l.size
++        → s.mem.cells a ≡ (launch_cpu l).mem.cells a)
++    → (let probe = toNat (x s 1) in
++        let base = pageDown k64 probe in
++        0x490000 + 0x1000000 ≤ base → probe + 8 ≤ l.top - l.size
++        → probe % 65536 ≤ 65528 → s.os.lowest ≤ base
++        → s.os.stackTop - base ≤ toNat s.os.stackSoft
++        → let a = base # 64 in
++          LinuxSvc s (ret (setOs (setMem s (mapAnon s.mem a (s.os.stack - toNat a)))
++              (record s.os { stack = toNat a })) (neg EINVAL)))
++admit_probe_growth l ok s pg stack h8 h0 h2 h3 same margin old _ lowest lim =
++    admit_probe_growth_readable l ok s pg stack h8 h0 h2 h3 same margin old lowest lim
++
+ unfoldable pub grace_clamp_words : List (Option (Bits 32))
+ grace_clamp_words = [
+   some (0x9000028d # 32), -- 0x4105c8: adrp x13, 0x460000
+@@ -280,6 +308,7 @@
+       × (q.pc ≡ 0x410618 # 64) × (q.sp ≡ s.sp) × (q.mem ≡ s.mem)
+       × (x q 8 ≡ sys_rt_sigprocmask) × (x q 0 ≡ 3 # 64)
+       × (toNat (x q 1) ≡ runtime_probe s.regs) × (x q 2 ≡ 0 # 64) × (x q 3 ≡ 8 # 64) × (q.os ≡ s.os)
++      × (q.status ≡ Running) × (q.tpidrEl0 ≡ s.tpidrEl0)
+ unfolding gam claim1Start claim2Start AArch64.Proofs.Sym.applyW AArch64.Proofs.Sym.flagsOf val
+     x sys_rt_sigprocmask
+ reaches_native_probe s pc st fits1 fits2 take =
+@@ -314,11 +343,11 @@
+         (run_ok (fits2 u sp1 mem1) LinuxSvc 7 (0x410618 # 64) from2 c2.0 c2.1) in
+     (q, steps_app run1 run2, c2.2, ap (val u) c2.3 ∙ Arm64.AddStart.add0 u.sp ∙ sp1,
+       ap (applyW u) c2.13 ∙ mem1, ap (val u) c2.4, ap (val u) c2.5,
+-      ap toNat (ap (val u) c2.6 ∙ ap (val s) c1.7.4), ap (val u) c2.7, ap (val u) c2.8, refl)
++      ap toNat (ap (val u) c2.6 ∙ ap (val s) c1.7.4), ap (val u) c2.7, ap (val u) c2.8, refl, refl, refl)
+ 
+ -- Tie the unrolled native probe to the physical stack-growth rule. Successful
+--- growth still depends on the within-page access and Linux address/limit checks.
+-pub launch_claim_reply : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState)
++-- growth carries the entire eight-byte access and Linux address/limit checks.
++pub launch_claim_reply_readable : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState)
+     → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
+     → ((u : LinuxState) → u.sp ≡ s.sp → u.mem ≡ s.mem → Fits claim2P u)
+     → s.os.page ≡ k64 → s.os.stack ≡ l.top - l.size
+@@ -329,14 +358,13 @@
+     → toNat (s.regs (13 # 5)) + 0x31010 < 2 ^ 64
+     → toNat (s.regs (10 # 5)) < 2 ^ 45
+     → toNat (claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5))).7.3 ≤ toNat s.sp
+-    → runtime_probe s.regs % 65536 ≤ 65528
+     → s.os.lowest ≤ pageDown k64 (runtime_probe s.regs)
+     → s.os.stackTop - pageDown k64 (runtime_probe s.regs) ≤ toNat s.os.stackSoft
+     → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x410618 # 64)
+       × (let a = pageDown k64 (toNat (x q 1)) # 64 in
+          LinuxSvc q (ret (setOs (setMem q (mapAnon q.mem a (q.os.stack - toNat a)))
+             (record q.os { stack = toNat a })) (neg EINVAL)))
+-launch_claim_reply l ok s pc running fits1 fits2 pg stack same sp base nowrap size take residue lowest limit =
++launch_claim_reply_readable l ok s pc running fits1 fits2 pg stack same sp base nowrap size take lowest limit =
+     let call = reaches_native_probe s pc running fits1 fits2 take in
+     let q = call.0 in
+     let geometry = launch_probe_bounds l ok s.regs s.sp sp base nowrap size take in
+@@ -348,10 +376,31 @@
+             → q.mem.cells a ≡ (launch_cpu l).mem.cells a =
+         λ a lo hi. ap (λ m. m.cells a) call.4 ∙ same a lo hi in
+     (q, call.1, call.2,
+-      admit_probe_growth l ok q q_page q_stack call.5 call.6 call.8 call.9 frame
+-        (rw (probe) geometry.0) (rw (probe) geometry.1) (rw (probe) residue)
++      admit_probe_growth_readable l ok q q_page q_stack call.5 call.6 call.8 call.9 frame
++        (rw (probe) geometry.0) (rw (probe) geometry.1)
+         (rw (probe, os) lowest) (rw (probe, os) limit))
+ 
++pub launch_claim_reply : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState)
++    → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
++    → ((u : LinuxState) → u.sp ≡ s.sp → u.mem ≡ s.mem → Fits claim2P u)
++    → s.os.page ≡ k64 → s.os.stack ≡ l.top - l.size
++    → ((a : Bits 64) → 0x490000 ≤ toNat a → toNat a < l.top - l.size
++        → s.mem.cells a ≡ (launch_cpu l).mem.cells a)
++    → toNat s.sp + 128 ≡ spAt k64 image l
++    → toNat s.sp ≤ toNat (s.regs (13 # 5))
++    → toNat (s.regs (13 # 5)) + 0x31010 < 2 ^ 64
++    → toNat (s.regs (10 # 5)) < 2 ^ 45
++    → toNat (claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5))).7.3 ≤ toNat s.sp
++    → runtime_probe s.regs % 65536 ≤ 65528
++    → s.os.lowest ≤ pageDown k64 (runtime_probe s.regs)
++    → s.os.stackTop - pageDown k64 (runtime_probe s.regs) ≤ toNat s.os.stackSoft
++    → (q : LinuxState) × Steps LinuxSvc s q × (q.pc ≡ 0x410618 # 64)
++      × (let a = pageDown k64 (toNat (x q 1)) # 64 in
++         LinuxSvc q (ret (setOs (setMem q (mapAnon q.mem a (q.os.stack - toNat a)))
++            (record q.os { stack = toNat a })) (neg EINVAL)))
++launch_claim_reply l ok s pc running fits1 fits2 pg stack same sp base nowrap size take _ lowest limit =
++    launch_claim_reply_readable l ok s pc running fits1 fits2 pg stack same sp base nowrap size take lowest limit
++
+ -- The first byte is still unmapped. This discharges the already-readable
+ -- branch's ownership premise when connecting the physical probe to the shared step.
+ pub launch_probe_not_readable : (l : Launch) (s : LinuxState) (probe : Bits 64)
+--- a/rattle/tools/arm64-asm/proofs/zip-probe-output-check/src/Lib.antt
++++ b/rattle/tools/arm64-asm/proofs/zip-probe-output-check/src/Lib.antt
+@@ -2,7 +2,7 @@
+ from AArch64.Linux.Abi use EINVAL, PageSize, k64, pageBytes, sys_rt_sigprocmask
+ from AArch64.Linux.Load use pageDown
+ from AArch64.Linux.Threads use KernelEvent, ProcStep, ProcessState, Ready, ThreadState, applyCpu, claimProbeArguments, ev_none, isClaimProbe64, p_stack_probe, threadAt, threadCpu
+-from Arm64Refinement.A64StackSim use StackReplyAt, grown_claim_at, probe_event
++from Arm64Refinement.A64StackSim use StackReplyAt, grown_claim_start_at, probe_event
+ from Arm64Refinement.PostClaim use pipeSetP, postClaimWords, setStackInit, startPipeWords
+ from Arm64Refinement.Processor use Abi, Registers, aarch64
+ from RattleBehavior.Budget use MappingBudget
+@@ -98,7 +98,7 @@
+     → x s 8 ≡ sys_rt_sigprocmask → x s 0 ≡ 3 # 64 → x s 2 ≡ 0 # 64 → x s 3 ≡ 8 # 64
+     → toNat a < s.os.stack → LinuxSvc s (grown_answer s a)
+     → (toNat a ≤ toNat (x s 1))
+-      × (toNat (x s 1) + 8 ≤ toNat a + pageBytes s.os.page)
++      × (toNat (x s 1) < toNat a + pageBytes s.os.page)
+       × Free s a (s.os.stack - toNat a)
+ unfolding ret setOs setMem
+ growth_placement s a k8 how oldset size lower native =
+@@ -108,7 +108,7 @@
+       inl g ↦
+         let base : a ≡ g.0 = BitVec.ext a g.0 (ap stack g.5) in
+         subst (λ b. (toNat b ≤ toNat (x s 1))
+-            × (toNat (x s 1) + 8 ≤ toNat b + pageBytes s.os.page)
++            × (toNat (x s 1) < toNat b + pageBytes s.os.page)
+             × Free s b (s.os.stack - toNat b)) (sym base) (g.1, g.2, g.4)
+     | inr (inl r) ↦ absurd (omega (lower, ap stack r.1))
+     | inr (inr f) ↦ absurd (omega (lower, ap stack f))
+@@ -143,7 +143,7 @@
+       let raw = grown_answer s a in
+       let reply = wrapSvcState s raw in
+       let g = growth_placement s a k8 (x_tx p t 0 ∙ args.1) (x_tx p t 2 ∙ args.2) (x_tx p t 3 ∙ args.3) low native in
+-      let out = grown_claim_at host pg mapping i a geom e st found wait svc room resume k8 g.0 g.1 low top g.2 in
++      let out = grown_claim_start_at host pg mapping i a geom e st found wait svc room resume k8 g.0 g.1 low top g.2 in
+       let part = stack_above_at host mapping (toNat (x s 1)) in
+       (p_stack_probe i st found wait fetch probe (raw, native, refl),
+         subst (λ ev. StackReplyAt host pg mapping p (applyCpu p i t reply) ev evs m i true part (in_range part))
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/zip-probe-span-check/antt-project.json
+@@ -0,0 +1,61 @@
++{
++  "name": "ZipGraceSpanningProbe",
++  "mounts": {
++    "AArch64": "../../../../../arm64-model/antt",
++    "Arm64": "..",
++    "Arm64Mir": "../mir",
++    "ArmMirArith": "../quoted/Arith",
++    "ArmMirHello": "../quoted/Hello",
++    "Rattle.assembler": "../../../../build/mounts/assembler",
++    "Rattle.assembler_theory": "../../../../build/mounts/assembler_theory",
++    "Rattle.base": "../../../../build/mounts/base",
++    "Rattle.layout": "../../../../build/mounts/layout",
++    "Rattle.link": "../../../../build/mounts/link",
++    "Rattle.linux": "../../../../build/mounts/linux",
++    "Rattle.object": "../../../../build/mounts/object",
++    "Rattle.runtime": "../../../../build/mounts/runtime",
++    "Rattle.runtime_theory": "../../../../build/mounts/runtime_theory",
++    "Rattle.x64_refinement": "../../../../build/mounts/x64_refinement",
++    "Rattle.x86_processor": "../../../../build/mounts/x86_processor",
++    "RattleBehavior": "../../../../compiler/backend/refinement/behavior",
++    "RattleCallTable": "../../../../logic/linux/table",
++    "RattleDenotation": "../../../../logic/semantics/denotation",
++    "RattleFunction": "../../../../compiler/backend/refinement/function",
++    "RattleFunctionTests": "../../../../compiler/backend/refinement/function/tests",
++    "RattleGuarantees": "../../../../logic/guarantees",
++    "RattleIeee": "../../../../logic/semantics/ieee",
++    "RattleInstances": "../../../../compiler/backend/refinement/instances",
++    "RattleIntegers": "../../../../logic/semantics/integers",
++    "RattleLanguage": "../../../../logic/semantics/language",
++    "RattleLanguageTests": "../../../../logic/semantics/language/tests",
++    "RattleLemmas": "../../../../compiler/lemmas",
++    "RattleLinux": "../../../../logic/linux/calls",
++    "RattleLinuxDescriptors": "../../../../logic/linux/descriptors",
++    "RattleLinuxInputs": "../../../../logic/linux/inputs",
++    "RattleLists": "../../../../compiler/base/lists",
++    "RattleMachine": "../../../../logic/semantics/machine",
++    "RattleMachineTests": "../../../../logic/semantics/machine/tests",
++    "RattleMemory": "../../../../logic/semantics/memory",
++    "RattleTables": "../../../../compiler/backend/abi/tables/model",
++    "RattleThreads": "../../../../compiler/backend/refinement/threads",
++    "RattleTrees": "../../../../logic/semantics/trees",
++    "RattleTypeCheck": "../../../../logic/guarantees/typecheck",
++    "RattleX86Process": "../../../../compiler/backend/refinement/model/process",
++    "RattleX86Words": "../../../../compiler/backend/refinement/model/words",
++    "X86": "../../../../compiler/backend/refinement/model/source/x86",
++    "X86User": "../../../../compiler/backend/refinement/model/source/x86-user",
++    "native": "../../../../antt/lib/native",
++    "std": "../../../../antt/lib",
++    "text": "../../../../antt/lib/native-text",
++    "GraceZipElf": "../../../../../elf-raw",
++    "Arm64Refinement": "../refinement",
++    "ZipGraceStart": "../zip-startup-check",
++    "ZipGraceProbeGeometry": "../zip-probe-geometry-check",
++    "ZipGraceProbeOutput": "../zip-probe-output-check"
++  },
++  "native-extensions": [
++    "nat",
++    "char",
++    "string"
++  ]
++}
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/zip-probe-span-check/src/Lib.antt
+@@ -0,0 +1,121 @@
++-- SPDX-License-Identifier: Apache-2.0
++from AArch64.Linux.Abi use PageSize, k4, k64, pageBytes, sys_rt_sigprocmask
++from AArch64.Linux.Process use Free, LinuxState, StackProbeRead, allFreePages, inRange, mapAnon, stackGuardGap, stackGuardPages, x
++from AArch64.Linux.Run use answerStackProbe64, check, growTo, orElse, rStackFault, rStackGrowWith, rStackRead, stackProbeFits, stackProbeFits_sound
++from AArch64.Linux.MultiRun use stepThread, stepThread_sound
++from AArch64.Linux.Threads use KernelEvent, ProcStep, ProcessState
++from AArch64.Memory use Mem-canRead, Perm-rw, vmMetaUnit
++from Arm64Refinement.A64StackSim use claim_start_range
++from Arm64Refinement.Processor use Abi, aarch64
++from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
++from RattleBehavior.Budget use MappingBudget
++from RattleFunction.Proofs.Blocks use by_test
++from RattleLanguage.Bytes use end_of, in_range
++from RattleThreads.Machine use Host, stack_above_at
++from X86.Base.Bits use Bits, toNat
++from X86.Init use eqBits, if◌then◌else◌, ◌#◌, ◌==◌
++from native.Bool use leb, ltb
++from std.Bool use Bool, false, true
++from std.Logic use inl, inr, ◌⊎◌
++from std.Option use none, some
++from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
++from AArch64.Proofs.Area use beq_self
++from ZipGraceProbeOutput use grown_answer
++
++-- A fixed probe four bytes from a 64 KiB boundary; old_stack selects whether
++-- the next page is already present or also covered by growth.
++unfoldable pub sample : LinuxState → PageSize → ℕ → Bool → LinuxState
++sample s pg old_stack mapped = record s {
++    os.page = pg;
++    os.stack = old_stack;
++    regs = λ i. if i == 1 # 5 then 0x200fffc # 64 else s.regs i;
++    mem.cells = λ b. if mapped then
++        if inRange (old_stack # 64) 65536 b then some (some (Perm-rw, tt), 0 # 8) else none
++      else none;
++}
++
++pub new_and_existing_pages : (s : LinuxState)
++    → (stackProbeFits true (sample s k64 0x2010000 true) (0x2000000 # 64) ≡ true)
++    × StackProbeRead (sample s k64 0x2010000 true) (0x2000000 # 64)
++unfolding AArch64.Unfold.all sample x mapAnon inRange Mem-canRead pageBytes
++new_and_existing_pages s = (refl, stackProbeFits_sound true (sample s k64 0x2010000 true) (0x2000000 # 64) refl)
++
++pub two_new_pages : (s : LinuxState)
++    → (stackProbeFits true (sample s k64 0x2020000 false) (0x2000000 # 64) ≡ true)
++    × StackProbeRead (sample s k64 0x2020000 false) (0x2000000 # 64)
++unfolding AArch64.Unfold.all sample x mapAnon inRange Mem-canRead pageBytes
++two_new_pages s = (refl, stackProbeFits_sound true (sample s k64 0x2020000 false) (0x2000000 # 64) refl)
++
++pub unbacked_second_page : (s : LinuxState)
++    → stackProbeFits true (sample s k64 0x2010000 false) (0x2000000 # 64) ≡ false
++unfolding AArch64.Unfold.all sample x mapAnon inRange Mem-canRead pageBytes
++unbacked_second_page s = refl
++
++pub legacy_page_guard : (s : LinuxState)
++    → (stackProbeFits false (sample s k64 0x2020000 false) (0x2000000 # 64) ≡ false)
++    × (stackProbeFits true (sample s k4 0x2010000 true) (0x200f000 # 64) ≡ false)
++unfolding AArch64.Unfold.all sample x mapAnon inRange Mem-canRead pageBytes
++legacy_page_guard s = (refl, refl)
++
++-- The admission rule still forces a page-local copy in the 4 KiB model.
++pub legacy_native_probe : (s : LinuxState) (a : Bits 64)
++    → s.os.page ≡ k4 → StackProbeRead s a
++    → toNat (x s 1) + 8 ≤ toNat a + pageBytes s.os.page
++legacy_native_probe s a p (inl one_page) = one_page
++legacy_native_probe s a p (inr across) = absurd (cc (sym p ∙ across.0))
++
++mod _ {abi : Abi} (host : Host (aarch64 abi)) (mapping : MappingBudget) where
++  -- After the first page boundary, a copied byte is either in the shared
++  -- growth interval or in the already loaded portion of the old stack.
++  pub probe_upper_byte_ownership : (base probe old_stack addr : ℕ)
++      → mapping.page_bytes ≡ 65536 → base % 65536 ≡ 0
++      → base ≤ probe → probe < base + 65536
++      → end_of host.stack_room ≡ old_stack → base + 65536 ≤ addr
++      → (old_stack ≤ addr → host.is_loaded addr ≡ true)
++      → (in_range (stack_above_at host mapping probe) addr ≡ true)
++        ⊎ ((old_stack ≤ addr) × (host.is_loaded addr ≡ true))
++  unfolding pageBytes
++  probe_upper_byte_ownership base probe old_stack addr width align lo start_of_next ceiling upper loaded =
++      let start = claim_start_range host k64 mapping base probe width align lo start_of_next in
++      by_test (ltb addr old_stack)
++        (λ growth. inl (grind (start, ceiling, upper, growth)))
++        (λ old. let has : old_stack ≤ addr = grind (old) in inr (has, loaded has))
++
++-- The real evaluator chooses growth when the old read fails and the placement,
++-- guard pages and post-growth read have passed its checks.
++pub runner_grows_spanning_probe : (s : LinuxState)
++    → x s 8 ≡ sys_rt_sigprocmask → x s 0 ≡ 3 # 64
++    → x s 2 ≡ 0 # 64 → x s 3 ≡ 8 # 64
++    → Mem-canRead s.mem (x s 1) 8 ≡ false
++    → (let a = growTo s in
++        toNat a ≤ toNat (x s 1) → stackProbeFits true s a ≡ true
++        → toNat a < s.os.stack → Free s a (s.os.stack - toNat a)
++        → s.os.stackTop - toNat a ≤ toNat s.os.stackSoft
++        → stackGuardGap s.os.page ≤ toNat a
++        → allFreePages s.os.page s.mem ((toNat a - stackGuardGap s.os.page) # 64) stackGuardPages ≡ true
++        → answerStackProbe64 s ≡ some (grown_answer s a))
++unfolding answerStackProbe64 rStackRead check orElse
++runner_grows_spanning_probe s nr how oldset size unread below copy lt free limit gap guard =
++    let a = growTo s in
++    let nr_ok : (x s 8 == sys_rt_sigprocmask) ≡ true = rw (nr) (beq_self sys_rt_sigprocmask) in
++    let how_ok : (x s 0 == 3 # 64) ≡ true = rw (how) (beq_self (3 # 64)) in
++    let out_ok : (x s 2 == 0 # 64) ≡ true = rw (oldset) (beq_self (0 # 64)) in
++    let size_ok : (x s 3 == 8 # 64) ≡ true = rw (size) (beq_self (8 # 64)) in
++    let room : leb (s.os.stack - toNat a) (2 ^ 48) ≡ true = grind (free.1) in
++    let min_base : leb (toNat a) (toNat (x s 1)) ≡ true = grind below in
++    let grows : ltb (toNat a) s.os.stack ≡ true = grind lt in
++    let in_space : leb (toNat a + (s.os.stack - toNat a)) (2 ^ 48) ≡ true = grind (free.1) in
++    let permitted : leb s.os.lowest (toNat a) ≡ true = grind (free.3) in
++    let within_limit : leb (s.os.stackTop - toNat a) (toNat s.os.stackSoft) ≡ true = grind limit in
++    let guard_base : leb (stackGuardGap s.os.page) (toNat a) ≡ true = grind gap in
++    let growth : rStackGrowWith true (2 ^ 48) s ≡ some (grown_answer s a) =
++        rw (nr_ok, how_ok, out_ok, size_ok, min_base,
++          copy, grows, room, free.0, in_space, permitted, free.2, within_limit, guard_base, guard) refl in
++    let first : rStackRead s ≡ none = rw (nr_ok, how_ok, out_ok, size_ok, unread) refl in
++    ap (λ o. orElse o (orElse (rStackGrowWith true (2 ^ 48) s) (rStackFault s))) first
++      ∙ ap (λ o. orElse o (rStackFault s)) growth
++
++-- Check the scheduled dispatcher against the corrected relational model too.
++pub scheduled_step_sound : (i : ℕ) (p : ProcessState) (r : KernelEvent × ProcessState)
++    → stepThread i p ≡ some r → ProcStep p r.0 r.1
++scheduled_step_sound = stepThread_sound

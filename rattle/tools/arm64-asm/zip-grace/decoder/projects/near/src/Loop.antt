@@ -1,0 +1,242 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- At every head, to = end + i and step is a multiple of the distance.
+-- The next step bytes already exist at the fixed source pointer. Bytes
+-- between to+step and to+32 are allowed to be overwritten again.
+use AArch64.Memory.{Mem-read8, Mem-read64, Mem-perm, vmMetaUnit}
+use AArch64.Proofs.Mem.{Outside, Apart, outside_shift}
+use AArch64.Proofs.Sym.{steps_app}
+use AArch64.Semantics.{Steps, SvcRel}
+use GraceZipFill.State.{Cpu}
+use GraceZipNear.Guard.{leave, stop, to}
+use GraceZipNear.Advance.{grow, stride}
+use GraceZipNear.Setup.{Frame, slot}
+use GraceZipNear.Shape.{src, dst}
+use GraceZipNear.Lap.{Fixed, fixed, chain, Lap, ReadyAt, lap}
+use GraceZipNear.Reach.{snapshot, RW}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{
+  Nat, addBits, addNat, modNat, subBits, subNat, zero, suc, refl, ◌#◌, ◌≡◌, ◌+◌,
+  ◌-◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+}
+use X86.Proofs.Basics.{by_cases}
+from native.Bool use leb, ltb
+from native.Nat use add-mod_left, mod-eq_of_lt, mod-eq-sub-mod
+from std.Path use ap, sym, ◌∙◌
+
+abbrev multiple : Nat → Nat → Type 0
+multiple n d = (j : Nat) → (n + j) % d ≡ j % d
+
+plus : {a b d : Nat} → multiple a d → multiple b d → multiple (a + b) d
+plus {a} {b} {d} p q j =
+  ap (λ i. i % d) (let e : a + b + j ≡ a + (b + j) = omega in e) ∙ p (b + j) ∙ q j
+
+pub record Period (i d k : Nat) : Type 0 where
+  pub pos : 0 < k
+  pub small : k ≤ 32
+  pub available : k ≤ i + d
+  pub phase : multiple i d
+  pub skip : multiple k d
+
+advance : {i d k : Nat} → Period i d k → Period (i + k) d (grow k)
+advance {i} {d} {k} h =
+  let a = h.pos in
+  let b = h.small in
+  let c = h.available in
+  by_cases (leb k 16)
+    (λ y. rw y (record {pos = omega; small = grind; available = omega;
+        phase = plus h.phase h.skip; skip = plus h.skip h.skip}))
+    (λ n. rw n (record {pos = a; small = b; available = omega;
+        phase = plus h.phase h.skip; skip = h.skip}))
+
+mod _ {Os : Type 0} (s : Cpu Os) where
+  abbrev pub end : Nat
+  end = Bits.toNat (slot s 16)
+
+  abbrev pub dist : Nat
+  dist = Bits.toNat (slot s 24)
+
+  abbrev pub out : Bits 64
+  out = slot s 0 + slot s 16
+
+  abbrev pub cursor : Nat → Bits 64
+  cursor i = out + i # 64
+
+  abbrev pub cycle : Nat → Bits 8
+  cycle j = snapshot s.mem (src s) (j % dist)
+
+  pub record Start (n : Nat) : Type 0 where
+    pub frame : Frame s
+    pub pc : s.pc ≡ 0x420ba8 # 64
+    pub initial : to s ≡ end
+    pub step : stride s ≡ dist
+    pub bound : stop s ≡ end + n
+    pub room : end + n + 64 < 2 ^ 64
+    pub near : 1 < dist
+    pub small : dist < 32
+    pub seed : dist ≤ end
+    pub read : RW s.mem (src s)
+    pub read_sep : Apart s.sp 768 (src s) 32
+    pub write : (i : Nat) → i < n → RW s.mem (cursor i)
+    pub write_sep : (i : Nat) → i < n → Apart s.sp 768 (cursor i) 32
+
+  pub record Progress (n i : Nat) (t : Cpu Os) : Type 0 where
+    pub same : Fixed s t
+    pub cur : to t ≡ end + i
+    pub stride : Period i dist (stride t)
+    pub output : (j : Nat) → j < i → Mem-read8 t.mem (cursor j) ≡ cycle j
+    pub original : (j : Nat) → j < dist → snapshot t.mem (src s) j ≡ snapshot s.mem (src s) j
+    pub rights : (a : Bits 64) → Mem-perm t.mem a ≡ Mem-perm s.mem a
+    pub stack : (j : Nat) → j < 768 → Outside (s.sp + 184 # 64) 104 (s.sp + j # 64) →
+        t.mem.cells (s.sp + j # 64) ≡ s.mem.cells (s.sp + j # 64)
+    pub kept : (a : Bits 64) → Outside (s.sp + 184 # 64) 104 a → Outside out (n + 31) a →
+        t.mem.cells a ≡ s.mem.cells a
+
+  init : {n : Nat} → Start n → Progress n 0 s
+  init {n} h = record {
+    same = record {frame = h.frame; stack = refl; fp = refl; limit = refl; vectors = refl; tls = refl;
+        os = refl; dit = refl; fpsr = refl; schedule = refl};
+    cur = h.initial ∙ omega;
+    stride = rw h.step (record {
+      pos = omega (h.near); small = omega (h.small); available = omega;
+      phase = λ j. ap (λ a. a % dist) (native.Nat.zero-add j); skip = add-mod_left dist
+    });
+    output = λ j lt. absurd (omega lt);
+    original = λ j lt. refl; rights = λ a. refl; stack = λ j lt off. refl; kept = λ a off sep. refl
+  }
+
+  mod _ {n i : Nat} {t : Cpu Os} (p : Progress n i t) where
+    pub stable : (a : Nat) → a + 8 ≤ 184 → slot t a ≡ slot s a
+    unfolding BitVec.toNat BitVec.add BitVec.ofNat Mem-read64 Mem-read8
+    stable a small =
+      let bp = BitVec.toNat_lt s.sp in
+      let e = λ (k : Nat) (lt : k < 8).
+          let sep : Outside (s.sp + 184 # 64) 104 (s.sp + (a + k) # 64) = omega in
+          rw (sym (AArch64.Proofs.Mem.add_add s.sp a k)) at (p.stack (a + k) omega sep) in
+      ap (λ x. Mem-read64 t.mem (x + a # 64)) p.same.stack ∙
+        rw (e 0 omega, e 1 omega, e 2 omega, e 3 omega, e 4 omega, e 5 omega, e 6 omega, e 7 omega) refl
+
+    source : src t ≡ src s
+    source = rw (stable 0 omega, stable 16 omega, stable 24 omega) refl
+
+    dest : dst t ≡ cursor i
+    unfolding BitVec.toNat BitVec.add BitVec.ofNat
+    dest =
+      ap (λ x. x + slot t 184) (stable 0 omega) ∙
+        BitVec.ext _ _ (omega (p.cur, BitVec.toNat_lt (slot s 0), BitVec.toNat_lt (slot t 184)))
+
+    ready : Start n → t.pc ≡ 0x420ba8 # 64 → i < n → ReadyAt t
+    ready h e lt = record {
+      frame = p.same.frame; pc = e; more = omega (p.cur, h.bound, ap Bits.toNat (stable 32 omega));
+      read = λ j l. p.rights _ ∙ rw source (h.read j l);
+      write = λ j l. p.rights _ ∙ rw dest (h.write i lt j l);
+      from_stack = rw (source, p.same.stack) h.read_sep;
+      to_stack = rw (dest, p.same.stack) (h.write_sep i lt)
+    }
+
+    valid : (j : Nat) → j < stride t → snapshot t.mem (src s) j ≡ cycle j
+    unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+    valid j lt =
+      by_cases (ltb j dist)
+        (λ yes.
+          let early : j < dist = grind yes in
+          rw (mod-eq_of_lt early) (p.original j early))
+        (λ no.
+          let after : dist ≤ j = grind no in
+          let k = j - dist in
+          let addr : src s + j # 64 ≡ cursor k =
+            BitVec.ext _ _ (omega (BitVec.toNat_lt (slot s 0), BitVec.toNat_lt (slot s 16),
+                BitVec.toNat_lt (slot s 24))) in
+          rw (addr, mod-eq-sub-mod after) (p.output k (omega (p.stride.available))))
+
+    mod _ (h : Start n) (lt : i < n) {u : Cpu Os} (r : Lap t u) where
+      keep : (a : Bits 64) → Outside (s.sp + 184 # 64) 104 a → Outside (cursor i) 32 a →
+          u.mem.cells a ≡ t.mem.cells a
+      keep a off away = r.kept a (rw p.same.stack off) (rw dest away)
+
+      output : (j : Nat) → j < i + stride t → Mem-read8 u.mem (cursor j) ≡ cycle j
+      unfolding BitVec.toNat BitVec.ofNat BitVec.add Mem-read8
+      output j bound =
+        let bs = BitVec.toNat_lt s.sp in
+        let bo = BitVec.toNat_lt out in
+        let hi = h.room in
+        by_cases (ltb j i)
+          (λ before.
+            let old : j < i = grind before in
+            let away = (h.write_sep j omega).0 in
+            let off = keep (cursor j) omega omega in
+            rw off (p.output j old))
+          (λ after.
+            let k = j - i in
+            let hi : k < stride t = grind after in
+            let addr : cursor j ≡ dst t + k # 64 = BitVec.ext _ _ (grind after) ∙ ap (λ x. x + k # 64) (sym dest) in
+            let eq : j ≡ i + k = grind after in
+            let phase = ap (λ a. a % dist) eq ∙ p.stride.phase k in
+            rw addr (r.copied k (omega (p.stride.small)) ∙
+              (ap (λ x. snapshot t.mem x k) source ∙ valid k hi ∙ ap (snapshot s.mem (src s)) (sym phase))))
+
+      next : Progress n (i + stride t) u
+      unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-read8
+      next =
+        let bs = BitVec.toNat_lt s.sp in
+        let bo = BitVec.toNat_lt out in
+        let hi = h.room in
+        let avail = p.stride.small in
+        let loc = p.cur in
+        record {
+          same = chain p.same r.same;
+          cur = ap Bits.toNat r.next ∙ omega;
+          stride = rw r.step (advance p.stride);
+          output = output;
+          original = λ j l.
+            let seed = outside_shift s.sp (src s) 768 32 j h.read_sep (omega (h.small)) in
+            let kept = keep (src s + j # 64) (omega (BitVec.toNat_lt (src s)))
+                (omega (BitVec.toNat_lt (slot s 0), BitVec.toNat_lt (slot s 16),
+                   BitVec.toNat_lt (slot s 24), h.small, h.seed)) in
+            rw kept (p.original j l);
+          rights = λ a. r.rights a ∙ p.rights a;
+          stack = λ j l off.
+            let sep = h.write_sep i lt in
+            let away = outside_shift (cursor i) s.sp 32 768 j (sep.1, sep.0) l in
+            keep (s.sp + j # 64) off away ∙ p.stack j l off;
+          kept = λ a off out.
+            keep a off (omega (BitVec.toNat_lt a)) ∙ p.kept a off out
+        }
+
+    finish : {u : Cpu Os} → GraceZipNear.Guard.Result t X86.Init.true u → Progress n i u
+    finish {u} g =
+      let a = g.mem in
+      let b = g.kept.stack in
+      record {
+        same = chain p.same (fixed g.kept);
+        cur = rw (a, b) p.cur; stride = rw (GraceZipNear.Lap.step23 g.kept) p.stride;
+        output = rw a p.output; original = rw a p.original; rights = rw a p.rights;
+        stack = rw a p.stack; kept = rw a p.kept
+      }
+
+  mod _ (svc : SvcRel Os (Unit {0})) (n : Nat) (h : Start n) where
+    abbrev Done : Cpu Os → Type 0
+    Done t = (u : Cpu Os) × Steps svc t u × (i : Nat) × n ≤ i × i ≤ n + 31 × Progress n i u ×
+        (u.pc ≡ 0x420ca8 # 64)
+
+    run : (fuel i : Nat) (t : Cpu Os) → t.pc ≡ 0x420ba8 # 64 → Progress n i t →
+        n < i + fuel → i ≤ n + 31 → Done t
+    run zero i t e p rem bound =
+      let done = leave t svc p.same.frame e (omega (p.cur, h.bound, ap Bits.toNat (stable p 32 omega))) in
+      (done.0, done.1, i, omega, bound, finish p done.2, done.2.pc)
+    run (suc f) i t e p rem bound =
+      by_cases (ltb i n)
+        (λ yes.
+          let ok : i < n = grind yes in
+          let r = lap svc t (ready p h e ok) in
+          let more = run f (i + stride t) r.0 r.2.pc (next p h ok r.2)
+              (omega (p.stride.pos)) (omega (p.stride.small)) in
+          (more.0, steps_app r.1 more.1, more.2, more.3, more.4, more.5, more.6))
+        (λ no.
+          let done = leave t svc p.same.frame e (grind (p.cur, h.bound, ap Bits.toNat (stable p 32 omega))) in
+          (done.0, done.1, i, grind no, bound, finish p done.2, done.2.pc))
+
+    pub loop : (t : Cpu Os) × Steps svc s t × (i : Nat) × n ≤ i × i ≤ n + 31 × Progress n i t ×
+        (t.pc ≡ 0x420ca8 # 64)
+    loop = run (n + 1) 0 s h.pc (init h) omega omega
