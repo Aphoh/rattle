@@ -1,0 +1,226 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The instruction cases of `A64Explain.StepSim`. From an explained state that the shared machine
+-- reaches under `FollowsSource`, a `p_exec` is matched by `exec_sim` (`exec_step`): `begins` gives
+-- an executing task, on which `is_sound` gives `MayBeAlone`, whose `may_run` says the step doesn't
+-- fault. A `p_halt_unmapped` can't happen (`halt_step`): `may_run` fetches an instruction.
+from AArch64.Eval use execInstPure
+from AArch64.Linux.Process use Proc
+from AArch64.Linux.Threads use KernelEvent, ProcessState, Ready, ThreadState, applyCpu, ev_none, nthThread, threadCpu
+from AArch64.Memory use Mem-read8, vmMetaUnit
+from AArch64.Proofs.Area use Each, Readable, SameRead, SameWrite, Writable
+from AArch64.Proofs.FootExec use exec_reads, exec_rights, footprint_reframe
+from AArch64.Proofs.Footprint use footprint, reframe
+from AArch64.Semantics use fetchMem, isSvc0
+from AArch64.State use Running
+use AArch64.Syntax.{Instr, system, unmodelled}
+from Arm64Refinement.A64Bridge use Matches, TaskIs, assigned_own, regs_of, steps_append
+from Arm64Refinement.A64ExecSim use
+    alone_runs, byte_bytes, cpu_of, each_at, each_in, exec_sim, fetch_image, fetched_same, image_inst,
+    in_area, last_of, lift_thread, nat_in, ofNat_toNat8, patch_in, permits_ok, read8_lift, read_act,
+    same_read, same_write, stored
+from Arm64Refinement.A64Explain use Explains
+from Arm64Refinement.A64Footprint use each_map, lift_writable
+from Arm64Refinement.A64Looks use app_nil
+from Arm64Refinement.A64Steps use explains_step, matched
+from Arm64Refinement.Processor use Abi, Registers, aarch64, grants_write, lift
+from Prim.Native.Nat use ℕ
+from RattleBehavior.Behavior use Ledger, overflowed, panicked
+from RattleFunction.Processor use Rights, atomic, plain, reads, updates, writes
+from RattleInstances.Behavior use Source
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use Action, Permits, assigned, lets_read, lets_write, loads, locks, read_by, seen_by, stores, through
+from RattleThreads.Kernel use Service, ends_process
+from RattleThreads.Machine use Host, Label, MayBeAlone, Process, begins, by_user, executing, other_step, ready, with_task
+from RattleThreads.Runs use FollowsSource, ProcessSteps, stays, then_steps
+from X86.Base.Bits use Bits, toNat
+from X86.Init use ◌#◌
+from std.Bool use false, false≢true, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub opt_cases : {A C : Type 0} (o : Option A) → (o ≡ none → C) → ((a : A) → o ≡ some a → C) → C
+opt_cases none k _ = k refl
+opt_cases (some a) _ k = k a refl
+
+-- An action that the rights permit reads only what they let it read.
+pub permits_read : (rights : Rights) (a : Action) → Permits rights a
+    → (n : ℕ) → is_some (read_by a n) ≡ true → lets_read rights n ≡ true
+permits_read (plain rd wr) a h n e = h.0 n e
+permits_read (atomic (reads part)) (loads old) h n e = sym (h n) ∙ e
+permits_read (atomic (reads part)) (stores it) h n e = absurd h
+permits_read (atomic (reads part)) (locks old new) h n e = absurd h
+permits_read (atomic (writes part)) (loads old) h n e = absurd h
+permits_read (atomic (writes part)) (stores it) h n e = absurd (false≢true e)
+permits_read (atomic (writes part)) (locks old new) h n e = absurd h
+permits_read (atomic (updates part)) (loads old) h n e = absurd h
+permits_read (atomic (updates part)) (stores it) h n e = absurd h
+permits_read (atomic (updates part)) (locks old new) h n e = sym (h.0 n) ∙ e
+
+pub grants_lets : (rights : Rights) (n : ℕ) → grants_write rights n ≡ true → lets_write rights n ≡ true
+grants_lets (plain rd wr) n h = h
+grants_lets (atomic (reads part)) n h = h
+grants_lets (atomic (writes part)) n h = h
+grants_lets (atomic (updates part)) n h = h
+
+pub svc_word : isSvc0 (system false (0 # 16)) ≡ true
+unfolding isSvc0 X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+svc_word = refl
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- Linux's permissions on the bytes that the shared machine lets a thread read or write.
+  pub record Perms (p : ProcessState) (m : Process (aarch64 abi)) : Type 0 where
+    pub readable : (b : Bits 64) → host.is_loaded (toNat b) || m.mapped (toNat b) ≡ true → Readable p.mem b
+    pub writable : (b : Bits 64) → host.is_loaded_writable (toNat b) || m.mapped (toNat b) ≡ true → Writable p.mem b
+
+  -- The kernel serves only at an `svc #0`, a `brk #0` or a zero word of the image.
+  abbrev pub ServesAt : Type 0
+  ServesAt = (r : Registers) (s : Service) → host.kernel.service_at r ≡ some s
+      → (image_inst host.image r ≡ some (system false (0 # 16)))
+        ⊎ (((image_inst host.image r ≡ some (system true (0 # 16))) × (s ≡ ends_process overflowed))
+          ⊎ ((image_inst host.image r ≡ some (unmodelled (0 # 32))) × (s ≡ ends_process panicked)))
+
+  -- A `p_exec` that the kernel serves: the process ends.
+  abbrev pub Ends : Instr → Registers → Type 0
+  Ends inst r = (s : Service) × (host.kernel.service_at r ≡ some s)
+      × (((inst ≡ system true (0 # 16)) × (s ≡ ends_process overflowed))
+        ⊎ ((inst ≡ unmodelled (0 # 32)) × (s ≡ ends_process panicked)))
+
+  -- `begins`, then `is_sound` on the state it reaches.
+  pub sound_alone : {m0 m : Process (aarch64 abi)} {source : Source} {r : Registers} (i : ℕ) (before : List Label)
+      → FollowsSource host source m0 → ProcessSteps host m0 before m
+      → m.ended ≡ none → m.tasks i ≡ ready r → host.kernel.service_at r ≡ none
+      → (rights : Rights) × (bytes : ℕ → ℕ) × MayBeAlone host m.mapped r [] rights bytes
+        × ((n : ℕ) → lets_read rights n ≡ true → bytes n ≡ seen_by m.memory i n)
+  sound_alone {m0} {m} {source} {r} i before follows steps ended at svc =
+      let m1 = record (with_task m i (executing r [])) { stable = assigned m.stable i m.mapped } in
+      let s1 = by_user at (begins svc) in
+      let reach : ProcessSteps host m0 (before ++ [ other_step ]) m1 =
+          steps_append host steps (then_steps i ended s1 stays) in
+      let sound = follows.is_sound (before ++ [ other_step ]) m1 reach ended i in
+      let ins = sound.instruction r [] (assigned_own m.tasks i (executing r [])) in
+      (ins.0, ins.1, subst (λ st. MayBeAlone host st r [] ins.0 ins.1) (assigned_own m.stable i m.mapped) ins.2,
+        λ n h. ins.5 n h)
+
+  -- What may run alone doesn't fault on Linux either.
+  pub stays_running : {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {inst : Instr} (i : ℕ)
+      (rights : Rights) (bytes : ℕ → ℕ)
+      → Matches host p m → Perms p m → p.status ≡ Running
+      → image_inst host.image (regs_of t) ≡ some inst
+      → MayBeAlone host m.mapped (regs_of t) [] rights bytes
+      → ((n : ℕ) → lets_read rights n ≡ true → bytes n ≡ seen_by m.memory i n)
+      → (execInstPure inst (threadCpu p t)).status ≡ Running
+  unfolding reframe threadCpu
+  stays_running {p} {m} {t} {inst} i rights bytes mt perms st code alone seen =
+      let cpu = cpu_of t bytes in
+      let L = lift host.image rights cpu t.exclFails in
+      let s0 = threadCpu p t in
+      let f = footprint inst s0 in
+      let ram = m.memory.ram in
+      let al = alone_runs host {t = t} {inst = inst} m.mapped rights bytes code alone in
+      let lrun = al.1 t.exclFails in
+      let le = lift_thread host.image rights bytes p t st in
+      let fl : footprint inst L ≡ f = ap (footprint inst) le ∙ footprint_reframe inst s0 L.mem tt in
+      let rl = exec_rights inst L lrun in
+      let rl0 : Each f.reads (Readable L.mem) = subst (λ F. Each F.reads (Readable L.mem)) fl rl.0 in
+      let rl1 : Each f.writes (Writable L.mem) = subst (λ F. Each F.writes (Writable L.mem)) fl rl.1 in
+      let pm = permits_ok host {p = p} {t = t} {inst = inst} ram m.mapped rights bytes st code alone in
+      let lets : (a : Bits 64) → in_area f.reads a ≡ true → lets_read rights (toNat a) ≡ true = λ a inA.
+          let hit : read_by (last_of p t inst ram) (toNat a) ≡ some (ram (toNat a)) =
+              read_act f.reads f.stores ram (stored p t inst) (toNat a)
+                ∙ patch_in f.reads ram (toNat a) (nat_in f.reads a inA) in
+          permits_read rights (last_of p t inst ram) pm (toNat a) (ap is_some hit) in
+      let read_eq : (a : Bits 64) → in_area f.reads a ≡ true → Mem-read8 L.mem a ≡ Mem-read8 p.mem a = λ a inA.
+          read8_lift host.image rights cpu t.exclFails a
+            ∙ ap (λ k. k # 8)
+                (byte_bytes host.image cpu (toNat a) alone.has_image
+                  ∙ seen (toNat a) (lets a inA)
+                  ∙ ap (λ l. through l ram (toNat a)) (mt.drained i)
+                  ∙ mt.ram a)
+            ∙ ofNat_toNat8 (Mem-read8 p.mem a) in
+      let sr : Each f.reads (SameRead L.mem p.mem) =
+          each_map f.reads _ _
+            (λ a inA. same_read L.mem p.mem a (each_at f.reads _ a rl0 inA)
+              (perms.readable a (alone.can_read (toNat a) (lets a inA))) (read_eq a inA))
+            (each_in f.reads) in
+      let sw : Each f.writes (SameWrite L.mem p.mem) =
+          each_map f.writes _ _
+            (λ a inA.
+              let wl = each_at f.writes _ a rl1 inA in
+              let gw = lift_writable host.image rights cpu bytes t.exclFails a wl in
+              same_write L.mem p.mem a wl (perms.writable a (alone.can_write (toNat a) (grants_lets rights (toNat a) gw))))
+            (each_in f.writes) in
+      let sr' : Each (footprint inst L).reads (SameRead L.mem p.mem) =
+          subst (λ F. Each F.reads (SameRead L.mem p.mem)) (sym fl) sr in
+      let sw' : Each (footprint inst L).writes (SameWrite L.mem p.mem) =
+          subst (λ F. Each F.writes (SameWrite L.mem p.mem)) (sym fl) sw in
+      let er = exec_reads inst L p.mem s0.os sr' sw' in
+      let back : reframe L p.mem s0.os ≡ s0 = ap (λ y. reframe y p.mem s0.os) le in
+      ap (λ y. (execInstPure inst y).status) (sym back) ∙ ap (λ y. y.status) er ∙ lrun
+
+  -- `p_exec` from an explained state: the shared machine runs the instruction, or the kernel ends
+  -- the process at a `brk #0` or zero word.
+  pub exec_step :
+      {m0 m : Process (aarch64 abi)} {source : Source} {p : ProcessState} {evs : List KernelEvent}
+      {t : ThreadState} {inst : Instr} (i : ℕ) (before : List Label)
+      → FollowsSource host source m0 → ServesAt → ProcessSteps host m0 before m
+      → Explains host p evs m → Perms p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some inst → isSvc0 inst ≡ false
+      → ((labels : List Label) × (next : Process (aarch64 abi)) × ProcessSteps host m labels next
+          × Explains host (applyCpu p i t (execInstPure inst (threadCpu p t))) (evs ++ [ ev_none ]) next)
+        ⊎ Ends inst (regs_of t)
+  exec_step {m0} {m} {source} {p} {evs} {t} {inst} i before follows serves steps e perms st found wait fetch svc0 =
+      let mt = matched host e st in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready (regs_of t) =
+          subst (λ w. TaskIs host w (regs_of t) (m.tasks i)) wait (mt.tasks i t found) in
+      let code : image_inst host.image (regs_of t) ≡ some inst = sym (fetch_image host {p = p} {m = m} (regs_of t) mt) ∙ fetch in
+      opt_cases (host.kernel.service_at (regs_of t))
+        (λ svc.
+          let sa = sound_alone {m0 = m0} {m = m} {source = source} {r = regs_of t} i before follows steps ended at svc in
+          let run1 = stays_running {p = p} {m = m} {t = t} {inst = inst} i sa.0 sa.1 mt perms st code sa.2 sa.3 in
+          let x = exec_sim host {p = p} {m = m} {t = t} {inst = inst} i mt st found wait fetch svc0 svc run1 in
+          inl (x.0, x.1, x.2,
+            explains_step host {ev = ev_none} e st x.3 refl (x.4 ∙ sym (app_nil m.trace))
+              (λ h. grind (ap (λ (l : Ledger). l.refused_maps h) x.5))
+              (grind (ap (λ (l : Ledger). l.refused_threads) x.5))))
+        (λ s svc. elim (serves (regs_of t) s svc) [
+            inl h ↦
+              let ie : inst ≡ system false (0 # 16) = some-injective _ _ (sym code ∙ h) in
+              absurd (false≢true (sym svc0 ∙ ap isSvc0 ie ∙ svc_word))
+          | inr y ↦ inr (s, svc, elim y [
+                inl h ↦ inl (some-injective _ _ (sym code ∙ h.0), h.1)
+              | inr h ↦ inr (some-injective _ _ (sym code ∙ h.0), h.1)
+              ])
+          ])
+
+  -- A thread that the shared machine has reached always fetches an instruction.
+  pub halt_step :
+      {m0 m : Process (aarch64 abi)} {source : Source} {p : ProcessState} {evs : List KernelEvent}
+      {t : ThreadState} (i : ℕ) (before : List Label)
+      → FollowsSource host source m0 → ServesAt → ProcessSteps host m0 before m
+      → Explains host p evs m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ none
+      → ⊥
+  halt_step {m0} {m} {source} {p} {evs} {t} i before follows serves steps e st found wait fetch =
+      let mt = matched host e st in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready (regs_of t) =
+          subst (λ w. TaskIs host w (regs_of t) (m.tasks i)) wait (mt.tasks i t found) in
+      let gone : image_inst host.image (regs_of t) ≡ none = sym (fetch_image host {p = p} {m = m} (regs_of t) mt) ∙ fetch in
+      opt_cases (host.kernel.service_at (regs_of t))
+        (λ svc.
+          let sa = sound_alone {m0 = m0} {m = m} {source = source} {r = regs_of t} i before follows steps ended at svc in
+          let run = sa.2.may_run in
+          let fe = fetched_same host.image sa.0 (plain (λ _. false) (λ _. false)) (regs_of t) sa.1 (λ _. 0) in
+          absurd (none-ne-some run.0 (sym gone ∙ sym fe ∙ run.1)))
+        (λ s svc. elim (serves (regs_of t) s svc) [
+            inl h ↦ absurd (none-ne-some _ (sym gone ∙ h))
+          | inr y ↦ elim y [
+                inl h ↦ absurd (none-ne-some _ (sym gone ∙ h.0))
+              | inr h ↦ absurd (none-ne-some _ (sym gone ∙ h.0))
+              ]
+          ])
