@@ -147,6 +147,20 @@ updates_then ab RattleFunction.Cache.Updates.no_updates = ab
 updates_then ab (RattleFunction.Cache.Updates.then_update bc p ok u) =
     RattleFunction.Cache.Updates.then_update (updates_then ab bc) p ok u
 
+pub grows_then : {setting : Setting} {m1 m2 m3 : Memory}
+    → Grows setting m1 m2 → Grows setting m2 m3 → Grows setting m1 m3
+grows_then {setting = setting} g1 g2 =
+    record {
+      keeps = λ id b eq vis.
+        let r1 = g1.keeps id b eq vis in
+        let vis1 : RattleFunction.Agreement.is_visible setting r1.0 ≡ true =
+            let k_eq : r1.0.kind ≡ b.kind = r1.2 in
+            let a_eq : r1.0.addresses ≡ b.addresses = r1.3 in
+            (λ i. RattleFunction.Agreement.is_visible setting (record r1.0 { kind = k_eq i; addresses = a_eq i })) ∙ vis in
+        let r2 = g2.keeps id r1.0 r1.1 vis1 in
+        (r2.0, r2.1, r2.2 ∙ r1.2, r2.3 ∙ r1.3);
+    }
+
 pub stays_shared : {setting : Setting} {m1 m2 : Memory} {p : Pointer}
     → Grows setting m1 m2 → IsShared m1 p → IsShared m2 p
 stays_shared {setting = setting} {m1 = m1} {m2 = m2} grows sh id eq =
@@ -162,9 +176,9 @@ stays_shared {setting = setting} {m1 = m1} {m2 = m2} grows sh id eq =
           rw (found.1, found.3) e
     ] h (grows.keeps id)
 
--- Step a 32-bit `stlr wt, [xn]` through `Reaches.by_atomic`.
+-- Step a 32-bit `stlr wt, [xn]` through `Reaches.by_atomic`, also returning `Grows setting now.memory after_s.memory`.
 mod _ (abi : Abi) (setting : Setting) {Goal : State (aarch64 abi) → Type 0} where
-  pub by_stlr32 :
+  pub by_stlr32_grows :
       {now : State (aarch64 abi)} {fstart : Start setting}
       {pointer : Pointer} {next : Unit {0} → Computation} {callers : List Caller}
       (addr val : ℕ) (rn rt : Bits 5)
@@ -195,11 +209,12 @@ mod _ (abi : Abi) (setting : Setting) {Goal : State (aarch64 abi) → Type 0} wh
           → now.steps < after_s.steps
           → now.instructions < after_s.instructions
           → ((a : ℕ) → is_private setting now.memory a ≡ true → after_s.cpu.bytes a ≡ now.cpu.bytes a)
+          → Grows setting now.memory after_s.memory
           → Reaches (aarch64 abi) setting Goal after_s)
       → Reaches (aarch64 abi) setting Goal now
   unfolding Mem-canWrite AArch64.Memory.Mem-perm AArch64.Memory.cellPerm Option-w AArch64.Memory.Option-x
       lift Arm64Refinement.Processor.perm lower AArch64.State.readReg64 AArch64.Semantics.isSvc0 AArch64.Ops.MemWidth-bytes BitVec.toNat BitVec.add BitVec.ofNat BitVec.setWidth
-  by_stlr32 {now} {fstart} {pointer} {next} {callers} addr val rn rt rn_ne rt_ne p_at aligned roof vlt
+  by_stlr32_grows {now} {fstart} {pointer} {next} {callers} addr val rn rt rn_ne rt_ne p_at aligned roof vlt
         shared thread_eq x_rn x_rt fetches frame rest =
       let new : Bytes = number_bytes little_endian 4 val no_provenance in
       let rights = RattleFunction.Processor.atomic (writes (range pointer.address 4)) in
@@ -426,8 +441,12 @@ mod _ (abi : Abi) (setting : Setting) {Goal : State (aarch64 abi) → Type 0} wh
           let bytes_out : (a : ℕ) → in_range (range pointer.address 4) a ≡ false
               → cpu_next.bytes a ≡ bytes_b a =
               λ a outa. ap (λ c. c.bytes a) next_eq ∙ rw outa refl in
-          let fr_mid = (frame_after_store frame_b wf_b pointer 4 4 new after_mem cpu_next.bytes
-              (stays_shared {setting = setting} {p = pointer} (record { keeps = becomes_b.same_addresses }) shared) omega perf'.1 bytes_in bytes_out).0 in
+          let fr_st = frame_after_store frame_b wf_b pointer 4 4 new after_mem cpu_next.bytes
+              (stays_shared {setting = setting} {p = pointer} (record { keeps = becomes_b.same_addresses }) shared) omega perf'.1 bytes_in bytes_out in
+          let fr_mid = fr_st.0 in
+          let gr_now_after : Grows setting now.memory mem_a =
+              grows_then (record { keeps = becomes_b.same_addresses })
+                (grows_then fr_st.1 (record { keeps = becomes_a.same_addresses })) in
           let fr_after = frame_after_others fr_mid ((the_cache (aarch64 abi) setting).Describes tables_a)
               (λ a above was.
                 store_keeps_private setting mem_b pointer 4 4 new after_mem omega perf'.1 a
@@ -454,3 +473,41 @@ mod _ (abi : Abi) (setting : Setting) {Goal : State (aarch64 abi) → Type 0} wh
             omega
             omega
             priv_kept
+            gr_now_after
+
+  pub by_stlr32 :
+      {now : State (aarch64 abi)} {fstart : Start setting}
+      {pointer : Pointer} {next : Unit {0} → Computation} {callers : List Caller}
+      (addr val : ℕ) (rn rt : Bits 5)
+      → (rn == 31 # 5) ≡ false
+      → (rt == 31 # 5) ≡ false
+      → pointer.address ≡ addr
+      → addr % 4 ≡ 0
+      → addr + 4 < 2 ^ 64
+      → val < 2 ^ 32
+      → IsShared now.memory pointer
+      → now.thread
+        ≡ at_builtin
+            (on_world (atomic acquire_release (atomic_store (number_bytes little_endian 4 val no_provenance)) pointer 4))
+            next callers
+      → Bits.toNat (now.cpu.registers.regs rn) ≡ addr
+      → Bits.toNat (now.cpu.registers.regs rt) % 2 ^ 32 ≡ val
+      → ((cpu : Cpu Registers) → cpu.registers ≡ now.cpu.registers
+          → fetched setting.image (RattleFunction.Processor.atomic (writes (range pointer.address 4))) cpu
+            ≡ some (ldarStlr M32 false (gpr rn) (gpr rt)))
+      → InFrame fstart ((the_cache (aarch64 abi) setting).Describes now.tables) no_slots now.memory now.cpu.bytes
+      → ((after_s : State (aarch64 abi))
+          → after_s.thread ≡ resumed (next tt) callers
+          → after_s.cpu.registers ≡ record now.cpu.registers { pc = now.cpu.registers.pc + 4 # 64 }
+          → InFrame fstart ((the_cache (aarch64 abi) setting).Describes after_s.tables) no_slots after_s.memory after_s.cpu.bytes
+          → HoldsTables (aarch64 abi) setting after_s.tables after_s.cpu.bytes
+          → TablesGrow (aarch64 abi) setting now.tables after_s.tables
+          → after_s.touched ≡ []
+          → now.steps < after_s.steps
+          → now.instructions < after_s.instructions
+          → ((a : ℕ) → is_private setting now.memory a ≡ true → after_s.cpu.bytes a ≡ now.cpu.bytes a)
+          → Reaches (aarch64 abi) setting Goal after_s)
+      → Reaches (aarch64 abi) setting Goal now
+  by_stlr32 addr val rn rt rn_ne rt_ne p_at aligned roof vlt shared thread_eq x_rn x_rt fetches frame rest =
+      by_stlr32_grows addr val rn rt rn_ne rt_ne p_at aligned roof vlt shared thread_eq x_rn x_rt fetches frame
+        (λ after_s h1 h2 h3 h4 h5 h6 h7 h8 h9 _. rest after_s h1 h2 h3 h4 h5 h6 h7 h8 h9)
