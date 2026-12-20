@@ -202,8 +202,14 @@ byte-specific proofs and rerun the native tests on the new file.
    takes the initial Adler state, the output slice, and writable stack space
    for the decoder and its checksum callee as premises. It preserves the
    stack pointer, stack limit, memory permissions, and cells outside the
-   combined frame. The native proof still needs to connect all nine copies
-   to this checksum path and through trailer validation and decoder return.
+   combined frame. A composed proof starts at the decoder's trailer path
+   after block cleanup. It initializes the Adler state from the final
+   cursors, computes the checksum, and stores the byte-swapped Adler-32
+   word used for the comparison. It also checks the trailer pointer and
+   available length at that point. This takes the decoded output slice
+   and the cleared bit reservoir as premises. Connecting all nine native
+   copies to this path, validating the trailer, and proving the decoder
+   return remain open.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -312,7 +318,7 @@ byte-specific proofs and rerun the native tests on the new file.
 | Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
 | Optimized decoder match dispatch | Checked end-of-block and reserved length-symbol classification, shared lookup and table loads with layout and memory premises, invalid-distance rejection, inline and far copies, and near-match helper calls through the join. |
 | Stored blocks of the 512 KiB fixture | Launch through the second copy return. All 98,304 output bytes match the two original input slices, under the fixture header, placement, and runtime premises. |
-| Adler checksum | Native checksum block through return and outer loop through exhaustion for an admitted output slice. Initialization from final decoder cursors and trailer validation remain open. |
+| Adler checksum | Native checksum block through return, and final decoder cursors through checksum initialization, exhaustion, and byte-order packing for an admitted output slice. Trailer validation remains open. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

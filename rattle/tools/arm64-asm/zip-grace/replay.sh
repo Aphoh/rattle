@@ -218,4 +218,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.AdlerIteration.adler_iteration \
     --show ZipGraceChecksumBlock.AdlerSpec.chunk_sums \
     --show ZipGraceChecksumBlock.AdlerLoop.adler_loop \
+    --show ZipGraceChecksumBlock.AdlerInit.initializes_checksum \
+    --show ZipGraceChecksumBlock.AdlerTrailerEntry.computes_output_checksum \
+    --show ZipGraceChecksumBlock.AdlerPack.packs_adler \
+    --show ZipGraceChecksumBlock.AdlerTrailerEntry.prepares_adler_trailer \
     "$ANTT_CACHE_DIR"
