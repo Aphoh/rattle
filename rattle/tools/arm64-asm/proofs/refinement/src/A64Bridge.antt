@@ -5,7 +5,7 @@
 -- machine (`RattleThreads.Machine`), so that what `FollowsSource` says of the latter's runs holds of
 -- the model's. The model is sequentially consistent, so no store waits in a buffer.
 
-from AArch64.Linux.Threads use Dead, applyCpu, fromCpu, setThread, threadCpu, tx, FutexWait, ProcessState, Ready, ThreadState, WaitState, nthThread
+from AArch64.Linux.Threads use Dead, applyCpu, fromCpu, retThread, updateThread, setThread, threadCpu, tx, FutexWait, ProcessState, Ready, ThreadState, WaitState, nthThread
 from AArch64.Memory use Mem-read8
 from AArch64.State use Exited, Running
 from RattleFunction.Proofs.Blocks use by_test
@@ -34,6 +34,7 @@ from RattleLinux.Proofs use call_of
 from Arm64Refinement.A64SysWrite use write_finds, write_row, write_transfer
 from Rattle.linux.specs.Lemmas.Operands use find_transfer, itself
 from RattleLanguage.Value use fits
+from RattleThreads.Machine use KernelStep
 from RattleThreads.Machine use
     Host, Process, Task, absent, advancing, answered, asking, asleep, by_kernel, by_user, copying, ends, entered,
     enters, gathers, has_copied, holding, in_kernel, other_step, ready, replies, resumes, sends, with_task
@@ -508,3 +509,100 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) where
       let at : m.tasks i ≡ ready (regs_of t) =
           subst (λ w. TaskIs host w (regs_of t) (m.tasks i)) wait (mt.tasks i t found) in
       (_, exit_group_steps host i ended at svc, ap some (sym (exit_shows p t)))
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) where
+  -- A thread's new state on both sides, the rest of the process as it was, keeps them matched.
+  pub thread_set :
+      {p : ProcessState} {m last : Process (aarch64 abi)} {t u : ThreadState} {trace : List Event} (i : ℕ)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → u.wait ≡ Ready → u.tid ≡ t.tid
+      → Answers host m i (regs_of u) trace last
+      → Matches host (updateThread p i u) last
+  unfolding updateThread
+  thread_set {p} {m} {last} {t} {u} i mt st found wait tid answers =
+      let ts = p.threads in
+      let at_i : (j : ℕ) → j ≡ i → nthThread (setThread ts i u) j ≡ some u = λ j ji.
+          subst (λ k. nthThread (setThread ts i u) k ≡ some u) (sym ji) (nth_set_same ts i u found) in
+      record {
+        tasks = λ j t' e. by_test (eqb j i)
+          (λ y.
+            let ji : j ≡ i = grind (y) in
+            let tu : u ≡ t' = some-injective _ _ (sym (at_i j ji) ∙ e) in
+            let own : assigned m.tasks i (ready (regs_of u)) j ≡ ready (regs_of u) = rw (y) refl in
+            subst (λ v. TaskIs host v.wait (regs_of v) (last.tasks j)) tu
+              (subst (λ w. TaskIs host w (regs_of u) (last.tasks j)) (sym wait) (answers.tasks j ∙ own)))
+          (λ n.
+            let other : nthThread ts j ≡ some t' = sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e in
+            let keep : assigned m.tasks i (ready (regs_of u)) j ≡ m.tasks j = rw (n) refl in
+            subst (λ k. TaskIs host t'.wait (regs_of t') k) (sym (answers.tasks j ∙ keep)) (mt.tasks j t' other));
+        beyond = λ j e. by_test (eqb j i)
+          (λ y. absurd (none-ne-some u (sym e ∙ at_i j (grind (y)))))
+          (λ n.
+            let other : nthThread ts j ≡ none = sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e in
+            let keep : assigned m.tasks i (ready (regs_of u)) j ≡ m.tasks j = rw (n) refl in
+            answers.tasks j ∙ keep ∙ mt.beyond j other);
+        tid_is = λ j t' e. by_test (eqb j i)
+          (λ y.
+            let ji : j ≡ i = grind (y) in
+            let tu : u ≡ t' = some-injective _ _ (sym (at_i j ji) ∙ e) in
+            subst (λ v. v.tid ≡ suc j) tu (tid ∙ mt.tid_is i t found ∙ ap suc (sym ji)))
+          (λ n. mt.tid_is j t' (sym (nth_set_other ts i j u (λ e'. grind (e', n))) ∙ e));
+        next_tid = mt.next_tid ∙ ap suc (sym (length_set ts i u));
+        task_count = answers.counts ∙ mt.task_count ∙ sym (length_set ts i u);
+        drained = λ id. ap (λ mm. mm.buffers id) answers.memory ∙ mt.drained id;
+        ram = λ b. ap (λ mm. mm.ram (toNat b)) answers.memory ∙ mt.ram b;
+        running = λ _. answers.ends_as ∙ mt.running (rw (st) refl);
+        ended = λ _. rw (st) refl;
+        shows = λ status e.
+            absurd (none-ne-some status (sym (mt.running (rw (st) refl)) ∙ sym answers.ends_as ∙ e));
+      }
+
+  -- A call the kernel answers at once, changing nothing: the thread enters, gets its answer, and
+  -- goes on.
+  pub answer_steps : {m : Process (aarch64 abi)} {r after : Registers} {service : Service} (i : ℕ) (result : ℤ)
+      → m.ended ≡ none → m.tasks i ≡ ready r
+      → host.kernel.service_at r ≡ some service
+      → found_in (seen_by m.memory i) service ≡ service
+      → KernelStep host (with_task m i (in_kernel r (found_in (seen_by m.memory i) service) entered)) i r service
+          entered (answered result) (with_task m i (in_kernel r (found_in (seen_by m.memory i) service) entered))
+      → host.kernel.Resumes r result after
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step ] last
+        × Answers host m i after m.trace last
+  answer_steps {m} {r} {after} {service} i result ended at svc found answer resumed =
+      let m1 = with_task m i (in_kernel r (found_in (seen_by m.memory i) service) entered) in
+      let m2 = with_task m1 i (in_kernel r service (answered result)) in
+      let s1 = by_user at (enters svc) in
+      let s2 = by_kernel (assigned_own m.tasks i _ ∙ ap (λ x. in_kernel r x entered) found) answer in
+      let s3 = by_user (assigned_own m1.tasks i _) (resumes resumed) in
+      (with_task m2 i (ready after),
+        then_steps i ended s1 (then_steps i ended s2 (then_steps i ended s3 stays)),
+        record {
+          tasks = λ j. grind_qf;
+          traced = refl;
+          memory = refl;
+          ends_as = refl;
+          counts = refl;
+        })
+
+  -- A Linux call that only answers thread `i` is matched by such a call on the shared machine.
+  pub answer_sim :
+      {p : ProcessState} {m : Process (aarch64 abi)} {t : ThreadState} {service : Service} (i : ℕ) (v : Bits 64)
+      → Matches host p m → p.status ≡ Running
+      → nthThread p.threads i ≡ some t → t.wait ≡ Ready
+      → host.kernel.service_at (regs_of t) ≡ some service
+      → found_in (seen_by m.memory i) service ≡ service
+      → KernelStep host (with_task m i (in_kernel (regs_of t) (found_in (seen_by m.memory i) service) entered)) i
+          (regs_of t) service entered (answered (from_bits i64 (toNat v)))
+          (with_task m i (in_kernel (regs_of t) (found_in (seen_by m.memory i) service) entered))
+      → host.kernel.Resumes (regs_of t) (from_bits i64 (toNat v)) (ret_regs (regs_of t) v)
+      → (last : Process (aarch64 abi))
+        × ProcessSteps host m [ advancing i, other_step, other_step ] last
+        × Matches host (updateThread p i (retThread t v)) last
+  unfolding retThread
+  answer_sim {p} {m} {t} {service} i v mt st found wait svc known answer resumed =
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready (regs_of t) =
+          subst (λ w. TaskIs host w (regs_of t) (m.tasks i)) wait (mt.tasks i t found) in
+      let run = answer_steps i (from_bits i64 (toNat v)) ended at svc known answer resumed in
+      (run.0, run.1, thread_set i mt st found refl refl run.2)
