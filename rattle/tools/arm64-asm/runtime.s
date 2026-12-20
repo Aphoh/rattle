@@ -36,6 +36,13 @@ __rt_stack:
     .zero 48
 .size __rt_stack,.-__rt_stack
 
+// How many calls from C that borrowed a region haven't returned. A thread
+// that C started keeps its locals until they have, as a coroutine may finish
+// its call from one of C's destructors.
+.balign 8
+__rt_calls:
+    .zero 8
+
 // One more than the pthread key whose destructor ends threads that foreign
 // code started, or 0 without C.
 .bss
@@ -843,7 +850,12 @@ function __rt_from_c
     stp d6,d7,[sp,#160]
     str x19,[sp,#176]
     .cfi_offset 19,-16
-    ldr x10,[x9,#24]
+    // A call before the start code has run, as from a C constructor, panics.
+    adrp x10,__rt_stack_top
+    ldr x10,[x10,:lo12:__rt_stack_top]
+    cbnz x10,6f
+    udf #0
+6:  ldr x10,[x9,#24]
     cbnz x10,2f
     bl __rt_adopt
 2:  bl __rt_stack_default
@@ -888,7 +900,13 @@ function __rt_from_c
     str x10,[x15,x11]
     add x11,x11,#8
     b 4b
-5:  ldp x0,x1,[x29,#16]
+5:  mrs x10,tpidr_el0
+    add x10,x10,#:tprel_hi12:__rt_calls,lsl #12
+    add x10,x10,#:tprel_lo12_nc:__rt_calls
+    ldr x11,[x10]
+    add x11,x11,#1
+    str x11,[x10]
+    ldp x0,x1,[x29,#16]
     ldp x2,x3,[x29,#32]
     ldp x4,x5,[x29,#48]
     ldp x6,x7,[x29,#64]
@@ -905,6 +923,12 @@ function __rt_from_c
     stp x0,x1,[x29,#16]
     stp d0,d1,[x29,#112]
     stp d2,d3,[x29,#128]
+    mrs x10,tpidr_el0
+    add x10,x10,#:tprel_hi12:__rt_calls,lsl #12
+    add x10,x10,#:tprel_lo12_nc:__rt_calls
+    ldr x11,[x10]
+    sub x11,x11,#1
+    str x11,[x10]
     mrs x9,tpidr_el0
     add x9,x9,#:tprel_hi12:__rt_stack,lsl #12
     add x9,x9,#:tprel_lo12_nc:__rt_stack
@@ -950,7 +974,25 @@ function __rt_end_thread
     .cfi_offset 29,-16
     .cfi_offset 30,-8
     mov x29,sp
-    ldr x16,=__rt_destroy_locals
+    // A call is still out: ask libc to call this again, in its next round.
+    mrs x9,tpidr_el0
+    add x9,x9,#:tprel_hi12:__rt_calls,lsl #12
+    add x9,x9,#:tprel_lo12_nc:__rt_calls
+    ldr x10,[x9]
+    cbz x10,0f
+    adrp x10,__rt_key
+    ldr x0,[x10,:lo12:__rt_key]
+    sub x0,x0,#1
+    mov x1,#1
+    bl pthread_setspecific
+    ldp x29,x30,[sp],#16
+    .cfi_remember_state
+    .cfi_restore 29
+    .cfi_restore 30
+    .cfi_def_cfa_offset 0
+    ret
+    .cfi_restore_state
+0:  ldr x16,=__rt_destroy_locals
     cbz x16,1f
     blr x16
 1:  mrs x9,tpidr_el0

@@ -54,6 +54,14 @@ for name in called callbacks transparent two_words values wide_results; do
     : > "$out/$name.expected"
     echo 0 > "$out/$name.status"
 done
+# NAME STATUS: C calls Rattle at awkward times, and the program checks itself.
+# signals isn't here: its generic recursion needs shared code, which this backend lacks.
+for test in early:trap endless:overflow late_return:0 main_ends:0; do
+    name=${test%%:*}
+    build "$name" "$upstream/$name/src/main.rt" "$upstream/$name"/*.c
+    : > "$out/$name.expected"
+    echo "${test#*:}" > "$out/$name.status"
+done
 build libc "$upstream/libc/src/main.rt"
 : > "$out/libc.expected"
 echo 0 > "$out/libc.status"
@@ -93,4 +101,16 @@ echo 0 > "$out/rust.status"
 build_rust handles "$upstream/rust/handles/src/main.rt" code "$upstream/rust/handles/code.rs"
 : > "$out/handles.expected"
 echo 42 > "$out/handles.status"
+# Its shims call no Rust crate, and its C helpers are linked beside them.
+"${rattle[@]}" shims "${args[@]}" --crate-name verdict --output "$out/verdict.shims.rs" \
+    "$upstream/verdict/src/main.rt"
+rustc --edition 2024 --crate-type staticlib --crate-name verdict_shims --target "$rust_target" -O \
+    -o "$out/libverdict_shims.a" "$out/verdict.shims.rs"
+"$cc" -O2 -c -o "$out/verdict.helpers.o" "$upstream/verdict/helpers.c"
+"${rattle[@]}" bodies "${args[@]}" --crate-name verdict --output "$out/verdict.rtb" \
+    "$upstream/verdict/src/main.rt"
+"$driver" --whole -o "$out/verdict" "$out/verdict.rtb" "${bodies[@]}" "$out/verdict.helpers.o" \
+    "$out/libverdict_shims.a"
+: > "$out/verdict.expected"
+echo 0 > "$out/verdict.status"
 cp "$tests/run-diff.sh" "$out/"
