@@ -7,7 +7,11 @@ usage: sweep.py [LABEL_SUBSTRING...]
 
 ARM64_LIBRARY is the library artifact directory (default build/arm64-test),
 SWEEP_OUT the work directory, whose LABEL.json results are reused if present,
-SWEEP_BUILD_TIMEOUT the seconds each build step may take (default 900).
+SWEEP_BUILD_TIMEOUT the seconds each build step may take (default 900),
+SWEEP_RUN_TIMEOUT the seconds each program may run (default 180).
+SWEEP_PHASE=build only builds; SWEEP_PHASE=run runs what was built, so the
+work directory can be built here and run on an AArch64 machine, there with
+SWEEP_EXEC= (empty; the default runs programs with qemu-aarch64-static).
 Programs with C or Rust dependencies are in ffi.sh, and processor-specific ones
 can't run here."""
 import os, sys, json, glob, subprocess, collections, concurrent.futures as cf, shutil
@@ -17,6 +21,8 @@ LIB = os.environ.get("ARM64_LIBRARY", R + "/build/arm64-test")
 OUT = os.environ.get("SWEEP_OUT", R + "/build/arm64-sweep")
 BUILD_TIMEOUT = int(os.environ.get("SWEEP_BUILD_TIMEOUT", 900))
 RUN_TIMEOUT = int(os.environ.get("SWEEP_RUN_TIMEOUT", 180))
+PHASE = os.environ.get("SWEEP_PHASE", "all")
+EXEC = os.environ.get("SWEEP_EXEC", "qemu-aarch64-static")
 os.makedirs(OUT, exist_ok=True)
 LIBCRATES = ["core", "os", "access", "global", "alloc", "heap", "std"]
 targets = {}  # label -> dict(kind, pkg, kw)
@@ -54,12 +60,14 @@ def run(cmd, **k):
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace", **k)
 def one(lab):
     w = OUT + "/" + lab.replace("/", "_").replace(":", "__")
-    if os.path.exists(w + ".json"): return json.load(open(w + ".json"))
+    if os.path.exists(w + ".json"):
+        r = json.load(open(w + ".json"))
+        if r["phase"] != "built" or PHASE == "build": return r
     try: r = one_(lab)
     except Exception as e: r = dict(lab=lab, phase="harness", err=repr(e))
     json.dump(r, open(w + ".json", "w"))
     return r
-def one_(lab):
+def build(lab):
     t = targets[lab]; kw = t["kw"]
     w = OUT + "/" + lab.replace("/", "_").replace(":", "__")
     shutil.rmtree(w, ignore_errors=True); os.makedirs(w + "/scratch")
@@ -129,12 +137,21 @@ def one_(lab):
     ss += ["--foreign-stack", str(kw["foreign_stack"])] if kw.get("foreign_stack") else []
     p = run([R + "/tools/arm64-asm/arm64", "--whole"] + ss + ["-o", w + "/prog", main] + local[::-1] + [f"{LIB}/{c}.rtb" for c in LIBCRATES] + cobjs, timeout=BUILD_TIMEOUT)
     if p.returncode: return dict(lab=lab, phase="codegen", err=(p.stderr or p.stdout)[-1500:])
+    return None
+def one_(lab):
+    t = targets[lab]; kw = t["kw"]
+    w = OUT + "/" + lab.replace("/", "_").replace(":", "__")
+    if PHASE != "run" or not os.path.exists(w + "/prog"):
+        err = build(lab)
+        if err: return err
+    if PHASE == "build": return dict(lab=lab, phase="built")
+    shutil.rmtree(w + "/scratch", ignore_errors=True); os.makedirs(w + "/scratch")
     lim = "".join(f"ulimit {x} || exit 99\n" for x in kw.get("ulimits", ["-s 8192"]))
     var = " ".join(f"{k}='{v}'" for k, v in kw.get("variables", {}).items())
     args = " ".join(f"'{a}'" for a in kw.get("arguments", [])) or w + "/scratch"
     gen = lambda f: f"{w}/gen_{f.lstrip(':')}" if os.path.exists(f"{w}/gen_{f.lstrip(':')}") else f"{R}/{t['pkg']}/{f.lstrip(':')}"
     inp = gen(kw["input"]) if kw.get("input") else "/dev/null"
-    sh = f"{lim}env {var} qemu-aarch64-static {w}/prog {args} < {inp} > {w}/actual 2> {w}/stderr"
+    sh = f"{lim}env {var} {EXEC} {w}/prog {args} < {inp} > {w}/actual 2> {w}/stderr"
     if kw.get("signal"):
         sh += f" &\nwhile [ ! -s {w}/actual ] && kill -0 $!; do sleep 0.01; done\nkill -{kw['signal']} $!\nwait $!"
     try: p = run(["bash", "-c", sh], cwd=w + "/scratch", timeout=RUN_TIMEOUT)
