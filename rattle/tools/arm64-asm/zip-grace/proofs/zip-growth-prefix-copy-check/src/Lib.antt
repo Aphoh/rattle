@@ -1,11 +1,13 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Apply the existing linked copy-loop proof at main's growth call.
 from AArch64.Linux.Abi use k64
-from AArch64.Linux.Facts use read8_agree
+from AArch64.Linux.Facts use read8_agree, read64_agree
 from AArch64.Linux.Load use Launch, launchOk
-from AArch64.Linux.Process use LinuxState, readBytes
-from AArch64.Memory use Mem, Mem-perm, Mem-read8, Mem-canWrite, Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
-from AArch64.Proofs.Mem use Apart, Outside, add_one_add, add_zero, allPerm_of, canRead_unit
+from AArch64.Linux.Process use Free, LinuxState, readBytes
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem, Mem-perm, Mem-read8, Mem-read64, Mem-canWrite, Option-r, Option-w, Option-x, Perm-rw, cellPerm, vmMetaUnit
+from AArch64.Proofs.Mem use Apart, Outside, add_add, add_one_add, add_zero, allPerm_of, canRead_unit
+from AArch64.Proofs.Sym use gam, steps_app
 from AArch64.Semantics use Steps
 from AArch64.State use Running
 from GraceZipBindings use at_launch
@@ -14,15 +16,24 @@ from GraceZipCopy.Stream use Ready
 from GraceZipElf.Fresh use image
 from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌, ◌^◌
 from X86.Base.Bits use Bits, toNat
-from X86.Init use addBits, addNat, ◌#◌, ◌+◌
+from X86.Init use addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌
 use X86.Std.BitVec
 from std.Bool use not, true, ◌&&◌
-from std.List use ◌∷◌
+from std.List use List, ◌∷◌
+from std.Logic use inr
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 from ZipGraceMainEntry use TextIntact
-from ZipGraceReadArgs.GrowthCopy use CopyCall
-from ZipGraceStart use launch_cpu
+from ZipGraceGrowthAlloc use AllocationFrame, EmptyRuntime, ZeroedEntry, at_mmap, mapped_bytes, outer_frame
+from ZipGraceGrowthMapBody.Main use MainResult, process_growth_allocation_returns_to_main
+from ZipGraceGrowthMapBody.Stores use RequestOutside
+from ZipGraceHeapMapAny.Placement use writable_was_used
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+from ZipGraceReadArgs.Growth use grown_capacity, initial_capacity
+from ZipGraceReadArgs.GrowthCopy use CopyCall, successful_growth_calls_copy
+from ZipGraceReadArgs.GrowthGiveBack use GiveBackFrame, KeepCall, releases_prefix_to_cache
+from ZipGraceReadArgs.GrowthRelease use ReleaseCall
+from ZipGraceReadArgs.ReadReply use ReadLoopFrame
 
 read_equal : (m n : Mem (Unit {0})) → (dest source : Bits 64) → (len : ℕ) →
     ((i : ℕ) → i < len → Mem-read8 m (dest + i # 64) ≡ Mem-read8 n (source + i # 64)) →
@@ -46,12 +57,16 @@ pub record PrefixAdmission (s : LinuxState) (old new : Bits 64) : Type 0 where
     pub destination : (i : ℕ) → i < 524288 → Mem-perm s.mem (new + i # 64) ≡ some Perm-rw
     pub outside_frame : (i : ℕ) → i < 524288 → Outside s.sp 1816 (old + i # 64)
 
-pub record PrefixCopied (s out : LinuxState) (old new : Bits 64) : Type 0 where
+pub record PrefixCopied (l : Launch) (s entry out : LinuxState) (old new : Bits 64) : Type 0 where
     pub pc : out.pc ≡ 0x411e20 # 64
     pub running : out.status ≡ Running
     pub sp : out.sp ≡ s.sp
+    pub text : TextIntact l out
+    pub descriptor : out.regs (19 # 5) ≡ out.sp + 1792 # 64
+    pub stack_limit : out.regs (28 # 5) ≡ s.regs (28 # 5)
     pub bytes : readBytes out.mem new 524288 ≡ readBytes s.mem old 524288
     pub perms : (a : Bits 64) → Mem-perm out.mem a ≡ Mem-perm s.mem a
+    pub copied_outside : (a : Bits 64) → Outside new 524288 a → out.mem.cells a ≡ entry.mem.cells a
     pub outside : (a : Bits 64) → Outside new 524288 a → Outside s.sp 1816 a →
         out.mem.cells a ≡ s.mem.cells a
 
@@ -59,7 +74,7 @@ pub copies_initialized_prefix :
     {svc : LinuxState → LinuxState → Type 0} →
     (l : Launch) → launchOk k64 image l ≡ true → (s entry : LinuxState) →
     TextIntact l s → (old new : Bits 64) → CopyCall s entry old new → PrefixAdmission s old new →
-    (out : LinuxState) × Steps svc entry out × PrefixCopied s out old new
+    (out : LinuxState) × Steps svc entry out × PrefixCopied l s entry out old new
 unfolding Perm-rw Option-r Option-w Option-x Mem-canWrite BitVec.toNat BitVec.ofNat
 copies_initialized_prefix {svc} l ok s entry text old new call admit =
     let n = ap toNat call.size in
@@ -79,6 +94,8 @@ copies_initialized_prefix {svc} l ok s entry text old new call admit =
     let copied = rt_copy svc entry ready call.pc apart in
     let result = copied.2 in
     let out = copied.0 in
+    let outside = λ (a : Bits 64) (away : Outside new 524288 a).
+        result.memory.outside a (rw (call.dest, n) away) in
     let bytes = read_equal out.mem s.mem new old 524288 (λ i small.
         let size : i < toNat (entry.regs (14 # 5)) = rw n small in
         ap (λ a. Mem-read8 out.mem (a + i # 64)) (sym call.dest)
@@ -88,6 +105,141 @@ copies_initialized_prefix {svc} l ok s entry text old new call admit =
                 (call.outside (old + i # 64) (admit.outside_frame i small))) in
     (out, copied.1, record {
         pc = result.pc ∙ call.link; running = result.running; sp = result.stack ∙ call.sp; bytes = bytes;
+        text = λ a lo hi. result.text a lo hi ∙ sym (at_launch l ok a lo hi);
+        descriptor = result.preserved (19 # 5) refl refl refl refl refl refl
+            ∙ call.descriptor ∙ ap (λ a. a + 1792 # 64) (sym result.stack);
+        stack_limit = result.preserved (28 # 5) refl refl refl refl refl refl ∙ call.stack_limit;
         perms = λ a. result.memory.rights a ∙ call.perms a;
-        outside = λ a separate frame. result.memory.outside a (rw (call.dest, n) separate) ∙ call.outside a frame;
+        copied_outside = outside;
+        outside = λ a separate frame. outside a separate ∙ call.outside a frame;
     })
+
+pub copies_prefix_and_calls_cache :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    s.pc ≡ 0x411cb8 # 64 → s.status ≡ Running → (old new : Bits 64) →
+    s.regs (0 # 5) ≡ 0 # 64 → s.regs (1 # 5) ≡ new →
+    ReadLoopFrame l s old initial_capacity initial_capacity initial_capacity →
+    Mem-read64 s.mem (s.sp + 112 # 64) ≡ initial_capacity →
+    Mem-read64 s.mem (s.sp + 120 # 64) ≡ grown_capacity →
+    PrefixAdmission s old new →
+    ((i : ℕ) → i < 1816 → Outside new 524288 (s.sp + i # 64)) →
+    ((i : ℕ) → i < 524288 → Outside (s.sp - 128 # 64) 1944 (new + i # 64)) →
+    GiveBackFrame s →
+    (entry out call cache : LinuxState) × Steps svc s cache × PrefixCopied l s entry out old new ×
+    ReleaseCall out call old × KeepCall call cache old ×
+    (readBytes cache.mem new 524288 ≡ readBytes s.mem old 524288) ×
+    (Mem-read64 call.mem (call.sp + 704 # 64) ≡ new) ×
+    (Mem-read64 call.mem (call.sp + 120 # 64) ≡ grown_capacity) ×
+    (Mem-read64 call.mem (call.sp + 96 # 64) ≡ initial_capacity)
+unfolding AArch64.Memory.Mem-readSized BitVec.toNat BitVec.ofNat BitVec.sub BitVec.add cellPerm Mem-perm
+copies_prefix_and_calls_cache {svc} l ok s pc running old new tag pointer frame cap size admit not_stack new_away below =
+    let (entry, moves, copy) = successful_growth_calls_copy {svc = svc} l ok s pc running old new
+        tag pointer frame cap size in
+    let (out, transfers, done) = copies_initialized_prefix {svc = svc} l ok s entry frame.text old new copy admit in
+    let keeps_word : (off : ℕ) → off + 8 ≤ 1816 →
+        Mem-read64 out.mem (out.sp + off # 64) ≡ Mem-read64 entry.mem (entry.sp + off # 64) =
+        λ off last.
+            ap (λ a. Mem-read64 out.mem (a + off # 64)) done.sp ∙
+            read64_agree out.mem entry.mem (s.sp + off # 64) (λ k small.
+                let addr : s.sp + off # 64 + k # 64 ≡ s.sp + (off + k) # 64 =
+                    add_add s.sp off k in
+                done.copied_outside _ (subst (Outside new 524288) (sym addr) (not_stack (off + k) (omega (last, small))))) ∙
+            ap (λ a. Mem-read64 entry.mem (a + off # 64)) (sym copy.sp) in
+    let after_copy : ReadLoopFrame l out old initial_capacity initial_capacity initial_capacity = record {
+        text = done.text; high = rw done.sp frame.high;
+        vector = record {
+            aligned = rw done.sp frame.vector.aligned; high = rw done.sp frame.vector.high;
+            roof = rw done.sp frame.vector.roof; descriptor = done.descriptor;
+            stack = λ i h. done.perms (out.sp + i # 64) ∙ (rw done.sp (frame.vector.stack i h));
+            pointer = keeps_word 1792 omega ∙ copy.old_pointer;
+            capacity_word = keeps_word 1808 omega ∙ copy.old_capacity;
+            used = keeps_word 96 omega ∙ copy.used;
+        };
+        reserved_slot = keeps_word 1800 omega ∙ copy.old_reserve;
+        below = λ i h. done.perms (out.sp - 16 # 64 + i # 64) ∙ (rw done.sp (frame.below i h));
+    } in
+    let below_copy : GiveBackFrame out = record {
+        aligned = rw done.sp below.aligned; room = rw done.sp below.room;
+        limit = rw (done.sp, done.stack_limit) below.limit;
+        stack = λ i h. done.perms (out.sp - 128 # 64 + i # 64) ∙ (rw done.sp (below.stack i h));
+    } in
+    let (call, cache, release, prepared, keep) = releases_prefix_to_cache {svc = svc}
+        l ok out done.pc done.running old after_copy below_copy in
+    let bytes = read_equal cache.mem out.mem new new 524288 (λ i small.
+        let a = new + i # 64 in
+        let away = new_away i small in
+        let outside_below : Outside (s.sp - 128 # 64) 128 a = omega away in
+        let outside_above : Outside s.sp 1816 a =
+            grind only (away, admit.stack, admit.roof, BitVec.toNat_lt s.sp, BitVec.toNat_lt a) in
+        read8_agree cache.mem out.mem a
+            (keep.outside a (rw (prepared.sp, done.sp) outside_below) ∙
+                prepared.outside a (rw done.sp outside_above))) ∙ done.bytes in
+    (entry, out, call, cache, steps_app moves (steps_app transfers release), done, prepared, keep, bytes,
+        prepared.prefix_locals 704 omega ∙ keeps_word 704 omega ∙ copy.replacement_pointer,
+        prepared.prefix_locals 120 omega ∙ keeps_word 120 omega ∙ copy.replacement_capacity,
+        prepared.prefix_locals 96 omega ∙ keeps_word 96 omega ∙ copy.used)
+
+pub process_allocates_and_copies_prefix :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → ZeroedEntry s → AllocationFrame s → EmptyRuntime s → s.os.page ≡ k64 →
+    (map old : Bits 64) → 0 < toNat map → Free (gam s (at_mmap s)) map mapped_bytes →
+    ReadLoopFrame l s old initial_capacity initial_capacity initial_capacity →
+    Mem-read64 s.mem (s.sp + 112 # 64) ≡ initial_capacity →
+    Mem-read64 s.mem (s.sp + 120 # 64) ≡ grown_capacity →
+    ((i : ℕ) → i < 524288 → Mem-perm s.mem (old + i # 64) ≡ some Perm-rw) →
+    ((i : ℕ) → i < 524288 → RequestOutside s (old + i # 64)) →
+    ((i : ℕ) → i < 524288 → Outside s.sp 1816 (old + i # 64)) →
+    Apart (map + 64 # 64) 524288 old 524288 →
+    (allocated entry out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (singleProcWith mask out) × MainResult s allocated map ×
+        PrefixCopied l allocated entry out old (map + 64 # 64) ×
+        (readBytes out.mem (map + 64 # 64) 524288 ≡ readBytes s.mem old 524288)
+unfolding AArch64.Memory.Mem-readSized BitVec.toNat BitVec.ofNat BitVec.sub BitVec.add cellPerm Mem-perm
+process_allocates_and_copies_prefix l ok mask s request alloc_frame runtime page map old positive free
+        frame cap size old_perms old_outside old_frame disjoint =
+    let (allocated, _, mapping, grow, text) =
+        process_growth_allocation_returns_to_main l ok mask s request frame.text alloc_frame runtime page map positive free in
+    let v = frame.vector in
+    let caller_cell = λ (i : ℕ) (h : i < 1816).
+        let a = s.sp + i # 64 in
+        grow.old_cells a (inr (grind only (h, v.roof))) (writable_was_used s a (v.stack i h)) in
+    let caller_word : (i : ℕ) → i + 8 ≤ 1816 →
+        Mem-read64 allocated.mem (allocated.sp + i # 64) ≡ Mem-read64 s.mem (s.sp + i # 64) =
+        λ i fits. ap (λ at. Mem-read64 allocated.mem (at + i # 64)) grow.sp ∙
+            read64_agree allocated.mem s.mem (s.sp + i # 64) (λ k small.
+                rw (add_add s.sp i k) (caller_cell (i + k) (omega (fits, small)))) in
+    let grown_frame : ReadLoopFrame l allocated old initial_capacity initial_capacity initial_capacity = record {
+        text = text; high = rw grow.sp frame.high;
+        vector = record {
+            aligned = rw grow.sp v.aligned; high = rw grow.sp v.high; roof = rw grow.sp v.roof;
+            stack = λ i small. rw grow.sp (ap cellPerm (caller_cell i small) ∙ v.stack i small);
+            descriptor = grow.descriptor ∙ v.descriptor ∙ ap (λ at. at + 1792 # 64) (sym grow.sp);
+            pointer = caller_word 1792 omega ∙ v.pointer;
+            capacity_word = caller_word 1808 omega ∙ v.capacity_word;
+            used = caller_word 96 omega ∙ v.used;
+        };
+        reserved_slot = caller_word 1800 omega ∙ frame.reserved_slot;
+        below = λ i small.
+            let a : allocated.sp - 16 # 64 + i # 64 ≡ allocated.sp - outer_frame # 64 + (outer_frame - 16 + i) # 64 =
+                BitVec.ext _ _ (grind only (ap toNat grow.sp, alloc_frame.space, alloc_frame.cap, small)) in
+            rw a (grow.below_stack (outer_frame - 16 + i) (omega small));
+    } in
+    let new = map + 64 # 64 in
+    let old_cell = λ (i : ℕ) (h : i < 524288).
+        grow.old_cells (old + i # 64) (old_outside i h) (writable_was_used s (old + i # 64) (old_perms i h)) in
+    let admitted : PrefixAdmission allocated old new = record {
+        stack = rw grow.sp frame.high; roof = rw grow.sp v.roof; separated = disjoint;
+        source = λ i h. ap cellPerm (old_cell i h) ∙ old_perms i h;
+        destination = λ i h. grow.new_permissions (new + i # 64)
+            (grind only (h, free.1)) (grind only (h, free.1));
+        outside_frame = λ i h. rw grow.sp (old_frame i h);
+    } in
+    let (entry, prep, call) = successful_growth_calls_copy {svc = NoSvc} l ok allocated grow.pc grow.running
+        old new grow.status_word grow.pointer_word grown_frame
+        (caller_word 112 omega ∙ cap) (caller_word 120 omega ∙ size) in
+    let (out, transfer, result) = copies_initialized_prefix {svc = NoSvc} l ok allocated entry text old new call admitted in
+    let prefix = result.bytes ∙ read_equal allocated.mem s.mem old old 524288 (λ i h.
+        read8_agree allocated.mem s.mem (old + i # 64) (old_cell i h)) in
+    (allocated, entry, out, _, procSteps_trans mapping (lift_pure_running mask (steps_app prep transfer) result.running).1,
+        grow, result, prefix)

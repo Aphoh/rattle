@@ -49,6 +49,9 @@ python3 -B "$bundle/decoder/fixture/quote-main-read.py" "$bundle/decoder/fixture
     cmp - "$bundle/proofs/zip-main-read-mir-check/src/Types.antt"
 python3 -B "$bundle/decoder/fixture/check-growth-quote.py" "$bundle/decoder/fixture/decompress.mir.gz" \
     "$bundle/proofs/zip-main-read-mir-check/src/Growth/ZeroTypes.antt"
+python3 -B "$bundle/decoder/fixture/check-release-quote.py" "$bundle/decoder/fixture/decompress.mir.gz"
+python3 -B "$bundle/decoder/fixture/quote-give-back.py" "$bundle/decoder/fixture/decompress.mir.gz" \
+    --check "$bundle/proofs/zip-main-read-mir-check/src/Release/GiveBack.antt"
 bash rattle/bootstrap/mounts/generate.sh
 
 # Make the decoder's existing copy proof available against the same ELF
@@ -110,12 +113,17 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceGrowthAlloc.Return.returns_zeroed_allocation \
     --show ZipGraceGrowthMapBody.Main.process_growth_allocation_returns_to_main \
     --show ZipGraceGrowthPrefixCopy.copies_initialized_prefix \
+    --show ZipGraceGrowthPrefixCopy.copies_prefix_and_calls_cache \
+    --show ZipGraceGrowthPrefixCopy.process_allocates_and_copies_prefix \
     --show ZipGraceReadArgs.GrowthRelease.releases_old_prefix_buffer \
     --show ZipGraceReadArgs.GrowthGiveBack.give_back_calls_keep \
     --show ZipGraceMainReadMir.Growth.Main.after_exact_full_reply \
     --show ZipGraceMainReadMir.Growth.Copy.copies_first_input \
     --show ZipGraceMainReadMir.Growth.Copy.installs_grown_vector \
     --show ZipGraceMainReadMir.Growth.Second.installed_vector_requests_second_read \
+    --show ZipGraceMainReadMir.Release.Checked.process_steps \
+    --show ZipGraceMainReadMir.Release.Checked.prefix_has_original_bytes \
+    --show ZipGraceMainReadMir.Release.Checked.second_read_suffix_accessible \
     --show ZipGraceReadArgs.Process.appends_read_reply \
     --show ZipGraceWriteCall.Process.process_requests_stdout \
     --show ZipGraceWriteCall.Process.process_resumes_stdout \

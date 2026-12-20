@@ -1,14 +1,15 @@
 -- SPDX-License-Identifier: Apache-2.0
 from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use Free, LinuxState, isFree
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
-from AArch64.Memory use Mem-perm, Perm-rw, vmMetaUnit
+from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, vmMetaUnit
 from AArch64.Proofs.Mem use Outside
 from AArch64.Proofs.Sym use gam
 from AArch64.State use Running
 from GraceZipElf.Fresh use image
-from Prim.Native.Nat use ◌^◌
+from Prim.Native.Nat use ℕ, ◌^◌
 from X86.Base.Bits use Bits, toNat
 from X86.Init use addBits, addNat, subBits, subNat, ◌-◌, ◌≤◌, ◌#◌, ◌+◌, ◌<◌
 use X86.Std.BitVec
@@ -18,9 +19,10 @@ from std.Logic use inl, inr
 from std.Option use some
 from std.Path use ap, sym, ◌≡◌, ◌∙◌
 from ZipGraceFirstHeapMap use frame_size
-from ZipGraceGrowthAlloc use AllocationFrame, EmptyRuntime, ZeroedEntry, all_frames, at_mmap, mapped_bytes, outer_frame, outer_return
+from ZipGraceGrowthAlloc use AllocationFrame, EmptyRuntime, ZeroedEntry, all_frames, at_mmap, mapped_bytes, outer_frame, outer_return, raw_bytes
 from ZipGraceGrowthAlloc.Effects use request_geometry
 from ZipGraceGrowthAlloc.Return use ReturnFrame, returned, returns_zeroed_allocation
+from ZipGraceGrowthMapBody.Path use header_base, header_end
 from ZipGraceGrowthMapBody.Process use OutsideFrames, process_rt_f11_maps_and_returns
 from ZipGraceGrowthMapBody.Stores use RequestOutside, return_keeps_caller, request_keeps_caller
 from ZipGraceMainEntry use TextIntact
@@ -32,7 +34,13 @@ pub record MainResult (s q : LinuxState) (a : Bits 64) : Type 0 where
     pub sp : q.sp ≡ s.sp
     pub status_word : q.regs (0 # 5) ≡ 0 # 64
     pub pointer_word : q.regs (1 # 5) ≡ a + 64 # 64
+    pub descriptor : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub below_stack : (i : ℕ) → i < outer_frame → Mem-perm q.mem (q.sp - outer_frame # 64 + i # 64) ≡ some Perm-rw
     pub old_cells : (b : Bits 64) → RequestOutside s b → isFree s.mem b ≡ false → q.mem.cells b ≡ s.mem.cells b
+    pub base_word : Mem-read64 q.mem (header_base a) ≡ a
+    pub end_word : Mem-read64 q.mem (header_end a) ≡ a + raw_bytes # 64
+    pub payload_zero : (b : Bits 64) → toNat a + 64 ≤ toNat b → toNat b < toNat a + mapped_bytes →
+        q.mem.cells b ≡ some (some (Perm-rw, tt), 0 # 8)
     pub new_permissions : (b : Bits 64) → toNat a ≤ toNat b → toNat b < toNat a + mapped_bytes →
         Mem-perm q.mem b ≡ some Perm-rw
 
@@ -73,12 +81,30 @@ process_growth_allocation_returns_to_main l ok mask s entry text frame env page 
         let same = request_keeps_caller s frame b apart in
         let req_used : isFree req.mem b ≡ false = rw same used in
         return_keeps_caller t body.outer_cap payload b outer_away ∙ body.old_cells b req_outside req_used ∙ same in
+    let header_cell = λ (b : Bits 64) (lo : toNat a ≤ toNat b) (hi : toNat b < toNat a + mapped_bytes).
+        let apart = body.new_outside b lo hi in
+        let keep : Outside t.sp outer_frame b = elim apart [
+            inl low ↦ grind (low, ap toNat body.sp, body.outer_cap, BitVec.toNat_lt b)
+          | inr high ↦ grind (high, ap toNat body.sp, body.outer_cap, BitVec.toNat_lt b)
+        ] in
+        return_keeps_caller t body.outer_cap payload b keep in
+    let headers = λ (b : Bits 64) (lo : toNat a ≤ toNat b) (hi : toNat b + 8 ≤ toNat a + mapped_bytes).
+        read64_agree q.mem t.mem b (λ i lt.
+          header_cell (b + i # 64) (grind (lo, hi, lt, free.1)) (grind (lo, hi, lt, free.1))) in
     let txt : TextIntact l q = λ b lo hi.
         return_keeps_caller t body.outer_cap payload b (grind (hi, body.outer_space, body.outer_cap, BitVec.toNat_lt b))
           ∙ run.4 b lo hi in
     (q, _, procSteps_trans run.2 (lift_pure_running mask path.0 path.1.running).1,
         record {pc = path.1.pc; running = path.1.running; sp = sp;
           status_word = path.1.status_word; pointer_word = path.1.pointer_word;
+          descriptor = path.1.descriptor ∙ body.outer_descriptor;
+          below_stack = λ i small.
+              let addr : s.sp - outer_frame # 64 + i # 64 ≡ t.sp + i # 64 =
+                  BitVec.ext _ _ (grind (coordinate, frame.space, frame.cap, small)) in
+              rw (sp, addr) (path.1.permissions (t.sp + i # 64) ∙ body.outer_stack i small);
           old_cells = old;
+          base_word = headers (header_base a) (grind free.1) (grind free.1) ∙ body.base_word;
+          end_word = headers (header_end a) (grind free.1) (grind free.1) ∙ body.end_word;
+          payload_zero = λ b lo hi. header_cell b (omega lo) hi ∙ body.payload_zero b lo hi;
           new_permissions = λ b lo hi. path.1.permissions b ∙ body.new_permissions b lo hi;
         }, txt)

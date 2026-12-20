@@ -126,12 +126,15 @@ byte-specific proofs and rerun the native tests on the new file.
    reply. The source trace states its memory replies explicitly.
    On a full first read, the linked program computes the growth size.
    The zeroed allocator issues a modeled 64 KiB-page mapping and
-   returns its payload to the actual main continuation on success.
-   Under the buffer permission and disjointness premises, the copy
-   preserves all initialized bytes. The release call reaches the
-   linked cache routine, and the replacement descriptor leads to a
-   read with 256 MiB available. These checked fragments still need to
-   be joined across the cache return and the full growth path.
+   returns its payload to the actual main continuation on success,
+   preserving the caller descriptor and the initialized input.
+   One trace follows allocation through the linked 512 KiB prefix
+   copy. Another follows the copy through the old-buffer call into
+   the linked cache routine. The source machine checks the release,
+   cache store, descriptor installation and next read in one trace
+   for arbitrary bytes at two fixed source addresses. The native cache
+   return and the relation between the source and native allocations
+   still need to be checked across the full growth path.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated
