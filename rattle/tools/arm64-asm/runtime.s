@@ -542,7 +542,10 @@ function __rt_spawn
     cbnz x11,1f
     bl __rt_stack_default
     mov x11,x10
-1:  add x11,x11,#15
+    // Linux refuses a stack of 64 TiB or more, which no address space holds.
+1:  lsr x12,x11,#46
+    cbnz x12,.Lspawn_failed
+    add x11,x11,#15
     and x11,x11,#-16
     // With C, libc has to know the thread, as its malloc keeps state there.
     ldr x12,=pthread_create
