@@ -45,6 +45,19 @@ from Arm64Refinement.A64Steps use keeps_step
 from Arm64Refinement.MultiLinux use count_refused_maps, count_refused_threads, event_of_kernel, was_killed_by_signal
 from AArch64.Proofs.Area use beq_self
 from Arm64Refinement.A64Dispatch use bits_are
+from RattleThreads.Runs use is_pinned
+from RattleThreads.Kernel use found_in, kernel_reads, kernel_writes
+from RattleThreads.Buffers use seen_by
+from Arm64Refinement.A64Bridge use steps_append
+from Arm64Refinement.A64SysDoes use add_small
+from AArch64.Proofs.Mem use canRead_unit, allPerm_of
+from AArch64.Proofs.Sym use and_true
+from AArch64.Memory use Mem-canRead, Option-r
+from AArch64.Linux.Abi use sigaction_size
+from Arm64Refinement.A64Kernel use has_byte
+from Arm64Refinement.Processor use is_code
+from std.Bool use ◌||◌
+from std.List use ◌++◌
 from Arm64.Written use wb_cells, wrap_same
 from AArch64.Linux.Process use ret, writeBytes, exit_group, exit, mmap, mmap_refused, munmap, munmap_invalid, mprotect, mprotect_unmapped, mprotect_invalid, mremap, mremap_refused, write, write_failed, write_broken, write_killed, sigaction, sigaction_query, sigaction_invalid, sigaction_fault, prlimit, prlimit_query, prlimit_invalid, prlimit_fault, sysinfo, sysinfo_fault, sched_yield, futex_wake, futex_again, futex_timed_out, futex_fault, ppoll, ppoll_failed, stack_grown, stack_readable, stack_refused
 from AArch64.State use setMem
@@ -276,6 +289,11 @@ pub handled_ret : (u : LinuxState) → (o : Proc) × (handled u ≡ ret (setOs u
 unfolding handled
 handled_ret u = (_, refl)
 
+pub sig_mem : (p : ProcessState) (t : ThreadState)
+    → Mem-canRead (threadCpu p t).mem (x (threadCpu p t) 1) sigaction_size ≡ Mem-canRead p.mem (tx t 1) 32
+unfolding threadCpu sigaction_size
+sig_mem p t = ap (λ b. Mem-canRead p.mem b 32) (x_tx p t 1)
+
 pub os_answered : (p : ProcessState) (t : ThreadState) (raw : LinuxState) (o : Proc) (v : Bits 64)
     → raw ≡ ret (setOs (threadCpu p t) o) v
     → (regs_of (fromCpu t (wrapSvcState (threadCpu p t) raw)) ≡ ret_regs (regs_of t) v)
@@ -425,6 +443,49 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
       let r3 = ap toNat (x_tx p t 3) ∙ sym (reg_is t 3 (tx t 3) refl) in
       (grind only (c.1, r0), grind only (c.1, r1), grind only (c.1, r2), grind only (c.1, r3))
 
+  -- A byte the kernel reads or fills for a call just entered is loaded or mapped.
+  pub pinned_byte :
+      {m : Process (aarch64 abi)} {r : Registers} {s : Service} (i : ℕ) (before : List Label) (a : ℕ)
+      → ProcessSteps host m0 before m → m.ended ≡ none → m.tasks i ≡ ready r
+      → host.kernel.service_at r ≡ some s → found_in (seen_by m.memory i) s ≡ s
+      → kernel_reads s a || kernel_writes s a ≡ true
+      → host.is_loaded a || m.mapped a ≡ true
+  pinned_byte {m} {r} {s} i before a steps ended at svc fd h =
+      let m1 = with_task m i (in_kernel r (found_in (seen_by m.memory i) s) entered) in
+      let run1 = steps_append host steps (then_steps i ended (by_user at (enters svc)) stays) in
+      let sound = follows.is_sound (before ++ [ advancing i ]) m1 run1 ended i in
+      let w : is_pinned (m1.tasks i) a ≡ true =
+          rw (assigned_own m.tasks i (in_kernel r (found_in (seen_by m.memory i) s) entered), fd) (grind (h)) in
+      (sound.pins a w).is_mapped
+
+  -- Linux reads the whole new action the shared kernel reads.
+  pub sig_reads :
+      {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
+      (i : ℕ) (before : List Label)
+      → IsLinux host → ProcessSteps host m0 before m
+      → Explains host p evs m → p.status ≡ Running
+      → threadAt p i ≡ some t → t.wait ≡ Ready
+      → fetchMem {OsExt = Proc} p.mem t.pc ≡ some (system false (0 # 16))
+      → x (threadCpu p t) 8 ≡ sys_rt_sigaction
+      → Mem-canRead p.mem (tx t 1) 32 ≡ true
+  unfolding threadAt
+  sig_reads {p} {m = m} {t = t} i before lk steps e st found wait fetch k =
+      let mt = matched host e st in
+      let sv = served host follows i before lk.serves steps e st found wait fetch in
+      let c = sigaction_call host.image (regs_of t) sv.0 sv.2 (reg_is t 8 sys_rt_sigaction (sym (x_tx p t 8) ∙ k) ∙ sigaction_num) in
+      let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+      let at : m.tasks i ≡ ready (regs_of t) = subst (λ w. TaskIs host w (regs_of t) (m.tasks i)) wait (mt.tasks i t found) in
+      let a = reg (regs_of t) 1 in
+      let hb : has_byte host.image a 1 ≡ true = grind (c.2) in
+      let lowa : a + 32 < 2 ^ 64 = grind (hb, lk.low) in
+      let x1 : toNat (tx t 1) ≡ a = sym (reg_is t 1 (tx t 1) refl) in
+      let each : (n : ℕ) → n < 32 → Option-r (Mem-perm p.mem (tx t 1 + n # 64)) ≡ true = λ n lt.
+          let h = pinned_byte i before (a + n) steps ended at (sv.1 ∙ ap some c.0) refl (grind (lt)) in
+          let ad : toNat (tx t 1 + n # 64) ≡ a + n = add_small (tx t 1) n (grind (lowa, x1, lt)) ∙ ap (λ z. z + n) x1 in
+          let rd = mt.readable (tx t 1 + n # 64) (subst (λ z. host.is_loaded z || m.mapped z ≡ true) (sym ad) h) in
+          (and_true _ _ rd).0 in
+      canRead_unit p.mem (tx t 1) 32 ∙ allPerm_of p.mem Option-r (tx t 1) 32 each
+
   pub plain_on : MapSim → IsLinux host
       → {p : ProcessState} {evs : List KernelEvent} {m : Process (aarch64 abi)} {t : ThreadState}
         (i : ℕ) (before : List Label)
@@ -475,7 +536,8 @@ mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (a
         | inr (inl h) ↦ false≢true (sym h ∙ s13)
         | inr (inr h) ↦ false≢true (sym h.1 ∙ c13)
       ])
-  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction_fault k a c d f) = ?sigaction_fault
+  plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (sigaction_fault k a c d f) =
+      absurd (false≢true (sym f ∙ sig_mem p t ∙ sig_reads i before lk steps e st found wait fetch k))
   plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit so ha k a b c d le w) = ?prlimit
   plain_on maps lk {p} {t = t} i before steps e st found wait fetch pl raw (prlimit_query k a b c d) =
       let w = limit_row i before lk steps e st found wait fetch k in
