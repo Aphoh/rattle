@@ -31,9 +31,11 @@ byte-specific proofs and rerun the native tests on the new file.
    Use the actual stack bounds, TLS, and input pointers for this executable.
    From each launch accepted by the 64 KiB model, both kernels checked a
    path through `prlimit64`, the stack-default store, and the return to
-   `_start`. A common page policy now drives the shared transition guards,
-   mapping effects, and syscall accounting. The ownership proof, AArch64
-   state relation, and remaining startup stages still need to use it.
+   `_start`. The same path now covers the argument and environment walk
+   and records the relocated stack-top store. An exact launch also has a
+   matching initial shared-machine state, including its memory rights.
+   Page-aware transition and fairness interfaces are checked. The
+   remaining startup and per-step ownership proofs still need to use them.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
    short reads, EOF, errors, and calls that wait. Reuse the existing
@@ -54,9 +56,10 @@ byte-specific proofs and rerun the native tests on the new file.
    The direct control-flow audit found no reachable thread-creation call.
    Both kernels checked the syscall number at each of the 14 certified
    sites when execution enters its setup instruction with intact text.
-   The syscall and process proof cases preserve executable text. The
-   process theorem takes ordinary decoded CPU-step preservation as a
-   premise.
+   Every finite modeled process trace from an accepted 64 KiB launch
+   preserves executable bytes and permissions, including across ordinary
+   CPU steps. The remaining invariant must track reachable PCs, return
+   addresses, and entry to the certified syscall setups.
    A kernel-checked lemma gives unchanged thread IDs if the proof
    establishes the no-clone condition for every reachable state.
 7. **Compose and replay.** Connect the existing codec contract to the
@@ -89,6 +92,9 @@ corrupt, and boundary inputs, a seven-byte pipe read followed by more
 input and EOF, and errors on both stdin and stdout. A traced run with a
 32 MiB soft stack limit stored 32 MiB. A run with an 8 GiB soft limit
 stored the 8 MiB fallback. Both decoded the same valid input correctly.
+Two further traces checked the stack-top value against the actual launch
+stack, with an empty environment and with populated arguments and
+environment.
 
 ## Proof artifacts
 
