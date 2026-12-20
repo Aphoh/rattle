@@ -1,0 +1,467 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Every `svc #0` that a shared-machine-explained Linux/AArch64 process can reach has
+-- `svcModelled p t ≡ true`, so `p_svc_unmodelled` is unreachable.
+
+from AArch64.Linux.Abi use
+    FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE, MREMAP_MAYMOVE, SIG_BLOCK, k4, map_private_anon,
+    prot_rw, sigset_size, sys_clone, sys_exit, sys_exit_group, sys_futex, sys_mmap, sys_mremap,
+    sys_munmap, sys_ppoll, sys_prlimit64, sys_rt_sigaction, sys_rt_sigprocmask, sys_sched_yield,
+    sys_sysinfo, sys_write
+from AArch64.Linux.Process use isWait, isWake, pages
+from AArch64.Linux.Threads use ThreadState, svcModelled, threadAt, threadCpu, tx, updateMask
+from AArch64.Memory use Mem, Mem-canRead, Mem-perm, Option-r, vmMetaUnit
+from AArch64.Proofs.Area use Readable
+from Arm64Refinement.A64Bridge use TaskIs, assigned_own, regs_of, steps_append
+from Arm64Refinement.A64Dispatch use IsLinux, UnmodelledSim, reg_is, served
+from Arm64Refinement.A64Kernel use
+    checked_call, numbers, reg, runtime_numbers, service_of_call, x86_number
+from Arm64Refinement.A64MapSim use mmap_call, mremap_call, munmap_call, whole_is
+from Arm64Refinement.A64Plain use
+    beq_nat, found_of, lo_of, mask_args, mask_call, mask_found, mask_row, mask_transfer,
+    pinned_byte, poll_args, poll_call, prlimit_call, sigaction_call
+from Arm64Refinement.A64Steps use matched
+from Arm64Refinement.A64SysDoes use add_small
+from Arm64Refinement.Processor use Abi, Registers, aarch64
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.linux.specs.Lemmas.Operands use find_transfer, itself
+from RattleCallTable.Abi.Sysno use Sysno, number
+from RattleFunction.Processor use Image
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Behavior use Source
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use bind, find
+from RattleThreads.Buffers use seen_by
+from RattleThreads.Kernel use Service, finds_transfer, found_in, transfers, unmaps, whole_pages
+from RattleThreads.Machine use Host, Process, advancing, by_user, entered, enters, in_kernel, ready, with_task
+from RattleThreads.Runs use FollowsSource, stays, then_steps
+from X86.Base.Bits use Bits, toNat
+from X86.Init use eqBits, ◌#◌, ◌==◌
+from X86.Std.BitVec use add, ext, toNat_lt
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub all_pairs : (ℕ × Sysno → Bool) → List (ℕ × Sysno) → Bool
+all_pairs _ [] = true
+all_pairs p (x ∷ xs) = p x && all_pairs p xs
+
+-- If every entry in `xs` with x86 number `wanted` has AArch64 number `expected`, then finding
+-- `wanted` from `n` forces `n ≡ expected`.
+pub unique_in : (xs : List (ℕ × Sysno)) (wanted expected : ℕ)
+    → all_pairs (λ p. not (eqb (number p.1) wanted) || eqb p.0 expected) xs ≡ true
+    → (n : ℕ) → bind (find (λ p. eqb p.0 n) xs) (λ p. some (number p.1)) ≡ some wanted
+    → n ≡ expected
+unique_in [] _ _ _ _ h = absurd (none-ne-some _ h)
+unique_in (p ∷ rest) wanted expected ok n h =
+    by_test (eqb p.0 n)
+      (λ hit.
+        let eqw : number p.1 ≡ wanted = some-injective _ _ (rw (hit) at h) in
+        let head_ok : (not (eqb (number p.1) wanted) || eqb p.0 expected) ≡ true = grind_qf only ok in
+        let eqe : eqb p.0 expected ≡ true = grind (head_ok, eqw) in
+        grind (hit, eqe))
+      (λ miss.
+        let tail_ok : all_pairs (λ q. not (eqb (number q.1) wanted) || eqb q.0 expected) rest ≡ true =
+            grind_qf only ok in
+        unique_in rest wanted expected tail_ok n (rw (miss) at h))
+
+pub inv_x86 : (wanted expected : ℕ)
+    → all_pairs (λ p. not (eqb (number p.1) wanted) || eqb p.0 expected) numbers ≡ true
+    → (n : ℕ) → x86_number n ≡ some wanted → n ≡ expected
+inv_x86 = unique_in numbers
+
+-- Only the 14 x86 numbers listed in `A64Kernel.services` can yield `some s`.
+pub which_x86 : (r : Registers) (s : Service) → service_of_call r ≡ some s
+    → (wanted : ℕ) × (x86_number (reg r 8) ≡ some wanted)
+      × ((wanted ≡ 9) ⊎ (wanted ≡ 11) ⊎ (wanted ≡ 13) ⊎ (wanted ≡ 24) ⊎ (wanted ≡ 25)
+        ⊎ (wanted ≡ 56) ⊎ (wanted ≡ 60) ⊎ (wanted ≡ 302) ⊎ (wanted ≡ 99) ⊎ (wanted ≡ 202)
+        ⊎ (wanted ≡ 231) ⊎ (wanted ≡ 1) ⊎ (wanted ≡ 14) ⊎ (wanted ≡ 271))
+which_x86 r s h = go (x86_number (reg r 8)) refl
+  where
+    go : (o : Option ℕ) → x86_number (reg r 8) ≡ o
+        → (wanted : ℕ) × (x86_number (reg r 8) ≡ some wanted)
+          × ((wanted ≡ 9) ⊎ (wanted ≡ 11) ⊎ (wanted ≡ 13) ⊎ (wanted ≡ 24) ⊎ (wanted ≡ 25)
+            ⊎ (wanted ≡ 56) ⊎ (wanted ≡ 60) ⊎ (wanted ≡ 302) ⊎ (wanted ≡ 99) ⊎ (wanted ≡ 202)
+            ⊎ (wanted ≡ 231) ⊎ (wanted ≡ 1) ⊎ (wanted ≡ 14) ⊎ (wanted ≡ 271))
+    go none e = absurd (none-ne-some s (rw (e) at h))
+    go (some w) e =
+        let h' = rw (e) at h in
+        (w, e,
+          by_test (eqb 9 w) (λ y. inl (grind y)) λ n9.
+          by_test (eqb 11 w) (λ y. inr (inl (grind y))) λ n11.
+          by_test (eqb 13 w) (λ y. inr (inr (inl (grind y)))) λ n13.
+          by_test (eqb 24 w) (λ y. inr (inr (inr (inl (grind y))))) λ n24.
+          by_test (eqb 25 w) (λ y. inr (inr (inr (inr (inl (grind y)))))) λ n25.
+          by_test (eqb 56 w) (λ y. inr (inr (inr (inr (inr (inl (grind y))))))) λ n56.
+          by_test (eqb 60 w) (λ y. inr (inr (inr (inr (inr (inr (inl (grind y)))))))) λ n60.
+          by_test (eqb 302 w) (λ y. inr (inr (inr (inr (inr (inr (inr (inl (grind y))))))))) λ n302.
+          by_test (eqb 99 w) (λ y. inr (inr (inr (inr (inr (inr (inr (inr (inl (grind y)))))))))) λ n99.
+          by_test (eqb 202 w) (λ y. inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (grind y))))))))))) λ n202.
+          by_test (eqb 231 w) (λ y. inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (grind y)))))))))))) λ n231.
+          by_test (eqb 1 w) (λ y. inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (grind y))))))))))))) λ n1.
+          by_test (eqb 14 w) (λ y. inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (grind y)))))))))))))) λ n14.
+          by_test (eqb 271 w) (λ y. inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (grind y)))))))))))))) λ n271.
+          absurd (none-ne-some s (rw (n9, n11, n13, n24, n25, n56, n60, n302, n99, n202, n231, n1, n14, n271) at h')))
+
+pub inv_9 : (n : ℕ) → x86_number n ≡ some 9 → n ≡ 222
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_9 = inv_x86 9 222 refl
+
+pub inv_11 : (n : ℕ) → x86_number n ≡ some 11 → n ≡ 215
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_11 = inv_x86 11 215 refl
+
+pub inv_13 : (n : ℕ) → x86_number n ≡ some 13 → n ≡ 134
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_13 = inv_x86 13 134 refl
+
+pub inv_24 : (n : ℕ) → x86_number n ≡ some 24 → n ≡ 124
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_24 = inv_x86 24 124 refl
+
+pub inv_25 : (n : ℕ) → x86_number n ≡ some 25 → n ≡ 216
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_25 = inv_x86 25 216 refl
+
+pub inv_56 : (n : ℕ) → x86_number n ≡ some 56 → n ≡ 220
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_56 = inv_x86 56 220 refl
+
+pub inv_60 : (n : ℕ) → x86_number n ≡ some 60 → n ≡ 93
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_60 = inv_x86 60 93 refl
+
+pub inv_302 : (n : ℕ) → x86_number n ≡ some 302 → n ≡ 261
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_302 = inv_x86 302 261 refl
+
+pub inv_99 : (n : ℕ) → x86_number n ≡ some 99 → n ≡ 179
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_99 = inv_x86 99 179 refl
+
+pub inv_202 : (n : ℕ) → x86_number n ≡ some 202 → n ≡ 98
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_202 = inv_x86 202 98 refl
+
+pub inv_231 : (n : ℕ) → x86_number n ≡ some 231 → n ≡ 94
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_231 = inv_x86 231 94 refl
+
+pub inv_1 : (n : ℕ) → x86_number n ≡ some 1 → n ≡ 64
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_1 = inv_x86 1 64 refl
+
+pub inv_14 : (n : ℕ) → x86_number n ≡ some 14 → n ≡ 135
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_14 = inv_x86 14 135 refl
+
+pub inv_271 : (n : ℕ) → x86_number n ≡ some 271 → n ≡ 73
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+inv_271 = inv_x86 271 73 refl
+
+pub bits_eq_nat : (a b : Bits 64) → toNat a ≡ toNat b → (a == b) ≡ true
+bits_eq_nat a b e = beq_nat b a ∙ grind e
+
+pub tx_eq : (t : ThreadState) (k n : ℕ) (v : Bits 64) → reg (regs_of t) k ≡ n → toNat v ≡ n
+    → (tx t k == v) ≡ true
+tx_eq t k n v hr hv = bits_eq_nat (tx t k) v (sym (reg_is t k (tx t k) refl) ∙ hr ∙ sym hv)
+
+pub futex_call : (image : Image) (loaded writable : ℕ → Bool) (r : Registers) (s : Service)
+    → checked_call image loaded writable r ≡ some s → reg r 8 ≡ 98
+    → (eqb (reg r 1) 128 ≡ true) ⊎ (eqb (reg r 1) 129 ≡ true)
+futex_call image loaded writable r s h h8 =
+    by_test (eqb (reg r 1) 128) (λ y. inl y) λ n128.
+    by_test (eqb (reg r 1) 129) (λ y. inr y) λ n129.
+    absurd (none-ne-some s (rw (h8, runtime_numbers.10, n128, n129) at h))
+
+pub probe_call : (image : Image) (loaded writable : ℕ → Bool) (r : Registers) (s : Service)
+    → checked_call image loaded writable r ≡ some s → reg r 8 ≡ 135 → eqb (reg r 0) 3 ≡ true
+    → (ltb 0 (reg r 1) && eqb (reg r 3) 8 && eqb (reg r 2) 0) ≡ true
+probe_call image loaded writable r s h h8 h0 =
+    by_test (ltb 0 (reg r 1) && eqb (reg r 3) 8 && eqb (reg r 2) 0)
+      (λ y. y)
+      (λ n. absurd (none-ne-some s (rw (h8, runtime_numbers.3, h0, n) at h)))
+
+pub all_perm_of : (m : Mem (Unit {0})) (a : Bits 64) (n : ℕ)
+    → ((j : ℕ) → j < n → Option-r (Mem-perm m (add a (j # 64))) ≡ true)
+    → AArch64.Memory.Mem-allPerm m Option-r a n ≡ true
+unfolding AArch64.Memory.Mem-allPerm add X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+all_perm_of _ _ zero _ = refl
+all_perm_of m a (suc n) f =
+    let h0 : Option-r (Mem-perm m a) ≡ true =
+        subst (λ b. Option-r (Mem-perm m b) ≡ true) (ext _ _ (grind (toNat_lt a))) (f zero grind) in
+    let rest : AArch64.Memory.Mem-allPerm m Option-r (add a (1 # 64)) n ≡ true =
+        all_perm_of m (add a (1 # 64)) n (λ j lt.
+          subst (λ b. Option-r (Mem-perm m b) ≡ true)
+            (ext _ _ (grind (toNat_lt a, lt)))
+            (f (suc j) (grind lt))) in
+    rw (h0, rest) refl
+
+pub all_meta_of : (m : Mem (Unit {0})) (a : Bits 64) (n : ℕ)
+    → ((j : ℕ) → j < n → AArch64.Memory.Mem-metaReadable m (add a (j # 64)) ≡ true)
+    → AArch64.Memory.Mem-allMetaReadable m a n ≡ true
+unfolding AArch64.Memory.Mem-allMetaReadable add X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+all_meta_of _ _ zero _ = refl
+all_meta_of m a (suc n) f =
+    let h0 : AArch64.Memory.Mem-metaReadable m a ≡ true =
+        subst (λ b. AArch64.Memory.Mem-metaReadable m b ≡ true) (ext _ _ (grind (toNat_lt a))) (f zero grind) in
+    let rest : AArch64.Memory.Mem-allMetaReadable m (add a (1 # 64)) n ≡ true =
+        all_meta_of m (add a (1 # 64)) n (λ j lt.
+          subst (λ b. AArch64.Memory.Mem-metaReadable m b ≡ true)
+            (ext _ _ (grind (toNat_lt a, lt)))
+            (f (suc j) (grind lt))) in
+    rw (h0, rest) refl
+
+pub can_read_of : (m : Mem (Unit {0})) (a : Bits 64) (n : ℕ)
+    → ((j : ℕ) → j < n → Readable m (add a (j # 64)))
+    → Mem-canRead m a n ≡ true
+unfolding Mem-canRead
+can_read_of m a n f =
+    rw (all_perm_of m a n (λ j lt. grind (f j lt)),
+        all_meta_of m a n (λ j lt. grind (f j lt))) refl
+
+pub checked_of_some : (image : Image) (loaded writable : ℕ → Bool) (r : Registers) (s : Service)
+    → checked_call image loaded writable r ≡ some s → service_of_call r ≡ some s
+checked_of_some image loaded writable r s h = go (service_of_call r) refl
+  where
+    go : (o : Option Service) → service_of_call r ≡ o → service_of_call r ≡ some s
+    go none e = absurd (none-ne-some s (rw (e) at h))
+    go (some s') e =
+        by_test (Arm64Refinement.A64Kernel.has_settings image loaded writable s')
+          (λ y. e ∙ ap some (some-injective _ _ (rw (e, y) at h)))
+          (λ n. absurd (none-ne-some s (rw (e, n) at h)))
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) {source : Source} {m0 : Process (aarch64 abi)}
+    (follows : FollowsSource host source m0) where
+  -- Any `svc #0` reached by an explained thread is modelled by `ProcStep` / `LinuxSvc`.
+  pub svc_is_modelled : IsLinux host → UnmodelledSim host follows
+  unfolding svcModelled threadAt threadCpu isWait isWake updateMask
+      sys_exit_group sys_exit sys_clone sys_futex sys_rt_sigprocmask sys_mmap sys_munmap
+      AArch64.Linux.Abi.sys_mprotect sys_mremap sys_write sys_rt_sigaction sys_prlimit64
+      sys_sysinfo sys_sched_yield sys_ppoll
+      prot_rw map_private_anon MREMAP_MAYMOVE FUTEX_WAIT_PRIVATE FUTEX_WAKE_PRIVATE
+      SIG_BLOCK sigset_size X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+  svc_is_modelled lk p evs m t i before steps e st found wait fetch bad =
+      let sv = served host follows i before lk.serves steps e st found wait fetch in
+      let r = regs_of t in
+      let w = reg r in
+      let sc = checked_of_some host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 in
+      let (wanted, hx, which) = which_x86 r sv.0 sc in
+      let not_eq : (n : ℕ) (v : Bits 64) → w 8 ≡ n → (n ≡ toNat v → ⊥) → (tx t 8 == v) ≡ false =
+          λ n v h8 ne.
+            let t8 : toNat (tx t 8) ≡ n = sym (reg_is t 8 (tx t 8) refl) ∙ h8 in
+            by_test (tx t 8 == v) (λ y. absurd (ne (sym t8 ∙ grind (beq_nat v (tx t 8), y)))) (λ z. z) in
+      let eq8 : (n : ℕ) (v : Bits 64) → w 8 ≡ n → toNat v ≡ n → (tx t 8 == v) ≡ true =
+          λ n v h8 hv. tx_eq t 8 n v h8 hv in
+      let or_r : (a : Bool) → (a || true) ≡ true = λ b. by_test b (λ y. rw y refl) (λ n. rw n refl) in
+      let boom : svcModelled p t ≡ true → ⊥ = λ ok. false≢true (sym bad ∙ ok) in
+      elim which [
+        -- 9 -> 222 (mmap)
+        inl w9 ↦
+          let h8 : w 8 ≡ 222 = inv_9 (w 8) (hx ∙ ap some w9) in
+          let mc = mmap_call host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 h8 in
+          let e0 : (tx t 0 == 0 # 64) ≡ true = tx_eq t 0 0 (0 # 64) (grind mc.1) refl in
+          let e2 : (tx t 2 == prot_rw) ≡ true = tx_eq t 2 3 prot_rw (grind mc.1) refl in
+          let e3 : (tx t 3 == map_private_anon) ≡ true = tx_eq t 3 34 map_private_anon (grind mc.1) refl in
+          let e4 : (tx t 4 == 0xffffffffffffffff # 64) ≡ true =
+              tx_eq t 4 (2 ^ 64 - 1) (0xffffffffffffffff # 64) (grind mc.1) refl in
+          let e5 : (tx t 5 == 0 # 64) ≡ true = tx_eq t 5 0 (0 # 64) (grind mc.1) refl in
+          boom (rw (not_eq 222 sys_exit_group h8 grind, not_eq 222 sys_exit h8 grind,
+              not_eq 222 sys_clone h8 grind, not_eq 222 sys_futex h8 grind,
+              not_eq 222 sys_rt_sigprocmask h8 grind, eq8 222 sys_mmap h8 refl,
+              e0, e2, e3, e4, e5) refl)
+      | inr c1 ↦ elim c1 [
+        -- 11 -> 215 (munmap)
+        inl w11 ↦
+          let h8 : w 8 ≡ 215 = inv_11 (w 8) (hx ∙ ap some w11) in
+          let mc = munmap_call host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 h8 in
+          let mt = matched host e st in
+          let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+          let at : m.tasks i ≡ ready r = subst (λ v. TaskIs host v r (m.tasks i)) wait (mt.tasks i t found) in
+          let part = range (w 0) (w 1) in
+          let svc : host.kernel.service_at r ≡ some (unmaps part) = sv.1 ∙ ap some mc.0 in
+          let m1 = with_task m i (in_kernel r (unmaps part) entered) in
+          let run1 = steps_append host steps (then_steps i ended (by_user at (enters svc)) stays) in
+          let sound = follows.is_sound (before ++ [ advancing i ]) m1 run1 ended i in
+          let pg = pages k4 (w 1) in
+          let pg_pos : 0 < pg =
+              let h1 : 0 < w 1 = grind mc.1 in
+              let hwi = whole_is (w 0) (w 1) in
+              grind (h1, hwi) in
+          let last_addr : ℕ = w 0 + pg - 1 in
+          let in_w : in_range (whole_pages part) last_addr ≡ true =
+              let h0 : w 0 % 4096 ≡ 0 = grind mc.1 in
+              let hwi = whole_is (w 0) (w 1) in
+              grind (h0, hwi, pg_pos) in
+          let mp : m.mapped last_addr ≡ true =
+              let u = sound.unmapping last_addr (rw (assigned_own m.tasks i (in_kernel r (unmaps part) entered)) in_w) in
+              grind u in
+          let low : last_addr < 2 ^ 49 = mt.mapped_low last_addr mp in
+          let e0 : toNat (tx t 0) ≡ w 0 = sym (reg_is t 0 (tx t 0) refl) in
+          let e1 : toNat (tx t 1) ≡ w 1 = sym (reg_is t 1 (tx t 1) refl) in
+          let bnd : leb (toNat (tx t 0) + pages p.os.page (toNat (tx t 1))) (2 ^ 64) ≡ true =
+              rw (mt.page, e0, e1) (grind (low, pg_pos)) in
+          boom (rw (not_eq 215 sys_exit_group h8 grind, not_eq 215 sys_exit h8 grind,
+              not_eq 215 sys_clone h8 grind, not_eq 215 sys_futex h8 grind,
+              not_eq 215 sys_rt_sigprocmask h8 grind, not_eq 215 sys_mmap h8 grind,
+              eq8 215 sys_munmap h8 refl, bnd) (or_r _))
+      | inr c2 ↦ elim c2 [
+        -- 13 -> 134 (rt_sigaction)
+        inl w13 ↦
+          let h8 : w 8 ≡ 134 = inv_13 (w 8) (hx ∙ ap some w13) in
+          let sc' = sigaction_call host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 h8 in
+          let e2 : (tx t 2 == 0 # 64) ≡ true = tx_eq t 2 0 (0 # 64) (grind sc'.1) refl in
+          boom (rw (not_eq 134 sys_exit_group h8 grind, not_eq 134 sys_exit h8 grind,
+              not_eq 134 sys_clone h8 grind, not_eq 134 sys_futex h8 grind,
+              not_eq 134 sys_rt_sigprocmask h8 grind, not_eq 134 sys_mmap h8 grind,
+              not_eq 134 sys_munmap h8 grind, not_eq 134 AArch64.Linux.Abi.sys_mprotect h8 grind,
+              not_eq 134 sys_mremap h8 grind, not_eq 134 sys_write h8 grind,
+              eq8 134 sys_rt_sigaction h8 refl, e2) (or_r _))
+      | inr c3 ↦ elim c3 [
+        -- 24 -> 124 (sched_yield)
+        inl w24 ↦
+          let h8 : w 8 ≡ 124 = inv_24 (w 8) (hx ∙ ap some w24) in
+          boom (rw (not_eq 124 sys_exit_group h8 grind, not_eq 124 sys_exit h8 grind,
+              not_eq 124 sys_clone h8 grind, not_eq 124 sys_futex h8 grind,
+              not_eq 124 sys_rt_sigprocmask h8 grind, not_eq 124 sys_mmap h8 grind,
+              not_eq 124 sys_munmap h8 grind, not_eq 124 AArch64.Linux.Abi.sys_mprotect h8 grind,
+              not_eq 124 sys_mremap h8 grind, not_eq 124 sys_write h8 grind,
+              not_eq 124 sys_rt_sigaction h8 grind, not_eq 124 sys_prlimit64 h8 grind,
+              not_eq 124 sys_sysinfo h8 grind, eq8 124 sys_sched_yield h8 refl) refl)
+      | inr c4 ↦ elim c4 [
+        -- 25 -> 216 (mremap)
+        inl w25 ↦
+          let h8 : w 8 ≡ 216 = inv_25 (w 8) (hx ∙ ap some w25) in
+          let mc = mremap_call host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 h8 in
+          let e3 : (tx t 3 == MREMAP_MAYMOVE) ≡ true = tx_eq t 3 1 MREMAP_MAYMOVE (grind mc.1) refl in
+          boom (rw (not_eq 216 sys_exit_group h8 grind, not_eq 216 sys_exit h8 grind,
+              not_eq 216 sys_clone h8 grind, not_eq 216 sys_futex h8 grind,
+              not_eq 216 sys_rt_sigprocmask h8 grind, not_eq 216 sys_mmap h8 grind,
+              not_eq 216 sys_munmap h8 grind, not_eq 216 AArch64.Linux.Abi.sys_mprotect h8 grind,
+              eq8 216 sys_mremap h8 refl, e3) refl)
+      | inr c5 ↦ elim c5 [
+        -- 56 -> 220 (clone)
+        inl w56 ↦
+          let h8 : w 8 ≡ 220 = inv_56 (w 8) (hx ∙ ap some w56) in
+          boom (rw (not_eq 220 sys_exit_group h8 grind, not_eq 220 sys_exit h8 grind,
+              eq8 220 sys_clone h8 refl) refl)
+      | inr c6 ↦ elim c6 [
+        -- 60 -> 93 (exit)
+        inl w60 ↦
+          let h8 : w 8 ≡ 93 = inv_60 (w 8) (hx ∙ ap some w60) in
+          boom (rw (not_eq 93 sys_exit_group h8 grind, eq8 93 sys_exit h8 refl) refl)
+      | inr c7 ↦ elim c7 [
+        -- 302 -> 261 (prlimit64)
+        inl w302 ↦
+          let h8 : w 8 ≡ 261 = inv_302 (w 8) (hx ∙ ap some w302) in
+          let pc = prlimit_call host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 h8 in
+          let e0 : (tx t 0 == 0 # 64) ≡ true = tx_eq t 0 0 (0 # 64) (grind pc.1) refl in
+          let e2 : (tx t 2 == 0 # 64) ≡ true = tx_eq t 2 0 (0 # 64) (grind pc.1) refl in
+          boom (rw (not_eq 261 sys_exit_group h8 grind, not_eq 261 sys_exit h8 grind,
+              not_eq 261 sys_clone h8 grind, not_eq 261 sys_futex h8 grind,
+              not_eq 261 sys_rt_sigprocmask h8 grind, not_eq 261 sys_mmap h8 grind,
+              not_eq 261 sys_munmap h8 grind, not_eq 261 AArch64.Linux.Abi.sys_mprotect h8 grind,
+              not_eq 261 sys_mremap h8 grind, not_eq 261 sys_write h8 grind,
+              not_eq 261 sys_rt_sigaction h8 grind, eq8 261 sys_prlimit64 h8 refl,
+              e0, e2) (or_r _))
+      | inr c8 ↦ elim c8 [
+        -- 99 -> 179 (sysinfo)
+        inl w99 ↦
+          let h8 : w 8 ≡ 179 = inv_99 (w 8) (hx ∙ ap some w99) in
+          boom (rw (not_eq 179 sys_exit_group h8 grind, not_eq 179 sys_exit h8 grind,
+              not_eq 179 sys_clone h8 grind, not_eq 179 sys_futex h8 grind,
+              not_eq 179 sys_rt_sigprocmask h8 grind, not_eq 179 sys_mmap h8 grind,
+              not_eq 179 sys_munmap h8 grind, not_eq 179 AArch64.Linux.Abi.sys_mprotect h8 grind,
+              not_eq 179 sys_mremap h8 grind, not_eq 179 sys_write h8 grind,
+              not_eq 179 sys_rt_sigaction h8 grind, not_eq 179 sys_prlimit64 h8 grind,
+              eq8 179 sys_sysinfo h8 refl) refl)
+      | inr c9 ↦ elim c9 [
+        -- 202 -> 98 (futex)
+        inl w202 ↦
+          let h8 : w 8 ≡ 98 = inv_202 (w 8) (hx ∙ ap some w202) in
+          let fc = futex_call host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 h8 in
+          let ok_op : ((tx t 1 == AArch64.Linux.Abi.FUTEX_WAIT || tx t 1 == FUTEX_WAIT_PRIVATE)
+              || (tx t 1 == AArch64.Linux.Abi.FUTEX_WAKE || tx t 1 == FUTEX_WAKE_PRIVATE)) ≡ true =
+              elim fc [
+                inl y ↦
+                  let e1 : (tx t 1 == FUTEX_WAIT_PRIVATE) ≡ true = tx_eq t 1 128 FUTEX_WAIT_PRIVATE (grind y) refl in
+                  rw (e1, or_r _) refl
+              | inr y ↦
+                  let e1 : (tx t 1 == FUTEX_WAKE_PRIVATE) ≡ true = tx_eq t 1 129 FUTEX_WAKE_PRIVATE (grind y) refl in
+                  rw (e1, or_r _) (or_r _)
+              ] in
+          boom (rw (not_eq 98 sys_exit_group h8 grind, not_eq 98 sys_exit h8 grind,
+              not_eq 98 sys_clone h8 grind, eq8 98 sys_futex h8 refl, ok_op) refl)
+      | inr c10 ↦ elim c10 [
+        -- 231 -> 94 (exit_group)
+        inl w231 ↦
+          let h8 : w 8 ≡ 94 = inv_231 (w 8) (hx ∙ ap some w231) in
+          boom (rw (eq8 94 sys_exit_group h8 refl) refl)
+      | inr c11 ↦ elim c11 [
+        -- 1 -> 64 (write)
+        inl w1 ↦
+          let h8 : w 8 ≡ 64 = inv_1 (w 8) (hx ∙ ap some w1) in
+          boom (rw (not_eq 64 sys_exit_group h8 grind, not_eq 64 sys_exit h8 grind,
+              not_eq 64 sys_clone h8 grind, not_eq 64 sys_futex h8 grind,
+              not_eq 64 sys_rt_sigprocmask h8 grind, not_eq 64 sys_mmap h8 grind,
+              not_eq 64 sys_munmap h8 grind, not_eq 64 AArch64.Linux.Abi.sys_mprotect h8 grind,
+              not_eq 64 sys_mremap h8 grind, eq8 64 sys_write h8 refl) refl)
+      | inr c12 ↦ elim c12 [
+        -- 14 -> 135 (rt_sigprocmask: stack probe or SIG_BLOCK)
+        inl w14 ↦
+          let h8 : w 8 ≡ 135 = inv_14 (w 8) (hx ∙ ap some w14) in
+          by_test (eqb (w 0) 3)
+            (λ h0.
+              let pr = probe_call host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 h8 h0 in
+              let e0 : (tx t 0 == 3 # 64) ≡ true = tx_eq t 0 3 (3 # 64) (grind h0) refl in
+              let e2 : (tx t 2 == 0 # 64) ≡ true = tx_eq t 2 0 (0 # 64) (grind pr) refl in
+              let e3 : (tx t 3 == 8 # 64) ≡ true = tx_eq t 3 8 (8 # 64) (grind pr) refl in
+              boom (rw (not_eq 135 sys_exit_group h8 grind, not_eq 135 sys_exit h8 grind,
+                  not_eq 135 sys_clone h8 grind, not_eq 135 sys_futex h8 grind,
+                  eq8 135 sys_rt_sigprocmask h8 refl, e0, e2, e3) refl))
+            (λ h0.
+              let mc = mask_call host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 h8 h0 in
+              let args = mask_args w mc.2 in
+              let r0 : w 0 ≡ 0 = grind (mc.1, args.0) in
+              let e0 : (tx t 0 == SIG_BLOCK) ≡ true = tx_eq t 0 0 SIG_BLOCK r0 refl in
+              let e2 : (tx t 2 == 0 # 64) ≡ true = tx_eq t 2 0 (0 # 64) args.2 refl in
+              let e3 : (tx t 3 == sigset_size # 64) ≡ true = tx_eq t 3 8 (sigset_size # 64) args.3 refl in
+              let mt = matched host e st in
+              let ended : m.ended ≡ none = mt.running (rw (st) refl) in
+              let at : m.tasks i ≡ ready r = subst (λ v. TaskIs host v r (m.tasks i)) wait (mt.tasks i t found) in
+              let svc = sv.1 ∙ ap some mc.0 in
+              let fo = found_of host follows i before steps ended at svc in
+              let fw : find_transfer itself mask_row w (seen_by m.memory i) ≡ some (mask_transfer w) =
+                  fo.1 ∙ ap some (mask_found w (seen_by m.memory i) fo.0 args.1 fo.1) in
+              let fd : found_in (seen_by m.memory i) (finds_transfer (find_transfer itself mask_row w))
+                  ≡ transfers (mask_transfer w) = rw (fw) refl in
+              let buf : (n : ℕ) → n < 8 → host.is_loaded (w 1 + n) || m.mapped (w 1 + n) ≡ true = λ n lt.
+                  pinned_byte host follows i before (w 1 + n) steps ended at svc fd (grind lt) in
+              let w1lo : w 1 + 0 < 2 ^ 62 = lo_of host follows lk mt (w 1 + 0) (buf 0 grind) in
+              let w1eq : toNat (tx t 1) ≡ w 1 = sym (reg_is t 1 (tx t 1) refl) in
+              let rd : Mem-canRead p.mem (tx t 1) 8 ≡ true =
+                  can_read_of p.mem (tx t 1) 8 (λ j lt.
+                    let sum_lt : toNat (tx t 1) + j < 2 ^ 64 = grind (w1lo, w1eq, lt) in
+                    let b_eq : toNat (add (tx t 1) (j # 64)) ≡ w 1 + j =
+                        add_small (tx t 1) j sum_lt ∙ rw (w1eq) refl in
+                    mt.readable (add (tx t 1) (j # 64)) (rw (b_eq) (buf j lt))) in
+              boom (rw (not_eq 135 sys_exit_group h8 grind, not_eq 135 sys_exit h8 grind,
+                  not_eq 135 sys_clone h8 grind, not_eq 135 sys_futex h8 grind,
+                  eq8 135 sys_rt_sigprocmask h8 refl, e0, e2, e3, rd, or_r _) (or_r _)))
+      | inr w271 ↦
+          -- 271 -> 73 (ppoll)
+          let h8 : w 8 ≡ 73 = inv_271 (w 8) (hx ∙ ap some w271) in
+          let pc = poll_call host.image host.is_loaded host.is_loaded_writable r sv.0 sv.2 h8 in
+          let pa = poll_args w pc.1 in
+          let e3 : (tx t 3 == 0 # 64) ≡ true = tx_eq t 3 0 (0 # 64) pa.1 refl in
+          boom (rw (not_eq 73 sys_exit_group h8 grind, not_eq 73 sys_exit h8 grind,
+              not_eq 73 sys_clone h8 grind, not_eq 73 sys_futex h8 grind,
+              not_eq 73 sys_rt_sigprocmask h8 grind, not_eq 73 sys_mmap h8 grind,
+              not_eq 73 sys_munmap h8 grind, not_eq 73 AArch64.Linux.Abi.sys_mprotect h8 grind,
+              not_eq 73 sys_mremap h8 grind, not_eq 73 sys_write h8 grind,
+              not_eq 73 sys_rt_sigaction h8 grind, not_eq 73 sys_prlimit64 h8 grind,
+              not_eq 73 sys_sysinfo h8 grind, not_eq 73 sys_sched_yield h8 grind,
+              eq8 73 sys_ppoll h8 refl, e3) refl)
+      ] ] ] ] ] ] ] ] ] ] ] ] ]
