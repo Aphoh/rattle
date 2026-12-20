@@ -243,10 +243,14 @@ byte-specific proofs and rerun the native tests on the new file.
    The proof assumes the caller frame, a disjoint output slice shorter
    than 2^63 bytes, ignored SIGPIPE, and a host that supplies a modeled
    reply for each request. The startup proof establishes ignored SIGPIPE
-   at main entry. Composing the decoder return with the loop head,
-   executing cleanup through process exit, completing the decoder
-   error return, and establishing the final cursors from the remaining
-   native decoder paths remain open.
+   at main entry. A composed theorem follows the accepted trailer at
+   `0x41bd18` through the decoder's ABI return, the caller's slice
+   setup, and all stdout writes to cleanup. On a write failure, the
+   concatenated chunks and the remaining suffix still equal the decoded
+   list. The composition keeps the trailer, caller-frame, readable
+   output, and host-reply premises. Executing cleanup through process
+   exit, completing the decoder error return, and establishing the
+   final cursors from the remaining native decoder paths remain open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
    linked instructions against MIR one operation at a time. Compose the
    checks through branches, calls, loops, and the runtime. Two strict
