@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Connect the successful decoder's exact returned bytes to the caller's stdout request.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, readBytes
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem, Mem-perm, Mem-read8, Mem-read64, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_add, add_zero
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌^◌
+from Rattle.checksum.specs use byte
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, eqBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
+use X86.Std.BitVec
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use some
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.AdlerLoop use Slice
+from ZipGraceChecksumBlock.AdlerTrailerEntry use TrailerStack
+from ZipGraceChecksumBlock.DecoderSuccessReturn use ReturnFrame
+from ZipGraceChecksumBlock.DecoderVerifiedReturn use process_returns_verified_output
+from ZipGraceChecksumBlock.EnterBlock use block_base
+from ZipGraceChecksumBlock.MainDecoderResult use ResultFrame
+from ZipGraceChecksumBlock.MainStdoutRequest use StdoutLayout, requests_returned_bytes
+from ZipGraceChecksumBlock.ReturnBlock use CallWords
+from ZipGraceChecksumBlock.TrailerComplete use TrailerAccess, accepts_output
+from ZipGraceMainEntry use TextIntact
+from ZipGraceWriteCall.Process use writing
+
+read_decoded : (m : Mem (Unit {0})) → (base : Bits 64) → (bytes : List ℕ) →
+    ((i : ℕ) → i < length bytes → toNat (Mem-read8 m (base + i # 64)) ≡ byte bytes i) →
+    readBytes m base (length bytes) ≡ map (λ n. n # 8) bytes
+unfolding readBytes BitVec.toNat BitVec.ofNat
+read_decoded m base [] exact = refl
+read_decoded m base (x ∷ xs) exact =
+    let here = ap (λ a. toNat (Mem-read8 m a)) (sym (add_zero base)) ∙ exact 0 omega in
+    let head = BitVec.ext (Mem-read8 m base) (x # 8) (grind only (here, BitVec.toNat_lt (Mem-read8 m base))) in
+    let tail = read_decoded m (base + 1 # 64) xs (λ i small.
+        ap (λ a. toNat (Mem-read8 m a)) (add_add base 1 i) ∙
+            (let next : 1 + i ≡ suc i = omega in rw next (exact (suc i) (omega small)))) in
+    λ j. head j ∷ tail j
+
+abbrev pub caller_top : LinuxState → Bits 64
+caller_top s = s.sp + 3968 # 64
+
+pub record StdoutCaller (s : LinuxState) (addr count : Bits 64) : Type 0 where
+    pub aligned : toNat (caller_top s) % 16 ≡ 0
+    pub high : 0x4383f0 < toNat (caller_top s)
+    pub roof : toNat (caller_top s) + 1680 < 2 ^ 64
+    pub writable : (i : ℕ) → i < 1680 → Mem-perm s.mem (caller_top s + i # 64) ≡ some Perm-rw
+    pub below : (i : ℕ) → i < 16 → Mem-perm s.mem (caller_top s - 16 # 64 + i # 64) ≡ some Perm-rw
+    pub data_away : (i : ℕ) → i < toNat count → Outside (caller_top s - 16 # 64) 1696 (addr + i # 64)
+
+pub process_requests_decoded_stdout :
+    (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running →
+    (consumed produced output capacity result previous : Bits 64) → (bytes : List ℕ) → (words : CallWords) →
+    Mem-read64 s.mem (s.sp + 2536 # 64) ≡ 0 # 64 →
+    Mem-read64 s.mem (s.sp + 2544 # 64) ≡ consumed →
+    Mem-read64 s.mem (s.sp + 2552 # 64) ≡ produced →
+    TrailerStack s → TrailerAccess s consumed → Slice s output bytes →
+    ReturnFrame s result output capacity previous words →
+    toNat produced ≡ length bytes → toNat produced ≤ toNat capacity →
+    (capacity ≡ produced → previous ≡ produced) →
+    accepts_output s consumed bytes ≡ true →
+    ((i : ℕ) → i < length bytes → Outside (block_base s) (128 + 3860) (output + i # 64)) →
+    ((i : ℕ) → i < length bytes → Outside result 24 (output + i # 64)) →
+    words.x30 ≡ 0x412a7c # 64 → result ≡ caller_top s + 1552 # 64 →
+    (output == 0 # 64) ≡ false → (produced == 0 # 64) ≡ false →
+    StdoutCaller s output produced →
+    (trap : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (singleProcWith mask s) events (writing mask trap (map (λ b. b # 8) bytes)) ×
+    (readBytes trap.mem output (toNat produced) ≡ map (λ b. b # 8) bytes)
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+process_requests_decoded_stdout mask l ok s text pc running consumed produced output capacity result previous bytes words
+    reservoir cursor count stack access slice frame span within prior good free_stack free_result
+    link output_slot nonnull nonempty caller =
+    let (t, decoded_events, returned_steps, done) = process_returns_verified_output mask l ok s text pc running
+        consumed produced output capacity result previous bytes words reservoir cursor count stack access slice frame
+        span within prior good free_stack free_result in
+    let text_t : TextIntact l t = λ a lo hi.
+        done.cells a (grind only (hi, frame.room, frame.roof, BitVec.toNat_lt a, BitVec.toNat_lt s.sp))
+            (grind only (hi, frame.result_away, frame.result_roof, frame.room, BitVec.toNat_lt a)) ∙ text a lo hi in
+    let sp = done.sp in
+    let base = caller_top s in
+    let pointer_address = ap (λ a. a + 1552 # 64) sp ∙ sym output_slot in
+    let capacity_address = ap (λ a. a + 1560 # 64) sp ∙ sym (add_add base 1552 8) ∙ ap (λ a. a + 8 # 64) (sym output_slot) in
+    let length_address = ap (λ a. a + 1568 # 64) sp ∙ sym (add_add base 1552 16) ∙ ap (λ a. a + 16 # 64) (sym output_slot) in
+    let rf : ResultFrame t output capacity produced = record {
+        aligned = rw sp caller.aligned; room = rw sp (omega caller.high); roof = rw sp caller.roof;
+        writable = λ i small. done.all_permissions (t.sp + i # 64) ∙ (rw sp (caller.writable i small));
+        pointer_word = ap (Mem-read64 t.mem) pointer_address ∙ done.pointer_word;
+        capacity_word = ap (Mem-read64 t.mem) capacity_address ∙ done.capacity_word;
+        count_word = ap (Mem-read64 t.mem) length_address ∙ done.result_length;
+    } in
+    let geometry : StdoutLayout t output produced = record {
+        high = rw sp caller.high;
+        below = λ i small. done.all_permissions (t.sp - 16 # 64 + i # 64) ∙ (rw sp (caller.below i small));
+        data_away = λ i small. rw sp (caller.data_away i small);
+    } in
+    let (trap, output_events, requested, output_bytes, _) = requests_returned_bytes mask l ok t text_t (done.pc ∙ link)
+        done.running output capacity produced nonnull nonempty rf geometry in
+    let bytes_equal = read_decoded trap.mem output bytes (λ i small.
+        ap toNat (output_bytes i (subst (λ n. i < n) (sym span) small)) ∙ done.contents i small) in
+    let exact = ap (readBytes trap.mem output) span ∙ bytes_equal in
+    let events = decoded_events ++ output_events in
+    let trace = procSteps_trans returned_steps requested in
+    (trap, events, subst (λ payload. ProcSteps (singleProcWith mask s) events (writing mask trap payload))
+        exact trace, exact)

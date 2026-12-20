@@ -228,9 +228,14 @@ byte-specific proofs and rerun the native tests on the new file.
    capacity and initialized-length invariant, preserved ABI frame, and
    disjoint output, stack, and caller result regions. Its process-level
    wrapper takes no syscall transitions and preserves the single-thread
-   process through this successful tail. The error return and the link
-   from the remaining native decoder paths to the final cursors remain
-   open.
+   process through this successful tail. For a nonempty successful
+   output, a composed theorem follows the native caller to its first
+   Linux stdout write request and identifies the entire offered byte
+   list with the supplied decoded slice. It also checks the error tag's
+   path to the allocator release request or the zero-capacity bypass.
+   Linux write replies, process exit, the complete error return, and the
+   link from the remaining native decoder paths to the final cursors
+   remain open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
    linked instructions against MIR one operation at a time. Compose the
    checks through branches, calls, loops, and the runtime. Two strict
