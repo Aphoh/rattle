@@ -1,0 +1,1595 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Machine-level proof of `rt_f0`'s try-lock `casal` block (0x410f08..0x411044 / 0x411508):
+-- allocates `v16`/`v17`, executes `casal w10(=0), w11(=1), [x9(=0x43fff0)]`, and branches to:
+--   - `0x411044` (`AtFlushBody`, lock acquired, `v16`/`v17` live at `[sp+272..sp+304)`)
+--   - `0x411508` (`AtBlockW`, lock contended, `v26`/`v17`/`v16` freed, `no_slots` restored).
+use AArch64.Memory.{Mem-read64, Mem-read8, vmMetaUnit}
+use AArch64.Ops.{ConditionHolds, M32, NE, X64}
+use AArch64.Proofs.Sym.{AllKnown, Fits, applyW, gam, rel, val}
+use AArch64.State.{writeRegs}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{
+    Bool, List, [], addBits, addNat, eqBits, false, modNat, none, some, subBits, subNat, true,
+    ◌#◌, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌^◌, ◌≤◌, ◌∷◌
+}
+from Arm64Refinement.ArithLoop1 use
+    Read64, SavedCallee, fetched_at, frame_after_stack_writes, frame_no_image, fstart_of,
+    outside_slot, read64_of_bytes, read64_of_stands, read64_preserved, read8_applyW_outside,
+    saved_preserved, stands_keep_outside, stands_keep_outside_frame
+from Arm64Refinement.ArithLoop1Sym use symAt
+from Arm64Refinement.ArithMir1 use arith_ctx, arith_types
+from Arm64Refinement.ArithSeg2 use AtTryLock, read32_of_read64
+from Arm64Refinement.BlockW use AtBlockW
+from Arm64Refinement.ArithSeg2Mir use blockW_tree
+from Arm64Refinement.ArithSeg2Sym use
+    decode_410c48, p_plain, run_pre_casal, s_pre_casal, s_pre_casal_fields
+from Arm64Refinement.ArithTryLockMir use
+    after16, after17, after26, after_cas20, flush_body, tail17, trylock_alloc16, trylock_alloc17,
+    trylock_hit_alloc26, trylock_hit_free26, trylock_miss_alloc26, trylock_miss_free26,
+    trylock_to_cas20, with16, with17, with18, with19, with20, with21, with22, with23, with24, with25,
+    with26, with27, with28, with29
+from Arm64Refinement.ArithTryLockSym use
+    fl_tl, p_hit2, p_hit3, p_miss2, p_miss3, p_trylock, run_tl_cmp, run_tl_hit1, run_tl_hit2,
+    run_tl_hit3, run_tl_miss1, run_tl_miss2, run_tl_miss3, s_pre_casal_ws, s_tl_at, s_tl_cmp, s_tl_hit1,
+    s_tl_hit2, s_tl_hit3, s_tl_miss1, s_tl_miss2, s_tl_miss3, s_tl_set, step_tl_cset,
+    tl_hit1_fields, tl_hit2_fields, tl_hit3_fields, tl_miss1_fields, tl_miss2_fields,
+    tl_miss3_fields, tl_ne
+from Arm64Refinement.ArithWords use
+    HasArithWords, all_code, arithPlanAt, arith_frame, arith_low, fits_frame_at, safe_frame_at
+from Arm64Refinement.AtomicRmw use by_casal32_slots
+from Arm64Refinement.AtomicRun use grows_then, stays_shared, updates_then
+from Arm64Refinement.Convention use aapcs64, arm64
+from Arm64Refinement.Processor use grants_write, lift
+from Arm64Refinement.Run use Stands, shape_of
+from Arm64Refinement.SymRun use SafePlan, by_sym, by_sym_step
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsWellFormed, is_private, own_part
+from RattleFunction.Frames use frames_after, storage_frame
+from RattleFunction.Function use BothMoved, CallSite, IsEntry, routine_of
+from RattleFunction.Operations use IsShared, at_builtin, perform_local, resumed
+from RattleFunction.Processor use Cpu, Rights, Routine, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, Slots, Start, no_slots, private_unless_owned, with_slot, with_slot_here
+from RattleFunction.Proofs.Moves use frame_after_allocation, frame_after_free, from_done, may_follow_slot
+from RattleFunction.Simulation use Reaches, State, TablesGrow, plain_rights, the_cache
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use end_of, in_range, overlap, range
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Syntax use u32, u8
+from RattleLanguage.Value use BlockId, Pointer, int, ptr, uninit
+from RattleMachine.Thread use Caller, Computation
+from RattleMemory.Memory use Block, Memory, deallocate, is_stack, new_block, pointer_into, stack
+from RattleMemory.Result use done, impossible, undefined
+from RattleTrees.Proofs.Tree use root-node
+from native.Bool use eqb
+from std.Bool use ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Generic `Reaches.by_memory` step for `allocate_stack size align` at `address`.
+mod _ (room : Routine → ℕ) (setting : Setting) {Goal : State (arm64 room) → Type 0} where
+  pub by_alloc_slot :
+      {now : State (arm64 room)} {fstart : Start setting} {slots : Slots}
+      {next : Pointer → Computation} {callers : List Caller}
+      (address size align : ℕ)
+      → now.thread ≡ at_builtin (on_memory (allocate_stack size align)) next callers
+      → setting.stack.start < fstart.top
+      → address % align ≡ 0
+      → fstart.top ≤ end_of setting.stack
+      → RattleFunction.Agreement.lies_on (range setting.stack.start (fstart.top - setting.stack.start)) (range address size) ≡ true
+      → ((id : BlockId) (part : Block) → slots id ≡ some part → overlap part.addresses (range address size) ≡ false)
+      → InFrame fstart ((the_cache (arm64 room) setting).Describes now.tables) slots now.memory now.cpu.bytes
+      → ((after_s : State (arm64 room)) (id : BlockId)
+          → let blk = new_block stack (range address size) λ _. uninit in
+            let p = pointer_into id address in
+            after_s.thread ≡ resumed (next p) callers
+            → after_s.cpu ≡ now.cpu
+            → after_s.tables ≡ now.tables
+            → now.steps < after_s.steps
+            → now.instructions ≡ after_s.instructions
+            → slots id ≡ none
+            → Grows setting now.memory after_s.memory
+            → InFrame fstart ((the_cache (arm64 room) setting).Describes after_s.tables) (with_slot slots id (some blk)) after_s.memory after_s.cpu.bytes
+            → after_s.frames ≡ storage_frame size align ∷ now.frames
+            → Reaches (arm64 room) setting Goal after_s)
+      → Reaches (arm64 room) setting Goal now
+  by_alloc_slot {now} {fstart} {slots} {next} {callers} address size align th_eq has_room aligned top_fits on_fr apart frame rest =
+      Reaches.assumes λ valid.
+      let on_st : RattleFunction.Agreement.lies_on setting.stack (range address size) ≡ true =
+          grind (has_room, on_fr, top_fits) in
+      Reaches.by_memory {o = allocate_stack size align} th_eq address on_st
+        (λ skipped imp.
+          let r = frame_after_allocation frame valid.0 address size align skipped has_room aligned top_fits on_fr apart in
+          absurd (grind_qf only (sym r.2 ∙ imp)))
+        (λ skipped answer mem_a perf.
+          let r = frame_after_allocation frame valid.0 address size align skipped has_room aligned top_fits on_fr apart in
+          let pair_eq : ◌≡◌ {A = Pointer × Memory} (answer, mem_a) (pointer_into r.0 address, r.1) =
+              from_done _ _ (sym perf ∙ r.2) in
+          let p_eq : answer ≡ pointer_into r.0 address = ap (λ x. x.0) pair_eq in
+          let m_eq : mem_a ≡ r.1 = ap (λ x. x.1) pair_eq in
+          let blk = new_block stack (range address size) λ _. uninit in
+          let fresh_slot : slots r.0 ≡ none =
+              elim (slots r.0) as (λ o. slots r.0 ≡ o → slots r.0 ≡ none) [
+                | none ↦ λ h. h
+                | some b ↦ λ h.
+                    let own_none : own_part setting now.memory r.0 ≡ none = rw r.3 refl in
+                    let own_some : own_part setting now.memory r.0 ≡ some b =
+                        frame.blocks r.0 ∙ rw h refl in
+                    absurd (grind_qf only (sym own_none ∙ own_some))
+              ] refl in
+          rest _ r.0
+            (ap (λ p. resumed (next p) callers) p_eq)
+            refl refl omega refl fresh_slot
+            (subst⁻¹ (λ m. Grows setting now.memory m) m_eq r.5)
+            (subst⁻¹ (λ m. InFrame fstart ((the_cache (arm64 room) setting).Describes now.tables) (with_slot slots r.0 (some blk)) m now.cpu.bytes) m_eq r.6)
+            (ap (λ t. frames_after t now.frames) th_eq))
+
+  -- `deallocate` never returns `impossible`.
+  dealloc_not_imp : (m : Memory) (p : Pointer) (size : ℕ)
+      → ¬ (deallocate m p size is_stack ≡ impossible)
+  dealloc_not_imp m p size e =
+      elim p.provenance as (λ pr. deallocate m (record p { provenance = pr }) size is_stack ≡ impossible → ⊥) [
+        | RattleLanguage.Value.no_provenance ↦ λ h0. absurd (grind_qf only h0)
+        | RattleLanguage.Value.to_function _ _ ↦ λ h0. absurd (grind_qf only h0)
+        | RattleLanguage.Value.to_c_function _ _ ↦ λ h0. absurd (grind_qf only h0)
+        | RattleLanguage.Value.to_table _ _ ↦ λ h0. absurd (grind_qf only h0)
+        | RattleLanguage.Value.to_block id ↦ λ h0.
+            elim (native.List.get_elem? m id) as (λ o. native.List.get_elem? m id ≡ o → deallocate m (record p { provenance = RattleLanguage.Value.to_block id }) size is_stack ≡ impossible → ⊥) [
+              | none ↦ λ eo h1. absurd (grind_qf only (rw eo at h1))
+              | some blk ↦ λ eo h1.
+                  let h2 = rw eo at h1 in
+                  by_test (blk.live && RattleLanguage.Bytes.is_inside (range p.address size) blk.addresses)
+                    (λ y1.
+                      let h3 = rw y1 at h2 in
+                      by_test (std.Bool.not (RattleLanguage.Options.any (overlap (range p.address size)) blk.holes))
+                        (λ y2.
+                          let h4 = rw y2 at h3 in
+                          by_test (eqb size blk.addresses.size && is_stack blk.kind)
+                            (λ y3. absurd (grind_qf only (rw y3 at h4)))
+                            (λ n3. absurd (grind_qf only (rw n3 at h4))))
+                        (λ n2. absurd (grind_qf only (rw n2 at h3))))
+                    (λ n1. absurd (grind_qf only (rw n1 at h2)))
+            ] refl h0
+      ] e
+
+  -- Generic `Reaches.by_memory` step for `free_stack (pointer_into id address) size`.
+  pub by_free_slot :
+      {now : State (arm64 room)} {fstart : Start setting} {slots : Slots}
+      {next : Unit {0} → Computation} {callers : List Caller}
+      (id : BlockId) (part : Block) (address size : ℕ)
+      → slots id ≡ some part
+      → RattleFunction.Agreement.lies_on setting.stack (range address size) ≡ true
+      → now.thread ≡ at_builtin (on_memory (free_stack (pointer_into id address) size)) next callers
+      → InFrame fstart ((the_cache (arm64 room) setting).Describes now.tables) slots now.memory now.cpu.bytes
+      → ((after_s : State (arm64 room))
+          → after_s.thread ≡ resumed (next tt) callers
+          → after_s.cpu ≡ now.cpu
+          → after_s.tables ≡ now.tables
+          → now.steps < after_s.steps
+          → now.instructions ≡ after_s.instructions
+          → Grows setting now.memory after_s.memory
+          → InFrame fstart ((the_cache (arm64 room) setting).Describes after_s.tables) (with_slot slots id none) after_s.memory after_s.cpu.bytes
+          → after_s.frames ≡ std.List.drop 1 now.frames
+          → Reaches (arm64 room) setting Goal after_s)
+      → Reaches (arm64 room) setting Goal now
+  by_free_slot {now} {fstart} {slots} {next} {callers} id part address size is_slot on_st th_eq frame rest =
+      Reaches.by_memory {now = now} {o = free_stack (pointer_into id address) size} th_eq tt
+        (may_follow_slot frame id part is_slot address size, on_st)
+        (λ skipped imp.
+          elim (deallocate now.memory (pointer_into id address) size is_stack) as (λ r.
+              deallocate now.memory (pointer_into id address) size is_stack ≡ r
+              → perform_local now.memory (free_stack (pointer_into id address) size) tt skipped ≡ impossible
+              → ⊥) [
+            | done _ ↦ λ eq h. absurd (grind_qf only (rw eq at h))
+            | undefined ↦ λ eq h. absurd (grind_qf only (rw eq at h))
+            | impossible ↦ λ eq _. dealloc_not_imp now.memory (pointer_into id address) size eq
+          ] refl imp)
+        (λ skipped _ mem_a perf.
+          elim (deallocate now.memory (pointer_into id address) size is_stack) as (λ r.
+              deallocate now.memory (pointer_into id address) size is_stack ≡ r
+              → perform_local now.memory (free_stack (pointer_into id address) size) tt skipped ≡ done (tt, mem_a)
+              → Reaches (arm64 room) setting Goal (record (RattleFunction.Simulation.after_step (arm64 room) setting now (resumed (next tt) callers) mem_a) {
+                  touched = RattleFunction.Operations.touched_after (RattleMachine.World.plain_access (free_stack (pointer_into id address) size) tt) now.touched })) [
+            | done m' ↦ λ eq h.
+                let meq : mem_a ≡ m' = ap (λ x. x.1) (from_done {A = Unit {0} × Memory} _ _ (sym (rw eq at h))) in
+                let fr = frame_after_free frame id part is_slot address size m' eq in
+                rest _ refl refl refl omega refl
+                  (subst⁻¹ (λ m. Grows setting now.memory m) meq fr.1)
+                  (subst⁻¹ (λ m. InFrame fstart ((the_cache (arm64 room) setting).Describes now.tables) (with_slot slots id none) m now.cpu.bytes) meq fr.0)
+                  (ap (λ t. frames_after t now.frames) th_eq)
+            | undefined ↦ λ eq h. absurd (grind_qf only (rw eq at h))
+            | impossible ↦ λ eq _. absurd (dealloc_not_imp now.memory (pointer_into id address) size eq)
+          ] refl perf)
+
+-- `Fits` / `SafePlan` for `above = 272` (below live stack slots `v16`/`v17` at `[sp+272..sp+304)`).
+mod _ (setting : Setting) (memory : Memory) (rights : Rights) (cpu : Cpu Arm64Refinement.Processor.Registers)
+    (wf : IsWellFormed setting memory cpu.bytes)
+    (free272 : (id : BlockId) (blk : Block) → own_part setting memory id ≡ some blk
+        → RattleFunction.Agreement.lies_on (range (Bits.toNat cpu.registers.sp + 272) (end_of setting.stack - (Bits.toNat cpu.registers.sp + 272))) blk.addresses ≡ true)
+    (writes : (a : ℕ) → is_private setting memory a ≡ true → grants_write rights a ≡ true)
+    (sp_lo : setting.stack.start ≤ Bits.toNat cpu.registers.sp)
+    (sp_hi : Bits.toNat cpu.registers.sp + arith_frame ≤ end_of setting.stack)
+    (stack_high : arith_low ≤ setting.stack.start) where
+
+  sp_roof272 : Bits.toNat cpu.registers.sp + 272 < 2 ^ 64
+  sp_roof272 =
+      let mapped = wf.is_mapped (Bits.toNat cpu.registers.sp + 271) (grind (sp_lo, sp_hi)) in
+      omega (mapped.1, sp_lo)
+
+  in_272 : (a : ℕ) → Bits.toNat cpu.registers.sp ≤ a → a < Bits.toNat cpu.registers.sp + 272
+      → (is_private setting memory a ≡ true) × (setting.image.bytes a ≡ none)
+  in_272 a lo hi =
+      let on_st : in_range setting.stack a ≡ true = grind (sp_lo, sp_hi, lo, hi) in
+      let priv : is_private setting memory a ≡ true =
+          private_unless_owned setting memory cpu.bytes a wf on_st
+            (λ id blk found has.
+              let g : Bits.toNat cpu.registers.sp + 272 ≤ a = grind (free272 id blk found, has) in
+              absurd (omega (g, hi))) in
+      let ni : setting.image.bytes a ≡ none =
+          frame_no_image setting memory cpu.bytes wf a on_st in
+      (priv, ni)
+
+  perm_272 : (i : ℕ) → i < 0 + 272
+      → AArch64.Memory.Mem-perm (lift setting.image rights cpu []).mem (cpu.registers.sp - 0 # 64 + i # 64) ≡ some AArch64.Memory.Perm-rw
+  unfolding AArch64.Memory.Mem-perm AArch64.Memory.cellPerm AArch64.Memory.Perm-rw
+      lift Arm64Refinement.Processor.perm BitVec.toNat BitVec.add BitVec.sub BitVec.ofNat
+  perm_272 i hi =
+      let a_eq : Bits.toNat (cpu.registers.sp - 0 # 64 + i # 64) ≡ Bits.toNat cpu.registers.sp + i =
+          grind (sp_roof272, hi, BitVec.toNat_lt cpu.registers.sp) in
+      let fr = in_272 (Bits.toNat cpu.registers.sp + i) omega (omega hi) in
+      rw (a_eq, fr.1, writes _ fr.0) refl
+
+  pub fits_272 : (known : List (AArch64.Proofs.Sym.Val × AArch64.Ops.MemWidth × Bits 64))
+      → HasArithWords setting.image
+      → Bits.toNat cpu.registers.sp % 16 ≡ 0
+      → AllKnown (lift setting.image rights cpu []) known
+      → Fits (record (arithPlanAt [] [] known) { above = 272 }) (lift setting.image rights cpu [])
+  unfolding arithPlanAt lift AArch64.Proofs.Sym.AllRw AArch64.Proofs.Sym.AllRo
+  fits_272 known has_words aligned known_ok = record {
+    aligned = aligned;
+    room = omega;
+    roof = sp_roof272;
+    frame = perm_272;
+    code = all_code setting.image rights has_words cpu [];
+    rws = tt;
+    ros = tt;
+    known = known_ok;
+    tls_roof = grind (BitVec.toNat_lt cpu.registers.tpidr);
+    tls_rw = λ i hi. absurd (omega hi);
+    tls_low = λ h. absurd (omega h);
+    tls_frame = λ h. absurd (omega h);
+    tls_out = λ h. absurd (omega h);
+  }
+
+  pub safe_272 : (known : List (AArch64.Proofs.Sym.Val × AArch64.Ops.MemWidth × Bits 64))
+      → SafePlan (record (arithPlanAt [] [] known) { above = 272 }) (lift setting.image rights cpu []) setting.image rights
+  unfolding AArch64.Proofs.Sym.permV arithPlanAt val lift AArch64.Proofs.Sym.inRws AArch64.Proofs.Sym.inTls
+      AArch64.Proofs.Sym.inFrame BitVec.add BitVec.ofNat BitVec.toNat
+  safe_272 known (AArch64.Proofs.Sym.lit _) _ h _ _ = absurd (grind_qf only h)
+  safe_272 known (AArch64.Proofs.Sym.tls _) _ h _ _ = absurd (grind_qf only h)
+  safe_272 known (AArch64.Proofs.Sym.arg _) _ h _ _ = absurd (grind_qf only h)
+  safe_272 known (AArch64.Proofs.Sym.rel d) n h c fc =
+      let fo : (Bits.toNat c < Bits.toNat cpu.registers.sp) ⊎ (Bits.toNat cpu.registers.sp + 272 ≤ Bits.toNat c) =
+          by_test (native.Bool.ltb (Bits.toNat c) (Bits.toNat cpu.registers.sp))
+            (λ y. inl (grind_qf only y))
+            (λ nlo.
+              by_test (native.Bool.ltb (Bits.toNat c) (Bits.toNat cpu.registers.sp + 272))
+                (λ yhi.
+                  let fr = in_272 (Bits.toNat c) (grind_qf only nlo) (grind_qf only yhi) in
+                  absurd (grind_qf only (fc, fr.0, fr.1, writes (Bits.toNat c) fr.0)))
+                (λ nhi. inr (grind_qf only nhi))) in
+      grind (h, fo, sp_roof272, BitVec.toNat_lt cpu.registers.sp, BitVec.toNat_lt d, BitVec.toNat_lt c)
+
+any_at_tl : {A : Type 0} (p : A → Bool) (xs : List A) (i : ℕ) (x : A)
+    → native.List.get_elem? xs i ≡ some x → p x ≡ true → RattleLanguage.Options.any p xs ≡ true
+any_at_tl p [] Prim.Native.Nat.zero x e _ = absurd (grind_qf only e)
+any_at_tl p [] (Prim.Native.Nat.suc _) x e _ = absurd (grind_qf only e)
+any_at_tl p (y ∷ ys) Prim.Native.Nat.zero x e px = rw (std.Option.some-injective _ _ e, px) refl
+any_at_tl p (y ∷ ys) (Prim.Native.Nat.suc i) x e px =
+    rw (any_at_tl p ys i x e px) (by_test (p y) (λ h. rw h refl) (λ h. rw h refl))
+
+-- `Stands` on `gam b τ` preserves `now.cpu.bytes` outside `range sp_now 272` (for `n < 2^64`).
+stands_keep_outside_272 : (setting : Setting) (rights : Rights)
+    (memory : Memory) (old_cpu new_cpu : Cpu Arm64Refinement.Processor.Registers)
+    (b : AArch64.State.CpuState (Unit {0}) (Unit {0})) (τ : AArch64.Proofs.Sym.Sym) (sp_now : ℕ)
+    → b ≡ lift setting.image rights old_cpu []
+    → Stands setting.image rights new_cpu (gam b τ)
+    → IsWellFormed setting memory old_cpu.bytes
+    → IsWellFormed setting memory new_cpu.bytes
+    → ((n : ℕ) → n < 2 ^ 64 → in_range (range sp_now 272) n ≡ false
+        → Mem-read8 (applyW b τ.ws) (n # 64) ≡ Mem-read8 b.mem (n # 64))
+    → ((n : ℕ) → n < 2 ^ 64 → in_range (range sp_now 272) n ≡ false → new_cpu.bytes n ≡ old_cpu.bytes n)
+stands_keep_outside_272 setting rights memory old_cpu new_cpu b τ sp_now beq st wf_old wf_new mem_eq n n_lt out =
+    elim (setting.image.bytes n) as (λ o. o ≡ setting.image.bytes n → new_cpu.bytes n ≡ old_cpu.bytes n) [
+      | none ↦ λ ni.
+          stands_keep_outside setting rights old_cpu new_cpu b τ beq st n n_lt
+            (wf_old.has_bytes n) (wf_new.has_bytes n) (sym ni) (mem_eq n n_lt out)
+      | some v ↦ λ si.
+          wf_new.has_image n v (sym si) ∙ sym (wf_old.has_image n v (sym si))
+    ] refl
+
+-- `InFrame` is preserved when `cpu.bytes` only changes inside `[sp_now, sp_now + 272)` and all `slots` live at `≥ sp_now + 272`.
+pub frame_after_writes_272 : {setting : Setting} {fstart : Start setting} {Describes : RattleLanguage.Value.Provenance → Type 0}
+    {slots : Slots} {memory : Memory} {bytes new_bytes : ℕ → ℕ}
+    → InFrame fstart Describes slots memory bytes
+    → IsWellFormed setting memory bytes
+    → (sp_now : ℕ)
+    → setting.stack.start ≤ sp_now
+    → sp_now + arith_frame ≤ fstart.top
+    → fstart.top ≤ end_of setting.stack
+    → ((id : BlockId) (blk : Block) → slots id ≡ some blk → sp_now + 272 ≤ blk.addresses.start)
+    → ((a : ℕ) → a < 2 ^ 64 → in_range (range sp_now 272) a ≡ false → new_bytes a ≡ bytes a)
+    → InFrame fstart Describes slots memory new_bytes
+frame_after_writes_272 {setting} {fstart} {Describes} {slots} {memory} {bytes} {new_bytes}
+      frame wf sp_now sp_lo sp_hi top_hi slots_above kept =
+    let out_priv : (a : ℕ) → a < 2 ^ 64 → is_private setting memory a ≡ false → new_bytes a ≡ bytes a =
+        λ a a64 np.
+          kept a a64
+            (by_test (in_range (range sp_now 272) a)
+              (λ y.
+                let on_st : in_range setting.stack a ≡ true = grind (sp_lo, sp_hi, top_hi, y) in
+                let p : is_private setting memory a ≡ true =
+                    private_unless_owned setting memory bytes a wf on_st
+                      (λ id blk found has.
+                        elim (RattleFunction.Proofs.Frame.whose_block frame id blk found) [
+                          | inl is_sl ↦ absurd (grind (slots_above id blk is_sl, has, y))
+                          | inr is_old ↦ absurd (grind (fstart.stack_is_free id blk is_old, has, sp_hi, y))
+                        ]) in
+                absurd (grind_qf only (p, np)))
+              (λ n. n)) in
+    record {
+      agree = λ id blk a found hb.
+          let any_hb = any_at_tl (RattleFunction.Agreement.has_byte a) memory id blk found hb in
+          let a64 : a < 2 ^ 64 = omega (wf.is_mapped a (grind_qf only any_hb)).1 in
+          let np : is_private setting memory a ≡ false =
+              by_test (is_private setting memory a)
+                (λ y. absurd (grind_qf only (y, any_hb)))
+                (λ n. n) in
+          rw (out_priv a a64 np) (frame.agree id blk a found hb);
+      grows = frame.grows;
+      blocks = frame.blocks;
+      are_new = frame.are_new;
+      keeps_callers = λ a above was.
+          let a64 : a < 2 ^ 64 = omega (wf.is_mapped a (grind (sp_lo, sp_hi, top_hi, above))).1 in
+          kept a a64 (grind (sp_hi, above)) ∙ frame.keeps_callers a above was;
+    }
+
+-- State at `0x411044` (entering stdout flush body with lock held and `v16`/`v17` live at `[sp+272..sp+304)`).
+mod _ (room : Routine → ℕ) (setting : Setting) (site : CallSite) (start : State (arm64 room)) where
+  pub record AtFlushBody (e : IsEntry (arm64 room) setting site start) (now : State (arm64 room)) : Type 0 where
+    pub p : Pointer
+    pub p_at : p.address ≡ 0x43ffe8
+    pub p_sh : IsShared now.memory p
+    pub id16 : BlockId
+    pub id17 : BlockId
+    pub id_ne : eqb id16 id17 ≡ false
+    pub prev : Locals
+    pub v8 : ℕ
+    pub v8_lt : v8 < 256
+    pub prev_v8 : prev 8 ≡ some (int u8 (pos v8))
+    pub prev_9 : prev 9 ≡ some (ptr p)
+    pub prev_27 : prev 27 ≡ some (ptr (record p { address = 0x43fff0 }))
+    pub prev_28 : prev 28 ≡ some (ptr (record p { address = 0x440000 }))
+    pub thread_eq : now.thread ≡ resumed
+        (RattleDenotation.Denotation.run_body arith_ctx arith_types flush_body prev
+          RattleTrees.Tree.>>= tail17 (pointer_into id16 (Bits.toNat now.cpu.registers.sp + 272))
+                                      (pointer_into id17 (Bits.toNat now.cpu.registers.sp + 288)))
+        site.callers
+    pub pc_eq : now.cpu.registers.pc ≡ 0x411044 # 64
+    pub sp_eq : now.cpu.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64
+    pub x29_eq : now.cpu.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64
+    pub x27_eq : now.cpu.registers.regs (27 # 5) ≡ 0x43ffe8 # 64
+    pub x26_eq : now.cpu.registers.regs (26 # 5) ≡ 0x440000 # 64
+    pub saved : SavedCallee now.cpu.bytes (Bits.toNat now.cpu.registers.sp) start.cpu.registers
+    pub slot_v8 : Read64 now.cpu.bytes (Bits.toNat now.cpu.registers.sp + 24) (v8 # 64)
+    pub slot_lock : Read64 now.cpu.bytes (Bits.toNat now.cpu.registers.sp + 120) (0x43fff0 # 64)
+    pub in_frame : InFrame (fstart_of room setting site start e)
+        ((the_cache (arm64 room) setting).Describes now.tables)
+        (with_slot (with_slot no_slots id16 (some (new_block stack (range (Bits.toNat now.cpu.registers.sp + 272) 16) λ _. uninit)))
+                   id17 (some (new_block stack (range (Bits.toNat now.cpu.registers.sp + 288) 16) λ _. uninit)))
+        now.memory now.cpu.bytes
+    pub tables_grow : TablesGrow (arm64 room) setting start.tables now.tables
+    pub both_moved : BothMoved (arm64 room) setting start now
+    pub frames_eq : now.frames ≡ storage_frame 16 8 ∷ storage_frame 16 8 ∷ start.frames
+
+mod _ (room : Routine → ℕ) (setting : Setting)
+    (has_words : HasArithWords setting.image)
+    (has_room : (r : Routine) → arith_frame ≤ room r)
+    (stack_high : arith_low ≤ setting.stack.start)
+    (site : CallSite) (start : State (arm64 room))
+    (entry : IsEntry (arm64 room) setting site start) where
+
+  -- Helper: miss path `0x410f48..0x411508` after `casal` returned `v ≠ 0` and `v26`/`v17`/`v16` are freed.
+  trylock_miss_step :
+      {Goal : State (arm64 room) → Type 0}
+      {now : State (arm64 room)}
+      (lift_goal : (s : State (arm64 room)) → AtBlockW room setting site start entry s → Goal s)
+      (p : Pointer) (p_at : p.address ≡ 0x43ffe8) (p_sh : IsShared now.memory p)
+      (prev : Locals) (v8 : ℕ) (v8_lt : v8 < 256) (prev_v8 : prev 8 ≡ some (int u8 (pos v8)))
+      (prev_9 : prev 9 ≡ some (ptr p)) (tries : ℕ) (tries_le : tries ≤ 1000)
+      (prev_12 : prev 12 ≡ some (int u32 (pos tries)))
+      (v : Bits 64) (v_lt : Bits.toNat v < 2 ^ 32) (v_ne : eqb (Bits.toNat v) 0 ≡ false)
+      → now.thread ≡ resumed (blockW_tree prev) site.callers
+      → now.cpu.registers.pc ≡ 0x410f48 # 64
+      → now.cpu.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64
+      → now.cpu.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64
+      → now.cpu.registers.regs (27 # 5) ≡ 0x43ffe8 # 64
+      → now.cpu.registers.regs (10 # 5) ≡ v
+      → SavedCallee now.cpu.bytes (Bits.toNat now.cpu.registers.sp) start.cpu.registers
+      → Read64 now.cpu.bytes (Bits.toNat now.cpu.registers.sp + 24) (v8 # 64)
+      → Read64 now.cpu.bytes (Bits.toNat now.cpu.registers.sp + 40) (tries # 64)
+      → Read64 now.cpu.bytes (Bits.toNat now.cpu.registers.sp + 72) (0x43fff0 # 64)
+      → InFrame (fstart_of room setting site start entry) ((the_cache (arm64 room) setting).Describes now.tables) no_slots now.memory now.cpu.bytes
+      → TablesGrow (arm64 room) setting start.tables now.tables
+      → BothMoved (arm64 room) setting start now
+      → now.frames ≡ start.frames
+      → Reaches (arm64 room) setting Goal now
+  unfolding AllKnown p_trylock p_miss2 p_miss3 arithPlanAt
+      AArch64.Proofs.Sym.val AArch64.Memory.Mem-readSized AArch64.Memory.Mem-writeSized
+      AArch64.Ops.MemWidth-bytes lift gam applyW symAt s_tl_at
+      BitVec.toNat BitVec.add BitVec.ofNat BitVec.sub
+      AArch64.Proofs.Sym.AllRw AArch64.Proofs.Sym.AllRo AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.wrv
+      AArch64.State.writeRegs AArch64.Proofs.Sym.permV AArch64.Proofs.Sym.inFrame AArch64.Proofs.Sym.inTls
+  trylock_miss_step {Goal} {now} lift_goal p p_at p_sh prev v8 v8_lt prev_v8 prev_9 tries tries_le prev_12 v v_lt v_ne
+        th_eq pc_eq sp_eq x29_eq x27_eq x10_eq saved slot_v8 slot_tries slot_72 fr0 tg0 bm0 frames0 =
+      Reaches.assumes λ valid0.
+      let wf0 = valid0.0 in
+      let rights0 = plain_rights (arm64 room) setting now in
+      let b0 = lift setting.image rights0 now.cpu [] in
+      let fstart = fstart_of room setting site start entry in
+      let is_st = entry.is_call.passes in
+      let sp0 = Bits.toNat start.cpu.registers.sp in
+      let sp0_lo : setting.stack.start + arith_frame ≤ sp0 = omega (is_st.has_room, has_room (routine_of site)) in
+      let sp0_hi : sp0 ≤ end_of setting.stack = omega is_st.is_on_stack in
+      let sp_now = Bits.toNat now.cpu.registers.sp in
+      let sp_eq_nat : sp_now ≡ sp0 - arith_frame =
+          ap Bits.toNat sp_eq ∙ grind (sp0_lo, BitVec.toNat_lt start.cpu.registers.sp) in
+      let sp_lo : setting.stack.start ≤ sp_now = omega (sp0_lo, sp_eq_nat) in
+      let sp_hi : sp_now + arith_frame ≤ fstart.top = omega (sp0_lo, sp_eq_nat) in
+      let sp_roof : sp_now + arith_frame < 2 ^ 64 =
+          let mapped = wf0.is_mapped (sp_now + arith_frame - 1) (grind (sp_lo, sp_hi, sp0_hi)) in
+          omega (mapped.1, sp_lo) in
+      let sp_al : sp_now % 16 ≡ 0 = grind (is_st.is_aligned, sp0_lo, sp_eq_nat) in
+      let free0 : (id : BlockId) (blk : Block) → own_part setting now.memory id ≡ some blk
+            → RattleFunction.Agreement.lies_on (range fstart.top (end_of setting.stack - fstart.top)) blk.addresses ≡ true =
+          λ id blk found. fstart.stack_is_free id blk (sym (fr0.blocks id) ∙ found) in
+      let free272_0 : (id : BlockId) (blk : Block) → own_part setting now.memory id ≡ some blk
+            → RattleFunction.Agreement.lies_on (range (sp_now + 272) (end_of setting.stack - (sp_now + 272))) blk.addresses ≡ true =
+          λ id blk found. grind (free0 id blk found, sp_hi, sp0_hi) in
+      let writes0 : (k : ℕ) → is_private setting now.memory k ≡ true → grants_write rights0 k ≡ true =
+          λ k pk. grind_qf only pk in
+      let k72 : Mem-read64 b0.mem (now.cpu.registers.sp + 72 # 64) ≡ 0x43fff0 # 64 =
+          read64_of_bytes setting.image rights0 now.cpu (now.cpu.registers.sp + 72 # 64) (0x43fff0 # 64)
+            (omega sp_roof)
+            (λ j hj. frame_no_image setting now.memory now.cpu.bytes wf0 (Bits.toNat (now.cpu.registers.sp + 72 # 64) + j)
+              (grind (sp_lo, sp_hi, sp0_hi, sp_roof, hj)))
+            (subst⁻¹ (λ a. Read64 now.cpu.bytes a (0x43fff0 # 64)) (omega sp_roof) slot_72) in
+      let fits0 = fits_272 setting now.memory rights0 now.cpu wf0 free272_0 writes0 sp_lo (omega (sp_hi, sp0_hi)) stack_high
+          ((rel (72 # 64), X64, 0x43fff0 # 64) ∷ []) has_words sp_al (k72, tt) in
+      let safe0 = safe_272 setting now.memory rights0 now.cpu wf0 free272_0 writes0 sp_lo (omega (sp_hi, sp0_hi)) stack_high
+          ((rel (72 # 64), X64, 0x43fff0 # 64) ∷ []) in
+      let shape0 = shape_of setting.image rights0 {s = b0} (λ _. refl) in
+      let stands0 : Stands setting.image rights0 now.cpu (gam b0 (s_tl_at v)) =
+          λ fails.
+            let sp_z : now.cpu.registers.sp ≡ now.cpu.registers.sp + 0 # 64 =
+                BitVec.ext _ _ (omega (BitVec.toNat_lt now.cpu.registers.sp)) in
+            let regs_eq : now.cpu.registers.regs ≡ (gam b0 (s_tl_at v)).regs =
+                fun_ext λ r.
+                  by_test (r == 10 # 5)
+                    (λ y. let er : r ≡ 10 # 5 = BitVec.ext _ _ (grind_qf only y) in rw (y, er) x10_eq)
+                    (λ ne10.
+                      by_test (r == 27 # 5)
+                        (λ y. let er : r ≡ 27 # 5 = BitVec.ext _ _ (grind_qf only y) in rw (ne10, y, er) x27_eq)
+                        (λ ne27. rw (ne10, ne27) refl)) in
+            λ i. record (lift setting.image rights0 now.cpu fails) { regs = regs_eq i; pc = pc_eq i; sp = sp_z i } in
+      -- 1. `0x410f48..0x410f60` (6 instrs) + `0x410f60: cset x9, eq` (`ne = true`) + `0x410f64..0x410fb4` (9 instrs).
+      by_sym (aapcs64 room) setting fits0 6 (0x410f60 # 64) (s_tl_at v) (s_tl_cmp v) shape0 safe0 stands0 (run_tl_cmp v)
+        (λ cpu1 k1 st1 hk1.
+          by_sym_step (aapcs64 room) setting fits0 (s_tl_cmp v) _ shape0 safe0 st1 (step_tl_cset v)
+            (λ cpu2 st2.
+              let ne_t : ConditionHolds NE (fl_tl v) ≡ true = tl_ne v v_lt ∙ rw v_ne refl in
+              let st2' = rw ne_t at st2 in
+              by_sym (aapcs64 room) setting fits0 9 (0x410fb4 # 64) (s_tl_set v true) (s_tl_miss1 v) shape0 safe0 st2' (run_tl_miss1 v)
+                (λ cpu3 k3 st3 hk3.
+                  Reaches.assumes λ valid3.
+                  let wf3 = valid3.0 in
+                  let f3 = tl_miss1_fields v in
+                  let pc3 : cpu3.registers.pc ≡ 0x410fb4 # 64 = ap (λ s. s.pc) (st3 []) ∙ f3.0 in
+                  let sp3 : cpu3.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64 =
+                      ap (λ s. s.sp) (st3 []) ∙ ap (val b0) f3.1 ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt now.cpu.registers.sp)) ∙ sp_eq in
+                  let sp3_nat : Bits.toNat cpu3.registers.sp ≡ sp_now = ap Bits.toNat sp3 ∙ sym (ap Bits.toNat sp_eq) in
+                  let x29_3 : cpu3.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64 =
+                      ap (λ s. s.regs (29 # 5)) (st3 []) ∙ ap (val b0) f3.2 ∙ x29_eq in
+                  let x27_3 : cpu3.registers.regs (27 # 5) ≡ 0x43ffe8 # 64 =
+                      ap (λ s. s.regs (27 # 5)) (st3 []) ∙ ap (val b0) f3.3 in
+                  let out3 : (addr : ℕ) → addr < 2 ^ 64
+                        → ((addr < sp_now + 104) ⊎ (sp_now + 120 ≤ addr))
+                        → Mem-read8 (applyW b0 (s_tl_miss1 v).ws) (addr # 64) ≡ Mem-read8 b0.mem (addr # 64) =
+                      λ addr a64 disj.
+                        ap (λ ws. Mem-read8 (applyW b0 ws) (addr # 64)) f3.4
+                        ∙ read8_applyW_outside setting.image rights0 b0
+                            (record { w = X64; a = rel (112 # 64); v = rel (0x130 # 64) }
+                             ∷ record { w = X64; a = rel (104 # 64); v = AArch64.Proofs.Sym.lit (0 # 64) } ∷ [])
+                            (addr # 64)
+                            (outside_slot now.cpu.registers.sp 112 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]),
+                             (outside_slot now.cpu.registers.sp 104 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]), tt)) in
+                  let fr3 = frame_after_stack_writes fr0 wf0 sp_now sp_lo sp_hi is_st.is_on_stack
+                      (stands_keep_outside_frame setting rights0 now.memory now.cpu cpu3 b0 (s_tl_miss1 v) sp_now refl st3 wf0 wf3
+                        (λ k klt out. out3 k klt (grind out))) in
+                  let saved3 : SavedCallee cpu3.bytes sp_now start.cpu.registers =
+                      saved_preserved {r = start.cpu.registers} saved
+                        (λ addr alo ahi.
+                          stands_keep_outside setting rights0 now.cpu cpu3 b0 (s_tl_miss1 v) refl st3 addr
+                            (omega (sp_roof, ahi)) (wf0.has_bytes addr) (wf3.has_bytes addr)
+                            (frame_no_image setting now.memory now.cpu.bytes wf0 addr (grind (sp_lo, sp_hi, sp0_hi, alo, ahi)))
+                            (out3 addr (omega (sp_roof, ahi)) (inr omega))) in
+                  let v8_3 : Read64 cpu3.bytes (sp_now + 24) (v8 # 64) =
+                      read64_preserved {old_bytes = now.cpu.bytes} {new_bytes = cpu3.bytes} {v = v8 # 64} slot_v8
+                        (λ j hj.
+                          stands_keep_outside setting rights0 now.cpu cpu3 b0 (s_tl_miss1 v) refl st3 (sp_now + 24 + j)
+                            (omega (sp_roof, hj)) (wf0.has_bytes _) (wf3.has_bytes _)
+                            (frame_no_image setting now.memory now.cpu.bytes wf0 (sp_now + 24 + j) (grind (sp_lo, sp_hi, sp0_hi, hj)))
+                            (out3 (sp_now + 24 + j) (omega (sp_roof, hj)) (inl omega))) in
+                  let tries_3 : Read64 cpu3.bytes (sp_now + 40) (tries # 64) =
+                      read64_preserved {old_bytes = now.cpu.bytes} {new_bytes = cpu3.bytes} {v = tries # 64} slot_tries
+                        (λ j hj.
+                          stands_keep_outside setting rights0 now.cpu cpu3 b0 (s_tl_miss1 v) refl st3 (sp_now + 40 + j)
+                            (omega (sp_roof, hj)) (wf0.has_bytes _) (wf3.has_bytes _)
+                            (frame_no_image setting now.memory now.cpu.bytes wf0 (sp_now + 40 + j) (grind (sp_lo, sp_hi, sp0_hi, hj)))
+                            (out3 (sp_now + 40 + j) (omega (sp_roof, hj)) (inl omega))) in
+                  let slot104_3 : Read64 cpu3.bytes (sp_now + 104) (0 # 64) =
+                      let a104 : Bits.toNat (now.cpu.registers.sp + 104 # 64) ≡ sp_now + 104 =
+                          grind (sp_roof, BitVec.toNat_lt now.cpu.registers.sp) in
+                      let rd104 : Mem-read64 (gam b0 (s_tl_miss1 v)).mem (now.cpu.registers.sp + 104 # 64) ≡ 0 # 64 =
+                          ap (λ ws. Mem-read64 (applyW b0 ws) (now.cpu.registers.sp + 104 # 64)) f3.4
+                          ∙ AArch64.Proofs.Mem.read64_write64_apart _ (now.cpu.registers.sp + 112 # 64) (now.cpu.registers.sp + 104 # 64) (now.cpu.registers.sp + 0x130 # 64)
+                              (grind (sp_roof, BitVec.toNat_lt now.cpu.registers.sp), grind (sp_roof, BitVec.toNat_lt now.cpu.registers.sp))
+                          ∙ AArch64.Proofs.Mem.read64_write64 b0.mem (now.cpu.registers.sp + 104 # 64) (0 # 64) in
+                      subst (λ base. Read64 cpu3.bytes base (0 # 64)) a104
+                        (read64_of_stands setting.image rights0 cpu3 (gam b0 (s_tl_miss1 v))
+                          (now.cpu.registers.sp + 104 # 64) (0 # 64) st3 (omega (a104, sp_roof))
+                          (λ j hj. frame_no_image setting now.memory now.cpu.bytes wf0 _ (grind (a104, sp_lo, sp_hi, sp0_hi, hj)))
+                          (λ j hj. wf3.has_bytes _) rd104) in
+                  -- 2. `0x410fb4..0x41100c` (12 instrs) using `p_miss2`.
+                  let b3 = lift setting.image rights0 cpu3 [] in
+                  let k104 : AArch64.Memory.Mem-readSized b3.mem M32 false (cpu3.registers.sp + 104 # 64) ≡ 0 # 64 =
+                      read32_of_read64 setting.image rights0 cpu3 (cpu3.registers.sp + 104 # 64) (0 # 64) omega
+                        (omega (sp3_nat, sp_roof))
+                        (λ j hj. frame_no_image setting now.memory cpu3.bytes wf3 _ (grind (sp3_nat, sp_lo, sp_hi, sp0_hi, sp_roof, hj)))
+                        (subst⁻¹ (λ base. Read64 cpu3.bytes base (0 # 64)) (omega (sp3_nat, sp_roof)) slot104_3) in
+                  let fits3 = fits_frame_at setting now.memory rights0 cpu3 fstart.top wf3
+                      free0 writes0 (rw sp3_nat sp_lo) (rw sp3_nat sp_hi) is_st.is_on_stack stack_high [] []
+                      ((rel (104 # 64), M32, 0 # 64) ∷ []) has_words (rw sp3_nat sp_al) tt tt (k104, tt) in
+                  let safe3 : SafePlan p_miss2 b3 setting.image rights0 =
+                      λ a w h. safe_frame_at setting now.memory rights0 cpu3 fstart.top wf3
+                          free0 writes0 (rw sp3_nat sp_lo) (rw sp3_nat sp_hi) is_st.is_on_stack stack_high [] [] a w h in
+                  let shape3 = shape_of setting.image rights0 {s = b3} (λ _. refl) in
+                  let stands3 : Stands setting.image rights0 cpu3 (gam b3 (symAt (0x410fb4 # 64))) =
+                      λ fails.
+                        let sp_z : cpu3.registers.sp ≡ cpu3.registers.sp + 0 # 64 =
+                            BitVec.ext _ _ (omega (BitVec.toNat_lt cpu3.registers.sp)) in
+                        λ i. record (lift setting.image rights0 cpu3 fails) { pc = pc3 i; sp = sp_z i } in
+                  by_sym (aapcs64 room) setting fits3 12 (0x41100c # 64) (symAt (0x410fb4 # 64)) s_tl_miss2 shape3 safe3 stands3 run_tl_miss2
+                    (λ cpu4 k4 st4 hk4.
+                      Reaches.assumes λ valid4.
+                      let wf4 = valid4.0 in
+                      let f4 = tl_miss2_fields in
+                      let pc4 : cpu4.registers.pc ≡ 0x41100c # 64 = ap (λ s. s.pc) (st4 []) ∙ f4.0 in
+                      let sp4 : cpu4.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64 =
+                          ap (λ s. s.sp) (st4 []) ∙ ap (val b3) f4.1 ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt cpu3.registers.sp)) ∙ sp3 in
+                      let sp4_nat : Bits.toNat cpu4.registers.sp ≡ sp_now = ap Bits.toNat sp4 ∙ sym (ap Bits.toNat sp_eq) in
+                      let x29_4 : cpu4.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64 =
+                          ap (λ s. s.regs (29 # 5)) (st4 []) ∙ ap (val b3) f4.2 ∙ x29_3 in
+                      let x27_4 : cpu4.registers.regs (27 # 5) ≡ 0x43ffe8 # 64 =
+                          ap (λ s. s.regs (27 # 5)) (st4 []) ∙ ap (val b3) f4.3 ∙ x27_3 in
+                      let out4 : (addr : ℕ) → addr < 2 ^ 64
+                            → ((addr < sp_now + 128) ⊎ (sp_now + 136 ≤ addr))
+                            → Mem-read8 (applyW b3 s_tl_miss2.ws) (addr # 64) ≡ Mem-read8 b3.mem (addr # 64) =
+                          λ addr a64 disj.
+                            ap (λ ws. Mem-read8 (applyW b3 ws) (addr # 64)) f4.4
+                            ∙ read8_applyW_outside setting.image rights0 b3
+                                (record { w = X64; a = rel (128 # 64); v = AArch64.Proofs.Sym.lit (1 # 64) } ∷ [])
+                                (addr # 64)
+                                (outside_slot cpu3.registers.sp 128 addr (omega (sp3_nat, sp_roof)) a64 (elim disj [ inl lo ↦ inl (omega (sp3_nat, lo)) | inr hi ↦ inr (omega (sp3_nat, hi)) ]), tt) in
+                      let fr4 = frame_after_stack_writes fr3 wf3 sp_now sp_lo sp_hi is_st.is_on_stack
+                          (stands_keep_outside_frame setting rights0 now.memory cpu3 cpu4 b3 s_tl_miss2 sp_now refl st4 wf3 wf4
+                            (λ k klt out. out4 k klt (grind out))) in
+                      let saved4 : SavedCallee cpu4.bytes sp_now start.cpu.registers =
+                          saved_preserved {r = start.cpu.registers} saved3
+                            (λ addr alo ahi.
+                              stands_keep_outside setting rights0 cpu3 cpu4 b3 s_tl_miss2 refl st4 addr
+                                (omega (sp_roof, ahi)) (wf3.has_bytes addr) (wf4.has_bytes addr)
+                                (frame_no_image setting now.memory cpu3.bytes wf3 addr (grind (sp_lo, sp_hi, sp0_hi, alo, ahi)))
+                                (out4 addr (omega (sp_roof, ahi)) (inr omega))) in
+                      let v8_4 : Read64 cpu4.bytes (sp_now + 24) (v8 # 64) =
+                          read64_preserved {old_bytes = cpu3.bytes} {new_bytes = cpu4.bytes} {v = v8 # 64} v8_3
+                            (λ j hj.
+                              stands_keep_outside setting rights0 cpu3 cpu4 b3 s_tl_miss2 refl st4 (sp_now + 24 + j)
+                                (omega (sp_roof, hj)) (wf3.has_bytes _) (wf4.has_bytes _)
+                                (frame_no_image setting now.memory cpu3.bytes wf3 (sp_now + 24 + j) (grind (sp_lo, sp_hi, sp0_hi, hj)))
+                                (out4 (sp_now + 24 + j) (omega (sp_roof, hj)) (inl omega))) in
+                      let tries_4 : Read64 cpu4.bytes (sp_now + 40) (tries # 64) =
+                          read64_preserved {old_bytes = cpu3.bytes} {new_bytes = cpu4.bytes} {v = tries # 64} tries_3
+                            (λ j hj.
+                              stands_keep_outside setting rights0 cpu3 cpu4 b3 s_tl_miss2 refl st4 (sp_now + 40 + j)
+                                (omega (sp_roof, hj)) (wf3.has_bytes _) (wf4.has_bytes _)
+                                (frame_no_image setting now.memory cpu3.bytes wf3 (sp_now + 40 + j) (grind (sp_lo, sp_hi, sp0_hi, hj)))
+                                (out4 (sp_now + 40 + j) (omega (sp_roof, hj)) (inl omega))) in
+                      let slot128_4 : Read64 cpu4.bytes (sp_now + 128) (1 # 64) =
+                          let a128 : Bits.toNat (cpu3.registers.sp + 128 # 64) ≡ sp_now + 128 =
+                              grind (sp3_nat, sp_roof, BitVec.toNat_lt cpu3.registers.sp) in
+                          let rd128 : Mem-read64 (gam b3 s_tl_miss2).mem (cpu3.registers.sp + 128 # 64) ≡ 1 # 64 =
+                              ap (λ ws. Mem-read64 (applyW b3 ws) (cpu3.registers.sp + 128 # 64)) f4.4
+                              ∙ AArch64.Proofs.Mem.read64_write64 b3.mem (cpu3.registers.sp + 128 # 64) (1 # 64) in
+                          subst (λ base. Read64 cpu4.bytes base (1 # 64)) a128
+                            (read64_of_stands setting.image rights0 cpu4 (gam b3 s_tl_miss2)
+                              (cpu3.registers.sp + 128 # 64) (1 # 64) st4 (omega (a128, sp_roof))
+                              (λ j hj. frame_no_image setting now.memory cpu3.bytes wf3 _ (grind (a128, sp_lo, sp_hi, sp0_hi, hj)))
+                              (λ j hj. wf4.has_bytes _) rd128) in
+                      -- 3. `0x41100c..0x411508` (11 instrs) using `p_miss3` -> `AtBlockW`!
+                      let b4 = lift setting.image rights0 cpu4 [] in
+                      let k128 : AArch64.Memory.Mem-readSized b4.mem M32 false (cpu4.registers.sp + 128 # 64) ≡ 1 # 64 =
+                          read32_of_read64 setting.image rights0 cpu4 (cpu4.registers.sp + 128 # 64) (1 # 64) omega
+                            (omega (sp4_nat, sp_roof))
+                            (λ j hj. frame_no_image setting now.memory cpu4.bytes wf4 _ (grind (sp4_nat, sp_lo, sp_hi, sp0_hi, sp_roof, hj)))
+                            (subst⁻¹ (λ base. Read64 cpu4.bytes base (1 # 64)) (omega (sp4_nat, sp_roof)) slot128_4) in
+                      let fits4 = fits_frame_at setting now.memory rights0 cpu4 fstart.top wf4
+                          free0 writes0 (rw sp4_nat sp_lo) (rw sp4_nat sp_hi) is_st.is_on_stack stack_high [] []
+                          ((rel (128 # 64), M32, 1 # 64) ∷ []) has_words (rw sp4_nat sp_al) tt tt (k128, tt) in
+                      let safe4 : SafePlan p_miss3 b4 setting.image rights0 =
+                          λ a w h. safe_frame_at setting now.memory rights0 cpu4 fstart.top wf4
+                              free0 writes0 (rw sp4_nat sp_lo) (rw sp4_nat sp_hi) is_st.is_on_stack stack_high [] [] a w h in
+                      let shape4 = shape_of setting.image rights0 {s = b4} (λ _. refl) in
+                      let stands4 : Stands setting.image rights0 cpu4 (gam b4 (symAt (0x41100c # 64))) =
+                          λ fails.
+                            let sp_z : cpu4.registers.sp ≡ cpu4.registers.sp + 0 # 64 =
+                                BitVec.ext _ _ (omega (BitVec.toNat_lt cpu4.registers.sp)) in
+                            λ i. record (lift setting.image rights0 cpu4 fails) { pc = pc4 i; sp = sp_z i } in
+                      by_sym (aapcs64 room) setting fits4 11 (0x411508 # 64) (symAt (0x41100c # 64)) s_tl_miss3 shape4 safe4 stands4 run_tl_miss3
+                        (λ cpu5 k5 st5 hk5.
+                          Reaches.assumes λ valid5.
+                          let wf5 = valid5.0 in
+                          let f5 = tl_miss3_fields in
+                          let pc5 : cpu5.registers.pc ≡ 0x411508 # 64 = ap (λ s. s.pc) (st5 []) ∙ f5.0 in
+                          let sp5 : cpu5.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64 =
+                              ap (λ s. s.sp) (st5 []) ∙ ap (val b4) f5.1 ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt cpu4.registers.sp)) ∙ sp4 in
+                          let sp5_nat : Bits.toNat cpu5.registers.sp ≡ sp_now = ap Bits.toNat sp5 ∙ sym (ap Bits.toNat sp_eq) in
+                          let x29_5 : cpu5.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64 =
+                              ap (λ s. s.regs (29 # 5)) (st5 []) ∙ ap (val b4) f5.2 ∙ x29_4 in
+                          let x27_5 : cpu5.registers.regs (27 # 5) ≡ 0x43ffe8 # 64 =
+                              ap (λ s. s.regs (27 # 5)) (st5 []) ∙ ap (val b4) f5.3 ∙ x27_4 in
+                          let keep5 : (addr : ℕ) → sp_now ≤ addr → addr < sp_now + arith_frame → cpu5.bytes addr ≡ cpu4.bytes addr =
+                              λ addr alo ahi.
+                                stands_keep_outside setting rights0 cpu4 cpu5 b4 s_tl_miss3 refl st5 addr
+                                  (omega (sp_roof, ahi)) (wf4.has_bytes addr) (wf5.has_bytes addr)
+                                  (frame_no_image setting now.memory cpu4.bytes wf4 addr (grind (sp_lo, sp_hi, sp0_hi, alo, ahi)))
+                                  (ap (λ ws. Mem-read8 (applyW b4 ws) (addr # 64)) f5.4) in
+                          let fr5 = frame_after_stack_writes fr4 wf4 sp_now sp_lo sp_hi is_st.is_on_stack
+                              (stands_keep_outside_frame setting rights0 now.memory cpu4 cpu5 b4 s_tl_miss3 sp_now refl st5 wf4 wf5
+                                (λ k _ _. ap (λ ws. Mem-read8 (applyW b4 ws) (k # 64)) f5.4)) in
+                          Reaches.arrives (lift_goal _ record {
+                            p = p;
+                            p_at = p_at;
+                            p_sh = p_sh;
+                            prev = prev;
+                            v8 = v8;
+                            v8_lt = v8_lt;
+                            prev_v8 = prev_v8;
+                            prev_9 = prev_9;
+                            tries = tries;
+                            tries_le = tries_le;
+                            prev_12 = prev_12;
+                            thread_eq = th_eq;
+                            pc_eq = pc5;
+                            sp_eq = sp5;
+                            x29_eq = x29_5;
+                            x27_eq = x27_5;
+                            saved = subst⁻¹ (λ base. SavedCallee cpu5.bytes base start.cpu.registers) sp5_nat
+                                (saved_preserved {r = start.cpu.registers} saved4 (λ addr alo ahi. keep5 addr (omega alo) ahi));
+                            slot_v8 = subst⁻¹ (λ base. Read64 cpu5.bytes (base + 24) (v8 # 64)) sp5_nat
+                                (read64_preserved {old_bytes = cpu4.bytes} {new_bytes = cpu5.bytes} {v = v8 # 64} v8_4 (λ j hj. keep5 (sp_now + 24 + j) omega (omega hj)));
+                            slot_tries = subst⁻¹ (λ base. Read64 cpu5.bytes (base + 40) (tries # 64)) sp5_nat
+                                (read64_preserved {old_bytes = cpu4.bytes} {new_bytes = cpu5.bytes} {v = tries # 64} tries_4 (λ j hj. keep5 (sp_now + 40 + j) omega (omega hj)));
+                            in_frame = fr5;
+                            tables_grow = tg0;
+                            both_moved = (bm0.0, omega bm0.1);
+                            frames_eq = frames0;
+                          }))))))
+
+  -- Helper: hit path `0x410f48..0x411044` after `casal` returned `v = 0` and `v26` is freed (`v16`/`v17` still live).
+  trylock_hit_step :
+      {Goal : State (arm64 room) → Type 0}
+      {now : State (arm64 room)}
+      (lift_goal : (s : State (arm64 room)) → AtFlushBody room setting site start entry s → Goal s)
+      (p : Pointer) (p_at : p.address ≡ 0x43ffe8) (p_sh : IsShared now.memory p)
+      (id16 id17 : BlockId) (id_ne : eqb id16 id17 ≡ false)
+      (prev : Locals) (v8 : ℕ) (v8_lt : v8 < 256) (prev_v8 : prev 8 ≡ some (int u8 (pos v8)))
+      (prev_9 : prev 9 ≡ some (ptr p))
+      (prev_27 : prev 27 ≡ some (ptr (record p { address = 0x43fff0 })))
+      (prev_28 : prev 28 ≡ some (ptr (record p { address = 0x440000 })))
+      (v : Bits 64) (v_lt : Bits.toNat v < 2 ^ 32) (v_eq : eqb (Bits.toNat v) 0 ≡ true)
+      → now.thread ≡ resumed
+          (RattleDenotation.Denotation.run_body arith_ctx arith_types flush_body prev
+            RattleTrees.Tree.>>= tail17 (pointer_into id16 (Bits.toNat now.cpu.registers.sp + 272))
+                                        (pointer_into id17 (Bits.toNat now.cpu.registers.sp + 288)))
+          site.callers
+      → now.cpu.registers.pc ≡ 0x410f48 # 64
+      → now.cpu.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64
+      → now.cpu.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64
+      → now.cpu.registers.regs (27 # 5) ≡ 0x43ffe8 # 64
+      → now.cpu.registers.regs (10 # 5) ≡ v
+      → SavedCallee now.cpu.bytes (Bits.toNat now.cpu.registers.sp) start.cpu.registers
+      → Read64 now.cpu.bytes (Bits.toNat now.cpu.registers.sp + 24) (v8 # 64)
+      → Read64 now.cpu.bytes (Bits.toNat now.cpu.registers.sp + 72) (0x43fff0 # 64)
+      → InFrame (fstart_of room setting site start entry)
+          ((the_cache (arm64 room) setting).Describes now.tables)
+          (with_slot (with_slot no_slots id16 (some (new_block stack (range (Bits.toNat now.cpu.registers.sp + 272) 16) λ _. uninit)))
+                     id17 (some (new_block stack (range (Bits.toNat now.cpu.registers.sp + 288) 16) λ _. uninit)))
+          now.memory now.cpu.bytes
+      → TablesGrow (arm64 room) setting start.tables now.tables
+      → BothMoved (arm64 room) setting start now
+      → now.frames ≡ storage_frame 16 8 ∷ storage_frame 16 8 ∷ start.frames
+      → Reaches (arm64 room) setting Goal now
+  unfolding AllKnown p_trylock p_hit2 p_hit3 arithPlanAt
+      AArch64.Proofs.Sym.val AArch64.Memory.Mem-readSized AArch64.Memory.Mem-writeSized
+      AArch64.Ops.MemWidth-bytes lift gam applyW symAt s_tl_at
+      BitVec.toNat BitVec.add BitVec.ofNat BitVec.sub
+      AArch64.Proofs.Sym.AllRw AArch64.Proofs.Sym.AllRo AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.wrv
+      AArch64.State.writeRegs AArch64.Proofs.Sym.permV AArch64.Proofs.Sym.inFrame AArch64.Proofs.Sym.inTls
+  trylock_hit_step {Goal} {now} lift_goal p p_at p_sh id16 id17 id_ne prev v8 v8_lt prev_v8 prev_9 prev_27 prev_28 v v_lt v_eq
+        th_eq pc_eq sp_eq x29_eq x27_eq x10_eq saved slot_v8 slot_72 fr0 tg0 bm0 frames0 =
+      Reaches.assumes λ valid0.
+      let wf0 = valid0.0 in
+      let rights0 = plain_rights (arm64 room) setting now in
+      let b0 = lift setting.image rights0 now.cpu [] in
+      let fstart = fstart_of room setting site start entry in
+      let is_st = entry.is_call.passes in
+      let sp0 = Bits.toNat start.cpu.registers.sp in
+      let sp0_lo : setting.stack.start + arith_frame ≤ sp0 = omega (is_st.has_room, has_room (routine_of site)) in
+      let sp0_hi : sp0 ≤ end_of setting.stack = omega is_st.is_on_stack in
+      let sp_now = Bits.toNat now.cpu.registers.sp in
+      let sp_eq_nat : sp_now ≡ sp0 - arith_frame =
+          ap Bits.toNat sp_eq ∙ grind (sp0_lo, BitVec.toNat_lt start.cpu.registers.sp) in
+      let sp_lo : setting.stack.start ≤ sp_now = omega (sp0_lo, sp_eq_nat) in
+      let sp_hi : sp_now + arith_frame ≤ fstart.top = omega (sp0_lo, sp_eq_nat) in
+      let sp_roof : sp_now + arith_frame < 2 ^ 64 =
+          let mapped = wf0.is_mapped (sp_now + arith_frame - 1) (grind (sp_lo, sp_hi, sp0_hi)) in
+          omega (mapped.1, sp_lo) in
+      let sp_al : sp_now % 16 ≡ 0 = grind (is_st.is_aligned, sp0_lo, sp_eq_nat) in
+      let slots17 : Slots =
+          with_slot (with_slot no_slots id16 (some (new_block stack (range (sp_now + 272) 16) λ _. uninit)))
+                    id17 (some (new_block stack (range (sp_now + 288) 16) λ _. uninit)) in
+      let slots_above : (id : BlockId) (blk : Block) → slots17 id ≡ some blk → sp_now + 272 ≤ blk.addresses.start =
+          λ id blk hs.
+            by_test (eqb id id17)
+              (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at hs)) in rw eb omega)
+              (λ n17.
+                let hs1 = rw n17 at hs in
+                by_test (eqb id id16)
+                  (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at hs1)) in rw eb omega)
+                  (λ n16. absurd (grind_qf only (rw n16 at hs1)))) in
+      let free272_0 : (id : BlockId) (blk : Block) → own_part setting now.memory id ≡ some blk
+            → RattleFunction.Agreement.lies_on (range (sp_now + 272) (end_of setting.stack - (sp_now + 272))) blk.addresses ≡ true =
+          λ id blk found.
+            elim (RattleFunction.Proofs.Frame.whose_block fr0 id blk found) [
+              | inl is_sl ↦
+                  by_test (eqb id id17)
+                    (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at is_sl)) in rw eb (grind (sp_hi, sp0_hi)))
+                    (λ n17.
+                      let hs1 = rw n17 at is_sl in
+                      by_test (eqb id id16)
+                        (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at hs1)) in rw eb (grind (sp_hi, sp0_hi)))
+                        (λ n16. absurd (grind_qf only (rw n16 at hs1))))
+              | inr is_old ↦ grind (fstart.stack_is_free id blk is_old, sp_hi, sp0_hi)
+            ] in
+      let writes0 : (k : ℕ) → is_private setting now.memory k ≡ true → grants_write rights0 k ≡ true =
+          λ k pk. grind_qf only pk in
+      let k72 : Mem-read64 b0.mem (now.cpu.registers.sp + 72 # 64) ≡ 0x43fff0 # 64 =
+          read64_of_bytes setting.image rights0 now.cpu (now.cpu.registers.sp + 72 # 64) (0x43fff0 # 64)
+            (omega sp_roof)
+            (λ j hj. frame_no_image setting now.memory now.cpu.bytes wf0 (Bits.toNat (now.cpu.registers.sp + 72 # 64) + j)
+              (grind (sp_lo, sp_hi, sp0_hi, sp_roof, hj)))
+            (subst⁻¹ (λ a. Read64 now.cpu.bytes a (0x43fff0 # 64)) (omega sp_roof) slot_72) in
+      let fits0 = fits_272 setting now.memory rights0 now.cpu wf0 free272_0 writes0 sp_lo (omega (sp_hi, sp0_hi)) stack_high
+          ((rel (72 # 64), X64, 0x43fff0 # 64) ∷ []) has_words sp_al (k72, tt) in
+      let safe0 = safe_272 setting now.memory rights0 now.cpu wf0 free272_0 writes0 sp_lo (omega (sp_hi, sp0_hi)) stack_high
+          ((rel (72 # 64), X64, 0x43fff0 # 64) ∷ []) in
+      let shape0 = shape_of setting.image rights0 {s = b0} (λ _. refl) in
+      let stands0 : Stands setting.image rights0 now.cpu (gam b0 (s_tl_at v)) =
+          λ fails.
+            let sp_z : now.cpu.registers.sp ≡ now.cpu.registers.sp + 0 # 64 =
+                BitVec.ext _ _ (omega (BitVec.toNat_lt now.cpu.registers.sp)) in
+            let regs_eq : now.cpu.registers.regs ≡ (gam b0 (s_tl_at v)).regs =
+                fun_ext λ r.
+                  by_test (r == 10 # 5)
+                    (λ y. let er : r ≡ 10 # 5 = BitVec.ext _ _ (grind_qf only y) in rw (y, er) x10_eq)
+                    (λ ne10.
+                      by_test (r == 27 # 5)
+                        (λ y. let er : r ≡ 27 # 5 = BitVec.ext _ _ (grind_qf only y) in rw (ne10, y, er) x27_eq)
+                        (λ ne27. rw (ne10, ne27) refl)) in
+            λ i. record (lift setting.image rights0 now.cpu fails) { regs = regs_eq i; pc = pc_eq i; sp = sp_z i } in
+      -- 1. `0x410f48..0x410f60` (6 instrs) + `cset` (`ne = false`) + `0x410f64..0x410fb4` (16 instrs).
+      by_sym (aapcs64 room) setting fits0 6 (0x410f60 # 64) (s_tl_at v) (s_tl_cmp v) shape0 safe0 stands0 (run_tl_cmp v)
+        (λ cpu1 k1 st1 hk1.
+          by_sym_step (aapcs64 room) setting fits0 (s_tl_cmp v) _ shape0 safe0 st1 (step_tl_cset v)
+            (λ cpu2 st2.
+              let ne_f : ConditionHolds NE (fl_tl v) ≡ false = tl_ne v v_lt ∙ rw v_eq refl in
+              let st2' = rw ne_f at st2 in
+              by_sym (aapcs64 room) setting fits0 16 (0x410fb4 # 64) (s_tl_set v false) (s_tl_hit1 v) shape0 safe0 st2' (run_tl_hit1 v)
+                (λ cpu3 k3 st3 hk3.
+                  Reaches.assumes λ valid3.
+                  let wf3 = valid3.0 in
+                  let f3 = tl_hit1_fields v in
+                  let pc3 : cpu3.registers.pc ≡ 0x410fb4 # 64 = ap (λ s. s.pc) (st3 []) ∙ f3.0 in
+                  let sp3 : cpu3.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64 =
+                      ap (λ s. s.sp) (st3 []) ∙ ap (val b0) f3.1 ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt now.cpu.registers.sp)) ∙ sp_eq in
+                  let sp3_nat : Bits.toNat cpu3.registers.sp ≡ sp_now = ap Bits.toNat sp3 ∙ sym (ap Bits.toNat sp_eq) in
+                  let x29_3 : cpu3.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64 =
+                      ap (λ s. s.regs (29 # 5)) (st3 []) ∙ ap (val b0) f3.2 ∙ x29_eq in
+                  let x27_3 : cpu3.registers.regs (27 # 5) ≡ 0x43ffe8 # 64 =
+                      ap (λ s. s.regs (27 # 5)) (st3 []) ∙ ap (val b0) f3.3 in
+                  let out3 : (addr : ℕ) → addr < 2 ^ 64
+                        → ((addr < sp_now + 88) ⊎ (sp_now + 120 ≤ addr))
+                        → Mem-read8 (applyW b0 (s_tl_hit1 v).ws) (addr # 64) ≡ Mem-read8 b0.mem (addr # 64) =
+                      λ addr a64 disj.
+                        ap (λ ws. Mem-read8 (applyW b0 ws) (addr # 64)) f3.4
+                        ∙ read8_applyW_outside setting.image rights0 b0
+                            (record { w = X64; a = rel (112 # 64); v = rel (0x130 # 64) }
+                             ∷ record { w = X64; a = rel (104 # 64); v = AArch64.Proofs.Sym.lit (1 # 64) }
+                             ∷ record { w = X64; a = rel (96 # 64); v = AArch64.Proofs.Sym.lit (0x440000 # 64) }
+                             ∷ record { w = X64; a = rel (88 # 64); v = AArch64.Proofs.Sym.lit (0x43fff0 # 64) } ∷ [])
+                            (addr # 64)
+                            (outside_slot now.cpu.registers.sp 112 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]),
+                             (outside_slot now.cpu.registers.sp 104 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]),
+                              (outside_slot now.cpu.registers.sp 96 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]),
+                               (outside_slot now.cpu.registers.sp 88 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]), tt)))) in
+                  let fr3 = frame_after_writes_272 fr0 wf0 sp_now sp_lo sp_hi is_st.is_on_stack slots_above
+                      (stands_keep_outside_272 setting rights0 now.memory now.cpu cpu3 b0 (s_tl_hit1 v) sp_now refl st3 wf0 wf3
+                        (λ k klt out. out3 k klt (grind out))) in
+                  let saved3 : SavedCallee cpu3.bytes sp_now start.cpu.registers =
+                      saved_preserved {r = start.cpu.registers} saved
+                        (λ addr alo ahi.
+                          stands_keep_outside setting rights0 now.cpu cpu3 b0 (s_tl_hit1 v) refl st3 addr
+                            (omega (sp_roof, ahi)) (wf0.has_bytes addr) (wf3.has_bytes addr)
+                            (frame_no_image setting now.memory now.cpu.bytes wf0 addr (grind (sp_lo, sp_hi, sp0_hi, alo, ahi)))
+                            (out3 addr (omega (sp_roof, ahi)) (inr omega))) in
+                  let v8_3 : Read64 cpu3.bytes (sp_now + 24) (v8 # 64) =
+                      read64_preserved {old_bytes = now.cpu.bytes} {new_bytes = cpu3.bytes} {v = v8 # 64} slot_v8
+                        (λ j hj.
+                          stands_keep_outside setting rights0 now.cpu cpu3 b0 (s_tl_hit1 v) refl st3 (sp_now + 24 + j)
+                            (omega (sp_roof, hj)) (wf0.has_bytes _) (wf3.has_bytes _)
+                            (frame_no_image setting now.memory now.cpu.bytes wf0 (sp_now + 24 + j) (grind (sp_lo, sp_hi, sp0_hi, hj)))
+                            (out3 (sp_now + 24 + j) (omega (sp_roof, hj)) (inl omega))) in
+                  let apart_sp : (o1 o2 : ℕ) → o1 + 8 ≤ o2 → o2 + 8 ≤ arith_frame
+                        → AArch64.Proofs.Mem.Apart (now.cpu.registers.sp + o2 # 64) 8 (now.cpu.registers.sp + o1 # 64) 8 =
+                      λ o1 o2 h1 h2. (grind (sp_roof, h1, h2, BitVec.toNat_lt now.cpu.registers.sp), grind (sp_roof, h1, h2, BitVec.toNat_lt now.cpu.registers.sp)) in
+                  let slot104_3 : Read64 cpu3.bytes (sp_now + 104) (1 # 64) =
+                      let a104 : Bits.toNat (now.cpu.registers.sp + 104 # 64) ≡ sp_now + 104 = grind (sp_roof, BitVec.toNat_lt now.cpu.registers.sp) in
+                      let rd104 : Mem-read64 (gam b0 (s_tl_hit1 v)).mem (now.cpu.registers.sp + 104 # 64) ≡ 1 # 64 =
+                          ap (λ ws. Mem-read64 (applyW b0 ws) (now.cpu.registers.sp + 104 # 64)) f3.4
+                          ∙ AArch64.Proofs.Mem.read64_write64_apart _ _ _ _ (apart_sp 104 112 omega omega)
+                          ∙ AArch64.Proofs.Mem.read64_write64 _ _ (1 # 64) in
+                      subst (λ base. Read64 cpu3.bytes base (1 # 64)) a104
+                        (read64_of_stands setting.image rights0 cpu3 (gam b0 (s_tl_hit1 v))
+                          (now.cpu.registers.sp + 104 # 64) (1 # 64) st3 (omega (a104, sp_roof))
+                          (λ j hj. frame_no_image setting now.memory now.cpu.bytes wf0 _ (grind (a104, sp_lo, sp_hi, sp0_hi, hj)))
+                          (λ j hj. wf3.has_bytes _) rd104) in
+                  let slot96_3 : Read64 cpu3.bytes (sp_now + 96) (0x440000 # 64) =
+                      let a96 : Bits.toNat (now.cpu.registers.sp + 96 # 64) ≡ sp_now + 96 = grind (sp_roof, BitVec.toNat_lt now.cpu.registers.sp) in
+                      let rd96 : Mem-read64 (gam b0 (s_tl_hit1 v)).mem (now.cpu.registers.sp + 96 # 64) ≡ 0x440000 # 64 =
+                          ap (λ ws. Mem-read64 (applyW b0 ws) (now.cpu.registers.sp + 96 # 64)) f3.4
+                          ∙ AArch64.Proofs.Mem.read64_write64_apart _ _ _ _ (apart_sp 96 112 omega omega)
+                          ∙ AArch64.Proofs.Mem.read64_write64_apart _ _ _ _ (apart_sp 96 104 omega omega)
+                          ∙ AArch64.Proofs.Mem.read64_write64 _ _ (0x440000 # 64) in
+                      subst (λ base. Read64 cpu3.bytes base (0x440000 # 64)) a96
+                        (read64_of_stands setting.image rights0 cpu3 (gam b0 (s_tl_hit1 v))
+                          (now.cpu.registers.sp + 96 # 64) (0x440000 # 64) st3 (omega (a96, sp_roof))
+                          (λ j hj. frame_no_image setting now.memory now.cpu.bytes wf0 _ (grind (a96, sp_lo, sp_hi, sp0_hi, hj)))
+                          (λ j hj. wf3.has_bytes _) rd96) in
+                  let slot88_3 : Read64 cpu3.bytes (sp_now + 88) (0x43fff0 # 64) =
+                      let a88 : Bits.toNat (now.cpu.registers.sp + 88 # 64) ≡ sp_now + 88 = grind (sp_roof, BitVec.toNat_lt now.cpu.registers.sp) in
+                      let rd88 : Mem-read64 (gam b0 (s_tl_hit1 v)).mem (now.cpu.registers.sp + 88 # 64) ≡ 0x43fff0 # 64 =
+                          ap (λ ws. Mem-read64 (applyW b0 ws) (now.cpu.registers.sp + 88 # 64)) f3.4
+                          ∙ AArch64.Proofs.Mem.read64_write64_apart _ _ _ _ (apart_sp 88 112 omega omega)
+                          ∙ AArch64.Proofs.Mem.read64_write64_apart _ _ _ _ (apart_sp 88 104 omega omega)
+                          ∙ AArch64.Proofs.Mem.read64_write64_apart _ _ _ _ (apart_sp 88 96 omega omega)
+                          ∙ AArch64.Proofs.Mem.read64_write64 _ _ (0x43fff0 # 64) in
+                      subst (λ base. Read64 cpu3.bytes base (0x43fff0 # 64)) a88
+                        (read64_of_stands setting.image rights0 cpu3 (gam b0 (s_tl_hit1 v))
+                          (now.cpu.registers.sp + 88 # 64) (0x43fff0 # 64) st3 (omega (a88, sp_roof))
+                          (λ j hj. frame_no_image setting now.memory now.cpu.bytes wf0 _ (grind (a88, sp_lo, sp_hi, sp0_hi, hj)))
+                          (λ j hj. wf3.has_bytes _) rd88) in
+                  -- 2. `0x410fb4..0x41100c` (12 instrs) using `p_hit2`.
+                  let b3 = lift setting.image rights0 cpu3 [] in
+                  let k104 : AArch64.Memory.Mem-readSized b3.mem M32 false (cpu3.registers.sp + 104 # 64) ≡ 1 # 64 =
+                      read32_of_read64 setting.image rights0 cpu3 (cpu3.registers.sp + 104 # 64) (1 # 64) omega
+                        (omega (sp3_nat, sp_roof))
+                        (λ j hj. frame_no_image setting now.memory cpu3.bytes wf3 _ (grind (sp3_nat, sp_lo, sp_hi, sp0_hi, sp_roof, hj)))
+                        (subst⁻¹ (λ base. Read64 cpu3.bytes base (1 # 64)) (omega (sp3_nat, sp_roof)) slot104_3) in
+                  let k88 : Mem-read64 b3.mem (cpu3.registers.sp + 88 # 64) ≡ 0x43fff0 # 64 =
+                      read64_of_bytes setting.image rights0 cpu3 (cpu3.registers.sp + 88 # 64) (0x43fff0 # 64)
+                        (omega (sp3_nat, sp_roof))
+                        (λ j hj. frame_no_image setting now.memory cpu3.bytes wf3 _ (grind (sp3_nat, sp_lo, sp_hi, sp0_hi, sp_roof, hj)))
+                        (subst⁻¹ (λ base. Read64 cpu3.bytes base (0x43fff0 # 64)) (omega (sp3_nat, sp_roof)) slot88_3) in
+                  let k96 : Mem-read64 b3.mem (cpu3.registers.sp + 96 # 64) ≡ 0x440000 # 64 =
+                      read64_of_bytes setting.image rights0 cpu3 (cpu3.registers.sp + 96 # 64) (0x440000 # 64)
+                        (omega (sp3_nat, sp_roof))
+                        (λ j hj. frame_no_image setting now.memory cpu3.bytes wf3 _ (grind (sp3_nat, sp_lo, sp_hi, sp0_hi, sp_roof, hj)))
+                        (subst⁻¹ (λ base. Read64 cpu3.bytes base (0x440000 # 64)) (omega (sp3_nat, sp_roof)) slot96_3) in
+                  let fits3 = fits_272 setting now.memory rights0 cpu3 wf3 (rw sp3_nat free272_0) writes0
+                      (rw sp3_nat sp_lo) (rw sp3_nat (omega (sp_hi, sp0_hi))) stack_high
+                      ((rel (104 # 64), M32, 1 # 64) ∷ (rel (88 # 64), X64, 0x43fff0 # 64) ∷ (rel (96 # 64), X64, 0x440000 # 64) ∷ [])
+                      has_words (rw sp3_nat sp_al) (k104, (k88, (k96, tt))) in
+                  let safe3 = safe_272 setting now.memory rights0 cpu3 wf3 (rw sp3_nat free272_0) writes0
+                      (rw sp3_nat sp_lo) (rw sp3_nat (omega (sp_hi, sp0_hi))) stack_high
+                      ((rel (104 # 64), M32, 1 # 64) ∷ (rel (88 # 64), X64, 0x43fff0 # 64) ∷ (rel (96 # 64), X64, 0x440000 # 64) ∷ []) in
+                  let shape3 = shape_of setting.image rights0 {s = b3} (λ _. refl) in
+                  let stands3 : Stands setting.image rights0 cpu3 (gam b3 (symAt (0x410fb4 # 64))) =
+                      λ fails.
+                        let sp_z : cpu3.registers.sp ≡ cpu3.registers.sp + 0 # 64 =
+                            BitVec.ext _ _ (omega (BitVec.toNat_lt cpu3.registers.sp)) in
+                        λ i. record (lift setting.image rights0 cpu3 fails) { pc = pc3 i; sp = sp_z i } in
+                  by_sym (aapcs64 room) setting fits3 12 (0x41100c # 64) (symAt (0x410fb4 # 64)) s_tl_hit2 shape3 safe3 stands3 run_tl_hit2
+                    (λ cpu4 k4 st4 hk4.
+                      Reaches.assumes λ valid4.
+                      let wf4 = valid4.0 in
+                      let f4 = tl_hit2_fields in
+                      let pc4 : cpu4.registers.pc ≡ 0x41100c # 64 = ap (λ s. s.pc) (st4 []) ∙ f4.0 in
+                      let sp4 : cpu4.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64 =
+                          ap (λ s. s.sp) (st4 []) ∙ ap (val b3) f4.1 ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt cpu3.registers.sp)) ∙ sp3 in
+                      let sp4_nat : Bits.toNat cpu4.registers.sp ≡ sp_now = ap Bits.toNat sp4 ∙ sym (ap Bits.toNat sp_eq) in
+                      let x29_4 : cpu4.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64 =
+                          ap (λ s. s.regs (29 # 5)) (st4 []) ∙ ap (val b3) f4.2 ∙ x29_3 in
+                      let x27_4 : cpu4.registers.regs (27 # 5) ≡ 0x43ffe8 # 64 =
+                          ap (λ s. s.regs (27 # 5)) (st4 []) ∙ ap (val b3) f4.3 ∙ x27_3 in
+                      let x26_4 : cpu4.registers.regs (26 # 5) ≡ 0x440000 # 64 =
+                          ap (λ s. s.regs (26 # 5)) (st4 []) ∙ ap (val b3) f4.4 in
+                      let out4 : (addr : ℕ) → addr < 2 ^ 64
+                            → ((addr < sp_now + 120) ⊎ (sp_now + 136 ≤ addr))
+                            → Mem-read8 (applyW b3 s_tl_hit2.ws) (addr # 64) ≡ Mem-read8 b3.mem (addr # 64) =
+                          λ addr a64 disj.
+                            ap (λ ws. Mem-read8 (applyW b3 ws) (addr # 64)) f4.5
+                            ∙ read8_applyW_outside setting.image rights0 b3
+                                (record { w = X64; a = rel (128 # 64); v = AArch64.Proofs.Sym.lit (0 # 64) }
+                                 ∷ record { w = X64; a = rel (120 # 64); v = AArch64.Proofs.Sym.lit (0x43fff0 # 64) } ∷ [])
+                                (addr # 64)
+                                (outside_slot cpu3.registers.sp 128 addr (omega (sp3_nat, sp_roof)) a64 (elim disj [ inl lo ↦ inl (omega (sp3_nat, lo)) | inr hi ↦ inr (omega (sp3_nat, hi)) ]),
+                                 (outside_slot cpu3.registers.sp 120 addr (omega (sp3_nat, sp_roof)) a64 (elim disj [ inl lo ↦ inl (omega (sp3_nat, lo)) | inr hi ↦ inr (omega (sp3_nat, hi)) ]), tt)) in
+                      let fr4 = frame_after_writes_272 fr3 wf3 sp_now sp_lo sp_hi is_st.is_on_stack slots_above
+                          (stands_keep_outside_272 setting rights0 now.memory cpu3 cpu4 b3 s_tl_hit2 sp_now refl st4 wf3 wf4
+                            (λ k klt out. out4 k klt (grind out))) in
+                      let saved4 : SavedCallee cpu4.bytes sp_now start.cpu.registers =
+                          saved_preserved {r = start.cpu.registers} saved3
+                            (λ addr alo ahi.
+                              stands_keep_outside setting rights0 cpu3 cpu4 b3 s_tl_hit2 refl st4 addr
+                                (omega (sp_roof, ahi)) (wf3.has_bytes addr) (wf4.has_bytes addr)
+                                (frame_no_image setting now.memory cpu3.bytes wf3 addr (grind (sp_lo, sp_hi, sp0_hi, alo, ahi)))
+                                (out4 addr (omega (sp_roof, ahi)) (inr omega))) in
+                      let v8_4 : Read64 cpu4.bytes (sp_now + 24) (v8 # 64) =
+                          read64_preserved {old_bytes = cpu3.bytes} {new_bytes = cpu4.bytes} {v = v8 # 64} v8_3
+                            (λ j hj.
+                              stands_keep_outside setting rights0 cpu3 cpu4 b3 s_tl_hit2 refl st4 (sp_now + 24 + j)
+                                (omega (sp_roof, hj)) (wf3.has_bytes _) (wf4.has_bytes _)
+                                (frame_no_image setting now.memory cpu3.bytes wf3 (sp_now + 24 + j) (grind (sp_lo, sp_hi, sp0_hi, hj)))
+                                (out4 (sp_now + 24 + j) (omega (sp_roof, hj)) (inl omega))) in
+                      let slot120_4 : Read64 cpu4.bytes (sp_now + 120) (0x43fff0 # 64) =
+                          let a120 : Bits.toNat (cpu3.registers.sp + 120 # 64) ≡ sp_now + 120 = grind (sp3_nat, sp_roof, BitVec.toNat_lt cpu3.registers.sp) in
+                          let rd120 : Mem-read64 (gam b3 s_tl_hit2).mem (cpu3.registers.sp + 120 # 64) ≡ 0x43fff0 # 64 =
+                              ap (λ ws. Mem-read64 (applyW b3 ws) (cpu3.registers.sp + 120 # 64)) f4.5
+                              ∙ AArch64.Proofs.Mem.read64_write64_apart _ _ _ _
+                                  (grind (sp3_nat, sp_roof, BitVec.toNat_lt cpu3.registers.sp), grind (sp3_nat, sp_roof, BitVec.toNat_lt cpu3.registers.sp))
+                              ∙ AArch64.Proofs.Mem.read64_write64 b3.mem (cpu3.registers.sp + 120 # 64) (0x43fff0 # 64) in
+                          subst (λ base. Read64 cpu4.bytes base (0x43fff0 # 64)) a120
+                            (read64_of_stands setting.image rights0 cpu4 (gam b3 s_tl_hit2)
+                              (cpu3.registers.sp + 120 # 64) (0x43fff0 # 64) st4 (omega (a120, sp_roof))
+                              (λ j hj. frame_no_image setting now.memory cpu3.bytes wf3 _ (grind (a120, sp_lo, sp_hi, sp0_hi, hj)))
+                              (λ j hj. wf4.has_bytes _) rd120) in
+                      let slot128_4 : Read64 cpu4.bytes (sp_now + 128) (0 # 64) =
+                          let a128 : Bits.toNat (cpu3.registers.sp + 128 # 64) ≡ sp_now + 128 = grind (sp3_nat, sp_roof, BitVec.toNat_lt cpu3.registers.sp) in
+                          let rd128 : Mem-read64 (gam b3 s_tl_hit2).mem (cpu3.registers.sp + 128 # 64) ≡ 0 # 64 =
+                              ap (λ ws. Mem-read64 (applyW b3 ws) (cpu3.registers.sp + 128 # 64)) f4.5
+                              ∙ AArch64.Proofs.Mem.read64_write64 _ _ (0 # 64) in
+                          subst (λ base. Read64 cpu4.bytes base (0 # 64)) a128
+                            (read64_of_stands setting.image rights0 cpu4 (gam b3 s_tl_hit2)
+                              (cpu3.registers.sp + 128 # 64) (0 # 64) st4 (omega (a128, sp_roof))
+                              (λ j hj. frame_no_image setting now.memory cpu3.bytes wf3 _ (grind (a128, sp_lo, sp_hi, sp0_hi, hj)))
+                              (λ j hj. wf4.has_bytes _) rd128) in
+                      -- 3. `0x41100c..0x411044` (7 instrs) using `p_hit3` -> `AtFlushBody`!
+                      let b4 = lift setting.image rights0 cpu4 [] in
+                      let k128 : AArch64.Memory.Mem-readSized b4.mem M32 false (cpu4.registers.sp + 128 # 64) ≡ 0 # 64 =
+                          read32_of_read64 setting.image rights0 cpu4 (cpu4.registers.sp + 128 # 64) (0 # 64) omega
+                            (omega (sp4_nat, sp_roof))
+                            (λ j hj. frame_no_image setting now.memory cpu4.bytes wf4 _ (grind (sp4_nat, sp_lo, sp_hi, sp0_hi, sp_roof, hj)))
+                            (subst⁻¹ (λ base. Read64 cpu4.bytes base (0 # 64)) (omega (sp4_nat, sp_roof)) slot128_4) in
+                      let fits4 = fits_272 setting now.memory rights0 cpu4 wf4 (rw sp4_nat free272_0) writes0
+                          (rw sp4_nat sp_lo) (rw sp4_nat (omega (sp_hi, sp0_hi))) stack_high
+                          ((rel (128 # 64), M32, 0 # 64) ∷ []) has_words (rw sp4_nat sp_al) (k128, tt) in
+                      let safe4 = safe_272 setting now.memory rights0 cpu4 wf4 (rw sp4_nat free272_0) writes0
+                          (rw sp4_nat sp_lo) (rw sp4_nat (omega (sp_hi, sp0_hi))) stack_high
+                          ((rel (128 # 64), M32, 0 # 64) ∷ []) in
+                      let shape4 = shape_of setting.image rights0 {s = b4} (λ _. refl) in
+                      let stands4 : Stands setting.image rights0 cpu4 (gam b4 (symAt (0x41100c # 64))) =
+                          λ fails.
+                            let sp_z : cpu4.registers.sp ≡ cpu4.registers.sp + 0 # 64 =
+                                BitVec.ext _ _ (omega (BitVec.toNat_lt cpu4.registers.sp)) in
+                            λ i. record (lift setting.image rights0 cpu4 fails) { pc = pc4 i; sp = sp_z i } in
+                      by_sym (aapcs64 room) setting fits4 7 (0x411044 # 64) (symAt (0x41100c # 64)) s_tl_hit3 shape4 safe4 stands4 run_tl_hit3
+                        (λ cpu5 k5 st5 hk5.
+                          Reaches.assumes λ valid5.
+                          let wf5 = valid5.0 in
+                          let f5 = tl_hit3_fields in
+                          let pc5 : cpu5.registers.pc ≡ 0x411044 # 64 = ap (λ s. s.pc) (st5 []) ∙ f5.0 in
+                          let sp5 : cpu5.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64 =
+                              ap (λ s. s.sp) (st5 []) ∙ ap (val b4) f5.1 ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt cpu4.registers.sp)) ∙ sp4 in
+                          let sp5_nat : Bits.toNat cpu5.registers.sp ≡ sp_now = ap Bits.toNat sp5 ∙ sym (ap Bits.toNat sp_eq) in
+                          let x29_5 : cpu5.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64 =
+                              ap (λ s. s.regs (29 # 5)) (st5 []) ∙ ap (val b4) f5.2 ∙ x29_4 in
+                          let x27_5 : cpu5.registers.regs (27 # 5) ≡ 0x43ffe8 # 64 =
+                              ap (λ s. s.regs (27 # 5)) (st5 []) ∙ ap (val b4) f5.3 ∙ x27_4 in
+                          let x26_5 : cpu5.registers.regs (26 # 5) ≡ 0x440000 # 64 =
+                              ap (λ s. s.regs (26 # 5)) (st5 []) ∙ ap (val b4) f5.4 ∙ x26_4 in
+                          let keep5 : (addr : ℕ) → sp_now ≤ addr → addr < sp_now + arith_frame → cpu5.bytes addr ≡ cpu4.bytes addr =
+                              λ addr alo ahi.
+                                stands_keep_outside setting rights0 cpu4 cpu5 b4 s_tl_hit3 refl st5 addr
+                                  (omega (sp_roof, ahi)) (wf4.has_bytes addr) (wf5.has_bytes addr)
+                                  (frame_no_image setting now.memory cpu4.bytes wf4 addr (grind (sp_lo, sp_hi, sp0_hi, alo, ahi)))
+                                  (ap (λ ws. Mem-read8 (applyW b4 ws) (addr # 64)) f5.5) in
+                          let fr5 = frame_after_writes_272 fr4 wf4 sp_now sp_lo sp_hi is_st.is_on_stack slots_above
+                              (stands_keep_outside_272 setting rights0 now.memory cpu4 cpu5 b4 s_tl_hit3 sp_now refl st5 wf4 wf5
+                                (λ k _ _. ap (λ ws. Mem-read8 (applyW b4 ws) (k # 64)) f5.5)) in
+                          Reaches.arrives (lift_goal _ record {
+                            p = p;
+                            p_at = p_at;
+                            p_sh = p_sh;
+                            id16 = id16;
+                            id17 = id17;
+                            id_ne = id_ne;
+                            prev = prev;
+                            v8 = v8;
+                            v8_lt = v8_lt;
+                            prev_v8 = prev_v8;
+                            prev_9 = prev_9;
+                            prev_27 = prev_27;
+                            prev_28 = prev_28;
+                            thread_eq = subst⁻¹ (λ base. now.thread ≡ resumed
+                                (RattleDenotation.Denotation.run_body arith_ctx arith_types flush_body prev
+                                  RattleTrees.Tree.>>= tail17 (pointer_into id16 (base + 272)) (pointer_into id17 (base + 288)))
+                                site.callers) sp5_nat th_eq;
+                            pc_eq = pc5;
+                            sp_eq = sp5;
+                            x29_eq = x29_5;
+                            x27_eq = x27_5;
+                            x26_eq = x26_5;
+                            saved = subst⁻¹ (λ base. SavedCallee cpu5.bytes base start.cpu.registers) sp5_nat
+                                (saved_preserved {r = start.cpu.registers} saved4 (λ addr alo ahi. keep5 addr (omega alo) ahi));
+                            slot_v8 = subst⁻¹ (λ base. Read64 cpu5.bytes (base + 24) (v8 # 64)) sp5_nat
+                                (read64_preserved {old_bytes = cpu4.bytes} {new_bytes = cpu5.bytes} {v = v8 # 64} v8_4 (λ j hj. keep5 (sp_now + 24 + j) omega (omega hj)));
+                            slot_lock = subst⁻¹ (λ base. Read64 cpu5.bytes (base + 120) (0x43fff0 # 64)) sp5_nat
+                                (read64_preserved {old_bytes = cpu4.bytes} {new_bytes = cpu5.bytes} {v = 0x43fff0 # 64} slot120_4 (λ j hj. keep5 (sp_now + 120 + j) omega (omega hj)));
+                            in_frame = subst⁻¹ (λ base. InFrame fstart ((the_cache (arm64 room) setting).Describes now.tables)
+                                (with_slot (with_slot no_slots id16 (some (new_block stack (range (base + 272) 16) λ _. uninit)))
+                                           id17 (some (new_block stack (range (base + 288) 16) λ _. uninit)))
+                                now.memory cpu5.bytes) sp5_nat fr5;
+                            tables_grow = tg0;
+                            both_moved = (bm0.0, omega bm0.1);
+                            frames_eq = frames0;
+                          }))))))
+
+  -- Helper: hit post-CAS (`n = 0`), allocates+frees `v26` and runs `trylock_hit_step`.
+  trylock_after_cas_hit :
+      {s4 : State (arm64 room)}
+      (p : Pointer) (p_at : p.address ≡ 0x43ffe8) (sh_4 : IsShared s4.memory p)
+      (id16 id17 : BlockId) (id_ne : eqb id16 id17 ≡ false)
+      (prev : Locals) (v8 : ℕ) (v8_lt : v8 < 256) (prev_v8 : prev 8 ≡ some (int u8 (pos v8)))
+      (prev_9 : prev 9 ≡ some (ptr p))
+      (old : RattleLanguage.Bytes.Bytes) (v : Bits 64) (vn4 : Bits.toNat v ≡ 0) (vlt4 : Bits.toNat v < 2 ^ 32)
+      (rn0 : RattleLanguage.Bytes.read_number RattleLanguage.Target.little_endian 4 old ≡ some 0)
+      (sp_now : ℕ)
+      (sp_lo : setting.stack.start ≤ sp_now) (sp_hi : sp_now + arith_frame ≤ (fstart_of room setting site start entry).top)
+      (sp_roof : sp_now + arith_frame < 2 ^ 64)
+      → let p16 = pointer_into id16 (sp_now + 272) in
+        let p17 = pointer_into id17 (sp_now + 288) in
+        let p_lock : Pointer = record p { address = 0x43fff0 } in
+        let l19 = with19 (with18 (with17 (with16 prev p16) p17) p_lock) p_lock in
+        let blk16 = new_block stack (range (sp_now + 272) 16) λ _. uninit in
+        let blk17 = new_block stack (range (sp_now + 288) 16) λ _. uninit in
+        let slots17 = with_slot (with_slot no_slots id16 (some blk16)) id17 (some blk17) in
+        s4.thread ≡ resumed (after_cas20 l19 p16 p17 old) site.callers
+        → s4.cpu.registers.pc ≡ 0x410f48 # 64
+        → s4.cpu.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64
+        → Bits.toNat s4.cpu.registers.sp ≡ sp_now
+        → s4.cpu.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64
+        → s4.cpu.registers.regs (27 # 5) ≡ 0x43ffe8 # 64
+        → s4.cpu.registers.regs (10 # 5) ≡ v
+        → SavedCallee s4.cpu.bytes sp_now start.cpu.registers
+        → Read64 s4.cpu.bytes (sp_now + 24) (v8 # 64)
+        → Read64 s4.cpu.bytes (sp_now + 72) (0x43fff0 # 64)
+        → InFrame (fstart_of room setting site start entry) ((the_cache (arm64 room) setting).Describes s4.tables) slots17 s4.memory s4.cpu.bytes
+        → TablesGrow (arm64 room) setting start.tables s4.tables
+        → BothMoved (arm64 room) setting start s4
+        → s4.frames ≡ storage_frame 16 8 ∷ storage_frame 16 8 ∷ start.frames
+        → Reaches (arm64 room) setting
+            (λ next. AtBlockW room setting site start entry next ⊎ AtFlushBody room setting site start entry next)
+            s4
+  trylock_after_cas_hit {s4} p p_at sh_4 id16 id17 id_ne prev v8 v8_lt prev_v8 prev_9 old v vn4 vlt4 rn0
+        sp_now sp_lo sp_hi sp_roof th4 pc4 sp4 sp4_nat x29_4 x27_4 x10_4 saved4 v8_4 slot72_4 fr4 tg04 bm4 frames4 =
+      let fstart = fstart_of room setting site start entry in
+      let is_st = entry.is_call.passes in
+      let sp0_hi : Bits.toNat start.cpu.registers.sp ≤ end_of setting.stack = omega is_st.is_on_stack in
+      let p16 = pointer_into id16 (sp_now + 272) in
+      let p17 = pointer_into id17 (sp_now + 288) in
+      let p_lock : Pointer = record p { address = 0x43fff0 } in
+      let p_buf : Pointer = record p { address = 0x440000 } in
+      let l19 = with19 (with18 (with17 (with16 prev p16) p17) p_lock) p_lock in
+      let blk16 = new_block stack (range (sp_now + 272) 16) λ _. uninit in
+      let blk17 = new_block stack (range (sp_now + 288) 16) λ _. uninit in
+      let slots17 : Slots = with_slot (with_slot no_slots id16 (some blk16)) id17 (some blk17) in
+      let apart26 : (id : BlockId) (part : Block) → slots17 id ≡ some part
+            → overlap part.addresses (range (sp_now + 304) 0) ≡ false =
+          λ id part hs.
+            by_test (eqb id id17)
+              (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at hs)) in rw eb (grind sp_roof))
+              (λ n17.
+                let hs1 = rw n17 at hs in
+                by_test (eqb id id16)
+                  (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at hs1)) in rw eb (grind sp_roof))
+                  (λ n16. absurd (grind_qf only (rw n16 at hs1)))) in
+      let l25_h = with25 (with24 (with23 (with22 (with21 (with20 l19 0) true) p_buf) p_lock) p_buf) 1 in
+      let th_a26 : s4.thread ≡ at_builtin (on_memory (allocate_stack 0 1)) (after26 l25_h p16 p17) site.callers =
+          th4 ∙ ap (λ t. resumed t site.callers) (trylock_hit_alloc26 prev p p16 p17 old prev_9 p_at rn0)
+          ∙ ap (λ r. RattleMachine.Thread.at_node r site.callers) (root-node _) in
+      by_alloc_slot room setting (sp_now + 304) 0 1 th_a26 (omega (sp_lo, sp_hi)) omega is_st.is_on_stack
+        (grind (sp_lo, sp_hi)) apart26 fr4
+        (λ s5 id26 th5 cpu5_eq tg5_eq st5_lt i5_eq fresh26 gr5 fr5 fr5_eq.
+          let p26 = pointer_into id26 (sp_now + 304) in
+          let blk26 = new_block stack (range (sp_now + 304) 0) λ _. uninit in
+          let p26_pos : 0 < p26.address = omega (sp_lo, stack_high) in
+          let p26_lt : p26.address < 2 ^ 64 = omega sp_roof in
+          let id26_ne_17 : eqb id26 id17 ≡ false =
+              by_test (eqb id26 id17)
+                (λ y. absurd (grind_qf only (rw y at fresh26)))
+                (λ n. n) in
+          let id26_ne_16 : eqb id26 id16 ≡ false =
+              by_test (eqb id26 id16)
+                (λ y. absurd (grind_qf only (rw (id26_ne_17, y) at fresh26)))
+                (λ n. n) in
+          let l29_h = with29 (with28 (with27 (with26 l25_h p26) p_lock) p_buf) 0 in
+          let th_f26 : s5.thread ≡ at_builtin (on_memory (free_stack p26 0))
+                (λ _. RattleDenotation.Denotation.run_body arith_ctx arith_types flush_body l29_h RattleTrees.Tree.>>= tail17 p16 p17)
+                site.callers =
+              th5 ∙ ap (λ t. resumed t site.callers) (trylock_hit_free26 prev p p16 p17 p26 p26_pos p26_lt)
+              ∙ ap (λ r. RattleMachine.Thread.at_node r site.callers) (root-node _) in
+          by_free_slot room setting id26 blk26 (sp_now + 304) 0 (with_slot_here slots17 id26 (some blk26))
+            (grind (sp_lo, sp_hi, sp0_hi)) th_f26 fr5
+            (λ s6 th6 cpu6_eq tg6_eq st6_lt i6_eq gr6 fr6 fr6_eq.
+              let cpu6_is : s6.cpu ≡ s4.cpu = cpu6_eq ∙ cpu5_eq in
+              let sp6_nat : Bits.toNat s6.cpu.registers.sp ≡ sp_now = ap (λ (c : Cpu Arm64Refinement.Processor.Registers). Bits.toNat c.registers.sp) cpu6_is ∙ sp4_nat in
+              let slots_eq : with_slot (with_slot slots17 id26 (some blk26)) id26 none ≡ slots17 =
+                  fun_ext λ id.
+                    by_test (eqb id id26)
+                      (λ y. let eid : id ≡ id26 = grind_qf only y in rw (y, eid, id26_ne_17, id26_ne_16) refl)
+                      (λ n. rw n refl) in
+              let fr6' : InFrame fstart ((the_cache (arm64 room) setting).Describes s6.tables)
+                    (with_slot (with_slot no_slots id16 (some (new_block stack (range (Bits.toNat s6.cpu.registers.sp + 272) 16) λ _. uninit)))
+                               id17 (some (new_block stack (range (Bits.toNat s6.cpu.registers.sp + 288) 16) λ _. uninit)))
+                    s6.memory s6.cpu.bytes =
+                  subst⁻¹ (λ base. InFrame fstart ((the_cache (arm64 room) setting).Describes s6.tables)
+                      (with_slot (with_slot no_slots id16 (some (new_block stack (range (base + 272) 16) λ _. uninit)))
+                                 id17 (some (new_block stack (range (base + 288) 16) λ _. uninit)))
+                      s6.memory s6.cpu.bytes) sp6_nat
+                    (subst (λ sl. InFrame fstart ((the_cache (arm64 room) setting).Describes s6.tables) sl s6.memory s6.cpu.bytes) slots_eq fr6) in
+              trylock_hit_step (λ _ h. inr h) p p_at (stays_shared {setting = setting} {p = p} (grows_then gr5 gr6) sh_4)
+                id16 id17 id_ne l29_h v8 v8_lt prev_v8 prev_9 refl refl v vlt4 (rw vn4 refl)
+                (subst⁻¹ (λ base. s6.thread ≡ resumed
+                    (RattleDenotation.Denotation.run_body arith_ctx arith_types flush_body l29_h
+                      RattleTrees.Tree.>>= tail17 (pointer_into id16 (base + 272)) (pointer_into id17 (base + 288)))
+                    site.callers) sp6_nat th6)
+                (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.pc) cpu6_is ∙ pc4)
+                (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.sp) cpu6_is ∙ sp4)
+                (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.regs (29 # 5)) cpu6_is ∙ x29_4)
+                (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.regs (27 # 5)) cpu6_is ∙ x27_4)
+                (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.regs (10 # 5)) cpu6_is ∙ x10_4)
+                (subst⁻¹ (λ (c : Cpu Arm64Refinement.Processor.Registers). SavedCallee c.bytes (Bits.toNat c.registers.sp) start.cpu.registers) cpu6_is
+                  (subst⁻¹ (λ base. SavedCallee s4.cpu.bytes base start.cpu.registers) sp4_nat saved4))
+                (subst⁻¹ (λ (c : Cpu Arm64Refinement.Processor.Registers). Read64 c.bytes (Bits.toNat c.registers.sp + 24) (v8 # 64)) cpu6_is
+                  (subst⁻¹ (λ base. Read64 s4.cpu.bytes (base + 24) (v8 # 64)) sp4_nat v8_4))
+                (subst⁻¹ (λ (c : Cpu Arm64Refinement.Processor.Registers). Read64 c.bytes (Bits.toNat c.registers.sp + 72) (0x43fff0 # 64)) cpu6_is
+                  (subst⁻¹ (λ base. Read64 s4.cpu.bytes (base + 72) (0x43fff0 # 64)) sp4_nat slot72_4))
+                fr6'
+                (subst⁻¹ (λ t. TablesGrow (arm64 room) setting start.tables t) (tg6_eq ∙ tg5_eq) tg04)
+                (omega (bm4.0, st5_lt, st6_lt), omega (bm4.1, i5_eq, i6_eq))
+                (fr6_eq ∙ ap (std.List.drop 1) fr5_eq ∙ frames4)))
+
+  -- Helper: miss post-CAS (`n ≠ 0`), allocates+frees `v26`, frees `v17` and `v16`, and runs `trylock_miss_step`.
+  trylock_after_cas_miss :
+      {s4 : State (arm64 room)}
+      (p : Pointer) (p_at : p.address ≡ 0x43ffe8) (sh_4 : IsShared s4.memory p)
+      (id16 id17 : BlockId) (id_ne : eqb id16 id17 ≡ false)
+      (prev : Locals) (v8 : ℕ) (v8_lt : v8 < 256) (prev_v8 : prev 8 ≡ some (int u8 (pos v8)))
+      (prev_9 : prev 9 ≡ some (ptr p)) (tries : ℕ) (tries_le : tries ≤ 1000)
+      (prev_12 : prev 12 ≡ some (int u32 (pos tries)))
+      (old : RattleLanguage.Bytes.Bytes) (n : ℕ) (v : Bits 64)
+      (vn4 : Bits.toNat v ≡ n) (vlt4 : Bits.toNat v < 2 ^ 32)
+      (rn4 : RattleLanguage.Bytes.read_number RattleLanguage.Target.little_endian 4 old ≡ some n)
+      (hne : eqb n 0 ≡ false)
+      (sp_now : ℕ)
+      (sp_lo : setting.stack.start ≤ sp_now) (sp_hi : sp_now + arith_frame ≤ (fstart_of room setting site start entry).top)
+      (sp_roof : sp_now + arith_frame < 2 ^ 64)
+      → let p16 = pointer_into id16 (sp_now + 272) in
+        let p17 = pointer_into id17 (sp_now + 288) in
+        let p_lock : Pointer = record p { address = 0x43fff0 } in
+        let l19 = with19 (with18 (with17 (with16 prev p16) p17) p_lock) p_lock in
+        let blk16 = new_block stack (range (sp_now + 272) 16) λ _. uninit in
+        let blk17 = new_block stack (range (sp_now + 288) 16) λ _. uninit in
+        let slots17 = with_slot (with_slot no_slots id16 (some blk16)) id17 (some blk17) in
+        s4.thread ≡ resumed (after_cas20 l19 p16 p17 old) site.callers
+        → s4.cpu.registers.pc ≡ 0x410f48 # 64
+        → s4.cpu.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64
+        → Bits.toNat s4.cpu.registers.sp ≡ sp_now
+        → s4.cpu.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64
+        → s4.cpu.registers.regs (27 # 5) ≡ 0x43ffe8 # 64
+        → s4.cpu.registers.regs (10 # 5) ≡ v
+        → SavedCallee s4.cpu.bytes sp_now start.cpu.registers
+        → Read64 s4.cpu.bytes (sp_now + 24) (v8 # 64)
+        → Read64 s4.cpu.bytes (sp_now + 40) (tries # 64)
+        → Read64 s4.cpu.bytes (sp_now + 72) (0x43fff0 # 64)
+        → InFrame (fstart_of room setting site start entry) ((the_cache (arm64 room) setting).Describes s4.tables) slots17 s4.memory s4.cpu.bytes
+        → TablesGrow (arm64 room) setting start.tables s4.tables
+        → BothMoved (arm64 room) setting start s4
+        → s4.frames ≡ storage_frame 16 8 ∷ storage_frame 16 8 ∷ start.frames
+        → Reaches (arm64 room) setting
+            (λ next. AtBlockW room setting site start entry next ⊎ AtFlushBody room setting site start entry next)
+            s4
+  trylock_after_cas_miss {s4} p p_at sh_4 id16 id17 id_ne prev v8 v8_lt prev_v8 prev_9 tries tries_le prev_12
+        old n v vn4 vlt4 rn4 hne sp_now sp_lo sp_hi sp_roof
+        th4 pc4 sp4 sp4_nat x29_4 x27_4 x10_4 saved4 v8_4 tries_4 slot72_4 fr4 tg04 bm4 frames4 =
+      let fstart = fstart_of room setting site start entry in
+      let is_st = entry.is_call.passes in
+      let sp0_hi : Bits.toNat start.cpu.registers.sp ≤ end_of setting.stack = omega is_st.is_on_stack in
+      let p16 = pointer_into id16 (sp_now + 272) in
+      let p17 = pointer_into id17 (sp_now + 288) in
+      let p_lock : Pointer = record p { address = 0x43fff0 } in
+      let l19 = with19 (with18 (with17 (with16 prev p16) p17) p_lock) p_lock in
+      let blk16 = new_block stack (range (sp_now + 272) 16) λ _. uninit in
+      let blk17 = new_block stack (range (sp_now + 288) 16) λ _. uninit in
+      let slots17 : Slots = with_slot (with_slot no_slots id16 (some blk16)) id17 (some blk17) in
+      let apart26 : (id : BlockId) (part : Block) → slots17 id ≡ some part
+            → overlap part.addresses (range (sp_now + 304) 0) ≡ false =
+          λ id part hs.
+            by_test (eqb id id17)
+              (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at hs)) in rw eb (grind sp_roof))
+              (λ n17.
+                let hs1 = rw n17 at hs in
+                by_test (eqb id id16)
+                  (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at hs1)) in rw eb (grind sp_roof))
+                  (λ n16. absurd (grind_qf only (rw n16 at hs1)))) in
+      let n_lt : n < 2 ^ 32 = rw (← vn4) vlt4 in
+      let l25_m = with25 (with21 (with20 l19 n) false) 0 in
+      let th_a26 : s4.thread ≡ at_builtin (on_memory (allocate_stack 0 1)) (after26 l25_m p16 p17) site.callers =
+          th4 ∙ ap (λ t. resumed t site.callers) (trylock_miss_alloc26 prev p p16 p17 old n rn4 n_lt hne)
+          ∙ ap (λ r. RattleMachine.Thread.at_node r site.callers) (root-node _) in
+      by_alloc_slot room setting (sp_now + 304) 0 1 th_a26 (omega (sp_lo, sp_hi)) omega is_st.is_on_stack
+        (grind (sp_lo, sp_hi)) apart26 fr4
+        (λ s5 id26 th5 cpu5_eq tg5_eq st5_lt i5_eq fresh26 gr5 fr5 fr5_eq.
+          let p26 = pointer_into id26 (sp_now + 304) in
+          let blk26 = new_block stack (range (sp_now + 304) 0) λ _. uninit in
+          let p26_pos : 0 < p26.address = omega (sp_lo, stack_high) in
+          let p26_lt : p26.address < 2 ^ 64 = omega sp_roof in
+          let id26_ne_17 : eqb id26 id17 ≡ false =
+              by_test (eqb id26 id17)
+                (λ y. absurd (grind_qf only (rw y at fresh26)))
+                (λ n. n) in
+          let id26_ne_16 : eqb id26 id16 ≡ false =
+              by_test (eqb id26 id16)
+                (λ y. absurd (grind_qf only (rw (id26_ne_17, y) at fresh26)))
+                (λ n. n) in
+          let l29_m = with29 (with26 l25_m p26) 1 in
+          let th_f26 : s5.thread ≡ at_builtin (on_memory (free_stack p26 0))
+                (λ _. RattleTrees.Tree.node (RattleTrees.Node.op (inl (on_memory (free_stack p17 16)))
+                        (λ _. RattleTrees.Tree.node (RattleTrees.Node.op (inl (on_memory (free_stack p16 16)))
+                                (λ _. blockW_tree l29_m)))))
+                site.callers =
+              th5 ∙ ap (λ t. resumed t site.callers) (trylock_miss_free26 l25_m p16 p17 p26 refl p26_pos p26_lt)
+              ∙ ap (λ r. RattleMachine.Thread.at_node r site.callers) (root-node _) in
+          by_free_slot room setting id26 blk26 (sp_now + 304) 0 (with_slot_here slots17 id26 (some blk26))
+            (grind (sp_lo, sp_hi, sp0_hi)) th_f26 fr5
+            (λ s6 th6 cpu6_eq tg6_eq st6_lt i6_eq gr6 fr6 fr6_eq.
+              let th_f17 : s6.thread ≡ at_builtin (on_memory (free_stack p17 16))
+                    (λ _. RattleTrees.Tree.node (RattleTrees.Node.op (inl (on_memory (free_stack p16 16)))
+                            (λ _. blockW_tree l29_m)))
+                    site.callers =
+                  th6 ∙ ap (λ r. RattleMachine.Thread.at_node r site.callers) (root-node _) in
+              by_free_slot room setting id17 blk17 (sp_now + 288) 16
+                (grind_qf only id26_ne_17)
+                (grind (sp_lo, sp_hi, sp0_hi)) th_f17 fr6
+                (λ s7 th7 cpu7_eq tg7_eq st7_lt i7_eq gr7 fr7 fr7_eq.
+                  let th_f16 : s7.thread ≡ at_builtin (on_memory (free_stack p16 16))
+                        (λ _. blockW_tree l29_m) site.callers =
+                      th7 ∙ ap (λ r. RattleMachine.Thread.at_node r site.callers) (root-node _) in
+                  by_free_slot room setting id16 blk16 (sp_now + 272) 16
+                    (grind_qf only (id_ne, id26_ne_16))
+                    (grind (sp_lo, sp_hi, sp0_hi)) th_f16 fr7
+                    (λ s8 th8 cpu8_eq tg8_eq st8_lt i8_eq gr8 fr8 fr8_eq.
+                      let cpu8_is : s8.cpu ≡ s4.cpu = cpu8_eq ∙ cpu7_eq ∙ cpu6_eq ∙ cpu5_eq in
+                      let slots_empty : with_slot (with_slot (with_slot (with_slot slots17 id26 (some blk26)) id26 none) id17 none) id16 none ≡ no_slots =
+                          fun_ext λ id.
+                            by_test (eqb id id16)
+                              (λ y. rw y refl)
+                              (λ n16.
+                                by_test (eqb id id17)
+                                  (λ y. rw (n16, y) refl)
+                                  (λ n17.
+                                    by_test (eqb id id26)
+                                      (λ y. rw (n16, n17, y) refl)
+                                      (λ n26. rw (n16, n17, n26) refl))) in
+                      let fr8' = subst (λ sl. InFrame fstart ((the_cache (arm64 room) setting).Describes s8.tables) sl s8.memory s8.cpu.bytes) slots_empty fr8 in
+                      trylock_miss_step (λ _ h. inl h) p p_at
+                        (stays_shared {setting = setting} {p = p} (grows_then (grows_then (grows_then gr5 gr6) gr7) gr8) sh_4)
+                        l29_m v8 v8_lt prev_v8 prev_9 tries tries_le prev_12
+                        v vlt4 (rw vn4 hne) th8
+                        (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.pc) cpu8_is ∙ pc4)
+                        (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.sp) cpu8_is ∙ sp4)
+                        (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.regs (29 # 5)) cpu8_is ∙ x29_4)
+                        (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.regs (27 # 5)) cpu8_is ∙ x27_4)
+                        (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.regs (10 # 5)) cpu8_is ∙ x10_4)
+                        (subst⁻¹ (λ (c : Cpu Arm64Refinement.Processor.Registers). SavedCallee c.bytes (Bits.toNat c.registers.sp) start.cpu.registers) cpu8_is
+                          (subst⁻¹ (λ base. SavedCallee s4.cpu.bytes base start.cpu.registers) sp4_nat saved4))
+                        (subst⁻¹ (λ (c : Cpu Arm64Refinement.Processor.Registers). Read64 c.bytes (Bits.toNat c.registers.sp + 24) (v8 # 64)) cpu8_is
+                          (subst⁻¹ (λ base. Read64 s4.cpu.bytes (base + 24) (v8 # 64)) sp4_nat v8_4))
+                        (subst⁻¹ (λ (c : Cpu Arm64Refinement.Processor.Registers). Read64 c.bytes (Bits.toNat c.registers.sp + 40) (tries # 64)) cpu8_is
+                          (subst⁻¹ (λ base. Read64 s4.cpu.bytes (base + 40) (tries # 64)) sp4_nat tries_4))
+                        (subst⁻¹ (λ (c : Cpu Arm64Refinement.Processor.Registers). Read64 c.bytes (Bits.toNat c.registers.sp + 72) (0x43fff0 # 64)) cpu8_is
+                          (subst⁻¹ (λ base. Read64 s4.cpu.bytes (base + 72) (0x43fff0 # 64)) sp4_nat slot72_4))
+                        fr8'
+                        (subst⁻¹ (λ t. TablesGrow (arm64 room) setting start.tables t) (tg8_eq ∙ tg7_eq ∙ tg6_eq ∙ tg5_eq) tg04)
+                        (omega (bm4.0, st5_lt, st6_lt, st7_lt, st8_lt),
+                         omega (bm4.1, i5_eq, i6_eq, i7_eq, i8_eq))
+                        (fr8_eq ∙ ap (std.List.drop 1) (fr7_eq ∙ ap (std.List.drop 1) (fr6_eq ∙ ap (std.List.drop 1) fr5_eq ∙ frames4)))))))
+
+  -- Main Segment 2b theorem: `0x410f08..0x411044 / 0x411508` (`AtTryLock` -> `AtBlockW ⊎ AtFlushBody`).
+  pub trylock_step :
+      {now : State (arm64 room)}
+      → AtTryLock room setting site start entry now
+      → Reaches (arm64 room) setting
+          (λ next. AtBlockW room setting site start entry next ⊎ AtFlushBody room setting site start entry next)
+          now
+  unfolding AllKnown p_plain arithPlanAt
+      AArch64.Proofs.Sym.val AArch64.Memory.Mem-readSized AArch64.Memory.Mem-writeSized
+      AArch64.Ops.MemWidth-bytes lift gam applyW symAt
+      BitVec.toNat BitVec.add BitVec.ofNat BitVec.sub
+      AArch64.Proofs.Sym.AllRw AArch64.Proofs.Sym.AllRo AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.wrv
+      AArch64.State.writeRegs Arm64Refinement.ArithSeg2Sym.s_at_c0c
+  trylock_step {now} tl =
+      Reaches.assumes λ valid0.
+      let wf0 = valid0.0 in
+      let rights0 = plain_rights (arm64 room) setting now in
+      let b0 = lift setting.image rights0 now.cpu [] in
+      let fstart = fstart_of room setting site start entry in
+      let is_st = entry.is_call.passes in
+      let sp0 = Bits.toNat start.cpu.registers.sp in
+      let sp0_lo : setting.stack.start + arith_frame ≤ sp0 = omega (is_st.has_room, has_room (routine_of site)) in
+      let sp0_hi : sp0 ≤ end_of setting.stack = omega is_st.is_on_stack in
+      let sp_now = Bits.toNat now.cpu.registers.sp in
+      let sp_eq_nat : sp_now ≡ sp0 - arith_frame =
+          ap Bits.toNat tl.sp_eq ∙ grind (sp0_lo, BitVec.toNat_lt start.cpu.registers.sp) in
+      let sp_lo : setting.stack.start ≤ sp_now = omega (sp0_lo, sp_eq_nat) in
+      let sp_hi : sp_now + arith_frame ≤ fstart.top = omega (sp0_lo, sp_eq_nat) in
+      let sp_roof : sp_now + arith_frame < 2 ^ 64 =
+          let mapped = wf0.is_mapped (sp_now + arith_frame - 1) (grind (sp_lo, sp_hi, sp0_hi)) in
+          omega (mapped.1, sp_lo) in
+      let sp_al : sp_now % 16 ≡ 0 = grind (is_st.is_aligned, sp0_lo, sp_eq_nat) in
+      let free0 : (id : BlockId) (blk : Block) → own_part setting now.memory id ≡ some blk
+            → RattleFunction.Agreement.lies_on (range fstart.top (end_of setting.stack - fstart.top)) blk.addresses ≡ true =
+          λ id blk found. fstart.stack_is_free id blk (sym (tl.in_frame.blocks id) ∙ found) in
+      let writes0 : (k : ℕ) → is_private setting now.memory k ≡ true → grants_write rights0 k ≡ true =
+          λ k pk. grind_qf only pk in
+      let fits0 = fits_frame_at setting now.memory rights0 now.cpu fstart.top wf0
+          free0 writes0 sp_lo sp_hi is_st.is_on_stack stack_high [] [] [] has_words sp_al tt tt tt in
+      let safe0 = safe_frame_at setting now.memory rights0 now.cpu fstart.top wf0
+          free0 writes0 sp_lo sp_hi is_st.is_on_stack stack_high [] [] in
+      let shape0 = shape_of setting.image rights0 {s = b0} (λ _. refl) in
+      let stands0 : Stands setting.image rights0 now.cpu (gam b0 (AArch64.Proofs.Sym.wrv (symAt (0x410f08 # 64)) (AArch64.Syntax.gpr (27 # 5)) (AArch64.Proofs.Sym.lit (0x43ffe8 # 64)))) =
+          λ fails.
+            let sp_z : now.cpu.registers.sp ≡ now.cpu.registers.sp + 0 # 64 =
+                BitVec.ext _ _ (omega (BitVec.toNat_lt now.cpu.registers.sp)) in
+            let regs_eq : now.cpu.registers.regs ≡ (gam b0 (AArch64.Proofs.Sym.wrv (symAt (0x410f08 # 64)) (AArch64.Syntax.gpr (27 # 5)) (AArch64.Proofs.Sym.lit (0x43ffe8 # 64)))).regs =
+                fun_ext λ r.
+                  by_test (r == 27 # 5)
+                    (λ y. let er : r ≡ 27 # 5 = BitVec.ext _ _ (grind_qf only y) in rw (y, er) tl.x27_eq)
+                    (λ n. rw n refl) in
+            λ i. record (lift setting.image rights0 now.cpu fails) { regs = regs_eq i; pc = tl.pc_eq i; sp = sp_z i } in
+      -- 1. `0x410f08..0x410f44` (15 instrs): sets up `[sp,#72] = 0x43fff0`, `x9 = 0x43fff0`, `x10 = 0`, `x11 = 1`.
+      by_sym (aapcs64 room) setting fits0 15 (0x410f44 # 64) _ s_pre_casal shape0 safe0 stands0 run_pre_casal
+        (λ cpu1 k1 st1 hk1.
+          Reaches.assumes λ valid1.
+          let wf1 = valid1.0 in
+          let f1 = s_pre_casal_fields in
+          let pc1 : cpu1.registers.pc ≡ 0x410f44 # 64 = ap (λ s. s.pc) (st1 []) ∙ f1.0 in
+          let sp1 : cpu1.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64 =
+              ap (λ s. s.sp) (st1 []) ∙ ap (val b0) f1.1 ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt now.cpu.registers.sp)) ∙ tl.sp_eq in
+          let sp1_nat : Bits.toNat cpu1.registers.sp ≡ sp_now = ap Bits.toNat sp1 ∙ sym (ap Bits.toNat tl.sp_eq) in
+          let x29_1 : cpu1.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64 =
+              ap (λ s. s.regs (29 # 5)) (st1 []) ∙ ap (val b0) f1.2 ∙ tl.x29_eq in
+          let x27_1 : cpu1.registers.regs (27 # 5) ≡ 0x43ffe8 # 64 =
+              ap (λ s. s.regs (27 # 5)) (st1 []) ∙ ap (val b0) f1.3 in
+          let x9_1 : cpu1.registers.regs (9 # 5) ≡ 0x43fff0 # 64 =
+              ap (λ s. s.regs (9 # 5)) (st1 []) ∙ ap (val b0) f1.4 in
+          let x10_1 : cpu1.registers.regs (10 # 5) ≡ 0 # 64 =
+              ap (λ s. s.regs (10 # 5)) (st1 []) ∙ ap (val b0) f1.5 in
+          let x11_1 : cpu1.registers.regs (11 # 5) ≡ 1 # 64 =
+              ap (λ s. s.regs (11 # 5)) (st1 []) ∙ ap (val b0) f1.6 in
+          let out1 : (addr : ℕ) → addr < 2 ^ 64
+                → ((addr < sp_now + 56) ⊎ (sp_now + 88 ≤ addr))
+                → Mem-read8 (applyW b0 s_pre_casal.ws) (addr # 64) ≡ Mem-read8 b0.mem (addr # 64) =
+              λ addr a64 disj.
+                ap (λ ws. Mem-read8 (applyW b0 ws) (addr # 64)) s_pre_casal_ws
+                ∙ read8_applyW_outside setting.image rights0 b0
+                    (record { w = X64; a = rel (80 # 64); v = AArch64.Proofs.Sym.lit (0x43fff0 # 64) }
+                     ∷ record { w = X64; a = rel (72 # 64); v = AArch64.Proofs.Sym.lit (0x43fff0 # 64) }
+                     ∷ record { w = X64; a = rel (64 # 64); v = rel (0x120 # 64) }
+                     ∷ record { w = X64; a = rel (56 # 64); v = rel (0x110 # 64) } ∷ [])
+                    (addr # 64)
+                    (outside_slot now.cpu.registers.sp 80 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]),
+                     (outside_slot now.cpu.registers.sp 72 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]),
+                      (outside_slot now.cpu.registers.sp 64 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]),
+                       (outside_slot now.cpu.registers.sp 56 addr (omega sp_roof) a64 (elim disj [ inl lo ↦ inl omega | inr hi ↦ inr omega ]), tt)))) in
+          let fr1 = frame_after_stack_writes tl.in_frame wf0 sp_now sp_lo sp_hi is_st.is_on_stack
+              (stands_keep_outside_frame setting rights0 now.memory now.cpu cpu1 b0 s_pre_casal sp_now refl st1 wf0 wf1
+                (λ k klt out. out1 k klt (grind out))) in
+          let saved1 : SavedCallee cpu1.bytes sp_now start.cpu.registers =
+              saved_preserved {r = start.cpu.registers} tl.saved
+                (λ addr alo ahi.
+                  stands_keep_outside setting rights0 now.cpu cpu1 b0 s_pre_casal refl st1 addr
+                    (omega (sp_roof, ahi)) (wf0.has_bytes addr) (wf1.has_bytes addr)
+                    (frame_no_image setting now.memory now.cpu.bytes wf0 addr (grind (sp_lo, sp_hi, sp0_hi, alo, ahi)))
+                    (out1 addr (omega (sp_roof, ahi)) (inr omega))) in
+          let v8_1 : Read64 cpu1.bytes (sp_now + 24) (tl.v8 # 64) =
+              read64_preserved {old_bytes = now.cpu.bytes} {new_bytes = cpu1.bytes} {v = tl.v8 # 64} tl.slot_v8
+                (λ j hj.
+                  stands_keep_outside setting rights0 now.cpu cpu1 b0 s_pre_casal refl st1 (sp_now + 24 + j)
+                    (omega (sp_roof, hj)) (wf0.has_bytes _) (wf1.has_bytes _)
+                    (frame_no_image setting now.memory now.cpu.bytes wf0 (sp_now + 24 + j) (grind (sp_lo, sp_hi, sp0_hi, hj)))
+                    (out1 (sp_now + 24 + j) (omega (sp_roof, hj)) (inl omega))) in
+          let tries_1 : Read64 cpu1.bytes (sp_now + 40) (tl.tries # 64) =
+              read64_preserved {old_bytes = now.cpu.bytes} {new_bytes = cpu1.bytes} {v = tl.tries # 64} tl.slot_tries
+                (λ j hj.
+                  stands_keep_outside setting rights0 now.cpu cpu1 b0 s_pre_casal refl st1 (sp_now + 40 + j)
+                    (omega (sp_roof, hj)) (wf0.has_bytes _) (wf1.has_bytes _)
+                    (frame_no_image setting now.memory now.cpu.bytes wf0 (sp_now + 40 + j) (grind (sp_lo, sp_hi, sp0_hi, hj)))
+                    (out1 (sp_now + 40 + j) (omega (sp_roof, hj)) (inl omega))) in
+          let slot72_1 : Read64 cpu1.bytes (sp_now + 72) (0x43fff0 # 64) =
+              let a72 : Bits.toNat (now.cpu.registers.sp + 72 # 64) ≡ sp_now + 72 = grind (sp_roof, BitVec.toNat_lt now.cpu.registers.sp) in
+              let rd72 : Mem-read64 (gam b0 s_pre_casal).mem (now.cpu.registers.sp + 72 # 64) ≡ 0x43fff0 # 64 =
+                  ap (λ ws. Mem-read64 (applyW b0 ws) (now.cpu.registers.sp + 72 # 64)) s_pre_casal_ws
+                  ∙ AArch64.Proofs.Mem.read64_write64_apart _ _ _ _
+                      (grind (sp_roof, BitVec.toNat_lt now.cpu.registers.sp), grind (sp_roof, BitVec.toNat_lt now.cpu.registers.sp))
+                  ∙ AArch64.Proofs.Mem.read64_write64 _ _ (0x43fff0 # 64) in
+              subst (λ base. Read64 cpu1.bytes base (0x43fff0 # 64)) a72
+                (read64_of_stands setting.image rights0 cpu1 (gam b0 s_pre_casal)
+                  (now.cpu.registers.sp + 72 # 64) (0x43fff0 # 64) st1 (omega (a72, sp_roof))
+                  (λ j hj. frame_no_image setting now.memory now.cpu.bytes wf0 _ (grind (a72, sp_lo, sp_hi, sp0_hi, hj)))
+                  (λ j hj. wf1.has_bytes _) rd72) in
+          -- 2. Allocate `v16` at `sp_now + 272` (`16` bytes, align `8`), then `v17` at `sp_now + 288` (`16` bytes, align `8`).
+          let th_a16 : now.thread ≡ at_builtin (on_memory (allocate_stack 16 8)) (after16 tl.prev) site.callers =
+              tl.thread_eq ∙ ap (λ t. resumed t site.callers) (trylock_alloc16 tl.prev) ∙ ap (λ r. RattleMachine.Thread.at_node r site.callers) (root-node _) in
+          by_alloc_slot room setting (sp_now + 272) 16 8 th_a16 (omega (sp_lo, sp_hi)) (grind sp_al) is_st.is_on_stack
+            (grind (sp_lo, sp_hi)) (λ _ _ h. absurd (grind_qf only h)) fr1
+            (λ s2 id16 th2 cpu2_eq tg2_eq st2_lt i2_eq _ gr2 fr2 fr2_eq.
+              let p16 = pointer_into id16 (sp_now + 272) in
+              let blk16 = new_block stack (range (sp_now + 272) 16) λ _. uninit in
+              let p16_pos : 0 < p16.address = omega (sp_lo, stack_high) in
+              let p16_lt : p16.address < 2 ^ 64 = omega sp_roof in
+              let th_a17 : s2.thread ≡ at_builtin (on_memory (allocate_stack 16 8)) (after17 (with16 tl.prev p16) p16) site.callers =
+                  th2 ∙ ap (λ t. resumed t site.callers) (trylock_alloc17 tl.prev p16 p16_pos p16_lt) ∙ ap (λ r. RattleMachine.Thread.at_node r site.callers) (root-node _) in
+              by_alloc_slot room setting (sp_now + 288) 16 8 th_a17 (omega (sp_lo, sp_hi)) (grind sp_al) is_st.is_on_stack
+                (grind (sp_lo, sp_hi))
+                (λ id blk hs.
+                  by_test (eqb id id16)
+                    (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at hs)) in rw eb (grind sp_roof))
+                    (λ n. absurd (grind_qf only (rw n at hs))))
+                fr2
+                (λ s3 id17 th3 cpu3_eq tg3_eq st3_lt i3_eq fresh17 gr3 fr3 fr3_eq.
+                  Reaches.assumes λ valid3.
+                  let wf3 = valid3.0 in
+                  let p17 = pointer_into id17 (sp_now + 288) in
+                  let blk17 = new_block stack (range (sp_now + 288) 16) λ _. uninit in
+                  let p17_pos : 0 < p17.address = omega (sp_lo, stack_high) in
+                  let p17_lt : p17.address < 2 ^ 64 = omega sp_roof in
+                  let id_ne : eqb id16 id17 ≡ false =
+                      by_test (eqb id16 id17)
+                        (λ y. let e16 : id17 ≡ id16 = grind_qf only y in absurd (grind_qf only (rw e16 at fresh17)))
+                        (λ n. n) in
+                  let slots17 : Slots = with_slot (with_slot no_slots id16 (some blk16)) id17 (some blk17) in
+                  let priv_s3 : (addr : ℕ) → sp_now ≤ addr → addr < sp_now + arith_frame
+                        → ((addr < sp_now + 272) ⊎ (sp_now + 304 ≤ addr))
+                        → is_private setting s3.memory addr ≡ true =
+                      λ addr alo ahi disj.
+                        private_unless_owned setting s3.memory s3.cpu.bytes addr wf3 (grind (sp_lo, sp_hi, sp0_hi, alo, ahi))
+                          (λ id blk found has.
+                            elim (RattleFunction.Proofs.Frame.whose_block fr3 id blk found) [
+                              | inl is_sl ↦
+                                  by_test (eqb id id17)
+                                    (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at is_sl)) in
+                                      let hr = rw eb at has in elim disj [ inl lo ↦ absurd (grind (hr, lo)) | inr hi ↦ absurd (grind (hr, hi)) ])
+                                    (λ n17.
+                                      let hs1 = rw n17 at is_sl in
+                                      by_test (eqb id id16)
+                                        (λ y. let eb = std.Option.some-injective _ _ (sym (rw y at hs1)) in
+                                          let hr = rw eb at has in elim disj [ inl lo ↦ absurd (grind (hr, lo)) | inr hi ↦ absurd (grind (hr, hi)) ])
+                                        (λ n16. absurd (grind_qf only (rw n16 at hs1))))
+                              | inr is_old ↦ absurd (grind only (fstart.stack_is_free id blk is_old, has, sp_hi, ahi, is_st.is_on_stack))
+                            ]) in
+                  -- 3. `0x410f44: casal w10(=0), w11(=1), [x9(=0x43fff0)]`.
+                  let p_lock : Pointer = record tl.p { address = 0x43fff0 } in
+                  let sh_3 : IsShared s3.memory tl.p = stays_shared {setting = setting} {p = tl.p} (grows_then gr2 gr3) tl.p_sh in
+                  let sh_lock : IsShared s3.memory p_lock = sh_3 in
+                  let l19 = with19 (with18 (with17 (with16 tl.prev p16) p17) p_lock) p_lock in
+                  let th_cas : s3.thread ≡ at_builtin (RattleDenotation.Operations.on_world
+                        (RattleDenotation.Operations.atomic RattleLanguage.Syntax.acquire_release
+                          (RattleDenotation.Operations.compare_exchange 0 (RattleLanguage.Bytes.number_bytes RattleLanguage.Target.little_endian 4 1 RattleLanguage.Value.no_provenance))
+                          p_lock 4))
+                        (after_cas20 l19 p16 p17) site.callers =
+                      th3 ∙ ap (λ t. resumed t site.callers) (trylock_to_cas20 tl.prev tl.p p16 p17 tl.prev_9 tl.p_at p17_pos p17_lt)
+                      ∙ ap (λ r. RattleMachine.Thread.at_node r site.callers) (root-node _) in
+                  let cpu3_is : s3.cpu ≡ cpu1 = cpu3_eq ∙ cpu2_eq in
+                  by_casal32_slots (aapcs64 room) setting 0x43fff0 0 1 (10 # 5) (9 # 5) (11 # 5)
+                    refl refl refl refl refl omega sh_lock th_cas
+                    (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). Bits.toNat (c.registers.regs (9 # 5))) cpu3_is ∙ ap Bits.toNat x9_1)
+                    (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). Bits.toNat (c.registers.regs (10 # 5)) % 2 ^ 32) cpu3_is ∙ ap (λ x. Bits.toNat x % 2 ^ 32) x10_1)
+                    (ap (λ (c : Cpu Arm64Refinement.Processor.Registers). Bits.toNat (c.registers.regs (11 # 5)) % 2 ^ 32) cpu3_is ∙ ap (λ x. Bits.toNat x % 2 ^ 32) x11_1)
+                    (λ cpu_f r_eq.
+                      let pc_f : cpu_f.registers.pc ≡ 0x410f44 # 64 =
+                          ap (λ r. r.pc) r_eq ∙ ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.pc) cpu3_is ∙ pc1 in
+                      fetched_at setting.image _ cpu_f 113 has_words omega pc_f ∙ decode_410c48)
+                    fr3
+                    (λ s4 old n v th4 rn4 regs4 vn4 vlt4 fr4 _ tg4 _ st4_lt i4_lt priv4 gr4 fr4_eq.
+                      let sh_4 : IsShared s4.memory tl.p = stays_shared {setting = setting} {p = tl.p} gr4 sh_3 in
+                      let pc4 : s4.cpu.registers.pc ≡ 0x410f48 # 64 =
+                          ap (λ r. r.pc) regs4 ∙ ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.pc + 4 # 64) cpu3_is ∙ ap (λ x. x + 4 # 64) pc1 in
+                      let sp4 : s4.cpu.registers.sp ≡ start.cpu.registers.sp - arith_frame # 64 =
+                          ap (λ r. r.sp) regs4 ∙ ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.sp) cpu3_is ∙ sp1 in
+                      let sp4_nat : Bits.toNat s4.cpu.registers.sp ≡ sp_now = ap Bits.toNat sp4 ∙ sym (ap Bits.toNat tl.sp_eq) in
+                      let x29_4 : s4.cpu.registers.regs (29 # 5) ≡ start.cpu.registers.sp - 16 # 64 =
+                          ap (λ r. r.regs (29 # 5)) regs4 ∙ ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.regs (29 # 5)) cpu3_is ∙ x29_1 in
+                      let x27_4 : s4.cpu.registers.regs (27 # 5) ≡ 0x43ffe8 # 64 =
+                          ap (λ r. r.regs (27 # 5)) regs4 ∙ ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.registers.regs (27 # 5)) cpu3_is ∙ x27_1 in
+                      let x10_4 : s4.cpu.registers.regs (10 # 5) ≡ v = ap (λ r. r.regs (10 # 5)) regs4 in
+                      let keep4 : (addr : ℕ) → sp_now ≤ addr → addr < sp_now + arith_frame
+                            → ((addr < sp_now + 272) ⊎ (sp_now + 304 ≤ addr)) → s4.cpu.bytes addr ≡ cpu1.bytes addr =
+                          λ addr alo ahi disj.
+                            priv4 addr (priv_s3 addr alo ahi disj) ∙ ap (λ (c : Cpu Arm64Refinement.Processor.Registers). c.bytes addr) cpu3_is in
+                      let saved4 : SavedCallee s4.cpu.bytes sp_now start.cpu.registers =
+                          saved_preserved {r = start.cpu.registers} saved1 (λ addr alo ahi. keep4 addr (omega alo) ahi (inr omega)) in
+                      let v8_4 : Read64 s4.cpu.bytes (sp_now + 24) (tl.v8 # 64) =
+                          read64_preserved {old_bytes = cpu1.bytes} {new_bytes = s4.cpu.bytes} {v = tl.v8 # 64} v8_1
+                            (λ j hj. keep4 (sp_now + 24 + j) omega (omega hj) (inl omega)) in
+                      let tries_4 : Read64 s4.cpu.bytes (sp_now + 40) (tl.tries # 64) =
+                          read64_preserved {old_bytes = cpu1.bytes} {new_bytes = s4.cpu.bytes} {v = tl.tries # 64} tries_1
+                            (λ j hj. keep4 (sp_now + 40 + j) omega (omega hj) (inl omega)) in
+                      let slot72_4 : Read64 s4.cpu.bytes (sp_now + 72) (0x43fff0 # 64) =
+                          read64_preserved {old_bytes = cpu1.bytes} {new_bytes = s4.cpu.bytes} {v = 0x43fff0 # 64} slot72_1
+                            (λ j hj. keep4 (sp_now + 72 + j) omega (omega hj) (inl omega)) in
+                      let tg04 : TablesGrow (arm64 room) setting start.tables s4.tables =
+                          updates_then tl.tables_grow (subst (λ t. TablesGrow (arm64 room) setting t s4.tables) (tg3_eq ∙ tg2_eq) tg4) in
+                      let bm4 : BothMoved (arm64 room) setting start s4 =
+                          (omega (tl.both_moved.0, st2_lt, st3_lt, st4_lt),
+                           omega (tl.both_moved.1, i2_eq, i3_eq, i4_lt)) in
+                      let frames4 : s4.frames ≡ storage_frame 16 8 ∷ storage_frame 16 8 ∷ start.frames =
+                          fr4_eq ∙ fr3_eq ∙ ap (λ fs. storage_frame 16 8 ∷ fs) (fr2_eq ∙ ap (λ fs. storage_frame 16 8 ∷ fs) tl.frames_eq) in
+                      -- 4. Branch on `n == 0` (hit vs miss)!
+                      by_test (eqb n 0)
+                        (λ hn0.
+                          let n_is_0 : n ≡ 0 = grind_qf only hn0 in
+                          trylock_after_cas_hit tl.p tl.p_at sh_4 id16 id17 id_ne tl.prev tl.v8 tl.v8_lt tl.prev_v8 tl.prev_9
+                            old v (vn4 ∙ n_is_0) vlt4 (rw n_is_0 at rn4) sp_now sp_lo sp_hi sp_roof
+                            th4 pc4 sp4 sp4_nat x29_4 x27_4 x10_4 saved4 v8_4 slot72_4 fr4 tg04 bm4 frames4)
+                        (λ hne.
+                          trylock_after_cas_miss tl.p tl.p_at sh_4 id16 id17 id_ne tl.prev tl.v8 tl.v8_lt tl.prev_v8 tl.prev_9
+                            tl.tries tl.tries_le tl.prev_12 old n v vn4 vlt4 rn4 hne sp_now sp_lo sp_hi sp_roof
+                            th4 pc4 sp4 sp4_nat x29_4 x27_4 x10_4 saved4 v8_4 tries_4 slot72_4 fr4 tg04 bm4 frames4)))))
