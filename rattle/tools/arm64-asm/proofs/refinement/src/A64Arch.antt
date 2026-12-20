@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The AArch64 instance of `X86User.Linux.Arch`, and proofs that its syscall entry/return
+-- conventions (`svc #0` of size 4, x8 number, x0–x5 args, x0 result, rewind by 4) agree with
+-- `Arm64Refinement.A64Kernel`.
+from AArch64.State use ExecStatus
+from Arm64Refinement.A64Kernel use Resumes, reg, x86_number
+from Arm64Refinement.Processor use Registers
+from Prim.Native.Nat use ◌<◌, ◌^◌
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from X86.Init use
+    Bool, Nat, [], addBits, addNat, eqBits, eqNat, false, if◌then◌else◌, none, some, subBits, suc,
+    zero, !◌, ◌#◌, ◌+◌, ◌-◌, ◌==◌, ◌∷◌
+from X86.State.Translation.AccessKind use read
+from X86User.Abi.Errno use ERESTARTSYS, ERESTART_RESTARTBLOCK
+from X86User.Abi.Sysno use Sysno, number as x86_sysno_number
+from X86User.Abi.Sysno.Sysno use
+    clone, exit, exit_group, futex, kill, madvise, mmap, mremap, munmap, prlimit64, rt_sigaction,
+    rt_sigprocmask, rt_sigqueueinfo, sched_yield, sysinfo, write
+from X86User.Linux.Arch use
+    Arch, aarch64Decode, aarch64Number, aarch64Numbers, aarch64Unassigned, amongFor
+from X86User.Linux.Kernel use dispatchFor
+from X86User.Linux.Monad use M, callNumberFor, syscallArgsFor, toWord, unmodelled
+from X86User.Linux.Return use rewindSyscallFor, syscallReturnFor
+from X86User.Linux.Rseq use refreshRseq
+from X86User.Linux.State use State
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use get
+from X86User.Machine.KernelProg use ◌>>=◌, ◌>>◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, ◌≡◌
+use X86.Base.Bits
+use X86.Std.BitVec
+use X86.Std.List
+use X86User.Linux.State as LinuxState
+
+abbrev pub getReg : Registers → Nat → U64
+getReg u k = u.regs (Bits.ofNat 5 k)
+
+abbrev pub setReg : Registers → Nat → U64 → Registers
+setReg u k v = record u { regs = λ r. if r == Bits.ofNat 5 k then v else u.regs r }
+
+abbrev pub aarch64Arg : Registers → Nat → U64
+aarch64Arg u zero = getReg u 0
+aarch64Arg u (suc zero) = getReg u 1
+aarch64Arg u (suc (suc zero)) = getReg u 2
+aarch64Arg u (suc (suc (suc zero))) = getReg u 3
+aarch64Arg u (suc (suc (suc (suc zero)))) = getReg u 4
+aarch64Arg u (suc (suc (suc (suc (suc zero))))) = getReg u 5
+aarch64Arg _ _ = 0 # 64
+
+-- AArch64 instance of the shared Linux `Arch` interface.
+-- Signal frame layout and fault-to-signal mapping are left as placeholders for a later PR.
+abbrev pub aarch64Arch : Arch
+aarch64Arch = record {
+  Regs = Registers;
+  Fault = ExecStatus;
+  callNumber = callNumberFor (λ u. getReg u 8);
+  rawCallNumber = λ u. getReg u 8;
+  setCallNumber = λ u n. setReg u 8 n;
+  syscallArgs =
+      syscallArgsFor
+        (λ u. [ getReg u 0, getReg u 1, getReg u 2, getReg u 3, getReg u 4, getReg u 5 ]);
+  arg = aarch64Arg;
+  setResult = λ u r. setReg u 0 r;
+  pc = λ u. u.pc;
+  sp = λ u. u.sp;
+  syscallSize = 4;
+  advancePc = λ u n. record u { pc = u.pc + Bits.ofNat 64 n };
+  rewindPc = λ u n. record u { pc = u.pc - Bits.ofNat 64 n };
+  decodeSysno = aarch64Decode;
+  encodeSysno = aarch64Number;
+  unassigned = aarch64Unassigned;
+  sigframeRoom = λ _ _ _ sp. record { start = sp; size = 0; kind = read };
+  setupSigframe = λ _ _ _ _ _. unmodelled;
+  faultSignal = λ _ _. none;
+}
+
+-- ## Agreement with `Arm64Refinement.A64Kernel`
+
+-- When x8 holds a 32-bit syscall number, `aarch64Arch.callNumber` equals `A64Kernel.reg u 8`.
+pub callNumber_agrees :
+    (u : Registers) → Bits.toNat (u.regs (Bits.ofNat 5 8)) < 2 ^ 32
+    → aarch64Arch.callNumber u ≡ reg u 8
+unfolding Bits.field BitVec.toNat BitVec.◌>>>◌ BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth
+callNumber_agrees u lt = grind lt
+
+-- Decoding through `aarch64Arch.decodeSysno` and mapping to x86 numbers agrees universally with
+-- `A64Kernel.x86_number (reg u 8)`.
+pub decode_agrees :
+    (u : Registers) → Bits.toNat (u.regs (Bits.ofNat 5 8)) < 2 ^ 32
+    → bind (aarch64Arch.decodeSysno (aarch64Arch.callNumber u)) (λ call. some (x86_sysno_number call))
+      ≡ x86_number (reg u 8)
+decode_agrees u lt =
+    ap (λ n. bind (aarch64Decode n) (λ call. some (x86_sysno_number call))) (callNumber_agrees u lt)
+
+-- The six syscall arguments `aarch64Arch.syscallArgs u` are `[ x0, x1, x2, x3, x4, x5 ]`, matching
+-- `A64Kernel.reg u 0..5`.
+pub syscallArgs_agrees :
+    (u : Registers)
+    → List.map Bits.toNat (aarch64Arch.syscallArgs u)
+      ≡ [ reg u 0, reg u 1, reg u 2, reg u 3, reg u 4, reg u 5 ]
+syscallArgs_agrees _ = refl
+
+-- On every runtime service (mmap, munmap, rt_sigaction, rt_sigprocmask, sched_yield, mremap,
+-- madvise, clone, exit, sysinfo, futex, exit_group, prlimit64, write), `dispatchFor aarch64Arch`
+-- dispatches directly to `onSyscall i u call` followed by `onReturn`.
+pub dispatch_plain :
+    (onSigreturn onArchPrctl onExecve onExecveat : Nat → Registers → M Registers)
+    (onSyscall : Nat → Registers → Sysno → M U64)
+    (onRseqReturn onReturn : Nat → Registers → U64 → M Registers)
+    (i : Nat) (u : Registers) (call : Sysno)
+    → aarch64Arch.decodeSysno (aarch64Arch.callNumber u) ≡ some call
+    → (call ≡ mmap ⊎ call ≡ munmap ⊎ call ≡ rt_sigaction ⊎ call ≡ rt_sigprocmask
+        ⊎ call ≡ sched_yield ⊎ call ≡ mremap ⊎ call ≡ madvise ⊎ call ≡ clone
+        ⊎ call ≡ exit ⊎ call ≡ sysinfo ⊎ call ≡ futex ⊎ call ≡ exit_group
+        ⊎ call ≡ prlimit64 ⊎ call ≡ write)
+    → dispatchFor aarch64Arch onSigreturn onArchPrctl onExecve onExecveat onSyscall onRseqReturn
+        onReturn i u
+      ≡ (do onReturn i u (← toWord (onSyscall i u call)))
+dispatch_plain onSig onArch onEx onExat onSys onRseq onRet i u call hdec hrt =
+    rw hdec (
+      elim hrt [
+        | inl e ↦ rw e refl
+        | inr (inl e) ↦ rw e refl
+        | inr (inr (inl e)) ↦ rw e refl
+        | inr (inr (inr (inl e))) ↦ rw e refl
+        | inr (inr (inr (inr (inl e)))) ↦ rw e refl
+        | inr (inr (inr (inr (inr (inl e))))) ↦ rw e refl
+        | inr (inr (inr (inr (inr (inr (inl e)))))) ↦ rw e refl
+        | inr (inr (inr (inr (inr (inr (inr (inl e))))))) ↦ rw e refl
+        | inr (inr (inr (inr (inr (inr (inr (inr (inl e)))))))) ↦ rw e refl
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl e))))))))) ↦ rw e refl
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl e)))))))))) ↦ rw e refl
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl e))))))))))) ↦ rw e refl
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl e)))))))))))) ↦
+            rw e refl
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr e)))))))))))) ↦
+            rw e refl
+      ])
+
+-- All 14 runtime syscall numbers decode via `aarch64Arch.decodeSysno` to the expected `Sysno`.
+pub runtime_decode :
+    (aarch64Arch.decodeSysno 222 ≡ some mmap)
+    × (aarch64Arch.decodeSysno 215 ≡ some munmap)
+    × (aarch64Arch.decodeSysno 134 ≡ some rt_sigaction)
+    × (aarch64Arch.decodeSysno 135 ≡ some rt_sigprocmask)
+    × (aarch64Arch.decodeSysno 124 ≡ some sched_yield)
+    × (aarch64Arch.decodeSysno 216 ≡ some mremap)
+    × (aarch64Arch.decodeSysno 233 ≡ some madvise)
+    × (aarch64Arch.decodeSysno 220 ≡ some clone)
+    × (aarch64Arch.decodeSysno 93 ≡ some exit)
+    × (aarch64Arch.decodeSysno 179 ≡ some sysinfo)
+    × (aarch64Arch.decodeSysno 98 ≡ some futex)
+    × (aarch64Arch.decodeSysno 94 ≡ some exit_group)
+    × (aarch64Arch.decodeSysno 261 ≡ some prlimit64)
+    × (aarch64Arch.decodeSysno 64 ≡ some write)
+unfolding aarch64Decode aarch64Numbers
+runtime_decode =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Advancing `pc` past `svc #0` (`syscallSize = 4`) and writing the return value to `x0` via
+-- `aarch64Arch.setResult` satisfies `A64Kernel.Resumes`.
+pub return_resumes :
+    (u : Registers) (r : U64)
+    → Bits.toNat u.pc + 4 < 2 ^ 64
+    → Resumes u (from_bits i64 (Bits.toNat r))
+        (aarch64Arch.setResult (aarch64Arch.advancePc u aarch64Arch.syscallSize) r)
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+return_resumes u r lt = record {
+  is_next = grind lt;
+  has_result = refl;
+  keeps_others = λ index hlt.
+      let ne : (Bits.ofNat 5 (index + 1) == Bits.ofNat 5 0) ≡ false = grind hlt in
+      rw ne refl;
+  keeps_sp = refl;
+  keeps_vectors = refl;
+  keeps_flags = refl;
+  keeps_thread_pointer = refl;
+}
+
+-- Rewinding over `svc #0` (`syscallSize = 4`) after advancing cancels the PC advance and keeps x8
+-- (for `ERESTARTSYS`), or sets x8 to `restart_syscall` = 128 (for `ERESTART_RESTARTBLOCK`).
+pub rewind_restarts_same :
+    (u : Registers)
+    → (rewindSyscallFor aarch64Arch (aarch64Arch.advancePc u aarch64Arch.syscallSize) ERESTARTSYS).pc
+      ≡ u.pc
+unfolding BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub
+rewind_restarts_same u = BitVec.ext _ _ (grind (BitVec.toNat_lt u.pc))
+
+pub rewind_restartblock_sysno :
+    (u : Registers)
+    → getReg
+        (rewindSyscallFor aarch64Arch (aarch64Arch.advancePc u aarch64Arch.syscallSize)
+          ERESTART_RESTARTBLOCK)
+        8
+      ≡ 128 # 64
+unfolding aarch64Number aarch64Numbers BitVec.ofNat BitVec.toNat
+rewind_restartblock_sysno _ = refl
+
+-- `syscallReturnFor aarch64Arch` on any non-restarting result sets x0 via `aarch64Arch.setResult`
+-- (which together with `advancePc 4` satisfies `A64Kernel.Resumes` by `return_resumes`).
+pub syscallReturn_plain :
+    (onTimedWait : Registers → Bool)
+    (onRestart : Nat → Registers → Nat → M Registers)
+    (onExit : Nat → Registers → Bool → State → M Registers)
+    (i : Nat) (u : Registers) (r : U64)
+    → ((x : State) → (LinuxState.task x i).sigpending ≡ false)
+    → syscallReturnFor aarch64Arch onTimedWait onRestart onExit i u r
+      ≡ (do
+          x ← get
+          refreshRseq i x
+          onExit i (aarch64Arch.setResult u r)
+            (! amongFor aarch64Arch [ kill, rt_sigqueueinfo, rt_sigprocmask ]
+                (aarch64Arch.callNumber u))
+            x)
+syscallReturn_plain onTW onRst onEx i u r hno =
+    ap (λ k. ◌>>=◌ get k) (fun_ext λ x. rw (hno x) refl)

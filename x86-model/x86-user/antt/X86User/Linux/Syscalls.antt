@@ -3,12 +3,11 @@
 -- The list of system calls.
 use X86.Base.Bits
 use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
-use X86.Base.Table
 use X86.Init.{
   Bool, Nat, [], addBits, eqBits, eqNat, false, max, min, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌,
   ◌+◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
 }
-use X86.State.Regs.{Gpr, UserRegs}
+use X86.State.Regs.{UserRegs}
 use X86.Std.List
 use X86User.Abi.Commands.{CLOSE_RANGE_UNSHARE, GETALL, SETALL, SOL_SOCKET, SO_ATTACH_FILTER}
 use X86User.Abi.Errno.{EINVAL}
@@ -19,6 +18,7 @@ use X86User.Abi.Flags.{
 use X86User.Abi.Signal.{SIGCHLD}
 use X86User.Abi.Sysno.{Sysno}
 use X86User.Abi.Wait.{P_ALL}
+use X86User.Linux.Arch.{Arch, x86Arch}
 use X86User.Linux.Children.{findingChild}
 use X86User.Linux.Exit.{exitGroup, exitThread, setTidAddress}
 use X86User.Linux.External.Marshal.{Extent-bytes, expose, external}
@@ -30,7 +30,7 @@ use X86User.Linux.External.Special.{
   nameToHandle, nanosleep, onlyFailing, select, setSchedAttr, setns, timerCreate, unshare,
   unshareFds, withTimeLeft, xattrAt,
 }
-use X86User.Linux.Fork.{State-pidKnown, clone, clone3, cloneLike}
+use X86User.Linux.Fork.{CloneArgs, State-pidKnown, clone, clone3, cloneLike}
 use X86User.Linux.Futex.{futex, futexWaitv}
 use X86User.Linux.Interface.{ExitStatus, Notice}
 use X86User.Linux.Membarrier.{membarrier}
@@ -46,7 +46,7 @@ use X86User.Linux.Mm.PageRange
 use X86User.Linux.Mm.PageRange.{nowhere}
 use X86User.Linux.Mm.Pages.{MmState-stackInWay, inDoubt}
 use X86User.Linux.Mm.Remapping.{changingSpace, endBeforeUnmapping, remapping}
-use X86User.Linux.Monad.{M, demand, failIf, isErrno, modifyState, notify, returnZero, syscallArgs}
+use X86User.Linux.Monad.{M, demand, failIf, isErrno, modifyState, notify, returnZero}
 use X86User.Linux.Prctl.{prctl}
 use X86User.Linux.Rlimit.{getRlimit, prlimit, setRlimit}
 use X86User.Linux.Robust.{getRobustList, setRobustList}
@@ -67,12 +67,16 @@ use X86User.Machine.KernelProg.{pure, ◌>>=◌, ◌>>◌}
 unfoldable pub answer : (call : Sysno) (result : U64) → M U64
 answer call result = do notify (Notice.answered call result); pure result
 
--- The calls that change no register but RAX. `world` passes the call on by its row in
--- `External/Rows`, and `without` first clears an argument that Linux ignores.
-unfoldable pub doSyscall :
-    (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) (call : Sysno) → M U64
-doSyscall A scope i u call =
-    let args = syscallArgs u in
+-- The calls that change no register but the syscall result register. `world` passes the call on by
+-- its row in `External/Rows`, and `without` first clears an argument that Linux ignores.
+abbrev pub doSyscallFor :
+    (arch : Arch)
+    (onClone : Nat → arch.Regs → CloneArgs → M U64)
+    (onClone3 : SyscallArgs → Nat → arch.Regs → U64 → U64 → M U64)
+    (A : Allocator) (i : Nat) (u : arch.Regs) (call : Sysno)
+    → M U64
+doSyscallFor arch onClone onClone3 A i u call =
+    let args = arch.syscallArgs u in
     let cause : SyscallArgs = record { call = call; args = args } in
     let arg : Nat → U64 = λ k. List.getD args k (0 # 64) in
     let int : Nat → Nat = λ k. Bits.field (arg k) 0 32 in
@@ -83,7 +87,7 @@ doSyscall A scope i u call =
     let toProcess = findingChild i (low 0) world in
     let named = PageRange.of (arg 0) (arg 1) in
     let forks : U64 → M U64 = λ flags. cloneLike A cause i flags (
-      clone scope i u (record {
+      onClone i u (record {
         flags = flags ||| Bits.ofNat 64 SIGCHLD;
         stack = 0 # 64;
         parentTid = 0 # 64;
@@ -137,7 +141,7 @@ doSyscall A scope i u call =
       | Sysno.prlimit64 ↦ changingSpace (prlimit i (low 0) (arg 1) (arg 2) (arg 3))
       -- Threads and processes
       | Sysno.clone ↦ cloneLike A cause i (low 0) (
-          clone scope i u (record {
+          onClone i u (record {
             flags = low 0;
             stack = arg 1;
             parentTid = arg 2;
@@ -146,7 +150,7 @@ doSyscall A scope i u call =
             pidfd = arg 2;
             cgroup = 0 # 64;
           }))
-      | Sysno.clone3 ↦ clone3 A scope cause i u (arg 0) (arg 1)
+      | Sysno.clone3 ↦ onClone3 cause i u (arg 0) (arg 1)
       | Sysno.fork ↦ forks (0 # 64)
       | Sysno.vfork ↦ forks (CLONE_VM ||| CLONE_VFORK)
       | Sysno.exit ↦ exitThread i (ExitStatus.exited (Bits.slice (arg 0) 0 8))
@@ -173,7 +177,7 @@ doSyscall A scope i u call =
       | Sysno.rt_sigqueueinfo ↦ sigqueue i (low 0) (low 0) true (int 1) (arg 2) toProcess
       | Sysno.rt_tgsigqueueinfo ↦ sigqueue i (low 0) (low 1) false (int 2) (arg 3) world
       | Sysno.pidfd_send_signal ↦ pidfdSendSignal (arg 2) world
-      | Sysno.sigaltstack ↦ returnZero (sigaltstack i (Table.get u.gpr Gpr.rsp) (arg 0) (arg 1))
+      | Sysno.sigaltstack ↦ returnZero (sigaltstack i (arch.sp u) (arg 0) (arg 1))
       | Sysno.kill ↦ kill i (low 0) (int 1) toProcess
       | Sysno.tkill ↦ tkill i (λ y. State-hasTid y (low 0)) (low 0) (low 0) (int 1) world
       | Sysno.tgkill ↦ tkill i (λ y. y.pid == low 0) (low 0) (low 1) (int 2) world
@@ -248,3 +252,7 @@ doSyscall A scope i u call =
       | Sysno.sendmmsg ↦ sendmmsg i (arg 0) (arg 1) (int 2) (arg 3)
       | _ ↦ world
     ]
+
+unfoldable pub doSyscall :
+    (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) (call : Sysno) → M U64
+doSyscall A scope i u call = doSyscallFor x86Arch (clone scope) (clone3 A scope) A i u call
