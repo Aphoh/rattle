@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Running AArch64 read-modify-write atomics (`casal`, `swpal`) through `Reaches.by_atomic`.
-use AArch64.Eval.{execInstPure}
+use AArch64.Eval.{casExpected, execInstPure}
 use AArch64.Memory.{Mem, Mem-canRead, Mem-canWrite, Mem-read32, Mem-read8, Mem-readSized, Mem-write32, Mem-writeSized, Option-r, Option-w, vmMetaUnit}
 use AArch64.Proofs.Mem.{allPerm_of, canRead_unit}
 use AArch64.Ops.{M32, SWP, W32, evalAtomicOp}
 use AArch64.State.{CpuState, advancePC, readReg64, setMem, writeReg, writeRegs}
-use AArch64.Syntax.{atomicRmw, gpr}
+use AArch64.Syntax.{atomicRmw, cas, gpr}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Std.BitVec
@@ -246,6 +246,73 @@ unfolding advancePC writeReg AArch64.State.writeReg64 setMem Mem-writeSized AArc
     AArch64.Eval.MemWidth-regWidth
 exec_swpal32b image rights cpu fails rs rn rt rn_ne al cr cw =
     exec_swpal32 image rights cpu fails rs rn rt rn_ne al cr cw
+
+-- Boolean equality of words is equality of their numbers.
+pub beq_toNat : (x y : Bits 64) → (x == y) ≡ eqb (Bits.toNat x) (Bits.toNat y)
+beq_toNat x y =
+    by_test (eqb (Bits.toNat x) (Bits.toNat y))
+      (λ e. rw e (grind (e)))
+      (λ e. rw e (grind (e)))
+
+-- What `casal` compares with, in 32 bits.
+pub cas_expected_value : (r : Bits 64) → Bits.toNat (casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} M32 r) ≡ Bits.toNat r % 2 ^ 32
+unfolding casExpected Bits.zext BitVec.setWidth BitVec.toNat BitVec.ofNat
+cas_expected_value r = grind (BitVec.toNat_lt r)
+
+-- The machine after `casal ws, wt, [a]` that finds `ws`'s word, and after one that does not.
+abbrev pub casal_hit : (rs rt : Bits 5) (a : Bits 64) → CpuState (Unit {0}) (Unit {0}) → CpuState (Unit {0}) (Unit {0})
+casal_hit rs rt a s = record s {
+    regs = writeRegs s.regs (gpr rs) (Bits.zext 64 (Bits.zext 32 (Mem-readSized s.mem M32 false a)));
+    mem = Mem-write32 s.mem a (Bits.zext 32 (readReg64 s (gpr rt)));
+    pc = s.pc + 4 # 64 }
+
+abbrev pub casal_miss : (rs : Bits 5) (a : Bits 64) → CpuState (Unit {0}) (Unit {0}) → CpuState (Unit {0}) (Unit {0})
+casal_miss rs a s = record s {
+    regs = writeRegs s.regs (gpr rs) (Bits.zext 64 (Bits.zext 32 (Mem-readSized s.mem M32 false a)));
+    pc = s.pc + 4 # 64 }
+
+abbrev pub casal_finds : (rs : Bits 5) (a : Bits 64) → CpuState (Unit {0}) (Unit {0}) → Bool
+casal_finds rs a s = Mem-readSized s.mem M32 false a == casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} M32 (readReg64 s (gpr rs))
+
+pub exec_casal32_hit : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (rs rn rt : Bits 5)
+    → (rn == 31 # 5) ≡ false
+    → Bits.toNat (cpu.registers.regs rn) % 4 ≡ 0
+    → Mem-canRead (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → Mem-canWrite (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → casal_finds rs (cpu.registers.regs rn) (lift image rights cpu fails) ≡ true
+    → execInstPure (cas M32 true true (gpr rs) (gpr rn) (gpr rt)) (lift image rights cpu fails)
+      ≡ casal_hit rs rt (cpu.registers.regs rn) (lift image rights cpu fails)
+unfolding AArch64.State.readReg64 AArch64.Eval.checkRegSPAligned AArch64.Ops.MemWidth-isAligned
+    AArch64.Ops.MemWidth-bytes lift BitVec.toNat BitVec.◌&&&◌ BitVec.ofNat AArch64.Eval.MemWidth-regWidth
+    advancePC writeReg AArch64.State.writeReg64 setMem Mem-writeSized AArch64.State.writeSp
+exec_casal32_hit image rights cpu fails rs rn rt rn_ne aligned cr cw hit =
+    let s = lift image rights cpu fails in
+    let al : AArch64.Ops.MemWidth-isAligned M32 (cpu.registers.regs rn) ≡ true =
+        rw (native.Bits.bit_and-two-pow-sub-one 2 (Bits.toNat (cpu.registers.regs rn)), aligned) refl in
+    AArch64.Proofs.Sym.cas_gen s M32 true true (gpr rs) (gpr rn) (gpr rt) (cpu.registers.regs rn)
+      (rw rn_ne refl) refl al cr cw
+    ∙ rw hit refl
+
+pub exec_casal32_miss : (image : Image) (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+    (rs rn rt : Bits 5)
+    → (rn == 31 # 5) ≡ false
+    → Bits.toNat (cpu.registers.regs rn) % 4 ≡ 0
+    → Mem-canRead (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → Mem-canWrite (lift image rights cpu fails).mem (cpu.registers.regs rn) 4 ≡ true
+    → casal_finds rs (cpu.registers.regs rn) (lift image rights cpu fails) ≡ false
+    → execInstPure (cas M32 true true (gpr rs) (gpr rn) (gpr rt)) (lift image rights cpu fails)
+      ≡ casal_miss rs (cpu.registers.regs rn) (lift image rights cpu fails)
+unfolding AArch64.State.readReg64 AArch64.Eval.checkRegSPAligned AArch64.Ops.MemWidth-isAligned
+    AArch64.Ops.MemWidth-bytes lift BitVec.toNat BitVec.◌&&&◌ BitVec.ofNat AArch64.Eval.MemWidth-regWidth
+    advancePC writeReg AArch64.State.writeReg64 setMem Mem-writeSized AArch64.State.writeSp
+exec_casal32_miss image rights cpu fails rs rn rt rn_ne aligned cr cw miss =
+    let s = lift image rights cpu fails in
+    let al : AArch64.Ops.MemWidth-isAligned M32 (cpu.registers.regs rn) ≡ true =
+        rw (native.Bits.bit_and-two-pow-sub-one 2 (Bits.toNat (cpu.registers.regs rn)), aligned) refl in
+    AArch64.Proofs.Sym.cas_gen s M32 true true (gpr rs) (gpr rn) (gpr rt) (cpu.registers.regs rn)
+      (rw rn_ne refl) refl al cr cw
+    ∙ rw miss refl
 
 -- Step a 32-bit `swpal ws, wt, [xn]` through `Reaches.by_atomic`.
 mod _ (abi : Abi) (setting : Setting) {Goal : State (aarch64 abi) → Type 0} where
