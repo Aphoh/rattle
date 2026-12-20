@@ -25,10 +25,14 @@ cp -R "$bundle/elf-raw" elf-raw
 cp -R "$bundle/proofs/." rattle/tools/arm64-asm/proofs/
 patch --batch --forward --fuzz=0 -p1 < "$bundle/spanning-probe.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
+python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
 python3 -B "$bundle/decoder/fixture/quote-main-prefix.py" \
     "$bundle/decoder/fixture/decompress.mir.gz" \
     --check "$bundle/proofs/zip-main-mir-prefix-check/src/Captured.antt"
+python3 -B "$bundle/decoder/fixture/check-allocator.py" \
+    "$bundle/decoder/fixture/decompress.mir.gz" \
+    "$bundle/proofs/zip-first-allocator-check"
 bash rattle/bootstrap/mounts/generate.sh
 
 cache=$(mktemp -d)
@@ -37,6 +41,7 @@ ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
 for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
+    zip-first-allocator-check zip-after-first-allocator-check zip-deterministic-prefix-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
@@ -44,26 +49,17 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     )
 done
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
-    --show ZipGraceLaunchMain.launch_reaches_main \
     --show ZipGraceSpanningProbe.runner_grows_spanning_probe \
-    --show ZipGraceRetryCompose.launch_main_or_brk_by_growth_limits \
-    --show ZipGraceMainFirstCall.first_direct_call \
-    --show ZipGraceMainFirstCall.mir_calls_take \
-    --show ZipGraceLaunchFirstCall.launch_first_call \
-    --show ZipGraceProcessStartup.launch_process_answers_prlimit \
-    --show ZipGraceEarlyPrefix.process_launch_reaches_main_or_traps \
-    --show ZipGraceEarlyPrefix.process_launch_first_call_or_traps \
-    --show ZipGraceMainMirPrefix.Bridge.entered_caller_boundary \
     --show ZipGraceMainMirPrefix.Process.process_with_source \
+    --show ZipGraceFirstAllocator.ProcReturn.process_launch_first_null_return_or_traps \
+    --show ZipGraceFirstAllocator.MirNull.paired_null_return \
+    --show ZipGraceAfterFirstAllocator.process_launch_first_keep_or_traps \
+    --show ZipGraceAfterFirstAllocator.empty_cache_after_keep \
+    --show ZipGraceRunnerPrefix.launch_runner_first_iteration_without_retry \
     --show ZipGraceExit.exits_from_main \
     --show GraceZipWholeSvc.Single.single_from_launch \
     --show GraceZipReturnSlotSyscalls.Connect.returns_after_saved_pair \
-    --show ZipGraceReadCall.reaches_read_trap \
-    --show ZipGraceReadCall.requests_stdin \
-    --show ZipGraceReadCall.returns_from_read_reply \
-    --show ZipGraceReadArgs.descriptor_to_read \
-    --show ZipGraceReadArgs.Mir.mir_read_count \
-    --show ZipGraceReadArgs.Mir.mir_calls_read \
     --show ZipGraceReadArgs.Process.process_read_request \
-    --show ZipGraceReadArgs.Process.process_read_return \
+    --show ZipGraceReadArgs.Process.process_consumes_read_reply \
+    --show ZipGraceReadArgs.Decode.enters_decoder \
     "$ANTT_CACHE_DIR"

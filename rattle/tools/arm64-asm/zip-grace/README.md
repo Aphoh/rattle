@@ -86,6 +86,19 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   explicit context, source memory, and layout premises. Its process
   theorem reaches that same call from `startProcess` on the successful
   stack path and pairs the actual allocator entry with the MIR invocation.
+- `zip-first-allocator-check` starts with a zeroed allocator cache from the
+  loader. It follows 32 acquire-release exchanges across slots 16–31,
+  preserves each slot's zero value, restores the saved link word and
+  caller registers, and returns null at `0x410e38`. The captured MIR exit
+  also returns null. The complete MIR scan refinement remains open.
+- `zip-after-first-allocator-check` follows the process to the linked
+  `kept::keep` call with arguments null and 524288. From a future
+  `keep` return preserving two caller slots, it checks the path that
+  enters the allocator's mapping call with the original heap pointer.
+- `zip-deterministic-prefix-check` follows the executable Linux runner
+  from launch through the first allocator iteration with its fixed
+  `sysinfo` bytes, an admitted first probe, and stack headroom. Its
+  generator reuses the relational startup proofs.
 - `zip-read-call-check` follows the linked stdin call through the actual
   blocking request and the stub return. It preserves the saved frame for
   all read replies with a disjoint output buffer and takes explicit stack
@@ -93,8 +106,11 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
 - `zip-read-args-check` derives those argument slots from the linked
   vector descriptor and used length. It checks the optimized MIR
   count, pointer rebase, and syscall expressions. Its process lemmas
-  cover blocking at the exact read site and resuming after an available
-  reply.
+  cover blocking at the exact read site, handling the signed return
+  value, and following the error, EOF, or positive-count continuation.
+  The positive case checks the used-length store and loop backedge.
+  A separate proof checks the linked decoder call given the prepared
+  input slice. The construction of that slice after EOF remains open.
 - `zip-svc-check` checks all 49,152 aligned words in the executable mapping
   and proves that a finite modeled process trace stays single threaded if
   each executed `RET` targets a continuation of a certified direct call.
@@ -111,7 +127,8 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer
 represents the file bytes as integers, and ELF parsing is in AnTT. The final
-process proof still needs runner correspondence, the full link from the
+process proof still needs runner correspondence beyond the first admitted
+stack probe and allocator iteration, the full link from the
 program's MIR and runtime calls to the native steps, and the syscall
 reachability invariant for every execution.
 

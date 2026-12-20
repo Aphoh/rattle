@@ -36,7 +36,12 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   run length at distances 2–31. Each iteration proves the overlapping
   32-byte copy from the memory at that iteration, including the padding
   stored by the last iteration.
+- [Short distance-one repeat](projects/unit/src/Bridge.antt) covers runs
+  of 1 through 15 bytes. It derives the seed load, byte stores, stack
+  lifetimes, and exact output from the initial ABI and window premises.
 - [Fast decoder call site](projects/caller/) checks the linked dispatch
   to `rt_f26` and the continuation at `0x421714`. Its shared theorem
   follows the actual MIR call and return at distances 2–31 given the
-  helper's entry and memory premises.
+  helper's entry and memory premises. The [short distance-one caller
+  theorem](projects/caller-unit/src/Lib.antt) uses the same continuation
+  for runs of 2 through 15 bytes.

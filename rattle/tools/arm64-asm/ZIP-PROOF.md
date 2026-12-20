@@ -61,12 +61,16 @@ byte-specific proofs and rerun the native tests on the new file.
    the request capped at 8 MiB. Seven refusals reach the `BRK` size
    threshold under the stated stack bounds. From any accepted launch and
    modeled `sysinfo` reply, the checked policy selects a relational path
-   to `__rt_main` or `BRK` with at most seven refusals. Runner
-   correspondence and per-step ownership remain open.
+   to `__rt_main` or `BRK` with at most seven refusals. The executable
+   runner has a matching trace through its first admitted growth probe
+   using its modeled `sysinfo` bytes and explicit stack headroom.
+   Runner correspondence for retries and per-step ownership remain open.
    The Linux process proof begins at `startProcess`, preserves the
    sanitized launch signal mask, records the SIGPIPE installation,
    and reaches `__rt_main` or the linked `SIGTRAP`. Given stack
-   headroom, the successful path continues to the first allocator call.
+   headroom, the successful path continues through the first allocator's
+   empty-cache scan and return, then enters `heap::alloc::kept::keep`.
+   The executable runner theorem covers the first scan iteration.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
    short reads, EOF, errors, and calls that wait. Reuse the existing
@@ -79,8 +83,13 @@ byte-specific proofs and rerun the native tests on the new file.
    vector descriptor and used length, checks the strict subtraction, and
    follows the address-1 branch for a zero count. The MIR proofs check the
    count, pointer rebase, and typed read request at their captured locals.
-   The process proof records the actual blocking request and the response
-   before returning to the linked continuation.
+   The process proof records the actual blocking request and the response,
+   then follows the linked continuation to the error branch or EOF, or
+   returns to the loop header with the used length incremented by the
+   positive byte count.
+   A separate theorem checks the call to `decompress::decode` from a
+   prepared input slice, including its return address and result slot.
+   Connecting that slice to the EOF state remains open.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -103,9 +112,14 @@ byte-specific proofs and rerun the native tests on the new file.
    padding stores across multiple iterations, from explicit ABI, window
    ownership, and layout premises. The caller still needs to establish
    those premises.
+   The shared distance-one proof covers runs of 1 through 15 bytes from
+   the initial writable window and stack premises. It proves exact byte
+   effects and stack lifetimes. Longer runs use a separate bulk loop.
    The linked `rt_f27` near-match dispatch follows the guards, helper
    call, result store, and join. Its shared proof takes the actual MIR
-   call step and resumes the caller with the helper's exit witness.
+   call step and resumes the caller with the helper's exit witness. The
+   short distance-one proof also composes with that caller for runs of
+   2 through 15 bytes.
    The decoder still needs to establish the helper entry and lift the
    native guard and resume to the shared state.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the
@@ -113,7 +127,11 @@ byte-specific proofs and rerun the native tests on the new file.
    first-growth launch, given stack-limit headroom. A checked MIR
    invocation has the same target and typed arguments. The MIR prefix
    proof matches three storage allocations and a linked static lookup to
-   the native frame. Allocator execution and its continuation remain open.
+   the native frame. The first allocator scans all 16 empty cache
+   slots, preserves their zero values, restores the saved registers, and
+   returns null to main at `0x410e38`. The captured MIR exit produces the
+   same null. Refinement of the MIR scan and execution of the subsequent
+   allocator call remain open.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -145,8 +163,8 @@ byte-specific proofs and rerun the native tests on the new file.
 | Obligation | Checked |
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
-| Optimized repeat routine | Native entry-to-return and shared simulation for every legal run at distances 2–31, with ABI and window premises. |
-| Optimized decoder's near-match dispatch | Checked native guards, call, helper return and join. The shared call-and-return proof uses the helper's entry premises. |
+| Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
+| Optimized decoder's near-match dispatch | Checked native guards, call, helper return and join. The shared proof uses the helper's entry premises, including on distance-one runs of 2–15 bytes. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |
