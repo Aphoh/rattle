@@ -11,6 +11,7 @@ mod memory;
 mod neon;
 mod numbers;
 mod registers;
+mod shared;
 mod statics;
 mod tables;
 mod values;
@@ -90,8 +91,18 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
             functions.insert(def.id(), def);
         }
     }
+    // Functions found to be polymorphically recursive are compiled once, as
+    // shared code; one that can't be goes back to an instance per type.
+    let mut shared_ids: HashSet<ItemId> = HashSet::new();
+    let mut refused: HashSet<ItemId> = HashSet::new();
+    'restart: loop {
     let mut cx = Context {
         types: Types::new(&items),
+        items: &items,
+        shared: shared::Shared::new(shared_ids.clone()),
+        own: None,
+        current: None,
+        refused: refused.clone(),
         instances: HashMap::new(),
         queue: Vec::new(),
         declared: HashSet::new(),
@@ -115,7 +126,7 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
         bodies: Vec::new(),
         opened: HashMap::new(),
         opening: Vec::new(),
-        borders,
+        borders: borders.clone(),
         c_entries: HashMap::new(),
         adapters: String::new(),
     };
@@ -145,12 +156,42 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
             let seen = cx.table_list.len();
             cx.opening = Vec::new();
             cx.speculating = cx.speculative.contains(&number);
+            let is_shared = cx.shared.instances.contains(&number);
+            cx.own = None;
+            if is_shared || f.generics.parameter_count == 0 {
+                let mut slots = recipes::Slots::new();
+                if slots.start(&f.generics).is_ok() {
+                    cx.own = Some(shared::Own { id, slots, saved: None, used: false });
+                }
+            }
+            let mut deepest = 0;
+            for a in &args {
+                deepest = deepest.max(cx.nesting(*a));
+            }
+            cx.current = Some((id, deepest));
             let done = match cx.types.instantiate(&f.generics, &args) {
-                Ok(env) => cx.function(number, id, f, env),
+                Ok(env) => match cx.function(number, id, f, env) {
+                    Ok(()) => {
+                        let again = def.item().get();
+                        cx.finish_own(&again.generics)
+                    }
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(format!("{e:?}")),
             };
+            cx.current = None;
+            if !cx.shared.found.is_empty() {
+                shared_ids.extend(cx.shared.found.iter().copied());
+                continue 'restart;
+            }
             match done {
                 Ok(()) => {}
+                Err(e) if is_shared => {
+                    eprintln!("arm64: {name} isn't shared: {e}");
+                    refused.insert(id);
+                    shared_ids.remove(&id);
+                    continue 'restart;
+                }
                 // Only a table asked for this instance, which may not apply.
                 Err(_) if cx.speculating => {
                     cx.code.truncate(mark);
@@ -189,6 +230,9 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
              .cfi_def_cfa_offset 0\nret\n.cfi_endproc\n.size {name},.-{name}\n"
         ));
     }
+    cx.finish_tables()?;
+    let data = std::mem::replace(&mut cx.shared.data, String::new());
+    cx.head.push_str(&data);
     cx.emit_tables();
     cx.head.push_str(".section .tbss,\"awT\",%nobits\n.globl __rt_locals_end\n.hidden __rt_locals_end\n.type __rt_locals_end,%tls_object\n__rt_locals_end:\n");
     cx.head
@@ -239,7 +283,8 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
     chunk.push_str(&globalized(&tail, &aliases));
     count += 1;
     let path = format!("{output}.{count}");
-    fs::write(&path, chunk.as_bytes()).map_err(|e| format!("{path}: {e}"))
+    return fs::write(&path, chunk.as_bytes()).map_err(|e| format!("{path}: {e}"));
+    }
 }
 
 /// The most assembly to write to one file, unless ARM64_CHUNK_BYTES says otherwise.
@@ -334,10 +379,20 @@ struct Context<'a> {
     /// The code that C calls for each `extern "C" fn` that it can reach.
     c_entries: HashMap<ItemId, String>,
     adapters: String,
+    items: &'a ItemMap,
+    pub(crate) shared: shared::Shared,
+    /// The table of the function being compiled, if it may have one.
+    pub(crate) own: Option<shared::Own>,
+    /// The function being compiled, and how deeply its arguments nest.
+    pub(crate) current: Option<(ItemId, u64)>,
+    pub(crate) refused: HashSet<ItemId>,
 }
 
+#[derive(Drop)]
 pub(crate) enum Callee {
     Static(usize),
+    /// Shared code, and the slot of its descriptor in the caller's table.
+    Shared(usize, i32),
     /// A table pointer, and the offset of the function in it.
     Dynamic(mir::Operand, u64),
 }
@@ -382,7 +437,13 @@ impl<'a> Context<'a> {
             return Ok(Callee::Dynamic(op, offset));
         }
         let (id, mut params, args) = match target {
-            FunctionRef::Function(id, args) => (id, Vec::new(), args),
+            FunctionRef::Function(id, args) => {
+                if self.shared.ids.contains(&id) {
+                    let (n, offset) = self.shared_callee(id, args)?;
+                    return Ok(Callee::Shared(n, offset));
+                }
+                (id, Vec::new(), args)
+            }
             FunctionRef::Method(w, trait_id, slot, args) => {
                 let witness = argument(env, w)?;
                 let (id, first) = self
@@ -396,6 +457,16 @@ impl<'a> Context<'a> {
         for arg in args {
             params.push(argument(env, arg)?);
         }
+        // Shared code's generic callees are shared too.
+        for p in &params {
+            if self.depends(*p) {
+                if !self.refused.contains(&id) {
+                    self.shared.found.insert(id);
+                }
+                return Err("an instance's arguments depend on shared code's".to_string());
+            }
+        }
+        self.note_recursion(id, &params);
         Ok(Callee::Static(self.intern(id, params)))
     }
 
@@ -425,12 +496,23 @@ impl<'a> Context<'a> {
             return Err("expected main returning u8 or ()".to_string());
         }
         let mut frame = self.frame(&f, env)?;
+        let shared = self.shared.instances.contains(&n);
+        if shared {
+            let saved = frame.reserve(8, 8)?;
+            if let Some(own) = self.own.as_mut() {
+                own.saved = Some(saved);
+            }
+        }
         self.code.push_str(&format!(
             "\n// item {:016x}\n.balign 4\n.type rt_f{n},%function\nrt_f{n}:\n\
              .cfi_startproc\nstp x29,x30,[sp,#-16]!\n.cfi_def_cfa_offset 16\n\
              .cfi_offset 29,-16\n.cfi_offset 30,-8\nmov x29,sp\n.cfi_def_cfa_register 29\n",
             id.to_bits()
         ));
+        // The descriptor, until the frame is made.
+        if shared {
+            self.code.push_str("mov x17,x15\n");
+        }
         for pair in 0..frame.pairs {
             let (a, b) = (19 + 2 * pair, 20 + 2 * pair);
             let depth = 32 + 16 * pair;
@@ -484,6 +566,8 @@ impl<'a> Context<'a> {
         // A panic is `udf`, SIGILL, and an overflow `brk`, SIGTRAP, as on x86-64.
         // x28 holds the limit, as r15 does on x86-64.
         self.code.push_str("cmp sp,x28\nb.hs 1f\nbrk #0\n1:\n");
+        let table = self.table_prologue();
+        self.code.push_str(&table);
         self.code.push_str(&rest);
         self.code.push_str(&format!("udf #0\n.L{}:\n",frame.end));
         if n == 0 && f.result == Ty::Unit {
@@ -573,6 +657,10 @@ impl<'a> Context<'a> {
                         }
                         named => match self.callee(&frame.env, named)? {
                             Callee::Static(n) => self.code.push_str(&format!("bl rt_f{n}\n")),
+                            Callee::Shared(n, offset) => {
+                                self.load_slot(15, offset)?;
+                                self.code.push_str(&format!("bl rt_f{n}\n"));
+                            }
                             Callee::Dynamic(table, offset) => {
                                 frame.load(&mut self.code, table, 16)?;
                                 self.code.push_str(&format!("ldr x16,[x16,#{offset}]\nblr x16\n"));

@@ -144,6 +144,7 @@ def build(lab):
     main = local.pop()
     ss = ["--stack-size", str(kw["stack_size"])] if kw.get("stack_size") else []
     ss += ["--foreign-stack", str(kw["foreign_stack"])] if kw.get("foreign_stack") else []
+    ss += ["--table-space", str(kw["table_space"])] if kw.get("table_space") else []
     p = run([R + "/tools/arm64-asm/arm64", "--whole"] + ss + ["-o", w + "/prog", main] + local[::-1] + [f"{LIB}/{c}.rtb" for c in LIBCRATES] + cobjs, timeout=BUILD_TIMEOUT)
     if p.returncode: return dict(lab=lab, phase="codegen", err=(p.stderr or p.stdout)[-1500:])
     return None

@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Generic code compiled once, as x86-64's shared code. A polymorphically
+//! recursive function has more instances than can be compiled, so it is
+//! compiled once for unknown arguments. It reads their layouts, and its
+//! callees, from a table that the table runtime (`tables.s`, printed from
+//! x86-64's listings) builds from the function's recipe, which is x86-64's.
+//!
+//! A shared function gets its table, which is its descriptor, in x15. A plain
+//! function that calls one has its table at `rt_shortcut_<id>`. An unknown
+//! argument is an array too long to lay out, so any use of its layout that
+//! this module doesn't handle is refused.
+
+use super::Context;
+use super::frame::{Frame, resolve};
+use crate::abi;
+use base::ItemId;
+use layout::{Concrete, Layouts, View};
+use limits::CompilationConfig;
+use mir::{Declaration, GenericArg, Generics, IntTy, List, Ty};
+use object::{Field, Runtime, Symbol};
+use recipes::{Reference, Scratch, Slots, Written};
+use std::collections::{HashMap, HashSet};
+
+/// The table of the function being compiled.
+#[derive(Drop)]
+pub(crate) struct Own {
+    pub id: ItemId,
+    pub slots: Slots,
+    /// Where a shared function keeps its descriptor, from `sp`.
+    pub saved: Option<u64>,
+    pub used: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Shared {
+    /// The functions that are compiled once.
+    pub ids: HashSet<ItemId>,
+    /// The functions that were found to be polymorphically recursive.
+    pub found: HashSet<ItemId>,
+    /// The instances that are some function's shared code.
+    pub instances: HashSet<usize>,
+    unknown: HashSet<Concrete>,
+    pub data: String,
+    defined: HashSet<String>,
+    wanted: Vec<Reference>,
+    /// Each shared function's instance, its code.
+    entry: HashMap<ItemId, usize>,
+    functions: Vec<ItemId>,
+    scratch: Scratch,
+}
+
+impl Shared {
+    pub(crate) fn new(ids: HashSet<ItemId>) -> Shared {
+        Shared {
+            ids,
+            found: HashSet::new(),
+            instances: HashSet::new(),
+            unknown: HashSet::new(),
+            data: String::new(),
+            defined: HashSet::new(),
+            wanted: Vec::new(),
+            entry: HashMap::new(),
+            functions: Vec::new(),
+            scratch: Scratch::new(),
+        }
+    }
+}
+
+fn recipe(id: ItemId) -> String {
+    format!("rt_recipe_{:016x}", id.to_bits())
+}
+
+fn shortcut(id: ItemId) -> String {
+    format!("rt_shortcut_{:016x}", id.to_bits())
+}
+
+impl<'a> Context<'a> {
+    /// Arguments that stand for unknown types.
+    pub(crate) fn unknowns(&mut self, count: usize) -> Vec<Concrete> {
+        let mut out = Vec::new();
+        for i in 0..count {
+            let c = self.types.array(Concrete::scalar(Ty::Int(IntTy::U8)), u64::MAX - i as u64);
+            self.shared.unknown.insert(c);
+            out.push(c);
+        }
+        out
+    }
+
+    pub(crate) fn nesting(&self, c: Concrete) -> u64 {
+        let mut deepest = 0;
+        for a in self.types.arguments_of(c) {
+            deepest = deepest.max(self.nesting(a));
+        }
+        match self.types.view(c) {
+            View::Array(e, _) | View::Simd(e, _) | View::MaybeUninit(e) => {
+                deepest = deepest.max(self.nesting(e));
+            }
+            _ => {}
+        }
+        deepest + 1
+    }
+
+    pub(crate) fn depends(&self, c: Concrete) -> bool {
+        if self.shared.unknown.contains(&c) {
+            return true;
+        }
+        for a in self.types.arguments_of(c) {
+            if self.depends(a) {
+                return true;
+            }
+        }
+        match self.types.view(c) {
+            View::Array(e, _) | View::Simd(e, _) | View::MaybeUninit(e) => self.depends(e),
+            _ => false,
+        }
+    }
+
+    /// An instance of the function being compiled that nests its arguments
+    /// more deeply makes it polymorphically recursive.
+    pub(crate) fn note_recursion(&mut self, id: ItemId, params: &[Concrete]) {
+        let Some((current, depth)) = self.current else {
+            return;
+        };
+        if current != id || self.shared.ids.contains(&id) || self.refused.contains(&id) {
+            return;
+        }
+        let mut deepest = 0;
+        for p in params {
+            deepest = deepest.max(self.nesting(*p));
+        }
+        if deepest > depth {
+            self.shared.found.insert(id);
+        }
+    }
+
+    /// The shared code of a callee, and its descriptor's slot in the caller's table.
+    pub(crate) fn shared_callee(
+        &mut self,
+        id: ItemId,
+        args: List<'_, GenericArg>,
+    ) -> Result<(usize, i32), String> {
+        let count = args.len();
+        let Some(own) = self.own.as_mut() else {
+            return Err("shared code called from a generic instance".to_string());
+        };
+        let offset = own.slots.callee(id, args).map_err(|e| format!("slots: {e:?}"))?;
+        own.used = true;
+        let unknowns = self.unknowns(count);
+        let n = self.intern(id, unknowns);
+        self.shared.instances.insert(n);
+        self.shared.entry.insert(id, n);
+        Ok((n, offset))
+    }
+
+    fn own_table(&mut self, reg: u32) -> Result<(), String> {
+        let own = self.own.as_mut().ok_or("no table")?;
+        own.used = true;
+        match own.saved {
+            Some(offset) => abi::memory(&mut self.code, "ldr", reg, "sp", offset),
+            None => {
+                let name = shortcut(own.id);
+                self.code.push_str(&format!("adrp x{reg},{name}\nadd x{reg},x{reg},:lo12:{name}\n"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads a word of the function's table.
+    pub(crate) fn load_slot(&mut self, reg: u32, offset: i32) -> Result<(), String> {
+        self.own_table(reg)?;
+        if (-256..256).contains(&offset) || (offset >= 0 && offset < 32760 && offset % 8 == 0) {
+            self.code.push_str(&format!("ldr x{reg},[x{reg},#{offset}]\n"));
+            Ok(())
+        } else {
+            Err(format!("table offset {offset}"))
+        }
+    }
+
+    /// A size or an alignment that depends on unknown arguments is read
+    /// from the type's table. Gives whether it did.
+    pub(crate) fn measure_shared(&mut self, frame: &Frame, t: Ty, size: bool) -> Result<bool, String> {
+        let Ty::Term(term) = t else {
+            return Ok(false);
+        };
+        if !self.depends(resolve(&frame.env, t)?) {
+            return Ok(false);
+        }
+        let own = self.own.as_mut().ok_or("no table")?;
+        own.slots.require(term).map_err(|e| format!("slots: {e:?}"))?;
+        let offset = own.slots.term(term).map_err(|e| format!("slots: {e:?}"))?;
+        self.load_slot(9, offset)?;
+        if size {
+            self.code.push_str("ldr x9,[x9,#-8]\n");
+        } else {
+            self.code.push_str("ldrb w10,[x9,#-16]\nmov x9,#1\nlsl x9,x9,x10\n");
+        }
+        Ok(true)
+    }
+
+    /// What follows the stack check: the table's address in x15, and
+    /// `Routine::Start` while its ready slot is zero, with the arguments kept.
+    pub(crate) fn table_prologue(&mut self) -> String {
+        let mut s = String::new();
+        let Some(own) = self.own.as_ref() else {
+            return s;
+        };
+        if !own.used && own.saved.is_none() {
+            return s;
+        }
+        match own.saved {
+            Some(offset) => {
+                s.push_str("mov x15,x17\n");
+                abi::memory(&mut s, "str", 15, "sp", offset);
+            }
+            None => {
+                let name = shortcut(own.id);
+                s.push_str(&format!("adrp x15,{name}\nadd x15,x15,:lo12:{name}\n"));
+            }
+        }
+        if own.slots.has_steps() {
+            let ready = own.slots.ready();
+            let name = recipe(own.id);
+            s.push_str(&format!(
+                "ldr x16,[x15,#{ready}]\ncbnz x16,2f\nsub sp,sp,#80\nstp x0,x1,[sp]\n\
+                 stp x2,x3,[sp,#16]\nstp x4,x5,[sp,#32]\nstp x6,x7,[sp,#48]\nstp x8,x15,[sp,#64]\n\
+                 mov x1,x15\nadrp x0,{name}\nadd x0,x0,:lo12:{name}\nbl __rt_table_0\n\
+                 ldp x0,x1,[sp]\nldp x2,x3,[sp,#16]\nldp x4,x5,[sp,#32]\nldp x6,x7,[sp,#48]\n\
+                 ldp x8,x15,[sp,#64]\nadd sp,sp,#80\n2:\n"
+            ));
+        }
+        s
+    }
+
+    /// Defines the recipe of the function just compiled, if it has a table.
+    pub(crate) fn finish_own(&mut self, generics: &Generics<'_>) -> Result<(), String> {
+        let Some(own) = self.own.take() else {
+            return Ok(());
+        };
+        if !own.used && own.saved.is_none() {
+            return Ok(());
+        }
+        for index in 0..own.slots.scope_count() {
+            let scope = recipes::scope_recipe(generics, &own.slots, index).map_err(|e| format!("scope recipe: {e:?}"))?;
+            let scope_id = own.slots.scope_id(index).map_err(|e| format!("scope: {e:?}"))?;
+            self.define(recipe(scope_id), &scope)?;
+        }
+        // A shared function's descriptor names its code.
+        let has_thunk = self.shared.ids.contains(&own.id);
+        let written = recipes::function_recipe(own.id, generics, &own.slots, has_thunk, &[], &mut self.shared.scratch)
+            .map_err(|e| format!("recipe: {e:?}"))?;
+        self.define(recipe(own.id), &written)?;
+        if own.slots.is_plain() {
+            let words = written.globals.max(1);
+            self.shared.data.push_str(&format!(
+                ".bss\n.balign 8\n{}:\n.zero {}\n",
+                shortcut(own.id),
+                8 * words
+            ));
+        }
+        self.shared.functions.push(own.id);
+        Ok(())
+    }
+
+    fn symbol(&mut self, s: Symbol) -> Result<String, String> {
+        match s {
+            Symbol::Recipe(id) => Ok(recipe(id)),
+            Symbol::Shortcut(id) => Ok(shortcut(id)),
+            Symbol::Static(id) => self.global(id),
+            Symbol::Thunk(id) => match self.shared.entry.get(&id) {
+                Some(n) => Ok(format!("rt_f{n}")),
+                None => Err(format!("no shared code for {:016x}", id.to_bits())),
+            },
+            Symbol::Runtime(Runtime::Table(n)) => Ok(format!("__rt_table_{n}")),
+            Symbol::Runtime(Runtime::Overflow) => Ok("__rt_table_overflow".to_string()),
+            other => Err(format!("recipe names {other:?}")),
+        }
+    }
+
+    fn define(&mut self, name: String, w: &Written) -> Result<(), String> {
+        if !self.shared.defined.insert(name.clone()) {
+            return Ok(());
+        }
+        let bytes = w.code.bytes();
+        let mut out = format!(".section .rodata\n.balign 16\n{name}:\n");
+        let mut at = 0usize;
+        let relocations = w.code.relocations();
+        let mut i = 0;
+        while i < relocations.len() {
+            let r = &relocations[i];
+            let offset = r.offset() as usize;
+            match r.field() {
+                Field::WordLow => {}
+                Field::WordHigh => {
+                    i += 1;
+                    continue;
+                }
+                other => return Err(format!("recipe field {other:?}")),
+            }
+            for b in &bytes[at..offset] {
+                out.push_str(&format!(".byte {b}\n"));
+            }
+            let target = self.symbol(r.target())?;
+            out.push_str(&format!(".quad {target}-.\n"));
+            at = offset + 8;
+            i += 1;
+        }
+        for b in &bytes[at..] {
+            out.push_str(&format!(".byte {b}\n"));
+        }
+        self.shared.data.push_str(&out);
+        for r in &w.references {
+            self.shared.wanted.push(*r);
+        }
+        Ok(())
+    }
+
+    /// Defines the recipes that the others name, and the table runtime's settings.
+    pub(crate) fn finish_tables(&mut self) -> Result<(), String> {
+        if self.shared.functions.is_empty() {
+            return Ok(());
+        }
+        while let Some(r) = self.shared.wanted.pop() {
+            match r {
+                Reference::Named(id) => {
+                    if self.shared.defined.contains(&recipe(id)) {
+                        continue;
+                    }
+                    let Some(Declaration::Type(def)) = self.types.declaration(id) else {
+                        return Err(format!("no type {:016x}", id.to_bits()));
+                    };
+                    let mut items = self.items;
+                    let layouts = Layouts::new(&def.generics, &mut items).map_err(|e| format!("layouts: {e:?}"))?;
+                    let w = recipes::type_recipe(&def, &layouts, &mut self.shared.scratch)
+                        .map_err(|e| format!("type recipe: {e:?}"))?;
+                    self.define(recipe(id), &w)?;
+                }
+                Reference::Impl(id) => {
+                    if self.shared.defined.contains(&recipe(id)) {
+                        continue;
+                    }
+                    let Some(Declaration::Impl(item)) = self.types.declaration(id) else {
+                        return Err(format!("no impl {:016x}", id.to_bits()));
+                    };
+                    let w = recipes::impl_recipe(&item, &mut self.shared.scratch)
+                        .map_err(|e| format!("impl recipe: {e:?}"))?;
+                    self.define(recipe(id), &w)?;
+                }
+                Reference::Function(id) => {
+                    if !self.shared.defined.contains(&recipe(id)) {
+                        return Err(format!("no recipe for function {:016x}", id.to_bits()));
+                    }
+                }
+                Reference::Static(_) | Reference::Thunk(_) => {}
+                _ => return Err("recipe names a thunk or a descriptor".to_string()),
+            }
+        }
+        let bytes = match std::env::var("ARM64_TABLE_BYTES") {
+            Ok(text) => text.parse::<u64>().map_err(|_| format!("ARM64_TABLE_BYTES: {text}"))?,
+            Err(_) => DEFAULT_TABLE_BYTES,
+        }
+        .max(4096)
+        .min(1 << 47);
+        let depth = CompilationConfig::default().max_type_depth();
+        self.shared.data.push_str(&format!(
+            ".section .rodata\n.balign 8\n.globl __rt_table_type_depth\n.hidden __rt_table_type_depth\n\
+             __rt_table_type_depth:\n.quad {depth}\n\
+             .data\n.balign 8\n.globl __rt_table_settings\n.hidden __rt_table_settings\n\
+             __rt_table_settings:\n.quad __rt_table_cache\n.quad {bytes}\n\
+             .bss\n.balign 4096\n__rt_table_cache:\n.zero {bytes}\n.text\n"
+        ));
+        Ok(())
+    }
+}
+
+/// As `rattle build`'s default table space.
+const DEFAULT_TABLE_BYTES: u64 = limits::DEFAULT_TABLE_SPACE_BYTES;
