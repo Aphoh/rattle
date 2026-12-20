@@ -164,9 +164,14 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   the caller across the cache miss and follows an admitted kernel
   mapping through the copy, cache store, and second read. EOF at that
   read enters the decoder with the replacement pointer and a 512 KiB
-  length. A source trace follows the copy, old-buffer release, cache
-  store, and next read for arbitrary bytes at fixed source addresses.
-  Relating native and source address choices remains open.
+  length. A composition from the first full reply shows that the
+  received bytes survive all the way to decoder entry, given the
+  allocator's runtime, frame and range premises after the first reply.
+  At the second read the symbolic source effects agree with the
+  native buffer address, count, and copied bytes for admitted
+  disjoint placements. Full source control flow also replays at
+  reference addresses and at one observed pair of addresses.
+  [Grace mapping sample](fixture/input-growth-relocation-grace.log)
 - `zip-write-call-check` checks the linked stdout request, the bytes
   offered to Linux, and the return from a modeled reply with SIGPIPE
   ignored. It records the bytes written on success and preserves the

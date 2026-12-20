@@ -131,10 +131,14 @@ byte-specific proofs and rerun the native tests on the new file.
    slot 16. The second blocking read retains the original bytes.
    EOF on that read reaches the decoder with the replacement
    address and accumulated length. This trace assumes the caller
-   frame and runtime facts at the loop entry. The source machine
-   checks the release, cache store, descriptor installation and next
-   read for arbitrary bytes at two fixed source addresses. Relating
-   those source allocations to the native mappings remains open.
+   frame and runtime facts at the loop entry. A composition from the
+   full first reply checks that all 512 KiB of received input are
+   present at decoder entry. It still takes the allocator's frame,
+   runtime, and range facts after that reply as premises.
+   The source machine replays the release and next read at two
+   concrete pairs of mapping addresses. For any admitted disjoint
+   placements, the relocated source effects and native second read
+   agree on the buffer address, count, and initialized bytes.
    From a blocking read's zero-length reply and a valid caller-frame
    descriptor, the process checks the linked EOF branch, builds the
    input slice and enters `decompress::decode` with the accumulated

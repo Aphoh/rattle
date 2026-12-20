@@ -1,0 +1,145 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌
+from RattleLanguage.Bytes use Bytes, from_offset, in_range, is_inside, number_bytes, overwrite, range
+from RattleLanguage.Value use Pointer, byte, no_provenance, to_block, uninit
+from RattleMemory.Memory use Block, Memory, access, load_bytes, new_block, pages, pointer_into, stack, store_bytes
+from RattleMemory.Result use done
+from native.Bool use eqb
+from native.List use set
+from std.Bool use true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+from ZipGraceAllocatorMir.State use target
+from ZipGraceKeepMir.Machine use cache_memory
+from ZipGraceMainReadMir.Quote use capacity
+from ZipGraceMainReadMir.Release.Model use frame_base, input_bytes
+from ZipGraceMainReadMir.Relocate.Geometry use Placement, new_at, new_extent, next_at, old_at, old_extent
+from ZipGraceMainReadMir.Growth.Copy use grown_bytes
+from ZipGraceMainReadMir.Vector use vector_bytes
+from ZipGraceMainReadMir.Growth.Quote use requested_extra
+
+abbrev header : (block base extent : ℕ) → Bytes
+header block base extent =
+    overwrite (range (base + 56) 8) (number_bytes target.endianness 8 (base + extent) (to_block block))
+      (overwrite (range (base + 48) 8) (number_bytes target.endianness 8 base (to_block block)) (λ _. byte 0 no_provenance))
+
+abbrev pub old_region : (base : ℕ) → (ℕ → ℕ) → Block
+old_region base input = new_block pages (range base old_extent)
+    (overwrite (range (old_at base).address capacity) (input_bytes input)
+        (header 3 base old_extent))
+
+abbrev pub new_region : ℕ → Block
+new_region base = new_block pages (range base new_extent) (header 4 base new_extent)
+
+abbrev pub read_view : (base : ℕ) → (ℕ → ℕ) → Bytes
+read_view base input =
+    overwrite (range 0 capacity)
+        (from_offset (old_at base).address (old_region base input).contents) (λ _. uninit)
+
+abbrev pub new_copied : (old new : ℕ) → (ℕ → ℕ) → Block
+new_copied old new input = record (new_region new) {
+    contents = overwrite (range (new_at new).address capacity) (read_view old input) (new_region new).contents
+}
+
+abbrev pub stack_vector : Bytes → Block
+stack_vector bytes = new_block stack (range frame_base 24)
+    (overwrite (range frame_base 24) bytes (λ _. uninit))
+
+abbrev pub descriptor : ℕ → Block
+descriptor old = stack_vector (vector_bytes (old_at old))
+
+abbrev pub initial : (old new : ℕ) → (ℕ → ℕ) → Memory
+initial old new input = cache_memory ++ [ old_region old input, new_region new, descriptor old ]
+
+abbrev pub copied : (old new : ℕ) → (ℕ → ℕ) → Memory
+copied old new input = cache_memory ++ [ old_region old input, new_copied old new input, descriptor old ]
+
+pub source_reads_prefix : (old new : ℕ) → (input : ℕ → ℕ) →
+    load_bytes (initial old new input) (old_at old) capacity 1 ≡ done (read_view old input)
+source_reads_prefix old new input =
+    let fits : is_inside (range (old_at old).address capacity) (range old old_extent) ≡ true = grind in
+    let align : eqb ((old_at old).address % 1) 0 ≡ true = grind in
+    rw (align, fits) refl
+
+pub source_writes_prefix : (old new : ℕ) → (input : ℕ → ℕ) →
+    store_bytes (initial old new input) (new_at new) capacity 1 (read_view old input) ≡ done (copied old new input)
+source_writes_prefix old new input =
+    let fits : is_inside (range (new_at new).address capacity) (range new new_extent) ≡ true = grind in
+    let align : eqb ((new_at new).address % 1) 0 ≡ true = grind in
+    rw (align, fits) refl
+
+pub source_prefix_is_input : (old new : ℕ) → (input : ℕ → ℕ) →
+    (i : ℕ) → i < capacity → (new_copied old new input).contents ((new_at new).address + i) ≡ byte (input i) no_provenance
+source_prefix_is_input old new input i in_prefix =
+    let current : in_range (range (new_at new).address capacity) ((new_at new).address + i) ≡ true = grind in_prefix in
+    let new_offset : (new_at new).address + i - (new_at new).address ≡ i = omega in
+    let copied : in_range (range 0 capacity) i ≡ true = grind in_prefix in
+    let zero : i - 0 ≡ i = omega in
+    let original : in_range (range (old_at old).address capacity) ((old_at old).address + i) ≡ true = grind in_prefix in
+    let old_offset : (old_at old).address + i - (old_at old).address ≡ i = omega in
+    rw (current, new_offset, copied, zero, original, old_offset) refl
+
+abbrev pub readback : (old new : ℕ) → (ℕ → ℕ) → Bytes
+readback old new input = overwrite (range 0 capacity)
+    (from_offset (new_at new).address (new_copied old new input).contents) (λ _. uninit)
+
+pub new_region_readable : (m : Memory) → (old new : ℕ) → (input : ℕ → ℕ) →
+    native.List.get_elem? m 4 ≡ std.Option.some (new_copied old new input) →
+    load_bytes m (new_at new) capacity 1 ≡ done (readback old new input)
+new_region_readable m old new input at_new =
+    let fits : is_inside (range (new_at new).address capacity) (range new new_extent) ≡ true = grind in
+    let align : eqb ((new_at new).address % 1) 0 ≡ true = grind in
+    rw (align, at_new, fits) refl
+
+pub next_room : (m : Memory) → (old new : ℕ) → (input : ℕ → ℕ) →
+    native.List.get_elem? m 4 ≡ std.Option.some (new_copied old new input) →
+    access m (next_at new) requested_extra ≡ done (4, new_copied old new input)
+next_room m old new input at_new =
+    let fits : is_inside (range (next_at new).address requested_extra) (range new new_extent) ≡ true = grind in
+    rw (at_new, fits) refl
+
+abbrev pub old_end_pointer : ℕ → Pointer
+old_end_pointer old = pointer_into 3 (old + old_extent)
+
+abbrev pub old_header_endpoint : ℕ → Pointer
+old_header_endpoint old = pointer_into 3 (old + 56)
+
+abbrev pub old_header_view : (old : ℕ) → (ℕ → ℕ) → Bytes
+old_header_view old input =
+    overwrite (range 0 8) (from_offset (old + 56) (old_region old input).contents) (λ _. uninit)
+
+pub source_reads_old_header : (old new : ℕ) → Placement old new → (input : ℕ → ℕ) →
+    load_bytes (copied old new input) (old_header_endpoint old) 8 8 ≡ done (old_header_view old input)
+source_reads_old_header old new p input =
+    let fits : is_inside (range (old + 56) 8) (range old old_extent) ≡ true = grind in
+    let aligned : eqb ((old + 56) % 8) 0 ≡ true = grind p.old_aligned in
+    rw (aligned, fits) refl
+
+pub old_header_agrees : (old : ℕ) → (input : ℕ → ℕ) →
+    RattleLanguage.Proofs.Bytes.Agree 8 (old_header_view old input)
+        (number_bytes target.endianness 8 (old + old_extent) (to_block 3))
+old_header_agrees old input i below =
+    let bounded : in_range (range 0 8) i ≡ true = grind below in
+    let no_delta : i - 0 ≡ i = omega in
+    let in_header : in_range (range (old + 56) 8) (old + 56 + i) ≡ true = grind below in
+    let no_payload : in_range (range (old + 64) capacity) (old + 56 + i) ≡ std.Bool.false = grind below in
+    let offset : old + 56 + i - (old + 56) ≡ i = omega in
+    rw (bounded, no_delta, no_payload, in_header, offset) refl
+
+old_header_decoder : (old : ℕ) → old + old_extent < ZipGraceMainReadMir.Vector.word_top → (bytes : Bytes) →
+    RattleLanguage.Proofs.Bytes.Agree 8 bytes (number_bytes target.endianness 8 (old + old_extent) (to_block 3)) →
+    (RattleLanguage.Layout.Scalars.pointer_layout target 0).decode bytes ≡
+        std.Option.some (RattleLanguage.Value.ptr (old_end_pointer old))
+old_header_decoder old fits bytes agree =
+    let address = RattleLanguage.Proofs.Bytes.read_written_number target.endianness 8
+        (old + old_extent) (to_block 3) bytes fits agree in
+    let origin = RattleLanguage.Proofs.Bytes.read_written_provenance target.endianness 8
+        (old + old_extent) (to_block 3) bytes omega agree in
+    let low : native.Bool.leb 0 (old + old_extent) ≡ true = grind in
+    rw (address, origin, low) refl
+
+pub old_header_decodes : (old new : ℕ) → Placement old new → (input : ℕ → ℕ) →
+    (RattleLanguage.Layout.Scalars.pointer_layout target 0).decode (old_header_view old input) ≡
+        std.Option.some (RattleLanguage.Value.ptr (old_end_pointer old))
+old_header_decodes old new fit input =
+    old_header_decoder old fit.old_fits (old_header_view old input) (old_header_agrees old input)

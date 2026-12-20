@@ -124,6 +124,11 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceGrowthPrefixCopy.CacheRead.process_grows_and_requests_second_read \
     --show ZipGraceGrowthPrefixCopy.CacheMiss.process_cache_miss_and_growth_enters_decoder \
     --show ZipGraceGrowthPrefixCopy.SizedGrowth.process_full_vector_grows_into_decoder \
+    --show ZipGraceGrowthPrefixCopy.SizedGrowth.process_full_first_reply_grows_into_decoder \
+    --show ZipGraceGrowthPrefixCopy.Pair.process_paired_second_read \
+    --show ZipGraceMainReadMir.Relocate.Trace.traced_source_steps \
+    --show ZipGraceMainReadMir.Relocate.Native.pending_read_addresses_agree \
+    --show ZipGraceMainReadMir.Relocate.Native.prefix_agrees_at_native_request \
     --show ZipGraceReadArgs.GrowthRelease.releases_old_prefix_buffer \
     --show ZipGraceReadArgs.GrowthGiveBack.give_back_calls_keep \
     --show ZipGraceMainReadMir.Growth.Main.after_exact_full_reply \
