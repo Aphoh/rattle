@@ -65,6 +65,20 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   halving rule, and the `BRK` endpoint. The relational refusal requires
   an unreadable probe. In the executable runner, the growth attempt
   also needs to fail for the refusal to be selected.
+- `zip-retry-compose-check` derives unreadability from the launch gap
+  and follows the growth-limit policy through at most seven refusals
+  to `__rt_main` or the linked `BRK` in the relational model.
+- `zip-main-first-call-check` follows the actual `__rt_main` stack
+  prologue to the first allocator call, given writable stack and
+  sufficient headroom. It checks the callee, typed MIR arguments,
+  and native values at the linked entry.
+- `zip-launch-first-call-check` derives the main frame's permissions
+  from the original stack mapping. It follows an admitted first-growth
+  launch to the first allocator call with explicit stack-limit headroom.
+- `zip-read-call-check` follows the linked stdin call through the actual
+  blocking request and the stub return. It preserves the saved frame for
+  all read replies with a disjoint output buffer and takes explicit stack
+  permission, text, and argument slot premises.
 - `zip-svc-check` checks all 49,152 aligned words in the executable mapping
   and proves that a finite modeled process trace stays single threaded if
   each executed `RET` targets a continuation of a certified direct call.
@@ -81,8 +95,8 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer
 represents the file bytes as integers, and ELF parsing is in AnTT. The final
-process proof still needs to compose startup retry paths, connect the
-program's MIR and runtime calls to the native steps, and prove the syscall
+process proof still needs runner correspondence, the full link from the
+program's MIR and runtime calls to the native steps, and the syscall
 reachability invariant for every execution.
 
 The [decoder replay](decoder/) checks the leaf and repeat routines,

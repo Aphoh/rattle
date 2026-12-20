@@ -11,6 +11,13 @@ before elaboration and replays both AnTT kernels.
 sh replay.sh /path/to/disposable-pr30-source /path/to/decompress
 ```
 
+With GNU AArch64 binutils on PATH, cross-check the first `__rt_main`
+call's ELF symbol, instruction words, and optimized MIR invocation.
+
+```sh
+python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
+```
+
 - [Leaf refinement](projects/ref/) checks `Drop::drops_nothing`.
 - [Zero-run simulation](projects/zero/) connects the actual `rt_f26` MIR
   tree to the linked return, given its entry and memory premises.
@@ -21,3 +28,7 @@ sh replay.sh /path/to/disposable-pr30-source /path/to/decompress
   near-match case from a per-access plan. The plan includes memory and
   type evidence and a postcondition relating the exact shared bytes to
   the native result.
+- [Single near-match iteration](projects/history/src/Single.antt) derives
+  the access plan and all 32 resulting bytes for `0 < run ≤ distance`
+  and `1 < distance < 32`. Its premises describe the ABI entry, window
+  layout, initialized source bytes, and memory access history.

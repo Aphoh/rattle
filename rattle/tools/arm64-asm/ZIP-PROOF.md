@@ -59,14 +59,20 @@ byte-specific proofs and rerun the native tests on the new file.
    original SP, thread pointer, and installed stack register. A separate
    checked path takes a modeled `EFAULT` response and retries with half
    the request capped at 8 MiB. Seven refusals reach the `BRK` size
-   threshold under the stated stack bounds. Successful retries still need
-   composition with startup and per-step ownership.
+   threshold under the stated stack bounds. From any accepted launch and
+   modeled `sysinfo` reply, the checked policy selects a relational path
+   to `__rt_main` or `BRK` with at most seven refusals. Runner
+   correspondence and per-step ownership remain open.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
    short reads, EOF, errors, and calls that wait. Reuse the existing
    `write` refinement. Both kernels checked the shared stdin request and
-   reply simulation and the resulting Linux-to-MIR theorem. The proof
-   still needs to connect the linked read stub to the decompressor's call.
+   reply simulation and the resulting Linux-to-MIR theorem. The linked
+   read site in `__rt_main` now has an entry-to-request proof and a
+   reply-to-return proof. The latter covers short reads, EOF, and failure
+   when the output buffer excludes the saved frame and the reply state has
+   a writable stack and intact text. The caller still needs to establish
+   the frame and buffer relations from the optimized MIR.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
    linked instructions against MIR one operation at a time. Compose the
    checks through branches, calls, loops, and the runtime. Two strict
@@ -82,9 +88,15 @@ byte-specific proofs and rerun the native tests on the new file.
    simulation for a zero run at distances 2–31. For positive runs at those
    distances, a separate adapter constructs the actual MIR allocations,
    loads, stores, frees, and loop steps from an explicit access plan.
-   Instantiating that plan and proving agreement of every visible byte,
-   including the last 32-byte store's padding, remain open.
-   The arbitrary-call `Implements` proof is open.
+   The single-iteration case `0 < run ≤ distance` now derives the plan
+   and the agreement of all 32 bytes, including padding, from explicit
+   ABI, window ownership, and layout premises. Instantiating the plan
+   for multiple iterations remains open.
+   The arbitrary-call `Implements` proof is open. In `__rt_main`, the
+   first direct allocator call now has a native proof from an admitted
+   first-growth launch, given stack-limit headroom. A checked MIR
+   invocation has the same target and typed arguments. The preceding
+   storage scopes and allocator body still need simulation.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -116,7 +128,7 @@ byte-specific proofs and rerun the native tests on the new file.
 | Obligation | Checked |
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
-| Optimized repeat routine | Native entry-to-return and both source copy clauses checked, plus a shared zero-run simulation. Positive-run shared memory is open. |
+| Optimized repeat routine | Native entry-to-return, shared zero-run and single-iteration near-match simulations. The shared multiple-iteration case is open. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

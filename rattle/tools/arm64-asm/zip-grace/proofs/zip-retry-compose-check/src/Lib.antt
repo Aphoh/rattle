@@ -1,0 +1,225 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Compose the pinned stack loop after Linux refuses a probe.
+from AArch64.Linux.Abi use k64, pageBytes, sysinfo_size
+from AArch64.Linux.Load use Launch, launchOk, pageDown
+from AArch64.Linux.Process use LinuxState, LinuxSvc, x
+from AArch64.Memory use Mem-allPerm, Mem-canRead, Mem-perm, Mem-read64, Option-r, cellPerm, vmMetaUnit
+from AArch64.Proofs.Sym use AllCode, HasWord, steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Halted
+from Arm64Refinement.ArithPreClaim use claim1_run
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌<◌, ◌≤◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌
+use X86.Std.List
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from ZipGraceLaunchMain use LaunchMainReady, enters_main_after_stack
+from ZipGraceMainLimit use StackLoopReady, fits_claim_branch, fits_claim_start, frame_code, launch_reaches_stack_loop,
+    same_frame
+from ZipGraceProbeGeometry use launch_gap_cell, launch_probe_bounds, runtime_probe
+from ZipGraceStart use launch_cpu, words_at
+
+from ZipGraceProbeRetry use after_faults, first_probe_breaks, first_probe_refuses_and_retries,
+    retry_half_bound, retry_size, seven_refusals_bound, small_request_breaks
+from ZipGraceStartupReturn use ProbeAdmission, StartupStackReady, growth_from_loop
+from Arm64Refinement.ClaimProbe use spAt_bounds
+from X86.Proofs.Basics use by_cases
+from native.Bool use leb
+
+abbrev pub TakesProbe : LinuxState → Type 0
+TakesProbe s = toNat (claim1_run s.regs (x s 10) (x s 13)).7.3 ≤ toNat s.sp
+
+abbrev pub ProbeUnreadable : LinuxState → Type 0
+ProbeUnreadable s = Mem-canRead s.mem (claim1_run s.regs (x s 10) (x s 13)).7.0 8 ≡ false
+
+-- The old VMA does not cover the candidate's first byte. This gives the
+-- kernel's EFAULT premise even when the eight-byte probe crosses a page.
+pub probe_unreadable_from_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s : LinuxState) → StackLoopReady l entry query s → TakesProbe s → ProbeUnreadable s
+unfolding x pageDown pageBytes Mem-canRead Mem-allPerm Mem-perm Option-r cellPerm
+probe_unreadable_from_loop l ok entry query s ready takes =
+    let addr = (claim1_run s.regs (x s 10) (x s 13)).7.0 in
+    let bounds = launch_probe_bounds l ok s.regs s.sp ready.frame.stack ready.top_ge_sp
+        ready.safe_top ready.reserve_bound takes in
+    let above : 0x490000 ≤ toNat addr = grind bounds.0 in
+    let below : toNat addr < l.top - l.size = omega bounds.1 in
+    let empty = ready.gap addr above below ∙ launch_gap_cell l addr above below in
+    rw empty refl
+
+-- The retry starts in the same frame, with only the request size changed
+-- among the fields needed by the next growth decision and eventual restore.
+pub retry_from_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s : LinuxState) → StackLoopReady l entry query s →
+    TakesProbe s → ProbeUnreadable s →
+    (out : LinuxState) × Steps LinuxSvc s out × StackLoopReady l entry query out
+        × (toNat (x out 10) ≡ retry_size (toNat (x s 10)))
+unfolding x AllCode HasWord words_at
+retry_from_loop l ok entry query s ready take unread =
+    let f = ready.frame in
+    let code = frame_code l ok s f 0x410618 1 omega omega in
+    let r = first_probe_refuses_and_retries s ready.pc ready.running (fits_claim_start l ok s f)
+        (λ q sp mem. fits_claim_branch l ok q (same_frame l s q f sp mem))
+        take unread code.0 code.1 in
+    let out = r.0 in
+    let request = toNat (x s 10) in
+    (out, r.1, record {
+        pc = r.2; running = r.3; frame = same_frame l s out f r.4 r.5;
+        reserve_bound = omega (r.9, ready.reserve_bound, retry_half_bound request);
+        top_ge_sp = rw (r.4, r.8) ready.top_ge_sp;
+        safe_top = rw r.8 ready.safe_top;
+        saved_fp = ap (λ m. Mem-read64 m out.sp) r.5 ∙ ap (Mem-read64 s.mem) r.4 ∙ ready.saved_fp;
+        saved_lr = ap (λ m. Mem-read64 m (out.sp + 8 # 64)) r.5
+            ∙ ap (λ p. Mem-read64 s.mem (p + 8 # 64)) r.4 ∙ ready.saved_lr;
+        tp = r.6 ∙ ready.tp; proc = r.7 ∙ ready.proc;
+        lower_cells = λ a lo. ap (λ m. m.cells a) r.5 ∙ ready.lower_cells a lo;
+        gap = λ a lo hi. ap (λ m. m.cells a) r.5 ∙ ready.gap a lo hi;
+    }, r.9)
+
+unfoldable pub launch_refuses_first_probe : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (bytes : List (Bits 8)) → (size : List.length bytes ≡ sysinfo_size) →
+    let launch = launch_reaches_stack_loop l ok bytes size in
+    TakesProbe launch.2 → ProbeUnreadable launch.2 →
+    (out : LinuxState) × Steps LinuxSvc (launch_cpu l) out × StackLoopReady l launch.0 launch.1 out
+        × (toNat (x out 10) ≡ retry_size (toNat (x launch.2 10)))
+launch_refuses_first_probe l ok bytes size take unread =
+    let launch = launch_reaches_stack_loop l ok bytes size in
+    let r = retry_from_loop l ok launch.0 launch.1 launch.2 launch.4 take unread in
+    (r.0, steps_app launch.3 r.1, r.2, r.3)
+
+pub breaks_from_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s : LinuxState) → StackLoopReady l entry query s →
+    toNat s.sp < toNat (claim1_run s.regs (x s 10) (x s 13)).7.3 →
+    (out : LinuxState) × Steps LinuxSvc s out × (out.status ≡ Halted)
+unfolding x AllCode HasWord words_at
+breaks_from_loop l ok entry query s ready bad =
+    let f = ready.frame in
+    let code = frame_code l ok s f 0x410638 1 omega omega in
+    let r = first_probe_breaks s ready.pc ready.running (fits_claim_start l ok s f)
+        (λ q sp mem. fits_claim_branch l ok q (same_frame l s q f sp mem)) bad code.0 code.1 in
+    (r.0, r.1, r.2)
+
+faults_suc : (fuel n : ℕ) → after_faults fuel (retry_size n) ≡ after_faults (suc fuel) n
+unfolding after_faults
+faults_suc zero n = refl
+faults_suc (suc k) n = ap retry_size (faults_suc k n)
+
+-- Ask the host only when the pinned unsigned comparison reaches the SVC.
+-- Refusal is a legal native answer for an unreadable probe. A deterministic
+-- caller can additionally require that its stack-growth attempt declines.
+abbrev pub ChooseProbe : (l : Launch) (entry query : LinuxState) → Type 0
+ChooseProbe l entry query = (s : LinuxState) → StackLoopReady l entry query s → TakesProbe s
+    → ProbeAdmission s ⊎ ProbeUnreadable s
+
+-- The writable-gap and guard facts are already supplied by StackLoopReady
+-- and the launch geometry. These two remaining native limits decide
+-- whether this policy chooses to grow or to return EFAULT.
+pub choose_by_growth_limits : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query : LinuxState) → ChooseProbe l entry query
+choose_by_growth_limits l ok entry query s ready takes =
+    let base = pageDown k64 (runtime_probe s.regs) in
+    by_cases (leb s.os.lowest base)
+      (λ lowest. by_cases (leb (s.os.stackTop - base) (toNat s.os.stackSoft))
+        (λ soft. inl (record { takes_probe = takes; lowest = grind lowest; soft_limit = grind soft }))
+        (λ _. inr (probe_unreadable_from_loop l ok entry query s ready takes)))
+      (λ _. inr (probe_unreadable_from_loop l ok entry query s ready takes))
+
+abbrev pub LoopOutcome : (l : Launch) (entry s : LinuxState) (fuel : ℕ) → Type 0
+LoopOutcome l entry s fuel =
+    (out : LinuxState) × Steps LinuxSvc s out × (refusals : ℕ) × (refusals ≤ fuel)
+        × (((probe : LinuxState) × StartupStackReady l entry probe out) ⊎ (out.status ≡ Halted))
+
+pub finish_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query : LinuxState) → ChooseProbe l entry query →
+    (fuel : ℕ) → (s : LinuxState) → StackLoopReady l entry query s →
+    after_faults fuel (toNat (x s 10)) ≤ 0x20000 → LoopOutcome l entry s fuel
+unfolding after_faults x
+finish_loop l ok entry query choose zero s ready small =
+    let bounds = spAt_bounds k64 image l ok in
+    let stack = ready.frame.stack in
+    let no_underflow : toNat (x s 10) ≤ toNat (x s 13) =
+        omega (bounds.0, stack, ready.reserve_bound, ready.top_ge_sp) in
+    let too_small = small_request_breaks s.regs s.sp (omega small) no_underflow ready.top_ge_sp ready.safe_top in
+    let brk = breaks_from_loop l ok entry query s ready too_small in
+    (brk.0, brk.1, zero, omega, inr brk.2)
+finish_loop l ok entry query choose (suc fuel) s ready bound =
+    let least = toNat (claim1_run s.regs (x s 10) (x s 13)).7.3 in
+    by_cases (leb least (toNat s.sp))
+      (λ yes.
+        let take : TakesProbe s = grind yes in
+        elim (choose s ready take) [
+          inl admit ↦
+            let growth = growth_from_loop l ok entry query s ready admit in
+            (growth.1, growth.2, zero, omega, inl (growth.0, growth.3))
+        | inr unread ↦
+            let retry = retry_from_loop l ok entry query s ready take unread in
+            let size : after_faults fuel (toNat (x retry.0 10)) ≤ 0x20000 =
+                rw (retry.3, faults_suc fuel (toNat (x s 10))) bound in
+            let rest = finish_loop l ok entry query choose fuel retry.0 retry.2 size in
+            (rest.0, steps_app retry.1 rest.1, suc rest.2, omega rest.3, rest.4)
+        ])
+      (λ no.
+        let brk = breaks_from_loop l ok entry query s ready (grind no) in
+        (brk.0, brk.1, zero, omega, inr brk.2))
+
+pub launch_growth_or_brk : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (bytes : List (Bits 8)) → (size : List.length bytes ≡ sysinfo_size) →
+    let launch = launch_reaches_stack_loop l ok bytes size in
+    ChooseProbe l launch.0 launch.1 → LoopOutcome l launch.0 (launch_cpu l) 7
+launch_growth_or_brk l ok bytes size choose =
+    let launch = launch_reaches_stack_loop l ok bytes size in
+    let r = finish_loop l ok launch.0 launch.1 choose 7 launch.2 launch.4
+        (seven_refusals_bound (toNat (x launch.2 10))) in
+    (r.0, steps_app launch.3 r.1, r.2, r.3, r.4)
+
+-- Fix the first native answer to EFAULT, then resolve at most six more
+-- refusals from the retry state, using the same original launch frame.
+pub launch_growth_or_brk_after_refusal : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (bytes : List (Bits 8)) → (size : List.length bytes ≡ sysinfo_size) →
+    let launch = launch_reaches_stack_loop l ok bytes size in
+    TakesProbe launch.2 → ProbeUnreadable launch.2 → ChooseProbe l launch.0 launch.1 →
+    (out : LinuxState) × Steps LinuxSvc (launch_cpu l) out × (refusals : ℕ)
+      × (1 ≤ refusals) × (refusals ≤ 7)
+      × (((probe : LinuxState) × StartupStackReady l launch.0 probe out) ⊎ (out.status ≡ Halted))
+launch_growth_or_brk_after_refusal l ok bytes size take unread choose =
+    let launch = launch_reaches_stack_loop l ok bytes size in
+    let first = launch_refuses_first_probe l ok bytes size take unread in
+    let remaining : after_faults 6 (toNat (x first.0 10)) ≤ 0x20000 =
+        rw (first.3, faults_suc 6 (toNat (x launch.2 10))) (seven_refusals_bound (toNat (x launch.2 10))) in
+    let rest = finish_loop l ok launch.0 launch.1 choose 6 first.0 first.2 remaining in
+    (rest.0, steps_app first.1 rest.1, suc rest.2, omega, omega rest.3, rest.4)
+
+pub launch_main_or_brk_after_refusal : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (bytes : List (Bits 8)) → (size : List.length bytes ≡ sysinfo_size) →
+    let launch = launch_reaches_stack_loop l ok bytes size in
+    TakesProbe launch.2 → ProbeUnreadable launch.2 → ChooseProbe l launch.0 launch.1 →
+    (out : LinuxState) × Steps LinuxSvc (launch_cpu l) out × (refusals : ℕ)
+      × (1 ≤ refusals) × (refusals ≤ 7)
+      × (((probe : LinuxState) × LaunchMainReady l probe out) ⊎ (out.status ≡ Halted))
+launch_main_or_brk_after_refusal l ok bytes size take unread choose =
+    let launch = launch_reaches_stack_loop l ok bytes size in
+    let r = launch_growth_or_brk_after_refusal l ok bytes size take unread choose in
+    elim r.5 [
+      inl restored ↦
+        let enter = enters_main_after_stack l ok launch.0 restored.0 r.0 restored.1 in
+        (enter.0, steps_app r.1 enter.1, r.2, r.3, r.4, inl (restored.0, enter.2))
+    | inr halted ↦ (r.0, r.1, r.2, r.3, r.4, inr halted)
+    ]
+
+pub launch_main_or_brk_by_growth_limits : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (bytes : List (Bits 8)) → (size : List.length bytes ≡ sysinfo_size) →
+    (out : LinuxState) × Steps LinuxSvc (launch_cpu l) out × (refusals : ℕ) × (refusals ≤ 7)
+      × (((probe : LinuxState) × LaunchMainReady l probe out) ⊎ (out.status ≡ Halted))
+launch_main_or_brk_by_growth_limits l ok bytes size =
+    let launch = launch_reaches_stack_loop l ok bytes size in
+    let choose = choose_by_growth_limits l ok launch.0 launch.1 in
+    let r = launch_growth_or_brk l ok bytes size choose in
+    elim r.4 [
+      inl restored ↦
+        let enter = enters_main_after_stack l ok launch.0 restored.0 r.0 restored.1 in
+        (enter.0, steps_app r.1 enter.1, r.2, r.3, inl (restored.0, enter.2))
+    | inr halted ↦ (r.0, r.1, r.2, r.3, inr halted)
+    ]

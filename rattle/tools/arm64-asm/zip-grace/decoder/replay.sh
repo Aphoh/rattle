@@ -32,7 +32,9 @@ python3 -B "$here/../pack-elf.py" "$elf" > "$work/elf/src/Raw.antt"
 cp -R "$here/projects" "$work/cpu-proof"
 cd "$work/cpu-proof"
 mv access/abi abi
+mv pad/proof proof
 patch --batch --forward --fuzz=0 -p0 < access/rights.patch
+patch --batch --forward --fuzz=0 -p0 < pad/snapshot.patch
 
 python3 -B lowering/check-sites.py --verify "$source/rattle/tools/arm64-asm/verify" "$elf" "$work/fixture/decompress.mir.gz"
 python3 -B leaf/check-leaf.py "$work/fixture"
@@ -55,11 +57,12 @@ fi
 
 ANTT_CACHE_DIR="$work/cache"
 export ANTT_CACHE_DIR
-for project in ref zero match26 effect; do
+for project in ref zero effect history; do
     (cd "$project" && antt check -j 4 src)
 done
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show GraceZipRef.rt_f75_implements \
     --show GraceZipZero.simulation \
     --show GraceZipEffect.Adapter.general \
+    --show GraceZipHistory.Single.simulate \
     "$ANTT_CACHE_DIR"

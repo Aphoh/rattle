@@ -31,9 +31,9 @@ cache=$(mktemp -d)
 trap 'rm -rf "$cache"' EXIT
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
-for project in refinement zip-argv-memory-check zip-launch-main-check \
-    zip-probe-span-check zip-probe-retry-check zip-exit-check \
-    zip-svc-check zip-return-slot-syscalls-check; do
+for project in refinement zip-argv-memory-check zip-launch-first-call-check \
+    zip-probe-span-check zip-retry-compose-check \
+    zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-call-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
@@ -42,8 +42,14 @@ done
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceLaunchMain.launch_reaches_main \
     --show ZipGraceSpanningProbe.runner_grows_spanning_probe \
-    --show ZipGraceProbeRetry.first_probe_refuses_and_retries \
+    --show ZipGraceRetryCompose.launch_main_or_brk_by_growth_limits \
+    --show ZipGraceMainFirstCall.first_direct_call \
+    --show ZipGraceMainFirstCall.mir_calls_take \
+    --show ZipGraceLaunchFirstCall.launch_first_call \
     --show ZipGraceExit.exits_from_main \
     --show GraceZipWholeSvc.Single.single_from_launch \
     --show GraceZipReturnSlotSyscalls.Connect.returns_after_saved_pair \
+    --show ZipGraceReadCall.reaches_read_trap \
+    --show ZipGraceReadCall.requests_stdin \
+    --show ZipGraceReadCall.returns_from_read_reply \
     "$ANTT_CACHE_DIR"
