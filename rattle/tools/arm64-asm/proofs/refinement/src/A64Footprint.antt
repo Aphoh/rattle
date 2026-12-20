@@ -1,0 +1,242 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The footprint theorems of `AArch64.Proofs.FootExec` at the states that `lift` builds, in the terms
+-- of the middle machine (`RattleThreads.Machine`). Two byte tables that agree on an instruction's
+-- `reads` give the same registers, status and stored bytes (`lift_reads`, `lift_stores`,
+-- `after_registers`); a running step reads only granted or code bytes and writes only granted ones
+-- (`lift_rights`); a `loads` patch that covers the `reads` and holds in both tables makes them agree
+-- there (`holds_agree`); and an atomic instruction's footprint is its `access_of` range
+-- (`access_footprint`), so its access is a single `loads`, `stores` or `locks`.
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem-metaReadable, Mem-perm, Mem-read8, Option-r, Option-w, Option-x, cellPerm, cellReadable, vmMetaUnit}
+use AArch64.Proofs.Area.{Area, Each, Readable, SameRead, SameWrite, Writable}
+use AArch64.Proofs.FootExec.{exec_reads, exec_rights, exec_stores}
+use AArch64.Proofs.Footprint.{Footprint, footprint, reframe}
+use AArch64.Proofs.Mem.{toNat_add}
+use AArch64.State.{CpuState, Running, exclWillFail}
+use AArch64.Syntax.{Instr, adr, addSubImm, logicalImm, moveWide, bitfield, extr, b, bl, bCond, cbz, tbz, br, blr, ret, nop, hint, barrier, sysReg, msrDitImm, system, udf, logicalShift, addSubShift, addSubExt, addSubCarry, condCompareReg, condCompareImm, condSelect, dataProc1, dataProc2, dataProc3, ldr, ldrLit, str, ldp, stp, ldnp, stnp, ldarStlr, ldxr, stxr, ldxp, stxp, cas, casp, atomicRmw, ldapr, ldapurStlur, prfm, prfmLit, ldpSimd, stpSimd, ldrSimd, strSimd, fmovGprVec, simdImmShift, simdInsDup, simdThreeSame, simdTwoRegMisc, fpDataProc1, fpDataProc2, fpCompare, fpImm, fpCondCompare, fpCondSelect, fpDataProc3, unmodelled}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+use X86.Init.{addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌}
+use X86.Proofs.Basics.{by_cases}
+from Arm64Refinement.Processor use Registers, access_of, after, byte, grants_read, grants_write, is_code, lift, lower, perm
+from RattleFunction.Processor use Access, Cpu, Image, Rights, reads, updates, writes
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use Holds, Patch
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from Prim.Native.Nat use ℕ
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub each_map : (area : Area) (P Q : Bits 64 → Type 0) → ((x : Bits 64) → P x → Q x) → Each area P → Each area Q
+each_map [] P Q f h = tt
+each_map (c ∷ rest) P Q f h = (λ i lt. f (c.0 + i # 64) (h.0 i lt), each_map rest P Q f h.1)
+
+pub each_all : (area : Area) (P : Bits 64 → Type 0) → ((x : Bits 64) → P x) → Each area P
+each_all [] P f = tt
+each_all (c ∷ rest) P f = (λ i lt. f (c.0 + i # 64), each_all rest P f)
+
+-- The same registers with other bytes.
+abbrev pub with_bytes : Cpu Registers → (ℕ → ℕ) → Cpu Registers
+with_bytes cpu bytes = record { registers = cpu.registers; bytes = bytes }
+
+-- The two tables hold the same byte at this address.
+abbrev pub Agree : (ℕ → ℕ) → (ℕ → ℕ) → Bits 64 → Type 0
+Agree u u' a = u (Bits.toNat a) ≡ u' (Bits.toNat a)
+
+mod _ (image : Image) (rights : Rights) (cpu : Cpu Registers) (bytes : ℕ → ℕ) (fails : List Bool) where
+  pub lift_eq : lift image rights (with_bytes cpu bytes) fails
+      ≡ reframe (lift image rights cpu fails) (lift image rights (with_bytes cpu bytes) fails).mem tt
+  unfolding lift reframe
+  lift_eq = refl
+
+  pub lift_same_read : (a : Bits 64) → Agree cpu.bytes bytes a
+      → SameRead (lift image rights cpu fails).mem (lift image rights (with_bytes cpu bytes) fails).mem a
+  unfolding lift byte Mem-read8 Mem-perm cellPerm Mem-metaReadable cellReadable
+  lift_same_read a e = (grind_qf (e), refl, refl)
+
+  pub lift_same_write : (a : Bits 64)
+      → SameWrite (lift image rights cpu fails).mem (lift image rights (with_bytes cpu bytes) fails).mem a
+  unfolding lift Mem-perm cellPerm
+  lift_same_write a = refl
+
+  -- (1) Bytes that agree on the read footprint give the same step, but for the memory.
+  pub lift_reads : (i : Instr)
+      → Each (footprint i (lift image rights cpu fails)).reads (Agree cpu.bytes bytes)
+      → execInstPure i (lift image rights (with_bytes cpu bytes) fails)
+          ≡ reframe (execInstPure i (lift image rights cpu fails))
+              (execInstPure i (lift image rights (with_bytes cpu bytes) fails)).mem tt
+  lift_reads i h =
+      let s = lift image rights cpu fails in
+      let m = (lift image rights (with_bytes cpu bytes) fails).mem in
+      let f = footprint i s in
+      subst (λ y. execInstPure i y ≡ reframe (execInstPure i s) (execInstPure i y).mem tt) (sym lift_eq)
+        (exec_reads i s m tt
+          (each_map f.reads _ _ lift_same_read h)
+          (each_all f.writes _ lift_same_write))
+
+  -- (2) ... and store the same bytes.
+  pub lift_stores : (i : Instr)
+      → Each (footprint i (lift image rights cpu fails)).reads (Agree cpu.bytes bytes)
+      → (execInstPure i (lift image rights cpu fails)).status ≡ Running
+      → Each (footprint i (lift image rights cpu fails)).stores
+          (λ a. Mem-read8 (execInstPure i (lift image rights cpu fails)).mem a
+            ≡ Mem-read8 (execInstPure i (lift image rights (with_bytes cpu bytes) fails)).mem a)
+  lift_stores i h r =
+      let s = lift image rights cpu fails in
+      let m = (lift image rights (with_bytes cpu bytes) fails).mem in
+      let f = footprint i s in
+      subst (λ y. Each f.stores (λ a. Mem-read8 (execInstPure i s).mem a ≡ Mem-read8 (execInstPure i y).mem a))
+        (sym lift_eq)
+        (exec_stores i s m tt
+          (each_map f.reads _ _ lift_same_read h)
+          (each_all f.writes _ lift_same_write) r)
+
+  -- The registers after the step are those of `lift_reads`, so `retires` can name them before the bytes are known.
+  pub after_registers : (i : Instr)
+      → Each (footprint i (lift image rights cpu fails)).reads (Agree cpu.bytes bytes)
+      → (after image rights (with_bytes cpu bytes) i fails).registers ≡ (after image rights cpu i fails).registers
+  unfolding lower reframe
+  after_registers i h = ap (λ y. (lower rights cpu y).registers) (lift_reads i h)
+
+  pub lift_status : (i : Instr)
+      → Each (footprint i (lift image rights cpu fails)).reads (Agree cpu.bytes bytes)
+      → (execInstPure i (lift image rights (with_bytes cpu bytes) fails)).status
+          ≡ (execInstPure i (lift image rights cpu fails)).status
+  unfolding reframe
+  lift_status i h = ap (λ y. y.status) (lift_reads i h)
+
+  pub lift_readable : (a : Bits 64) → Readable (lift image rights cpu fails).mem a
+      → (grants_write rights (Bits.toNat a) || is_code image (Bits.toNat a) || grants_read rights (Bits.toNat a)) ≡ true
+  unfolding lift Mem-perm cellPerm perm Option-r Mem-metaReadable cellReadable
+  lift_readable a h = grind_qf (h)
+
+  pub lift_writable : (a : Bits 64) → Writable (lift image rights cpu fails).mem a
+      → grants_write rights (Bits.toNat a) ≡ true
+  unfolding lift Mem-perm cellPerm perm Option-w Option-x
+  lift_writable a h = grind_qf (h)
+
+  -- (3) A running step reads only bytes that are granted or code, and writes only granted bytes.
+  pub lift_rights : (i : Instr)
+      → (execInstPure i (lift image rights cpu fails)).status ≡ Running
+      → Each (footprint i (lift image rights cpu fails)).reads
+          (λ a. (grants_write rights (Bits.toNat a) || is_code image (Bits.toNat a) || grants_read rights (Bits.toNat a))
+            ≡ true)
+        × Each (footprint i (lift image rights cpu fails)).writes (λ a. grants_write rights (Bits.toNat a) ≡ true)
+  lift_rights i r =
+      let f = footprint i (lift image rights cpu fails) in
+      let k = exec_rights i (lift image rights cpu fails) r in
+      (each_map f.reads _ _ lift_readable k.0, each_map f.writes _ _ lift_writable k.1)
+
+pub holds_at : (p : Patch) (u u' : ℕ → ℕ) (n : ℕ) (o : Option ℕ) → p n ≡ o → is_some o ≡ true
+    → Holds u p → Holds u' p → u n ≡ u' n
+holds_at p u u' n (some k) e t hu hu' = hu n k e ∙ sym (hu' n k e)
+holds_at p u u' n none e t hu hu' = absurd (grind_qf only (t))
+
+-- A patch that has every byte of an area and holds in two tables makes them agree there: a `loads`
+-- of the read footprint, which `Replays` holds in every table that `MayRetire` asks about.
+pub holds_agree : (area : Area) (p : Patch) (u u' : ℕ → ℕ)
+    → Each area (λ a. is_some (p (Bits.toNat a)) ≡ true) → Holds u p → Holds u' p → Each area (Agree u u')
+holds_agree area p u u' h hu hu' =
+    each_map area _ _ (λ a t. holds_at p u u' (Bits.toNat a) (p (Bits.toNat a)) refl t hu hu') h
+
+pub ofNat_toNat : (a : Bits 64) → Bits.toNat a # 64 ≡ a
+ofNat_toNat a = BitVec.ext _ _ (grind (BitVec.toNat_ofNat 64 (Bits.toNat a), BitVec.toNat_lt a))
+
+-- The bytes of a range that does not pass 2^64 are its footprint's bytes.
+pub range_byte : (r : Range) (i : ℕ) → r.start + r.size ≤ 2 ^ 64 → i < r.size
+    → Bits.toNat (r.start # 64 + i # 64) ≡ r.start + i
+range_byte r i h lt =
+    grind (toNat_add (r.start # 64) (i # 64), BitVec.toNat_ofNat 64 r.start, BitVec.toNat_ofNat 64 i, h, lt)
+
+abbrev pub one : Bits 64 → ℕ → Area
+one a n = (a, n) ∷ []
+
+abbrev pub area_of : Range → Area
+area_of r = one (r.start # 64) r.size
+
+-- The footprint that an access stands for: one `loads`, `stores` or `locks` of its range. A store
+-- exclusive that fails stores nothing.
+abbrev pub Agrees : Option Access → Footprint → Type 0
+Agrees none _ = Unit
+Agrees (some (reads r)) f = (f.reads ≡ area_of r) × (f.writes ≡ []) × (f.stores ≡ [])
+Agrees (some (writes r)) f = (f.reads ≡ []) × (f.writes ≡ area_of r) × ((f.stores ≡ area_of r) ⊎ (f.stores ≡ []))
+Agrees (some (updates r)) f = (f.reads ≡ area_of r) × (f.writes ≡ area_of r) × (f.stores ≡ area_of r)
+
+pub one_area : (a : Bits 64) (n : ℕ) → one a n ≡ one (Bits.toNat a # 64) n
+one_area a n = ap (λ x. one x n) (sym (ofNat_toNat a))
+
+-- (4) An atomic instruction's footprint is its access.
+pub access_footprint : (i : Instr) (s : CpuState (Unit {0}) (Unit {0})) → Agrees (access_of i s) (footprint i s)
+unfolding footprint
+access_footprint (adr page rd offset) s = tt
+access_footprint (addSubImm w op rd rn imm12 shift12) s = tt
+access_footprint (logicalImm w op rd rn mask) s = tt
+access_footprint (moveWide w op rd imm16 hw) s = tt
+access_footprint (bitfield w op rd rn immr imms) s = tt
+access_footprint (extr w rd rn rm lsb) s = tt
+access_footprint (b offset) s = tt
+access_footprint (bl offset) s = tt
+access_footprint (bCond cond offset) s = tt
+access_footprint (cbz w isNonZero rt offset) s = tt
+access_footprint (tbz w isNonZero rt bitPos offset) s = tt
+access_footprint (br rn) s = tt
+access_footprint (blr rn) s = tt
+access_footprint (ret rn) s = tt
+access_footprint nop s = tt
+access_footprint (hint imm) s = tt
+access_footprint (barrier crm op2) s = tt
+access_footprint (sysReg isRead sysreg rt) s = tt
+access_footprint (msrDitImm imm4) s = tt
+access_footprint (system isHalt imm) s = tt
+access_footprint (udf imm) s = tt
+access_footprint (logicalShift w op rd rn rm shift amount) s = tt
+access_footprint (addSubShift w op rd rn rm shift amount) s = tt
+access_footprint (addSubExt w op rd rn rm ext amount) s = tt
+access_footprint (addSubCarry w op rd rn rm) s = tt
+access_footprint (condCompareReg w isSub rn rm nzcv cond) s = tt
+access_footprint (condCompareImm w isSub rn imm5 nzcv cond) s = tt
+access_footprint (condSelect w op rd rn rm cond) s = tt
+access_footprint (dataProc1 w op rd rn) s = tt
+access_footprint (dataProc2 w op rd rn rm) s = tt
+access_footprint (dataProc3 w op rd rn rm ra) s = tt
+access_footprint (ldr w sz signed rt addr) s = tt
+access_footprint (ldrLit w signed rt offset) s = tt
+access_footprint (str sz rt addr) s = tt
+access_footprint (ldp w signed rt1 rt2 addr) s = tt
+access_footprint (stp w rt1 rt2 addr) s = tt
+access_footprint (ldnp sz rn rt rt2 offset) s = tt
+access_footprint (stnp sz rn rt rt2 offset) s = tt
+access_footprint (ldarStlr sz true rn rt) s = (one_area _ _, refl, refl)
+access_footprint (ldarStlr sz false rn rt) s = (refl, one_area _ _, inl (one_area _ _))
+access_footprint (ldxr sz acq rn rt) s = (one_area _ _, refl, refl)
+access_footprint (stxr sz rel rs rn rt) s = (refl, one_area _ _, by_cases (exclWillFail s) (λ e. inr (rw (e) refl)) (λ e. inl (rw (e) (one_area _ _))))
+access_footprint (ldxp sz acq rn rt rt2) s = (one_area _ _, refl, refl)
+access_footprint (stxp sz rel rs rn rt rt2) s = (refl, one_area _ _, by_cases (exclWillFail s) (λ e. inr (rw (e) refl)) (λ e. inl (rw (e) (one_area _ _))))
+access_footprint (cas sz acq rel rs rn rt) s = (one_area _ _, one_area _ _, one_area _ _)
+access_footprint (casp sz acq rel rs rs2 rn rt rt2) s = (one_area _ _, one_area _ _, one_area _ _)
+access_footprint (atomicRmw op sz acq rel rs rn rt) s = (one_area _ _, one_area _ _, one_area _ _)
+access_footprint (ldapr sz rn rt) s = (one_area _ _, refl, refl)
+access_footprint (ldapurStlur sz opc rn rt offset) s = tt
+access_footprint (prfm prfop addr) s = tt
+access_footprint (prfmLit prfop offset) s = tt
+access_footprint (ldpSimd sz vt1 vt2 addr) s = tt
+access_footprint (stpSimd sz vt1 vt2 addr) s = tt
+access_footprint (ldrSimd sz vt addr) s = tt
+access_footprint (strSimd sz vt addr) s = tt
+access_footprint (fmovGprVec sf ftype rmode opcode rn rd) s = tt
+access_footprint (simdImmShift q op immh immb opcode rn rd) s = tt
+access_footprint (simdInsDup q op imm5 imm4 rn rd) s = tt
+access_footprint (simdThreeSame q u size rm opcode rn rd) s = tt
+access_footprint (simdTwoRegMisc q u size opcode rn rd) s = tt
+access_footprint (fpDataProc1 ftype opcode rn rd) s = tt
+access_footprint (fpDataProc2 ftype rm opcode rn rd) s = tt
+access_footprint (fpCompare ftype rm op rn opcode2) s = tt
+access_footprint (fpImm ftype imm8 rd) s = tt
+access_footprint (fpCondCompare ftype rm cond rn op nzcv) s = tt
+access_footprint (fpCondSelect ftype rm cond rn rd) s = tt
+access_footprint (fpDataProc3 ftype o1 rm o0 ra rn rd) s = tt
+access_footprint (unmodelled word) s = tt
