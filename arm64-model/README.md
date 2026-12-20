@@ -107,6 +107,15 @@ candidate executions rather than modifying the sequential `AArch64.Semantics`:
   with kernel-checked lemmas proving event kinds and `hasRmw ≡ hasWrite` for every atomic emitted
   by `rattle/tools/arm64-asm/src/ops.rt` (`casal`, `swpal`, `ldaddal`, `ldclral`, `ldsetal`,
   `ldeoral`, `ldar`, `stlr`, `dmb ish`) plus failed `CAS` / `STXR` read-only / no-write behavior.
+- `ScToArmv8`: connects finite interleaved runs of `AArch64.Linux.Threads.ProcSteps` and
+  `AArch64.Linux.MultiRun.runSchedule` via `IsaEvents.instrEvents` to candidate executions
+  (`traceExec`, `stepsExec`, `scheduleExec`), and proves **SC ⊆ ARMv8** (`sc_implies_consistent`,
+  `traceExec_consistent`, `procSteps_consistent`, `runSchedule_consistent`): every sequentially
+  consistent interleaved run yields a candidate execution that is `Consistent` under `aarch64.cat`.
+- `DrfSc`: defines `ScExplainable`, `SynchronizesWith`, `HappensBefore`, `Conflicts`, and
+  `DataRaceFree`; proves `sc_explainable_implies_consistent`, `sw_implies_ob`, `rel_acq_chain_ob`,
+  and `drf_rel_acq_no_stale_read`; and states (without proof) the DRF-SC converse
+  `DRF_SC_Converse`.
 
 Not modelled yet: signal delivery and faults as signals, the vDSO, threads (`clone`), files and the
 other calls, and the random placement of the stack within its mapping. `rattle/tools/arm64-asm/proofs`
