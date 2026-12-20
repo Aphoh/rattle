@@ -173,13 +173,10 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
             break;
         }
     }
-    for text in std::mem::replace(&mut cx.bodies, Vec::new()) {
-        cx.code.push_str(&text);
-    }
-    let adapters = std::mem::replace(&mut cx.adapters, String::new());
-    cx.code.push_str(&adapters);
+    let bodies = std::mem::replace(&mut cx.bodies, Vec::new());
+    let mut tail = std::mem::replace(&mut cx.adapters, String::new());
     for (name, body) in std::mem::replace(&mut cx.system_calls, BTreeMap::new()) {
-        cx.code.push_str(&format!(
+        tail.push_str(&format!(
             "\n.balign 4\n.type {name},%function\n{name}:\n.cfi_startproc\n\
              stp x29,x30,[sp,#-16]!\n.cfi_def_cfa_offset 16\n.cfi_offset 29,-16\n.cfi_offset 30,-8\n\
              mov x29,sp\n{body}ldp x29,x30,[sp],#16\n.cfi_restore 29\n.cfi_restore 30\n\
@@ -190,8 +187,77 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
     cx.head.push_str(".section .tbss,\"awT\",%nobits\n.globl __rt_locals_end\n.hidden __rt_locals_end\n.type __rt_locals_end,%tls_object\n__rt_locals_end:\n");
     cx.head
         .push_str(".text\n.global __rt_main\n.set __rt_main,rt_f0\n");
-    cx.head.push_str(&cx.code);
-    fs::write(output, cx.head.as_bytes()).map_err(|e| format!("{output}: {e}"))
+    let limit = match std::env::var("ARM64_CHUNK_BYTES") {
+        Ok(text) => text.parse::<usize>().map_err(|_| format!("ARM64_CHUNK_BYTES: {text}"))?,
+        Err(_) => CHUNK_BYTES,
+    };
+    let mut total = cx.head.len() + tail.len();
+    for body in &bodies {
+        total += body.len();
+    }
+    if total <= limit {
+        for body in bodies {
+            cx.head.push_str(&body);
+        }
+        cx.head.push_str(&tail);
+        return fs::write(output, cx.head.as_bytes()).map_err(|e| format!("{output}: {e}"));
+    }
+    // Too much for one run of the assembler: OUTPUT keeps the data, and
+    // OUTPUT.1, OUTPUT.2 and so on the code, whose labels become hidden globals.
+    // An alias goes where its target is, as one file can't alias another's label.
+    let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
+    let mut kept = String::new();
+    for line in cx.head.lines() {
+        if let Some((alias, target)) = line.strip_prefix(".set ").and_then(|rest| rest.split_once(',')) {
+            aliases.entry(target.to_string()).or_insert_with(Vec::new).push(alias.to_string());
+        } else {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    let head = globalized(&kept, &aliases);
+    fs::write(output, head.as_bytes()).map_err(|e| format!("{output}: {e}"))?;
+    let preamble = ".arch armv8.1-a+lse\n.section .note.GNU-stack,\"\",%progbits\n.text\n";
+    let mut chunk = String::from(preamble);
+    let mut count = 0;
+    for body in bodies {
+        chunk.push_str(&globalized(&body, &aliases));
+        if chunk.len() >= limit {
+            count += 1;
+            let path = format!("{output}.{count}");
+            fs::write(&path, chunk.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+            chunk = String::from(preamble);
+        }
+    }
+    chunk.push_str(&globalized(&tail, &aliases));
+    count += 1;
+    let path = format!("{output}.{count}");
+    fs::write(&path, chunk.as_bytes()).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The most assembly to write to one file, unless ARM64_CHUNK_BYTES says otherwise.
+const CHUNK_BYTES: usize = 1 << 28;
+
+/// TEXT, with each named label made a hidden global, so another file may name it,
+/// and followed by its ALIASES.
+fn globalized(text: &str, aliases: &HashMap<String, Vec<String>>) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if let Some(name) = line.strip_suffix(":") {
+            let first = name.chars().next();
+            if first.is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+                out.push_str(&format!(".globl {name}\n.hidden {name}\n"));
+                if let Some(names) = aliases.get(name) {
+                    for alias in names {
+                        out.push_str(&format!(".globl {alias}\n.hidden {alias}\n{alias}:\n"));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 // Run the same MIR inliner and simplifier used by the optimizing backend.
