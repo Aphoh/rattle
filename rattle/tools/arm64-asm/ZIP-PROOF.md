@@ -184,10 +184,16 @@ byte-specific proofs and rerun the native tests on the new file.
    It still assumes the documented stack, placement, and runtime
    conditions. The allocator proves that its new mapping excludes the
    occupied input and caller frame. At the observed heap placements the
-   captured source MIR also parses the first header and copies 65,531
-   bytes from input offset 7. Its bulk store writes exactly the input bytes
-   and preserves the live input block. The remaining blocks and checksum
-   still need proofs.
+   captured source MIR reaches the checksum with all nine stored blocks
+   copied. It checks the exact input and output cursors, the final-block
+   branch, and preservation of earlier output. The first source bulk
+   store also has a byte-for-byte comparison with the linked native copy
+   on the same received input. The native backedge advances arbitrary
+   admitted stored-block cursors and branches on the final bit. A separate
+   native path covers final-block cleanup up to trailer handling. The
+   checksum block's scalar tail has a checked single-byte update for
+   both sums. The native proof still needs to connect all nine copies to
+   checksum completion and decoder return.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check

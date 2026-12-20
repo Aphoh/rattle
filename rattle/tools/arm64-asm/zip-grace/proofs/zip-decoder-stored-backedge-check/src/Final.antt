@@ -1,0 +1,259 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Eval use AddrMode-baseReg
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem, Mem-perm, Mem-read32, Mem-read64, Mem-readSized, Option-r, Perm-rw, vmMetaUnit
+from AArch64.Ops use M32, MemWidth-bytes, W32, W64, X64
+from AArch64.Proofs.Mem use Outside, add_add, add_zero, allPerm_of, canRead_unit
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, Fits, Plan, Sym, Val, adv, applyW, canRead_rd, eamV, fetchV, gam, ldr_by,
+    lit, look, look_ok, rel, run_ok, step_by, steps_app, symTo, val, wrv
+from AArch64.Semantics use Steps, isSvc0, stay, step
+from AArch64.State use Running
+from AArch64.Syntax use Offset, gpr, ldr
+from Arm64.Args use get
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from GraceZipElf.Raw use packed_at, raw_byte
+from Prim.Native.Nat use ℕ, ◌*◌, ◌^◌
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceDecoderStoredBackedge use Advanced, PostCopy, final_entry, process_advances_stored_cursors
+from ZipGraceDecoderStoredBackedge.Frame use OutsideCursorSlots
+from ZipGraceDecoderStoredResume use StackReady
+from ZipGraceDecoderStoredSetup use address_in_frame, frame_bytes, preserve, writes
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceMainEntry use TextIntact, fresh_cpu
+from ZipGraceMainLimit use loaded_code_in, sub_zero
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+from ZipGraceStart use words_at
+
+abbrev pub trailer_entry : Bits 64
+trailer_entry = 0x41bd18 # 64
+
+-- A stored-only path has no allocated Huffman tables to release.
+pub record NoTables (s : LinuxState) : Type 0 where
+    pub first_ptr : Mem-read64 s.mem (s.sp + 144 # 64) ≡ s.sp + 3120 # 64
+    pub second_ptr : Mem-read64 s.mem (s.sp + 152 # 64) ≡ s.sp + 3128 # 64
+    pub first_null : Mem-read64 s.mem (s.sp + 3120 # 64) ≡ 0 # 64
+    pub second_null : Mem-read64 s.mem (s.sp + 3128 # 64) ≡ 0 # 64
+
+pub record TrailerInputs (s : LinuxState) (consumed produced : ℕ) : Type 0 where
+    pub bits : Mem-read64 s.mem (s.sp + 624 # 64) ≡ 0 # 64
+    pub input_word : Mem-read64 s.mem (s.sp + 632 # 64) ≡ consumed # 64
+    pub output_word : Mem-read64 s.mem (s.sp + 640 # 64) ≡ produced # 64
+
+pub record TrailerReady (s q : LinuxState) (consumed produced : ℕ) : Type 0 where
+    pub entry : q.pc ≡ trailer_entry
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub input_base : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub input_limit : q.regs (22 # 5) ≡ s.regs (22 # 5)
+    pub bits : Mem-read64 q.mem (q.sp + 2536 # 64) ≡ 0 # 64
+    pub input_word : Mem-read64 q.mem (q.sp + 2544 # 64) ≡ consumed # 64
+    pub output_word : Mem-read64 q.mem (q.sp + 2552 # 64) ≡ produced # 64
+    pub permissions : (b : Bits 64) → Mem-perm q.mem b ≡ Mem-perm s.mem b
+    pub cells : (b : Bits 64) → Outside s.sp frame_bytes b → q.mem.cells b ≡ s.mem.cells b
+
+unfoldable final_plan : Bits 64 → ℕ → ℕ → ℕ → ℕ → Plan
+final_plan sp consumed produced a n = record {
+    below = 0; above = frame_bytes; low = 0x490000; floor = 0x410000;
+    code = a # 64; words = words_at a n; rws = []; ros = []; fixed = [];
+    known = (rel (144 # 64), X64, sp + 3120 # 64) ∷ (rel (152 # 64), X64, sp + 3128 # 64) ∷
+        (rel (624 # 64), X64, 0 # 64) ∷ (rel (632 # 64), X64, consumed # 64) ∷
+        (rel (640 # 64), X64, produced # 64) ∷ [];
+    tls_below = 0; tls_size = 0;
+}
+
+final_fit : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → (consumed produced : ℕ) →
+    TextIntact l s → StackReady s → NoTables s → TrailerInputs s consumed produced → (a n : ℕ) →
+    0x410000 ≤ a → a + 4 * n ≤ 0x4383f0 → Fits (final_plan s.sp consumed produced a n) s
+unfolding final_plan AllKnown AllRw AllRo Mem-readSized val
+final_fit l ok s consumed produced text stack tables words a n lo hi = record {
+    aligned = stack.aligned; base = omega; low_lt = omega; room = inr stack.room; roof = stack.roof;
+    frame = λ i small. rw (sub_zero s.sp) (stack.writable i small);
+    code = loaded_code_in l ok s text a n lo hi; rws = tt; ros = tt;
+    known = (tables.first_ptr, (tables.second_ptr, (words.bits, (words.input_word, (words.output_word, tt)))));
+    tls_roof = grind (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+    tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+}
+
+abbrev pointer_load : AArch64.Syntax.AddrMode
+pointer_load = Offset (gpr (12 # 5)) (0 # 64)
+
+abbrev loaded_null : Sym → Sym
+loaded_null w = wrv w (gpr (10 # 5)) (lit (0 # 64))
+
+reads_null_table : (s : LinuxState) → StackReady s → (p : Plan) → Fits p s → (w : Sym) → (off : ℕ) →
+    off + 8 ≤ frame_bytes → Mem-read64 s.mem (s.sp + off # 64) ≡ 0 # 64 → w.ws ≡ [] →
+    (ptr : Val) → val s ptr ≡ s.sp + off # 64 → eamV w pointer_load ≡ some (ptr, none) →
+    fetchV p w.ws w.pc ≡ some (ldr W64 X64 false (gpr (10 # 5)) pointer_load) →
+    Steps NoSvc (gam s w) (gam s (adv (loaded_null w)))
+unfolding Mem-readSized MemWidth-bytes Option-r Perm-rw val applyW AddrMode-baseReg
+    AArch64.Proofs.Sym.spOkV AArch64.Proofs.Sym.wbV AArch64.Proofs.Sym.wrW isSvc0 AArch64.Proofs.Sym.bind AArch64.Proofs.Sym.narrowV
+reads_null_table s stack p fit w off inside word empty ptr addr mode decoded =
+    let a = s.sp + off # 64 in
+    let reads = allPerm_of s.mem Option-r a 8 (λ i small.
+        rw (add_add s.sp off i, stack.writable (off + i) (omega (inside, small))) refl) in
+    let readable = canRead_unit s.mem a 8 ∙ reads in
+    let raw = subst (λ m. AArch64.Memory.Mem-canRead (applyW s m) a 8 ≡ true) (sym empty) readable in
+    let value = subst (λ m. Mem-read64 (applyW s m) a ≡ 0 # 64) (sym empty) word in
+    let computed = ldr_by fit w (loaded_null w) W64 X64 (gpr (10 # 5)) pointer_load (ptr, none) (lit (0 # 64))
+        refl mode (subst (λ b. AArch64.Memory.Mem-canRead (applyW s w.ws) b 8 ≡ true) (sym addr) raw)
+        (subst (λ b. Mem-read64 (applyW s w.ws) b ≡ 0 # 64) (sym addr) value) refl in
+    step (step_by fit NoSvc w (adv (loaded_null w)) _ decoded refl computed) (stay _)
+
+unfoldable before_second : Bits 64 → ℕ → ℕ → Sym
+before_second sp i o = get (symTo (final_plan sp i o 0x41b28c 3) 3 (0x41b294 # 64) (freshAt final_entry))
+
+unfoldable zero_second : Bits 64 → ℕ → ℕ → Sym
+zero_second sp i o = get (symTo (final_plan sp i o 0x41b298 18) 18 (0x41b2e0 # 64) (adv (loaded_null (before_second sp i o))))
+
+unfoldable first_cleanup : Bits 64 → ℕ → ℕ → Sym
+first_cleanup sp i o = get (symTo (final_plan sp i o 0x41b2e0 1) 1 (0x41b4ec # 64) (zero_second sp i o))
+
+unfoldable before_first : Bits 64 → ℕ → ℕ → Sym
+before_first sp i o = get (symTo (final_plan sp i o 0x41b4ec 3) 3 (0x41b4f4 # 64) (first_cleanup sp i o))
+
+unfoldable zero_first : Bits 64 → ℕ → ℕ → Sym
+zero_first sp i o = get (symTo (final_plan sp i o 0x41b4f8 18) 18 (0x41b540 # 64) (adv (loaded_null (before_first sp i o))))
+
+unfoldable tail : Bits 64 → ℕ → ℕ → Sym
+tail sp i o = get (symTo (final_plan sp i o 0x41b540 1) 1 (0x41b74c # 64) (zero_first sp i o))
+
+unfoldable finalized : Bits 64 → ℕ → ℕ → Sym
+finalized sp i o = get (symTo (final_plan sp i o 0x41b74c 9) 9 (0x41bc88 # 64) (tail sp i o))
+
+abbrev tag_addr : Val
+tag_addr = rel (424 # 64)
+
+abbrev tag_mode : AArch64.Syntax.AddrMode
+tag_mode = Offset AArch64.Syntax.sp (424 # 64)
+
+abbrev tag_register : Sym → Sym
+tag_register w = wrv w (gpr (9 # 5)) (lit (0 # 64))
+
+read32_of_zero64 : (m : Mem (Unit {0})) → (a : Bits 64) → Mem-read64 m a ≡ 0 # 64 → Mem-read32 m a ≡ 0 # 32
+unfolding Mem-read64 Mem-read32 BitVec.append BitVec.toNat BitVec.ofNat
+read32_of_zero64 m a h =
+    BitVec.ext _ _ (grind only (ap toNat h))
+
+validates_clear_tag : (s : LinuxState) → (p : Plan) → Fits p s → (w : Sym) →
+    AArch64.Proofs.Sym.rdV p tag_addr 4 ≡ true →
+    AArch64.Proofs.Sym.spOkV w AArch64.Syntax.sp ≡ true → eamV w tag_mode ≡ some (tag_addr, none) →
+    fetchV p w.ws w.pc ≡ some (ldr W32 M32 false (gpr (9 # 5)) tag_mode) →
+    look p w.ws X64 tag_addr ≡ some (lit (0 # 64)) →
+    Steps NoSvc (gam s w) (gam s (adv (tag_register w)))
+unfolding Mem-readSized MemWidth-bytes val AddrMode-baseReg zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+    AArch64.Proofs.Sym.bind AArch64.Proofs.Sym.narrowV AArch64.Proofs.Sym.wbV AArch64.Proofs.Sym.wrW isSvc0
+validates_clear_tag s p fit w readable aligned mode decoded zero_word =
+    let current = applyW s w.ws in
+    let a = s.sp + 424 # 64 in
+    let h = look_ok fit w.ws X64 tag_addr (lit (0 # 64)) zero_word in
+    let v = ap (zext 64) (read32_of_zero64 current a h) in
+    let actual = ldr_by fit w (tag_register w) W32 M32 (gpr (9 # 5)) tag_mode (tag_addr, none) (lit (0 # 64))
+        aligned mode (canRead_rd fit w.ws tag_addr 4 readable) v refl in
+    step (step_by fit NoSvc w (adv (tag_register w)) _ decoded refl actual) (stay _)
+
+unfoldable at_trailer : Bits 64 → ℕ → ℕ → Sym
+at_trailer sp i o = get (symTo (final_plan sp i o 0x41bc8c 12) 12 trailer_entry (adv (tag_register (finalized sp i o))))
+
+unfoldable evaluate : Unit {0}
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run final_plan words_at packed_at raw_byte freshAt get
+    before_second zero_second first_cleanup before_first zero_first tail finalized at_trailer writes address_in_frame
+evaluate = tt
+
+pub stored_final_reaches_trailer :
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → (i o : ℕ) →
+    s.pc ≡ final_entry → s.status ≡ Running → TextIntact l s → StackReady s → NoTables s → TrailerInputs s i o →
+    (q : LinuxState) × (Steps NoSvc s q × (TrailerReady s q i o × TextIntact l q))
+unfolding evaluate Mem-readSized BitVec.ofNat BitVec.toNat BitVec.add
+stored_final_reaches_trailer l ok s i o pc running text stack tables words =
+    let sp = s.sp in
+    let f = final_fit l ok s i o text stack tables words in
+    let w = before_second sp i o in
+    let v = before_first sp i o in
+    let result = at_trailer sp i o in
+    let head = run_ok (f 0x41b28c 3 omega omega) NoSvc 3 (0x41b294 # 64) (freshAt final_entry) w refl in
+    let s_table = reads_null_table s stack (final_plan sp i o 0x41b28c 3) (f 0x41b28c 3 omega omega) w
+        3128 omega tables.second_null refl _ (BitVec.ext _ _ (grind only (BitVec.toNat_lt sp))) refl refl in
+    let s_null = run_ok (f 0x41b298 18 omega omega) NoSvc 18 (0x41b2e0 # 64)
+        (adv (loaded_null w)) (zero_second sp i o) refl in
+    let s_jump = run_ok (f 0x41b2e0 1 omega omega) NoSvc 1 (0x41b4ec # 64) (zero_second sp i o) (first_cleanup sp i o) refl in
+    let middle = run_ok (f 0x41b4ec 3 omega omega) NoSvc 3 (0x41b4f4 # 64) (first_cleanup sp i o) v refl in
+    let f_table = reads_null_table s stack (final_plan sp i o 0x41b4ec 3) (f 0x41b4ec 3 omega omega) v
+        3120 omega tables.first_null refl _ (BitVec.ext _ _ (grind only (BitVec.toNat_lt sp))) refl refl in
+    let f_null = run_ok (f 0x41b4f8 18 omega omega) NoSvc 18 (0x41b540 # 64)
+        (adv (loaded_null v)) (zero_first sp i o) refl in
+    let f_jump = run_ok (f 0x41b540 1 omega omega) NoSvc 1 (0x41b74c # 64) (zero_first sp i o) (tail sp i o) refl in
+    let ok_tag = run_ok (f 0x41b74c 9 omega omega) NoSvc 9 (0x41bc88 # 64) (tail sp i o) (finalized sp i o) refl in
+    let packed = finalized sp i o in
+    let tag = validates_clear_tag s (final_plan sp i o 0x41bc88 1) (f 0x41bc88 1 omega omega) packed refl refl refl refl refl in
+    let finish = run_ok (f 0x41bc8c 12 omega omega) NoSvc 12 trailer_entry (adv (tag_register packed)) result refl in
+    let from_tag = steps_app ok_tag (steps_app tag finish) in
+    let from_first = steps_app middle (steps_app f_table (steps_app f_null (steps_app f_jump from_tag))) in
+    let trace = steps_app head (steps_app s_table (steps_app s_null (steps_app s_jump from_first))) in
+    let warm = subst (λ a. gam s (freshAt a) ≡ s) pc (fresh_cpu s running) in
+    let keep = preserve s stack.roof result.ws refl in
+    let read = λ (off : ℕ) (word : Bits 64)
+        (h : look (final_plan sp i o 0x41bc88 13) result.ws X64 (rel (off # 64)) ≡ some (lit word)).
+        ap (Mem-read64 (gam s result).mem) (ap (λ a. a + off # 64) (add_zero sp))
+            ∙ look_ok (f 0x41bc88 13 omega omega) result.ws X64 (rel (off # 64)) (lit word) h in
+    (gam s result, (subst (λ a. Steps NoSvc a (gam s result)) warm trace, (record {
+        entry = refl; running = refl; sp = add_zero sp; input_base = refl; input_limit = refl;
+        bits = read 2536 (0 # 64) refl; input_word = read 2544 (i # 64) refl; output_word = read 2552 (o # 64) refl;
+        permissions = permission_log s result.ws; cells = keep;
+    }, λ b lo hi. keep b (grind only (hi, stack.room, stack.roof, BitVec.toNat_lt b)) ∙ text b lo hi)))
+
+pub process_stored_final_reaches_trailer :
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → (mask : Bits 64) → (i o : ℕ) →
+    s.pc ≡ final_entry → s.status ≡ Running → TextIntact l s → StackReady s → NoTables s → TrailerInputs s i o →
+    (q : LinuxState) × (events : List KernelEvent) ×
+        (ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × (TrailerReady s q i o × TextIntact l q))
+process_stored_final_reaches_trailer l ok s mask i o pc running text stack tables words =
+    let t = stored_final_reaches_trailer l ok s i o pc running text stack tables words in
+    let r = lift_pure_running mask t.1.0 t.1.1.0.running in
+    (t.0, r.0, (r.1, t.1.1))
+
+pub process_final_copy_reaches_trailer :
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → (mask : Bits 64) → (a b n : ℕ) →
+    TextIntact l s → StackReady s → PostCopy s a b n true → NoTables s → (a + 4 + n < 2 ^ 64) → (b + n < 2 ^ 64) →
+    (r : LinuxState) × (q : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
+    Advanced s r a b n true × TrailerReady r q (a + 4 + n) (b + n) × TextIntact l q
+process_final_copy_reaches_trailer l ok s mask a b n text stack entry no_tables in_bound out_bound =
+    let advance = process_advances_stored_cursors l ok s mask a b n true text stack entry in_bound out_bound in
+    let r = advance.0 in let consumed = advance.2.1.0 in
+    let same_word = λ (off : ℕ) (inside : off + 8 ≤ frame_bytes)
+        (apart : (j : ℕ) → j < 8 → OutsideCursorSlots (off + j)).
+        ap (Mem-read64 r.mem) (ap (λ p. p + off # 64) consumed.sp)
+            ∙ read64_agree r.mem s.mem (s.sp + off # 64) (λ j h.
+                subst (λ p. r.mem.cells p ≡ s.mem.cells p) (sym (add_add s.sp off j))
+                    (consumed.stack_cells (off + j) (omega (h, inside)) (apart j h))) in
+    let tables : NoTables r = record {
+        first_ptr = same_word 144 omega (λ j h. inl (omega h)) ∙ no_tables.first_ptr
+            ∙ ap (λ p. p + 3120 # 64) (sym consumed.sp);
+        second_ptr = same_word 152 omega (λ j h. inl (omega h)) ∙ no_tables.second_ptr
+            ∙ ap (λ p. p + 3128 # 64) (sym consumed.sp);
+        first_null = same_word 3120 omega (λ j h. inr omega) ∙ no_tables.first_null;
+        second_null = same_word 3128 omega (λ j h. inr omega) ∙ no_tables.second_null;
+    } in
+    let frame : StackReady r = record {
+        aligned = rw consumed.sp stack.aligned;
+        room = rw consumed.sp stack.room;
+        roof = rw consumed.sp stack.roof;
+        writable = λ j h. consumed.permissions (r.sp + j # 64) ∙ rw consumed.sp (stack.writable j h);
+    } in
+    let next = process_stored_final_reaches_trailer l ok r mask (a + 4 + n) (b + n) consumed.pc consumed.running
+        advance.2.1.1 frame tables
+        (record {bits = consumed.bit_count_final; input_word = consumed.input_final; output_word = consumed.output_final}) in
+    (r, next.0, _, procSteps_trans advance.2.0 next.2.0, consumed, next.2.1.0, next.2.1.1)

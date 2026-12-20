@@ -59,6 +59,10 @@ python3 -B "$bundle/decoder/fixture/quote-take-zeroed.py" "$bundle/decoder/fixtu
     --check "$bundle/proofs/zip-main-read-mir-check/src/DecoderAlloc/TakeZeroed.antt"
 python3 -B "$bundle/decoder/fixture/quote-stored.py" "$bundle/decoder/fixture/decompress.mir.gz" \
     --check "$bundle/proofs/zip-main-read-mir-check/src/DecoderStored/Quote.antt"
+python3 -B "$bundle/decoder/fixture/quote-second-stored.py" "$bundle/decoder/fixture/decompress.mir.gz" \
+    --check "$bundle/proofs/zip-main-read-mir-check/src/DecoderSecondStored/Quote.antt"
+python3 -B "$bundle/decoder/fixture/quote-all-stored.py" "$bundle/decoder/fixture/decompress.mir.gz" \
+    --check "$bundle/proofs/zip-main-read-mir-check/src/DecoderAllStored/Quote.antt"
 bash rattle/bootstrap/mounts/generate.sh
 
 # Make the decoder's existing copy proof available against the same ELF
@@ -95,7 +99,8 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-write-call-check zip-heap-map-refusal-scan-check zip-main-read-mir-check \
     zip-growth-alloc-check zip-growth-map-body-check zip-nonnull-keep-check zip-large-cache-take-check \
     zip-decoder-native-alloc-check zip-decoder-stored-setup-check zip-growth-prefix-copy-check \
-    zip-decoder-stored-resume-check zip-decoder-stored-append-check; do
+    zip-decoder-stored-resume-check zip-decoder-stored-append-check \
+    zip-decoder-stored-backedge-check zip-checksum-block-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
@@ -190,4 +195,16 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceReadArgs.DecodeMir.paired_decode_call \
     --show ZipGraceReadArgs.DecodeSizeMir.paired_decoder_first_allocation \
     --show ZipGraceReadArgs.DecodeSizeMir.source_calls_sized_allocator \
+    --show ZipGraceGrowthPrefixCopy.PairStored.first_copy_bytes_agree \
+    --show ZipGraceMainReadMir.DecoderSecondStored.Run.next_stored_iteration \
+    --show ZipGraceMainReadMir.DecoderSecondStored.Run.stores_both_blocks \
+    --show ZipGraceMainReadMir.DecoderAllStored.Run.completes_stored_loop \
+    --show ZipGraceMainReadMir.DecoderAllStored.Run.mapped_output_at_checksum \
+    --show ZipGraceMainReadMir.DecoderAllStored.Trace.each_cursor_reaches_its_copy \
+    --show ZipGraceMainReadMir.DecoderAllStored.Trace.final_flag_steps \
+    --show ZipGraceMainReadMir.DecoderAllStored.Intervals.block_bytes_follow_input \
+    --show ZipGraceDecoderStoredBackedge.process_advances_stored_cursors \
+    --show ZipGraceDecoderStoredBackedge.Twice.process_second_copy_reaches_loop \
+    --show ZipGraceDecoderStoredBackedge.Final.process_final_copy_reaches_trailer \
+    --show ZipGraceChecksumBlock.Tail.tail_adds_byte \
     "$ANTT_CACHE_DIR"
