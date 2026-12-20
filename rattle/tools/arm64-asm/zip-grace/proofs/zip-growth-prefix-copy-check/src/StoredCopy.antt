@@ -1,33 +1,54 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Copy the first stored block in the pinned 512 KiB Grace input.
 from AArch64.Linux.Abi use k64
-from AArch64.Linux.Facts use read8_agree
+from AArch64.Linux.Facts use read8_agree, read64_agree
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use LinuxState, readBytes
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
-from AArch64.Memory use Mem-perm, Mem-read8, Mem-canWrite, Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Mem-canWrite, Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
 from AArch64.Proofs.Mem use Apart, Outside, add_add, allPerm_of, canRead_unit
 from AArch64.State use Running
 from GraceZipBindings use at_launch
 from GraceZipCopy use rt_copy
 from GraceZipCopy.Stream use Ready
 from GraceZipElf.Fresh use image
-from Prim.Native.Nat use ◌^◌
+from Prim.Native.Nat use ℕ, ◌^◌
 from X86.Base.Bits use Bits, toNat
 from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
 use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from native.Bool use leb, ltb
 from std.Bool use not, true, ◌&&◌
 from std.List use List
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 from ZipGraceDecoderNativeAlloc use mapped_bytes
 from ZipGraceDecoderNativeAlloc.Process use DecoderResult
-from ZipGraceDecoderStoredSetup use SetupFrame, copy_link, first_block_bytes, frame_bytes
-from ZipGraceDecoderStoredSetup.Path use process_calls_stored_copy
+from ZipGraceDecoderStoredSetup use SetupFrame, copy_link, first_block_bytes, frame_bytes, input_bytes
+from ZipGraceDecoderStoredSetup.Path use StoredLocals, process_calls_stored_copy
 from ZipGraceGrowthPrefixCopy use read_equal
 from ZipGraceMainEntry use TextIntact
 from ZipGraceProcessStartup use NoSvc, lift_pure_running
 
-pub copies_first_stored_block :
+pub record StoredCopyFacts (s q : LinuxState) (input output : Bits 64) : Type 0 where
+    pub locals : StoredLocals q input output
+    pub input_cells : (i : ℕ) → i < input_bytes →
+        Outside output first_block_bytes (input + i # 64) → q.mem.cells (input + i # 64) ≡ s.mem.cells (input + i # 64)
+
+copy_away_from_frame : (s : LinuxState) → (mapped b : Bits 64) → toNat mapped + mapped_bytes ≤ 2 ^ 64 →
+    toNat s.sp + frame_bytes < 2 ^ 64 → toNat s.sp ≤ toNat b → toNat b < toNat s.sp + frame_bytes →
+    ((a : Bits 64) → toNat mapped ≤ toNat a → toNat a < toNat mapped + mapped_bytes → Outside s.sp frame_bytes a) →
+    Outside (mapped + 64 # 64) first_block_bytes b
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+copy_away_from_frame s mapped b roof stack low high separate =
+    let before = leb (toNat mapped) (toNat b) in
+    let end = ltb (toNat b) (toNat mapped + mapped_bytes) in
+    by_cases before
+      (λ lo. by_cases end
+          (λ hi. absurd (grind (low, high, stack, separate b (grind lo) (grind hi))))
+          (λ hi. grind (hi, roof, BitVec.toNat_lt b)))
+      (λ lo. grind (lo, roof, BitVec.toNat_lt b))
+
+pub copies_first_stored_block_with_locals :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
     (old s : LinuxState) → (input mapped : Bits 64) → DecoderResult old s mapped → TextIntact l s →
     SetupFrame s input → toNat mapped + mapped_bytes ≤ 2 ^ 64 →
@@ -36,9 +57,9 @@ pub copies_first_stored_block :
     (out : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask out) ×
         (out.pc ≡ copy_link) × (out.status ≡ Running) × (out.sp ≡ s.sp) × TextIntact l out ×
         (readBytes out.mem (mapped + 64 # 64) first_block_bytes ≡ readBytes s.mem (input + 7 # 64) first_block_bytes) ×
-        ((a : Bits 64) → Mem-perm out.mem a ≡ Mem-perm s.mem a)
+        ((a : Bits 64) → Mem-perm out.mem a ≡ Mem-perm s.mem a) × StoredCopyFacts s out input (mapped + 64 # 64)
 unfolding Perm-rw Option-r Option-w Option-x Mem-canWrite BitVec.toNat BitVec.ofNat BitVec.add
-copies_first_stored_block l ok mask old s input mapped allocated text frame roof separate apart =
+copies_first_stored_block_with_locals l ok mask old s input mapped allocated text frame roof separate apart =
     let arrival = process_calls_stored_copy l ok old s input mapped mask allocated text frame separate in
     let s' = arrival.0 in let args = arrival.2.1.0 in let good = arrival.2.1.1 in
     let dst = mapped + 64 # 64 in let src = input + 7 # 64 in
@@ -64,6 +85,46 @@ copies_first_stored_block l ok mask old s input mapped allocated text frame roof
             ∙ read8_agree s'.mem s.mem (src + i # 64)
                 (rw (add_add input 7 i) (args.input_cells (7 + i) (omega small)))) in
     let trace = procSteps_trans arrival.2.0 (lift_pure_running mask copied.1 effect.running).1 in
-    (out, _, trace, effect.pc ∙ args.link, effect.running, effect.stack ∙ args.sp,
+    let stack = effect.stack ∙ args.sp in
+    let keep = λ (a : Bits 64) (outside : Outside dst first_block_bytes a).
+        effect.memory.outside a (rw (args.dst, n) outside) in
+    let locals = args.locals in
+    let word = λ (off : ℕ) (within : off + 8 ≤ frame_bytes).
+        ap (Mem-read64 out.mem) (ap (λ x. x + off # 64) effect.stack)
+          ∙ read64_agree out.mem s'.mem (s'.sp + off # 64) (λ j small.
+            let b = s'.sp + off # 64 + j # 64 in
+            keep b (copy_away_from_frame s mapped b roof frame.roof
+              (grind (ap toNat args.sp, frame.roof, within, small))
+              (grind (ap toNat args.sp, frame.roof, within, small)) separate)) in
+    let output_state : StoredLocals out input dst = record {
+        output_limit = word 48 omega ∙ locals.output_limit;
+        destination = word 72 omega ∙ locals.destination;
+        input_data = word 136 omega ∙ locals.input_data;
+        output_cursor = word 176 omega ∙ locals.output_cursor;
+        final_bit = word 440 omega ∙ locals.final_bit;
+        current_input = word 496 omega ∙ locals.current_input;
+        length = word 520 omega ∙ locals.length;
+        input_base = effect.preserved (19 # 5) refl refl refl refl refl refl ∙ locals.input_base;
+        input_limit = effect.preserved (22 # 5) refl refl refl refl refl refl ∙ locals.input_limit;
+    } in
+    (out, _, trace, effect.pc ∙ args.link, effect.running, stack,
         (λ a lo hi. effect.text a lo hi ∙ sym (at_launch l ok a lo hi)),
-        bytes, λ a. effect.memory.rights a ∙ args.permissions a)
+        bytes, (λ a. effect.memory.rights a ∙ args.permissions a),
+        record {
+            locals = output_state;
+            input_cells = λ i bound away. keep (input + i # 64) away ∙ args.input_cells i bound;
+        })
+
+pub copies_first_stored_block :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (old s : LinuxState) → (input mapped : Bits 64) → DecoderResult old s mapped → TextIntact l s →
+    SetupFrame s input → toNat mapped + mapped_bytes ≤ 2 ^ 64 →
+    ((a : Bits 64) → toNat mapped ≤ toNat a → toNat a < toNat mapped + mapped_bytes → Outside s.sp frame_bytes a) →
+    Apart (mapped + 64 # 64) first_block_bytes (input + 7 # 64) first_block_bytes →
+    (out : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask out) ×
+        (out.pc ≡ copy_link) × (out.status ≡ Running) × (out.sp ≡ s.sp) × TextIntact l out ×
+        (readBytes out.mem (mapped + 64 # 64) first_block_bytes ≡ readBytes s.mem (input + 7 # 64) first_block_bytes) ×
+        ((a : Bits 64) → Mem-perm out.mem a ≡ Mem-perm s.mem a)
+copies_first_stored_block l ok mask old s input mapped allocated text frame roof separate apart =
+    let r = copies_first_stored_block_with_locals l ok mask old s input mapped allocated text frame roof separate apart in
+    (r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8)

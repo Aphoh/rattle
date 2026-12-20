@@ -50,6 +50,8 @@ python3 -B length/quote.py "$work/fixture/decompress.mir.gz"
 python3 -B hit/quote.py "$work/fixture/decompress.mir.gz"
 python3 -B root/quote.py "$work/fixture/decompress.mir.gz"
 python3 -B guards/quote.py "$work/fixture/decompress.mir.gz"
+python3 -B literal/quote.py "$work/fixture/decompress.mir.gz"
+python3 -B consume/quote.py "$work/fixture/decompress.mir.gz"
 
 mv lowering check-lowering
 mv bindings check-bindings
@@ -67,7 +69,7 @@ fi
 
 ANTT_CACHE_DIR="$work/cache"
 export ANTT_CACHE_DIR
-for project in ref zero effect history caller unit caller-full inline dispatch lookup table far all far-loop distance far-link length hit root guards; do
+for project in ref zero effect history caller unit caller-full inline dispatch lookup table far all far-loop distance far-link length hit root guards literal consume; do
     (cd "$project" && antt check -j 4 src)
 done
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
@@ -99,4 +101,11 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show GraceZipGuards.Switch.classify \
     --show GraceZipGuards.Match.direct \
     --show GraceZipGuards.Match.secondary \
+    --show GraceZipLiteral.Dispatch.classify \
+    --show GraceZipLiteral.Dispatch.literal \
+    --show GraceZipLiteral.Match.direct \
+    --show GraceZipLiteral.Match.secondary \
+    --show GraceZipConsume.Dispatch.classify \
+    --show GraceZipConsume.Match.direct \
+    --show GraceZipConsume.Match.secondary \
     "$ANTT_CACHE_DIR"

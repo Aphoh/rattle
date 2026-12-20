@@ -1,0 +1,146 @@
+-- SPDX-License-Identifier: Apache-2.0
+pub mod Chain
+pub mod FromLaunch
+pub mod Wire
+pub mod Second
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, singleProcWith
+from AArch64.Memory use Mem-perm, Mem-read64, Mem-readSized, Perm-rw, vmMetaUnit
+from AArch64.Ops use X64
+from AArch64.Proofs.Mem use Outside, add_zero
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, Fits, Plan, Sym, Val, gam, lit, look,
+    look_ok, rel, run_ok, steps_app, symTo, val
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from Arm64.Args use get
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from GraceZipElf.Raw use packed_at, raw_byte
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use some
+from std.Path use ap, refl, subst, ◌≡◌, ◌∙◌
+from ZipGraceDecoderStoredSetup use copy_link, first_block_bytes, frame_bytes, preserve, writes, address_in_frame
+from ZipGraceDecoderStoredSetup.Path use StoredLocals
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceMainEntry use TextIntact, fresh_cpu
+from ZipGraceMainLimit use loaded_code_in, sub_zero
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+from ZipGraceStart use words_at
+
+pub record StackReady (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 ≤ toNat s.sp
+    pub roof : toNat s.sp + frame_bytes < 2 ^ 64
+    pub writable : (i : ℕ) → i < frame_bytes → Mem-perm s.mem (s.sp + i # 64) ≡ some Perm-rw
+
+abbrev pub loop_entry : Bits 64
+loop_entry = 0x418c48 # 64
+
+pub record LoopReady (s q : LinuxState) (input output : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ loop_entry
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub input_base : q.regs (19 # 5) ≡ input
+    pub input_limit : q.regs (22 # 5) ≡ 524286 # 64
+    pub output_limit : Mem-read64 q.mem (q.sp + 48 # 64) ≡ 0x210000 # 64
+    pub destination : Mem-read64 q.mem (q.sp + 72 # 64) ≡ output
+    pub input_data : Mem-read64 q.mem (q.sp + 136 # 64) ≡ input + 2 # 64
+    pub output_cursor : Mem-read64 q.mem (q.sp + 176 # 64) ≡ first_block_bytes # 64
+    pub reservoir : Mem-read64 q.mem (q.sp + 184 # 64) ≡ 0 # 64
+    pub bit_count : Mem-read64 q.mem (q.sp + 192 # 64) ≡ 0 # 64
+    pub input_cursor : Mem-read64 q.mem (q.sp + 200 # 64) ≡ 65536 # 64
+    pub permissions : (b : Bits 64) → Mem-perm q.mem b ≡ Mem-perm s.mem b
+    pub cells : (b : Bits 64) → Outside s.sp frame_bytes b → q.mem.cells b ≡ s.mem.cells b
+
+pub record ResumeLocals (s : LinuxState) (input output : Bits 64) : Type 0 where
+    pub running : s.status ≡ Running
+    pub entry : s.pc ≡ copy_link
+    pub locals : StoredLocals s input output
+
+unfoldable resume_plan : Bits 64 → Bits 64 → ℕ → ℕ → Plan
+resume_plan input output a n = record {
+    below = 0; above = frame_bytes; low = 0x490000; floor = 0x410000;
+    code = a # 64; words = words_at a n; rws = []; ros = []; fixed = [];
+    known = (rel (48 # 64),X64,0x210000 # 64) ∷ (rel (72 # 64),X64,output) ∷
+        (rel (136 # 64),X64,input + 2 # 64) ∷ (rel (176 # 64),X64,0 # 64) ∷
+        (rel (440 # 64),X64,0 # 64) ∷ (rel (496 # 64),X64,1 # 64) ∷
+        (rel (520 # 64),X64,first_block_bytes # 64) ∷ [];
+    tls_below = 0; tls_size = 0;
+}
+
+resume_fit : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → (input output : Bits 64) →
+    TextIntact l s → StackReady s → StoredLocals s input output → (a n : ℕ) →
+    0x410000 ≤ a → a + 4 * n ≤ 0x4383f0 → Fits (resume_plan input output a n) s
+unfolding resume_plan AllKnown AllRw AllRo Mem-readSized val
+resume_fit l ok s input output text frame words a n lo hi = record {
+    aligned = frame.aligned; base = omega; low_lt = omega; room = inr frame.room; roof = frame.roof;
+    frame = λ i small. rw (sub_zero s.sp) (frame.writable i small);
+    code = loaded_code_in l ok s text a n lo hi; rws = tt; ros = tt;
+    known = (words.output_limit, (words.destination, (words.input_data, (words.output_cursor,
+        (words.final_bit, (words.current_input, (words.length, tt)))))));
+    tls_roof = grind (BitVec.toNat_lt s.tpidrEl0);
+    tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+    tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+}
+
+unfoldable finish_block : Bits 64 → Bits 64 → Sym
+finish_block input output = get (symTo (resume_plan input output 0x4196ac 17) 17 (0x41b240 # 64) (freshAt copy_link))
+
+unfoldable update_loop : Bits 64 → Bits 64 → Sym
+update_loop input output = get (symTo (resume_plan input output 0x41b240 19) 19 (0x41b774 # 64) (finish_block input output))
+
+unfoldable at_loop : Bits 64 → Bits 64 → Sym
+at_loop input output = get (symTo (resume_plan input output 0x41b774 1) 1 loop_entry (update_loop input output))
+
+unfoldable evaluate : Unit {0}
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run resume_plan words_at packed_at raw_byte freshAt get
+    finish_block update_loop at_loop writes address_in_frame
+evaluate = tt
+
+pub resumes_stored_loop : {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → (input output : Bits 64) →
+    TextIntact l s → StackReady s → ResumeLocals s input output →
+    (q : LinuxState) × (Steps svc s q × (LoopReady s q input output × TextIntact l q))
+unfolding evaluate BitVec.ofNat BitVec.toNat BitVec.add Mem-readSized
+resumes_stored_loop {svc} l ok s input output text stack entry =
+    let f = resume_fit l ok s input output text stack entry.locals in
+    let first = f 0x4196ac 17 omega omega in
+    let state = at_loop input output in
+    let t = run_ok first svc 17 (0x41b240 # 64) (freshAt copy_link) (finish_block input output) refl in
+    let r = run_ok (f 0x41b240 19 omega omega) svc 19 (0x41b774 # 64) (finish_block input output) (update_loop input output) refl in
+    let u = run_ok (f 0x41b774 1 omega omega) svc 1 loop_entry (update_loop input output) state refl in
+    let warm : gam s (freshAt copy_link) ≡ s = subst (λ a. gam s (freshAt a) ≡ s) entry.entry (fresh_cpu s entry.running) in
+    let trace = subst (λ a. Steps svc a (gam s state)) warm (steps_app t (steps_app r u)) in
+    let cells = preserve s stack.roof state.ws refl in
+    let read = λ (off : ℕ) (v : Val) (h : look (resume_plan input output 0x4196ac 17) state.ws X64 (rel (off # 64)) ≡ some v).
+        ap (Mem-read64 (gam s state).mem) (ap (λ a. a + off # 64) (add_zero s.sp))
+            ∙ look_ok first state.ws X64 (rel (off # 64)) v h in
+    (gam s state, (trace, (record {
+        pc = refl; running = refl; sp = add_zero s.sp;
+        input_base = entry.locals.input_base; input_limit = entry.locals.input_limit;
+        output_limit = read 48 (lit (0x210000 # 64)) refl;
+        destination = read 72 (lit output) refl; input_data = read 136 (lit (input + 2 # 64)) refl;
+        output_cursor = read 176 (lit (first_block_bytes # 64)) refl;
+        reservoir = read 184 (lit (0 # 64)) refl; bit_count = read 192 (lit (0 # 64)) refl;
+        input_cursor = read 200 (lit (65536 # 64)) refl;
+        permissions = permission_log s state.ws; cells = cells;
+    }, λ b lo hi. cells b (grind only (hi, stack.room, stack.roof, BitVec.toNat_lt b)) ∙ text b lo hi)))
+
+pub process_resumes_stored_loop :
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → (input output mask : Bits 64) →
+    TextIntact l s → StackReady s → ResumeLocals s input output →
+    (q : LinuxState) × (events : List KernelEvent) ×
+        (ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
+        (LoopReady s q input output × TextIntact l q))
+process_resumes_stored_loop l ok s input output mask text frame ready =
+    let proof = resumes_stored_loop {svc = NoSvc} l ok s input output text frame ready in
+    let lifted = lift_pure_running mask proof.1.0 proof.1.1.0.running in
+    (proof.0, lifted.0, (lifted.1, proof.1.1))

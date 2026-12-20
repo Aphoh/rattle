@@ -174,11 +174,20 @@ byte-specific proofs and rerun the native tests on the new file.
    extent and preserves the input block. The native allocator preserves
    occupied caller bytes outside its stack and cache writes and proves
    that the new mapping excludes those bytes.
-   With the fixture's stored-block header and the saved decoder arguments,
-   the linked decoder copies the first 65,531 payload bytes and returns
-   from `__rt_copy` to `0x4196ac`. The proof takes the output allocation,
-   input bytes, and frame permissions as premises at decoder allocation
-   return. The remaining blocks and checksum still need proofs.
+   From launch through the selected read and allocation path, the linked
+   decoder saves its input arguments, preserves the received bytes and
+   copies 65,531 bytes, resets the bit reservoir, and copies a further
+   32,773. At the second `__rt_copy` return to `0x4196ac`, the 98,304-byte
+   output prefix equals the two slices of the received input list. The
+   proof takes the header windows from that list and derives the input
+   buffer's write permissions from the earlier read and growth path.
+   It still assumes the documented stack, placement, and runtime
+   conditions. The allocator proves that its new mapping excludes the
+   occupied input and caller frame. At the observed heap placements the
+   captured source MIR also parses the first header and copies 65,531
+   bytes from input offset 7. Its bulk store writes exactly the input bytes
+   and preserves the live input block. The remaining blocks and checksum
+   still need proofs.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -286,7 +295,7 @@ byte-specific proofs and rerun the native tests on the new file.
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
 | Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
 | Optimized decoder match dispatch | Checked end-of-block and reserved length-symbol classification, shared lookup and table loads with layout and memory premises, invalid-distance rejection, inline and far copies, and near-match helper calls through the join. |
-| First stored block of the 512 KiB fixture | Copies 65,531 bytes at the linked call, given the saved arguments, header bytes, memory and frame premises. |
+| Stored blocks of the 512 KiB fixture | Launch through the second copy return. All 98,304 output bytes match the two original input slices, under the fixture header, placement, and runtime premises. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

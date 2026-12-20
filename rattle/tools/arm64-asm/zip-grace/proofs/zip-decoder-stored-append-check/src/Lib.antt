@@ -1,0 +1,152 @@
+-- SPDX-License-Identifier: Apache-2.0
+pub mod FromLaunch
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, readBytes
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-canWrite, Mem-perm, Mem-read8, Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Apart, Outside, add_add, allPerm_of, canRead_unit, outside_shift
+from AArch64.State use Running
+from GraceZipBindings use at_launch
+from GraceZipCopy use rt_copy
+from GraceZipCopy.Stream use Ready
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use not, true, ◌&&◌
+from std.List use List, ◌++◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceDecoderNativeAlloc use mapped_bytes
+from ZipGraceDecoderNativeAlloc.Process use DecoderResult
+from ZipGraceDecoderStoredResume.Chain use first_copy_reaches_second_copy_with_memory
+from ZipGraceDecoderStoredResume.Second use SecondCopyReady, second_block_bytes, second_byte
+from ZipGraceDecoderStoredSetup use SetupFrame, copy_link, copy_target, first_block_bytes, frame_bytes, input_bytes
+from ZipGraceGrowthPrefixCopy use read_equal
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+from ZipGraceReadArgs.Process use read_bytes_split
+
+pub record CopyAppend (s : LinuxState) (output source : Bits 64) (used count : ℕ) : Type 0 where
+    pub pc : s.pc ≡ copy_target
+    pub running : s.status ≡ Running
+    pub dst : s.regs (12 # 5) ≡ output + used # 64
+    pub src : s.regs (13 # 5) ≡ source
+    pub count_word : toNat (s.regs (14 # 5)) ≡ count
+    pub link : s.regs (30 # 5) ≡ copy_link
+
+pub record AppendAdmission (s : LinuxState) (output source : Bits 64) (used count : ℕ) : Type 0 where
+    pub input_apart : Apart (output + used # 64) count source count
+    pub prefix_apart : Apart (output + used # 64) count output used
+    pub read : (i : ℕ) → i < count → Mem-perm s.mem (source + i # 64) ≡ some Perm-rw
+    pub write : (i : ℕ) → i < count → Mem-perm s.mem (output + used # 64 + i # 64) ≡ some Perm-rw
+
+pub record Appended (s q : LinuxState) (output source : Bits 64) (used count : ℕ) : Type 0 where
+    pub pc : q.pc ≡ copy_link
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub contents : readBytes q.mem output (used + count) ≡ readBytes s.mem output used ++ readBytes s.mem source count
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → Outside (output + used # 64) count a → q.mem.cells a ≡ s.mem.cells a
+
+pub process_copy_appends :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) →
+    (output source : Bits 64) → (used count : ℕ) → CopyAppend s output source used count →
+    TextIntact l s → AppendAdmission s output source used count →
+    (q : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask q)
+        × Appended s q output source used count × TextIntact l q
+unfolding Mem-canWrite Perm-rw Option-r Option-w Option-x
+process_copy_appends l ok mask s output source used count args text frame =
+    let dst = output + used # 64 in
+    let read = allPerm_of s.mem Option-r source count (λ i bound. rw (frame.read i bound) refl) in
+    let write = allPerm_of s.mem (λ p. Option-w p && not (Option-x p)) dst count (λ i bound. rw (frame.write i bound) refl) in
+    let ready : Ready s = record {
+        running = args.running; text = λ a lo hi. text a lo hi ∙ at_launch l ok a lo hi;
+        read = rw (args.src, args.count_word) (canRead_unit s.mem source count ∙ read);
+        write = rw (args.dst, args.count_word) write;
+    } in
+    let run = rt_copy NoSvc s ready args.pc (rw (args.dst, args.src, args.count_word) frame.input_apart) in
+    let q = run.0 in let e = run.2 in
+    let keeps = λ (a : Bits 64) (outside : Outside dst count a).
+        e.memory.outside a (rw (args.dst, args.count_word) outside) in
+    let prefix = read_equal q.mem s.mem output output used (λ i h.
+        let a = output + i # 64 in
+        read8_agree q.mem s.mem a (keeps a (outside_shift dst output count used i frame.prefix_apart h))) in
+    let suffix = read_equal q.mem s.mem dst source count (λ i h.
+        ap (λ a. Mem-read8 q.mem (a + i # 64)) (sym args.dst)
+            ∙ e.memory.inside i (rw args.count_word h)
+            ∙ ap (λ a. Mem-read8 s.mem (a + i # 64)) args.src) in
+    let trace = lift_pure_running mask run.1 e.running in
+    (q, trace.0, trace.1, record {
+        pc = e.pc ∙ args.link; running = e.running; sp = e.stack;
+        contents = read_bytes_split q.mem output used count
+            ∙ ap (λ bytes. bytes ++ readBytes q.mem dst count) prefix
+            ∙ ap (λ bytes. readBytes s.mem output used ++ bytes) suffix;
+        permissions = e.memory.rights; cells = keeps;
+    }, λ a lo hi. e.text a lo hi ∙ sym (at_launch l ok a lo hi))
+
+pub process_second_copy_returns :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (origin s : LinuxState) → (input output : Bits 64) → SecondCopyReady origin s input output →
+    TextIntact l s → toNat output + 98304 ≤ 2 ^ 64 →
+    Apart (output + first_block_bytes # 64) second_block_bytes (input + 65543 # 64) second_block_bytes →
+    ((i : ℕ) → i < second_block_bytes → Mem-perm s.mem (input + 65543 # 64 + i # 64) ≡ some Perm-rw) →
+    ((i : ℕ) → i < second_block_bytes → Mem-perm s.mem (output + first_block_bytes # 64 + i # 64) ≡ some Perm-rw) →
+    (q : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask q)
+        × Appended s q output (input + 65543 # 64) first_block_bytes second_block_bytes × TextIntact l q
+unfolding BitVec.ofNat BitVec.toNat BitVec.add
+process_second_copy_returns l ok mask origin s input output args text roof apart read write =
+    let dst = output + first_block_bytes # 64 in
+    let prefix_apart : Apart dst second_block_bytes output first_block_bytes =
+        (grind only (roof, BitVec.toNat_lt output), grind only (roof, BitVec.toNat_lt output)) in
+    process_copy_appends l ok mask s output (input + 65543 # 64) first_block_bytes second_block_bytes
+      (record {
+        pc = args.pc; running = args.running; dst = args.dst; src = args.src;
+        count_word = ap toNat args.count; link = args.link;
+      }) text (record {input_apart = apart; prefix_apart = prefix_apart; read = read; write = write})
+
+pub first_two_stored_blocks_return :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (old s : LinuxState) → (input mapped : Bits 64) → DecoderResult old s mapped → TextIntact l s →
+    SetupFrame s input → toNat mapped + mapped_bytes ≤ 2 ^ 64 →
+    ((b : Bits 64) → toNat mapped ≤ toNat b → toNat b < toNat mapped + mapped_bytes → Outside s.sp frame_bytes b) →
+    Apart (mapped + 64 # 64) 98304 input input_bytes →
+    ((i : ℕ) → i < 10 → Mem-read8 s.mem (input + (65536 + i) # 64) ≡ second_byte i) →
+    (q : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
+    (q.pc ≡ copy_link) × (q.status ≡ Running) × TextIntact l q ×
+    (readBytes q.mem (mapped + 64 # 64) 98304 ≡
+        readBytes s.mem (input + 7 # 64) first_block_bytes ++ readBytes s.mem (input + 65543 # 64) second_block_bytes)
+unfolding BitVec.ofNat BitVec.toNat BitVec.add
+first_two_stored_blocks_return l ok mask old s input mapped allocated text frame roof separate apart wire =
+    let output = mapped + 64 # 64 in
+    let first_apart : Apart output first_block_bytes (input + 7 # 64) first_block_bytes =
+        (grind (apart.0, frame.input_roof, roof, BitVec.toNat_lt input),
+         grind (apart.1, frame.input_roof, roof, BitVec.toNat_lt input)) in
+    let input_byte_away : (i : ℕ) → i < input_bytes → Outside output first_block_bytes (input + i # 64) = λ i bound.
+        let outside = outside_shift output input 98304 input_bytes i apart bound in
+        omega outside in
+    let next = first_copy_reaches_second_copy_with_memory l ok mask old s input mapped allocated text frame roof separate
+        first_apart wire (λ i h. input_byte_away (65536 + i) (omega h)) in
+    let entry = next.1 in let incoming = next.7 in
+    let second_apart : Apart (output + first_block_bytes # 64) second_block_bytes (input + 65543 # 64) second_block_bytes =
+        (grind (apart.0, frame.input_roof, roof, BitVec.toNat_lt input),
+         grind (apart.1, frame.input_roof, roof, BitVec.toNat_lt input)) in
+    let finish = process_second_copy_returns l ok mask next.0 entry input output next.4 next.5 (grind roof) second_apart
+        (λ i h. let b = input + 65543 # 64 + i # 64 in
+            incoming.permissions b ∙ rw (add_add input 65543 i) (frame.input_permissions (65543 + i) (omega h)))
+        (λ i h. let b = output + first_block_bytes # 64 + i # 64 in
+            incoming.permissions b ∙ allocated.new_permissions b (grind (roof, h)) (grind (roof, h))) in
+    let source = input + 65543 # 64 in
+    let suffix = read_equal entry.mem s.mem source source second_block_bytes (λ i h.
+        let b = source + i # 64 in
+        let k = 65543 + i in
+        read8_agree entry.mem s.mem b (rw (add_add input 65543 i)
+            (incoming.cells k (omega h) (input_byte_away k (omega h))))) in
+    let q = finish.0 in let returned = finish.3 in
+    let contents = returned.contents
+        ∙ ap (λ bs. bs ++ readBytes entry.mem source second_block_bytes) next.6
+        ∙ ap (λ bs. readBytes s.mem (input + 7 # 64) first_block_bytes ++ bs) suffix in
+    (q, _, procSteps_trans next.3 finish.2, returned.pc, returned.running, finish.4, contents)

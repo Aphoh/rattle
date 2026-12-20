@@ -1,0 +1,154 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Replay the captured store and table load against distinct live blocks,
+-- then pop the enclosing local and leave the new output byte visible.
+from GraceZipEffect.Run use Run, local
+from GraceZipEffect.Storage use pop, slot, closed, own, frees
+from GraceZipFill.State use Cpu
+from GraceZipGuards.Switch use Live
+from GraceZipHistory.Codec use bytes
+from GraceZipHistory.Extend use prior, padded
+from GraceZipLength.Native use symbol
+from GraceZipLiteral.Load use row
+from GraceZipLiteral.Scalar use Input
+use GraceZipLiteral.Trace as T
+from GraceZipTable.Read use position
+use GraceZipTable.Storage as V
+from Prim.Native.Nat use ℕ, suc, ◌%◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use Flow, normally
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use is_real
+from RattleFunction.Operations use MayFollow, touched_after, resumed
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Proofs.Blocks use set_changes
+from RattleFunction.Simulation use State, Reaches, arrives
+from RattleLanguage.Bytes use overwrite, range, is_inside
+from RattleLanguage.MemoryOp use load, store, free_stack
+from RattleLanguage.Value use Pointer, byte, no_provenance
+from RattleMachine.Thread use Caller, Computation
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Block, block_id, access, load_bytes, store_bytes, pointer_into
+from RattleMemory.Result use done
+from native.List use get_elem?, set
+from std.Bool use true, false
+from std.List use List, []
+from std.Option use some, some-injective
+from std.Path use refl, sym, ◌∙◌, ◌≡◌, subst⁻¹
+
+mod _ {Os : Type 0} (s : Cpu Os) (c : Context) (x : Locals) (p w : Pointer)
+      (h : Input s c x p w) (r : Processor) (setting : Setting) (z : State r)
+      (o : Live c x r setting z) (callers : List Caller) (later : Flow → Computation)
+      (v : V.View s z.memory p) where
+  abbrev pointer : Pointer
+  pointer = pointer_into o.id o.address
+  abbrev size : ℕ
+  size = o.layout.layout.size
+  abbrev pub dst : Pointer
+  dst = T.dst s c x p w h pointer later
+  abbrev q : Pointer
+  q = position p (row s)
+  abbrev pub start : Computation
+  start = T.start s c x p w h pointer later
+  abbrev pub Thread : Type 0
+  Thread = z.thread ≡ resumed start callers
+
+  pub record Window : Type 0 where
+    pub id : ℕ
+    pub old : Block
+    pub found : get_elem? z.memory id ≡ some old
+    pub points : block_id w ≡ some id
+    pub real : is_real old ≡ true
+    pub live : old.live ≡ true
+    pub holes : old.holes ≡ []
+    pub writable : old.writable ≡ true
+    pub covers : is_inside (range dst.address 1) old.addresses ≡ true
+    pub separate : ¬ (v.id ≡ id)
+    pub distinct : ¬ (o.id ≡ id)
+
+  mod _ (a : Window) where
+    abbrev pub changed : Block
+    changed = record a.old {
+      contents = overwrite (range dst.address 1) (bytes (symbol s)) a.old.contents
+    }
+
+    abbrev put : State r
+    put = record z {
+      steps = suc z.steps; memory = set z.memory a.id changed;
+      touched = touched_after (plain_access (store dst 1 1 (bytes (symbol s))) tt) z.touched
+    }
+    abbrev read : Computation
+    read = T.read s c x p w h pointer later
+    abbrev received : State r
+    received = record put {
+      steps = suc put.steps;
+      touched = touched_after (plain_access (load q 4 2) (V.loaded q v.block)) put.touched
+    }
+
+    abbrev pub result : Locals
+    result = T.result s c x p w h pointer later
+    abbrev pub final : State r
+    final = record (pop r received o.id size o.address) {thread = resumed (later (normally result)) callers}
+    abbrev pub Goal : State r → Type 0
+    Goal t = t ≡ final
+
+    table : get_elem? put.memory v.id ≡ some v.block
+    table = prior (padded ((set_changes z.memory a.id a.old changed a.found).elsewhere v.id a.separate)) v.found
+
+    storage : get_elem? received.memory o.id ≡ some (slot size o.address)
+    storage = prior (padded ((set_changes z.memory a.id a.old changed a.found).elsewhere o.id a.distinct)) o.here
+
+    pub written : get_elem? final.memory a.id ≡ some changed
+    written =
+      let freed = set_changes received.memory o.id (slot size o.address)
+            (record (slot size o.address) {live = false}) storage in
+      prior (padded (freed.elsewhere a.id (λ e. a.distinct (sym e))))
+        (set_changes z.memory a.id a.old changed a.found).here
+
+    pub payload : changed.contents dst.address ≡ byte (symbol s) no_provenance
+    payload = grind_qf only (h.small)
+
+    pub dead : get_elem? final.memory o.id ≡ some (record (slot size o.address) {live = false})
+    dead = (set_changes received.memory o.id (slot size o.address)
+            (record (slot size o.address) {live = false}) storage).here
+
+    ready : Run r setting callers Goal received (T.reply s c x p w h pointer later (V.loaded q v.block))
+    ready =
+      subst⁻¹ (Run r setting callers Goal received)
+        (T.release s c x p w h pointer later z.memory v o.layout)
+        (local r setting callers Goal received (free_stack pointer size) (λ _. later (normally result))
+          tt (own setting received.memory o.id size o.address o.place storage)
+          (λ _. (tt, closed received.memory o.id size o.address))
+          (frees setting received.memory o.id size o.address o.place storage) (λ _. arrives refl))
+
+    visible : MayFollow setting put.memory q
+    visible j points =
+      let eq = some-injective j v.id (sym points ∙ v.points) in
+      rw (eq, table) (grind_qf only v.real)
+
+    fetch : Run r setting callers Goal put read
+    fetch =
+      let inside : is_inside (range q.address 4) v.block.addresses ≡ true = grind_qf only v.inside in
+      let reached : access put.memory q 4 ≡ done (v.id, v.block) =
+          rw (v.points, table, v.live, inside, v.holes) refl in
+      let aligned : q.address % 2 ≡ 0 = omega (v.aligned) in
+      let ok : load_bytes put.memory q 4 2 ≡ done (V.loaded q v.block) = rw (aligned, reached) refl in
+      local r setting callers Goal put (load q 4 2) (T.reply s c x p w h pointer later) tt visible
+        (λ _. (V.loaded q v.block, put.memory)) (λ _. rw ok refl) (λ _. ready)
+
+    writable : MayFollow setting z.memory dst
+    writable j points =
+      let eq = some-injective j a.id (sym points ∙ a.points) in
+      rw (eq, a.found) (grind_qf only a.real)
+
+    run : Run r setting callers Goal z start
+    run =
+      let access_ok : access z.memory dst 1 ≡ done (a.id, a.old) =
+          rw (a.points, a.found, a.live, a.covers, a.holes) refl in
+      let ok : store_bytes z.memory dst 1 1 (bytes (symbol s)) ≡ done put.memory =
+          rw (let eq : dst.address % 1 ≡ 0 = omega in eq, access_ok, a.writable) refl in
+      subst⁻¹ (Run r setting callers Goal z) (T.route s c x p w h pointer later)
+        (local r setting callers Goal z (store dst 1 1 (bytes (symbol s))) (λ _. read) tt writable
+          (λ _. (tt, put.memory)) (λ _. rw ok refl) (λ _. fetch))
+
+    pub execute : Thread → Reaches r setting Goal z
+    execute thread = subst⁻¹ (λ t. Reaches r setting Goal (record z {thread = t})) thread run

@@ -186,10 +186,20 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   cache controls. The admitted mapping also excludes those bytes.
   At the observed output mapping, the captured source allocator returns
   with matching headers and zeroed output and preserves the input block.
-  A separate native proof starts at decoder allocation return and follows
-  the fixture's first stored-block header to the actual `__rt_copy`
-  call. With saved decoder arguments and valid frame and buffer rights,
-  it proves the first 65,531 output bytes and the return to `0x4196ac`.
+  The composed launch proof carries the saved decoder arguments and
+  exact received bytes through allocation. It follows the first
+  stored-block header to `__rt_copy`, proves the first 65,531 output
+  bytes and return to `0x4196ac`. It then copies 32,773 more bytes from
+  `input + 65543` to `output + 65531`, preserving the first block and
+  matching the combined output to 98,304 bytes from the received stream.
+  The proof derives input writability from the growth and read path and
+  requires the two fixture header windows and an input placement outside
+  the decoder and allocator frames and the runtime's static area.
+  The captured optimized MIR reaches the first bulk load and store at
+  the observed input and output placements. It verifies the same copy
+  addresses and length, every copied byte, and preservation of the input
+  allocation. The proof specializes the input length and first ten bytes
+  and allows the remaining input bytes to vary.
 - `zip-write-call-check` checks the linked stdout request, the bytes
   offered to Linux, and the return from a modeled reply with SIGPIPE
   ignored. It records the bytes written on success and preserves the
@@ -261,7 +271,12 @@ The [decoder replay](decoder/) checks the leaf and repeat routines,
 their captured optimized MIR, and the linked memory helpers.
 
 The [native logs](fixture/) record runs of the same ELF on a Grace CPU with
-65,536-byte pages. The independent fixture uses Python's zlib to generate
+65,536-byte pages. The [stored-stream test](fixture/stored-growth-grace.py)
+checks the input hash and both header windows, verifies the combined
+98,304-byte prefix, and compares the full 524,237-byte output with the
+original input to the compressor. [Grace transcript](fixture/stored-growth-grace.log)
+
+The independent fixture uses Python's zlib to generate
 valid streams around 32 KiB and 64 KiB, along with corrupt and truncated
 inputs. To rerun those and the stdin and stdout error cases on Grace, use
 `python3 fixture/stdin-grace.py /path/to/decompress`.

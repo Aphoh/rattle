@@ -57,6 +57,8 @@ python3 -B "$bundle/decoder/fixture/quote-decoder-front.py" "$bundle/decoder/fix
     cmp - "$bundle/proofs/zip-main-read-mir-check/src/DecoderAlloc/Types.antt"
 python3 -B "$bundle/decoder/fixture/quote-take-zeroed.py" "$bundle/decoder/fixture/decompress.mir.gz" \
     --check "$bundle/proofs/zip-main-read-mir-check/src/DecoderAlloc/TakeZeroed.antt"
+python3 -B "$bundle/decoder/fixture/quote-stored.py" "$bundle/decoder/fixture/decompress.mir.gz" \
+    --check "$bundle/proofs/zip-main-read-mir-check/src/DecoderStored/Quote.antt"
 bash rattle/bootstrap/mounts/generate.sh
 
 # Make the decoder's existing copy proof available against the same ELF
@@ -92,7 +94,8 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check \
     zip-write-call-check zip-heap-map-refusal-scan-check zip-main-read-mir-check \
     zip-growth-alloc-check zip-growth-map-body-check zip-nonnull-keep-check zip-large-cache-take-check \
-    zip-decoder-native-alloc-check zip-decoder-stored-setup-check zip-growth-prefix-copy-check; do
+    zip-decoder-native-alloc-check zip-decoder-stored-setup-check zip-growth-prefix-copy-check \
+    zip-decoder-stored-resume-check zip-decoder-stored-append-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j 4 src
@@ -138,9 +141,23 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceHeapMapFrame.RepeatPath.repeated_reads_enter_decoder \
     --show ZipGraceDecoderStoredSetup.Path.process_calls_stored_copy \
     --show ZipGraceGrowthPrefixCopy.StoredCopy.copies_first_stored_block \
+    --show ZipGraceGrowthPrefixCopy.StoredFrame.preserve_stored_frame \
+    --show ZipGraceGrowthPrefixCopy.LaunchStored.launch_copies_first_stored_block \
+    --show ZipGraceDecoderStoredResume.Second.process_calls_second_stored_copy \
+    --show ZipGraceDecoderStoredResume.Chain.first_copy_reaches_second_copy \
+    --show ZipGraceDecoderStoredResume.FromLaunch.launch_reaches_second_stored_copy \
+    --show ZipGraceDecoderStoredAppend.process_copy_appends \
+    --show ZipGraceDecoderStoredAppend.first_two_stored_blocks_return \
+    --show ZipGraceDecoderStoredAppend.FromLaunch.launch_returns_from_two_stored_copies \
     --show ZipGraceMainReadMir.DecoderAlloc.Drive.through_allocator_return \
     --show ZipGraceMainReadMir.DecoderAlloc.Drive.preserves_input \
     --show ZipGraceMainReadMir.DecoderAlloc.Output.zero_output_byte \
+    --show ZipGraceMainReadMir.DecoderStored.Run.reaches_copy_source \
+    --show ZipGraceMainReadMir.DecoderStored.Run.reaches_copy_destination \
+    --show ZipGraceMainReadMir.DecoderStored.Run.writes_first_block \
+    --show ZipGraceMainReadMir.DecoderStored.Run.bulk_stores_wire_bytes \
+    --show ZipGraceMainReadMir.DecoderStored.Run.copied_byte \
+    --show ZipGraceMainReadMir.DecoderStored.Run.copying_preserves_input \
     --show ZipGraceGrowthPrefixCopy.PairEof.pairs_observed_decoder_entry \
     --show ZipGraceHeapMapFrame.ReadPath.full_reply_continuity \
     --show GraceZipWholeSvc.History.one_thread_at_every_launch_split \

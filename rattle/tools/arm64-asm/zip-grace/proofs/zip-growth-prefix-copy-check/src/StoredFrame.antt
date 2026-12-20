@@ -1,0 +1,168 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Transfer the original decoder frame and input through the linked allocator.
+from AArch64.Linux.Facts use read8_agree, read64_agree
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Perm-rw, cellPerm, vmMetaUnit
+from AArch64.Proofs.Mem use Apart, Outside, add_add, add_zero
+from Prim.Native.Nat use ℕ, ◌^◌, ◌%◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from native.Bool use ltb, ltb-eq-true_iff, ltb-eq-false_iff
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use some
+from std.Path use ap, subst, ◌≡◌, ◌∙◌
+from ZipGraceDecoderNativeAlloc use mapped_bytes, size
+from ZipGraceDecoderNativeAlloc.Entry use Frame
+from ZipGraceDecoderNativeAlloc.Prefix use CallerOutside
+from ZipGraceDecoderNativeAlloc.Process use DecoderResult
+from ZipGraceDecoderStoredSetup use SetupFrame, first_block_bytes, first_byte, frame_bytes, input_bytes
+from ZipGraceGrowthPrefixCopy.CacheRead use ReceivedBuffer
+from ZipGraceHeapMapAny.Placement use writable_was_used
+from ZipGraceReadArgs.DecodeStart use AllocatorCaller, DecoderStack, frame_base
+
+pub record InputAtEntry (s : LinuxState) (input : Bits 64) : Type 0 where
+    pub roof : toNat input + input_bytes ≤ 2 ^ 64
+    pub writable : (i : ℕ) → i < input_bytes → Mem-perm s.mem (input + i # 64) ≡ some Perm-rw
+    pub above_static : 0x490000 ≤ toNat input
+    pub away_from_stack : (a : Bits 64) → toNat input ≤ toNat a → toNat a < toNat input + input_bytes →
+        (toNat a < toNat (frame_base s) - 960) ⊎ (toNat s.sp ≤ toNat a)
+
+pub record InputPlacement (s : LinuxState) (input : Bits 64) : Type 0 where
+    pub above_static : 0x490000 ≤ toNat input
+    pub away_from_stack : (a : Bits 64) → toNat input ≤ toNat a → toNat a < toNat input + input_bytes →
+        (toNat a < toNat (frame_base s) - 960) ⊎ (toNat s.sp ≤ toNat a)
+
+pub received_input_at_entry : (s : LinuxState) → (input : Bits 64) →
+    ReceivedBuffer s input → InputPlacement s input → InputAtEntry s input
+received_input_at_entry s input buffer placement = record {
+    roof = buffer.roof; writable = buffer.writable;
+    above_static = placement.above_static; away_from_stack = placement.away_from_stack;
+}
+
+pub record StoredFrame (entry call out : LinuxState) (input mapped : Bits 64) : Type 0 where
+    pub setup : SetupFrame out input
+    pub input_cells : (i : ℕ) → i < input_bytes → out.mem.cells (input + i # 64) ≡ entry.mem.cells (input + i # 64)
+    pub input_outside_mapping : (i : ℕ) → i < input_bytes → Outside mapped mapped_bytes (input + i # 64)
+    pub frame_outside_mapping : (i : ℕ) → i < frame_bytes → Outside mapped mapped_bytes (out.sp + i # 64)
+
+pub preserve_stored_frame : (s c out : LinuxState) → (input mapped : Bits 64) →
+    (s.regs (0 # 5) ≡ input) → (s.regs (1 # 5) ≡ input_bytes # 64) →
+    DecoderStack s → InputAtEntry s input →
+    ((i : ℕ) → i < 10 → Mem-read8 s.mem (input + i # 64) ≡ first_byte i) → AllocatorCaller s c size → Frame c → DecoderResult c out mapped →
+    StoredFrame s c out input mapped
+unfolding BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub Mem-perm
+preserve_stored_frame s c out input mapped pointer count stack inp prefix saved caller alloc =
+    let sp = alloc.sp ∙ saved.stack in
+    let base = toNat (frame_base s) in
+    let top : toNat s.sp ≡ base + 3968 = grind only (stack.room, BitVec.toNat_lt s.sp) in
+    let above : 0x490000 ≤ base = omega (ap toNat saved.stack, caller.room) in
+    let frame_perm = λ (i : ℕ) (small : i < frame_bytes).
+        saved.permissions (c.sp + i # 64) ∙ rw saved.stack (stack.writable i (omega small)) in
+    let frame_excludes = λ (i : ℕ) (small : i < frame_bytes).
+        let a = c.sp + i # 64 in
+        let h : toNat c.sp ≤ toNat a = grind only (small, top, above, ap toNat saved.stack, BitVec.toNat_lt s.sp) in
+        let outside : CallerOutside c a = record { stack = inr h; bin = inr (omega (h, caller.room)); controls = inr (omega (h, caller.room)); } in outside in
+    let stack_cells = λ (i : ℕ) (small : i < frame_bytes).
+        alloc.caller_cells (c.sp + i # 64) (frame_excludes i small)
+            (writable_was_used c (c.sp + i # 64) (frame_perm i small)) in
+    let word = λ (i : ℕ) (small : i + 8 ≤ frame_bytes).
+        ap (λ p. Mem-read64 out.mem (p + i # 64)) alloc.sp ∙
+        read64_agree out.mem c.mem (c.sp + i # 64) (λ j bound.
+            rw (add_add c.sp i j) (stack_cells (i + j) (omega (small, bound)))) in
+    let location = λ (i : ℕ) (small : i < input_bytes).
+        let a = input + i # 64 in
+        let exact : toNat a ≡ toNat input + i = grind only (inp.roof, small) in
+        inp.away_from_stack a (omega exact) (omega (exact, small)) in
+    let input_away = λ (i : ℕ) (small : i < input_bytes).
+        let a = input + i # 64 in
+        let away = location i small in
+        let excludes : Outside (frame_base s) 3968 a = elim away [
+            inl low ↦ grind only (low, top, BitVec.toNat_lt s.sp, BitVec.toNat_lt a)
+          | inr high ↦ grind only (high, top, BitVec.toNat_lt s.sp, BitVec.toNat_lt a)
+        ] in excludes in
+    let input_excludes = λ (i : ℕ) (small : i < input_bytes).
+        let a = input + i # 64 in
+        let high : 0x490000 ≤ toNat a = grind only (inp.above_static, inp.roof, small) in
+        let away : ZipGraceLargeCacheTake.FrameOutside c 960 a = elim (location i small) [
+            inl low ↦ inl (rw saved.stack low)
+          | inr roof ↦ inr (omega (roof, top, ap toNat saved.stack))
+        ] in
+        let outside : CallerOutside c a = record { stack = away; bin = inr (omega high); controls = inr (omega high); } in outside in
+    let input_used = λ (i : ℕ) (small : i < input_bytes).
+        let a = input + i # 64 in
+        writable_was_used c a (saved.permissions a ∙ inp.writable i small) in
+    let input_cells = λ (i : ℕ) (small : i < input_bytes).
+        let a = input + i # 64 in
+        alloc.caller_cells a (input_excludes i small) (input_used i small) ∙ saved.outside_cells a (input_away i small) in
+    record {
+        setup = record {
+            aligned = ap (λ a. toNat a % 16) alloc.sp ∙ caller.aligned;
+            room = rw sp above;
+            roof = grind only (ap toNat sp, top, BitVec.toNat_lt s.sp);
+            writable = λ i small. rw alloc.sp
+                (ap cellPerm (stack_cells i small) ∙ frame_perm i small);
+            input_addr = word 8 omega ∙ saved.pointer ∙ pointer;
+            input_count = word 16 omega ∙ saved.length ∙ count;
+            capacity = word 48 omega ∙ saved.capacity;
+            input_roof = inp.roof;
+            input_permissions = λ i small. ap cellPerm (input_cells i small) ∙ inp.writable i small;
+            input_away = λ i small. rw sp (omega (input_away i small));
+            prefix_bytes = λ i small. read8_agree out.mem s.mem (input + i # 64) (input_cells i (omega small)) ∙ prefix i small;
+        };
+        input_cells = input_cells;
+        input_outside_mapping = λ i small.
+            alloc.caller_outside_mapping (input + i # 64) (input_excludes i small) (input_used i small);
+        frame_outside_mapping = λ i small. rw alloc.sp
+            (alloc.caller_outside_mapping (c.sp + i # 64) (frame_excludes i small)
+                (writable_was_used c (c.sp + i # 64) (frame_perm i small)));
+    }
+
+-- Use the first address in a putative overlap to contradict its exclusion.
+disjoint_ranges : (a b : Bits 64) → (n k : ℕ) → 0 < n → 0 < k →
+    toNat b + k ≤ 2 ^ 64 → ((i : ℕ) → i < k → Outside a n (b + i # 64)) →
+    (toNat a + n ≤ toNat b) ⊎ (toNat b + k ≤ toNat a)
+unfolding BitVec.ofNat BitVec.toNat BitVec.add
+disjoint_ranges a b n k npos kpos roof separate =
+    by_cases (ltb (toNat b) (toNat a))
+        (λ yes. let lo = (ltb-eq-true_iff _ _).0 yes in
+            by_cases (ltb (toNat a) (toNat b + k))
+                (λ clash.
+                    let hi = (ltb-eq-true_iff _ _).0 clash in
+                    let i = toNat a - toNat b in
+                    let address : b + i # 64 ≡ a =
+                        BitVec.ext _ _ (grind only (lo, hi, roof)) in
+                    let excluded : Outside a n a = subst (Outside a n) address (separate i (omega (lo, hi))) in
+                    absurd (grind only (excluded, npos, BitVec.toNat_lt a)))
+                (λ clear. inr ((ltb-eq-false_iff _ _).0 clear)))
+        (λ no. let lo = (ltb-eq-false_iff _ _).0 no in
+            let excluded : Outside a n b = subst (Outside a n) (add_zero b) (separate 0 kpos) in
+            inl (grind only (lo, excluded, BitVec.toNat_lt a, BitVec.toNat_lt b)))
+
+pub stored_intervals : (s c out : LinuxState) → (input mapped : Bits 64) →
+    StoredFrame s c out input mapped → DecoderResult c out mapped →
+    (((a : Bits 64) → toNat mapped ≤ toNat a → toNat a < toNat mapped + mapped_bytes →
+        Outside out.sp frame_bytes a))
+      × Apart (mapped + 64 # 64) first_block_bytes (input + 7 # 64) first_block_bytes
+      × Apart (mapped + 64 # 64) 98304 input input_bytes
+unfolding BitVec.ofNat BitVec.toNat BitVec.add
+stored_intervals s c out input mapped kept allocated =
+    let frame = kept.setup in
+    let stack = disjoint_ranges mapped out.sp mapped_bytes frame_bytes omega omega
+        (omega frame.roof) kept.frame_outside_mapping in
+    let input_away = disjoint_ranges mapped input mapped_bytes input_bytes omega omega
+        frame.input_roof kept.input_outside_mapping in
+    let separate = λ (a : Bits 64) (low : toNat mapped ≤ toNat a) (high : toNat a < toNat mapped + mapped_bytes).
+        let outside : Outside out.sp frame_bytes a = elim stack [
+            inl before ↦ grind only (before, high, frame.roof, BitVec.toNat_lt a, BitVec.toNat_lt out.sp)
+          | inr after ↦ grind only (after, low, frame.roof, BitVec.toNat_lt a, BitVec.toNat_lt out.sp)
+        ] in outside in
+    let apart : Apart (mapped + 64 # 64) first_block_bytes (input + 7 # 64) first_block_bytes = elim input_away [
+        inl before ↦ grind only (before, allocated.mapping_roof, frame.input_roof)
+      | inr after ↦ grind only (after, allocated.mapping_roof, frame.input_roof)
+    ] in
+    let two : Apart (mapped + 64 # 64) 98304 input input_bytes = elim input_away [
+        inl before ↦ grind only (before, allocated.mapping_roof, frame.input_roof, BitVec.toNat_lt input)
+      | inr after ↦ grind only (after, allocated.mapping_roof, frame.input_roof, BitVec.toNat_lt input)
+    ] in (separate, apart, two)

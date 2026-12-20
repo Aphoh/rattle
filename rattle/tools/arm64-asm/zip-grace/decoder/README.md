@@ -103,3 +103,13 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   reserved-symbol branch reaches the linked error continuation. With
   the packed table and caller premises, valid symbols flow into the
   direct or secondary table lookup and far-copy join.
+- [Main-symbol split](projects/literal/src/Dispatch.antt) starts at
+  `0x421074`. It checks the literal store, next main-table hit and
+  switch entry at `0x421744` against the captured MIR. It also classifies
+  end-of-block and reserved symbols and composes both successful far-match
+  selections with the linked join under their distinct caller premises.
+- [Main-hit bit consumption](projects/consume/src/Dispatch.antt) starts
+  at `0x421048`. It checks the bit shift and remaining-bit subtraction
+  two MIR locals use, then composes the symbol split and both far-match
+  paths. It takes the selected main-table hit and its available-bit bound
+  as premises.
