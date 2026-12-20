@@ -124,6 +124,16 @@ candidate executions rather than modifying the sequential `AArch64.Semantics`:
   RCsc acquire/release atomics**, including RMW contraction for `rmw_adj`), and **`drf_sc_equiv`**
   (`Consistent X ↔ ScExplainable X`).
 
+The Linux model itself is sequentially consistent: `AArch64.Linux.Threads` interleaves whole
+instructions over one memory. `ScToArmv8` shows that each of its runs is allowed by `aarch64.cat`,
+but not the converse, and the converse fails in general: plain accesses may be reordered (MP, SB,
+LB above). So a theorem about the model's runs holds of a real chip only for code whose every
+ARMv8 execution has an SC explanation. The planned route is `drf_sc_converse`: Rattle's code uses
+only plain accesses and RCsc atomics (`rattle/tools/arm64-asm/proofs`, `Arm64.MemOrder`, for
+`arith` and `hello`), and its source never races, so it remains to show that every ARMv8 execution
+of the code is race-free, with the kernel's synchronizing calls (`clone`, futex wake/wait) as
+events. Until then, SC is an assumption of the multi-threaded statements.
+
 Not modelled yet: signal delivery and faults as signals, the vDSO, threads (`clone`), files and the
 other calls, and the random placement of the stack within its mapping. `rattle/tools/arm64-asm/proofs`
 proves that the whole linked wrapping-add fixture exits with 42 as such a process
