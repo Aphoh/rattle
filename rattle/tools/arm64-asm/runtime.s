@@ -397,26 +397,44 @@ function __rt_tls_fill
 2:  ret
 end __rt_tls_fill
 
-// Without C's startup, the main thread's block is mapped here.
+// Without C's startup, the main thread's block is mapped here. The
+// runtime's words take the 64 bytes below the thread pointer, so the
+// thread locals start at the first address aligned for them, and at least
+// a page, that leaves room for those words and the thread pointer's 16.
+// Alignment above a page needs the mapping to be that much longer.
 function __rt_main_tls
-    stp x29,x30,[sp,#-16]!
-    .cfi_def_cfa_offset 16
-    .cfi_offset 29,-16
-    .cfi_offset 30,-8
+    stp x29,x30,[sp,#-32]!
+    .cfi_def_cfa_offset 32
+    .cfi_offset 29,-32
+    .cfi_offset 30,-24
     mov x29,sp
-    // A page for the runtime's words, below whole pages of thread locals.
     bl __rt_tls_size
+    mov x13,#4096
+    cmp x11,x13
+    csel x13,x11,x13,hi
+    stp x12,x13,[sp,#16]
+    sub x16,x13,#1
+    add x14,x12,#0x40
+    add x14,x14,x16
+    bic x14,x14,x16
     sub x9,x10,x12
     add x9,x9,#0xfff
     and x9,x9,#-4096
-    add x9,x9,#4096
+    add x9,x9,x14
+    add x9,x9,x13
+    sub x9,x9,#4096
     bl __rt_map
     cbz x9,1f
-    add x9,x9,#4096
+    ldp x12,x13,[sp,#16]
+    sub x16,x13,#1
+    add x9,x9,x12
+    add x9,x9,#0x40
+    add x9,x9,x16
+    bic x9,x9,x16
     sub x9,x9,x12
     bl __rt_tls_fill
     msr tpidr_el0,x9
-    ldp x29,x30,[sp],#16
+    ldp x29,x30,[sp],#32
     .cfi_restore 29
     .cfi_restore 30
     .cfi_def_cfa_offset 0
