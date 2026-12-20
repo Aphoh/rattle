@@ -110,6 +110,21 @@ aOf b = Mem-readSized b.mem X64 false (0x440470 # 64)
 abbrev pub zOf : Model → Bits 64
 zOf b = Mem-readSized b.mem X64 false (0x440468 # 64)
 
+-- The refusal path's frame: x29, x30 and the region size, at its sp.
+abbrev pub qfp : Model → Bits 64
+qfp b = Mem-readSized b.mem X64 false (val b (rel (0 # 64)))
+
+abbrev pub qlr : Model → Bits 64
+qlr b = Mem-readSized b.mem X64 false (val b (rel (8 # 64)))
+
+abbrev pub qsz : Model → Bits 64
+qsz b = Mem-readSized b.mem X64 false (val b (rel (16 # 64)))
+
+pub perm_same : (image : Image) (rights : Rights) (c1 c2 : Cpu Registers) (fails : List Bool) (a : Bits 64)
+    → Mem-perm (lift image rights c1 fails).mem a ≡ Mem-perm (lift image rights c2 fails).mem a
+unfolding Mem-perm lift AArch64.Memory.cellPerm
+perm_same image rights c1 c2 fails a = refl
+
 -- Every byte of the plan's read-only ranges.
 abbrev pub in_ros : ℕ → Bool
 in_ros n = in_range (range 0x440468 32) n || in_range (range 0x410ba8 8) n
@@ -386,6 +401,137 @@ mod _ {room : Routine → ℕ} (build : Build (arm64 room))
         (look_ok fits0 (mS0 D A Z r s).ws X64 _ _ (s0_sz D A Z r s),
          look_ok fits0 (mS0 D A Z r s).ws X64 _ _ (s0_fp D A Z r s),
          look_ok fits0 (mS0 D A Z r s).ws X64 _ _ (s0_lr D A Z r s))
+
+    -- The refusal path's tail, from a thread whose sp is the frame's, 32 under the entry sp.
+    mod _ (c : Cpu Registers) (csp : c.registers.sp ≡ start.registers.sp - 32 # 64) where
+      abbrev pub bq : Model
+      bq = lift build.host.image (plain readable writable) c []
+
+      abbrev pub PQ : AArch64.Proofs.Sym.Plan
+      PQ = mapQ (qfp bq) (qlr bq) (qsz bq)
+
+      pub fitsQ : Fits PQ bq
+      unfolding mapQ AArch64.Proofs.Sym.AllRw AArch64.Proofs.Sym.AllRo AArch64.Proofs.Sym.AllKnown lift sp_of
+          BitVec.toNat BitVec.sub BitVec.ofNat BitVec.add
+      fitsQ = record {
+          aligned = rw csp (grind (al, deep, BitVec.toNat_lt start.registers.sp));
+          room = rw csp (grind (low, BitVec.toNat_lt start.registers.sp));
+          roof = rw csp (grind (deep, BitVec.toNat_lt start.registers.sp));
+          frame = λ i hi.
+              let e : c.registers.sp - 0 # 64 + i # 64 ≡ start.registers.sp - 32 # 64 + i # 64 =
+                  ap (λ t. t - 0 # 64 + i # 64) csp
+                  ∙ BitVec.ext _ _ (grind (deep, hi, BitVec.toNat_lt start.registers.sp)) in
+              ap (Mem-perm bq.mem) e ∙ perm_same build.host.image (plain readable writable) c start [] _
+              ∙ frame_permN {room = room} build region code_apart start 32 deep on readable writable sw [] i (grind hi);
+          code = q_code (plain readable writable) c [];
+          rws = tt; ros = tt; known = (refl, (refl, (refl, tt)));
+          tls_roof = grind (BitVec.toNat_lt c.registers.tpidr); tls_rw = λ i h. let no : ⊥ = omega in absurd no;
+          tls_low = λ h. let no : ⊥ = omega in absurd no; tls_frame = λ h. let no : ⊥ = omega in absurd no;
+          tls_out = λ h. let no : ⊥ = omega in absurd no }
+
+      -- The tail writes nothing, and no fixed byte is in its frame.
+      pub safeQ : SafePlan PQ bq build.host.image (plain readable writable)
+      unfolding AArch64.Proofs.Sym.permV mapQ val lift AArch64.Proofs.Sym.inRws AArch64.Proofs.Sym.inTls
+          AArch64.Proofs.Sym.inFrame BitVec.toNat BitVec.add BitVec.sub BitVec.ofNat
+      safeQ (AArch64.Proofs.Sym.lit y) n h c2 fc = absurd (grind_qf only h)
+      safeQ (AArch64.Proofs.Sym.rel d) n h c2 fc =
+          let fo = fixedN {room = room} build region code_apart start 32 deep on readable writable sw c2 fc in
+          rw csp (grind (h, fo, deep, BitVec.toNat_lt start.registers.sp, BitVec.toNat_lt d, BitVec.toNat_lt c2))
+      safeQ (AArch64.Proofs.Sym.tls d) n h c2 fc = absurd (grind h)
+      safeQ (AArch64.Proofs.Sym.arg i) n h c2 fc = absurd (grind_qf only h)
+
+      pub stQ : (pc : Bits 64) → c.registers.pc ≡ pc
+          → Stands build.host.image (plain readable writable) c (gam bq (atQ c.registers.regs pc))
+      unfolding lift gam atQ val AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.applyW BitVec.toNat BitVec.add BitVec.ofNat
+      stQ pc e = λ fails.
+          let sp_z : c.registers.sp ≡ c.registers.sp + 0 # 64 =
+              BitVec.ext _ _ (omega (BitVec.toNat_lt c.registers.sp)) in
+          λ i. record (lift build.host.image (plain readable writable) c fails) { pc = e i; sp = sp_z i }
+
+      abbrev pub RestQ : Condition build → AArch64.Proofs.Sym.Sym → Type 0
+      RestQ Then σ =
+          (last : Cpu Registers)
+          → Stands build.host.image (plain readable writable) last (gam bq σ)
+          → Unwritten (plain readable writable) c last
+          → RunsTo build (plain readable writable) Then last
+
+      -- `cbz x0` on an empty first slot.
+      pub q0_empty : {Then : Condition build} → c.registers.pc ≡ 0x410b70 # 64
+          → c.registers.regs (0 # 5) == 0 # 64 ≡ true
+          → RestQ Then (jump (atQ c.registers.regs (0x410b70 # 64)) (0x410b80 # 64))
+          → RunsTo build (plain readable writable) Then c
+      unfolding lift
+      q0_empty pc z rest =
+          runs_step build readable writable fitsQ (shape_of build.host.image (plain readable writable) {s = bq} (λ _. refl))
+            safeQ (atQ c.registers.regs (0x410b70 # 64)) _ (stQ _ pc)
+            (q_cbz0 (qfp bq) (qlr bq) (qsz bq) c.registers.regs ∙ rw z refl) rest
+
+      -- A region in the first slot: on to its munmap.
+      pub q0_svc : {Then : Condition build} → c.registers.pc ≡ 0x410b70 # 64
+          → c.registers.regs (0 # 5) == 0 # 64 ≡ false
+          → RestQ Then (qSvc0 (qfp bq) (qlr bq) (qsz bq) c.registers.regs)
+          → RunsTo build (plain readable writable) Then c
+      unfolding lift
+      q0_svc pc z rest =
+          let S = shape_of build.host.image (plain readable writable) {s = bq} (λ _. refl) in
+          let r = c.registers.regs in
+          runs_step build readable writable fitsQ S safeQ (atQ r (0x410b70 # 64)) (adv (atQ r (0x410b70 # 64))) (stQ _ pc)
+            (q_cbz0 (qfp bq) (qlr bq) (qsz bq) r ∙ rw z refl)
+            λ l1 s1 u1.
+          runs_sym build readable writable fitsQ S safeQ 2 (0x410b7c # 64) (adv (atQ r (0x410b70 # 64)))
+            (qSvc0 (qfp bq) (qlr bq) (qsz bq) r) s1 (q_svc0_run (qfp bq) (qlr bq) (qsz bq) r)
+            λ l2 s2 u2. rest l2 s2 (λ n nw. u2 n nw ∙ u1 n nw)
+
+      -- `add x14, x14, #8` up to the second `swpal`.
+      pub q_to_s1 : {Then : Condition build} → c.registers.pc ≡ 0x410b80 # 64
+          → RestQ Then (qS1 (qfp bq) (qlr bq) (qsz bq) c.registers.regs)
+          → RunsTo build (plain readable writable) Then c
+      unfolding lift
+      q_to_s1 pc rest =
+          runs_sym build readable writable fitsQ (shape_of build.host.image (plain readable writable) {s = bq} (λ _. refl))
+            safeQ 1 (0x410b84 # 64) (atQ c.registers.regs (0x410b80 # 64)) _ (stQ _ pc)
+            (q_s1_run (qfp bq) (qlr bq) (qsz bq) c.registers.regs) rest
+
+      -- `cbz x0` on an empty second slot.
+      pub q1_empty : {Then : Condition build} → c.registers.pc ≡ 0x410b88 # 64
+          → c.registers.regs (0 # 5) == 0 # 64 ≡ true
+          → RestQ Then (jump (atQ c.registers.regs (0x410b88 # 64)) (0x410b98 # 64))
+          → RunsTo build (plain readable writable) Then c
+      unfolding lift
+      q1_empty pc z rest =
+          runs_step build readable writable fitsQ (shape_of build.host.image (plain readable writable) {s = bq} (λ _. refl))
+            safeQ (atQ c.registers.regs (0x410b88 # 64)) _ (stQ _ pc)
+            (q_cbz1 (qfp bq) (qlr bq) (qsz bq) c.registers.regs ∙ rw z refl) rest
+
+      pub q1_svc : {Then : Condition build} → c.registers.pc ≡ 0x410b88 # 64
+          → c.registers.regs (0 # 5) == 0 # 64 ≡ false
+          → RestQ Then (qSvc1 (qfp bq) (qlr bq) (qsz bq) c.registers.regs)
+          → RunsTo build (plain readable writable) Then c
+      unfolding lift
+      q1_svc pc z rest =
+          let S = shape_of build.host.image (plain readable writable) {s = bq} (λ _. refl) in
+          let r = c.registers.regs in
+          runs_step build readable writable fitsQ S safeQ (atQ r (0x410b88 # 64)) (adv (atQ r (0x410b88 # 64))) (stQ _ pc)
+            (q_cbz1 (qfp bq) (qlr bq) (qsz bq) r ∙ rw z refl)
+            λ l1 s1 u1.
+          runs_sym build readable writable fitsQ S safeQ 2 (0x410b94 # 64) (adv (atQ r (0x410b88 # 64)))
+            (qSvc1 (qfp bq) (qlr bq) (qsz bq) r) s1 (q_svc1_run (qfp bq) (qlr bq) (qsz bq) r)
+            λ l2 s2 u2. rest l2 s2 (λ n nw. u2 n nw ∙ u1 n nw)
+
+      -- `mov x9, xzr`, `ldp x29, x30`, `ret`.
+      pub q_end : {Then : Condition build} → c.registers.pc ≡ 0x410b98 # 64
+          → RestQ Then (jump (qEnd (qfp bq) (qlr bq) (qsz bq) c.registers.regs) (qlr bq))
+          → RunsTo build (plain readable writable) Then c
+      unfolding lift
+      q_end pc rest =
+          let S = shape_of build.host.image (plain readable writable) {s = bq} (λ _. refl) in
+          let r = c.registers.regs in
+          runs_sym build readable writable fitsQ S safeQ 2 (0x410ba0 # 64) (atQ r (0x410b98 # 64))
+            (qEnd (qfp bq) (qlr bq) (qsz bq) r) (stQ _ pc) (q_end_run (qfp bq) (qlr bq) (qsz bq) r)
+            λ l1 s1 u1.
+          runs_step build readable writable fitsQ S safeQ (qEnd (qfp bq) (qlr bq) (qsz bq) r) _ s1
+            (q_ret (qfp bq) (qlr bq) (qsz bq) r)
+            λ l2 s2 u2. rest l2 s2 (λ n nw. u2 n nw ∙ u1 n nw)
 
   mod _ (region : Region) (known : Knowledge build)
       (code_apart : (a : ℕ) → in_range region.stack a ≡ true → in_range build.host.image.code a ≡ false)
