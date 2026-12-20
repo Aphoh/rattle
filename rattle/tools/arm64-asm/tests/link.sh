@@ -88,7 +88,8 @@ reject 'unsupported scalar Int\(U128\)' "$driver" -c -o wide.o wide.rtb
 printf bad > damaged.rtb
 reject 'damaged' "$driver" -c -o damaged.o damaged.rtb
 reject 'missing main' "$driver" --whole -o missing math.rtb
-reject 'multiple mains' "$driver" --whole -o duplicate hello.rtb arith.rtb
+# Only the first crate's main counts, so a second program's std is a duplicate.
+reject 'duplicate definition' "$driver" --whole -o duplicate hello.rtb arith.rtb
 reject 'usage:' "$driver" --whole -o wrong app.rtb math.c
 reject 'usage:' "$driver" --whole --pie -o wrong app.rtb
 
