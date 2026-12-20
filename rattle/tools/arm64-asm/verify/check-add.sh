@@ -60,4 +60,5 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show Arm64Refinement.HelloGrounded.hello_mir_compiled --show Arm64Refinement.RtWake.wake_call \
     --show Arm64Refinement.RtWake.wait_call --show Arm64Refinement.RtWake.wakes_all \
     --show Arm64Refinement.MultiLinux.exited_is_final --show Arm64Refinement.RtReturned.wake_returned \
-    --show Arm64Refinement.RtReturned.wait_returned --show Arm64Refinement.RtReturned.yield_returned "$ANTT_CACHE_DIR"
+    --show Arm64Refinement.RtReturned.wait_returned --show Arm64Refinement.RtReturned.yield_returned \
+    --show Arm64Refinement.RtKept.kept_return "$ANTT_CACHE_DIR"
