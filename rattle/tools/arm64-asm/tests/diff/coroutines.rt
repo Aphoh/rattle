@@ -1,0 +1,129 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! ARM-15: `async fn`s and blocks suspend and resume, compared with the MIR interpreter. Values
+//! live across awaits, in loops and branches, and a future that is dropped before it is ready
+//! runs its locals' drops.
+
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
+use std::hint::black_box;
+
+/// Is pending once, and then ready.
+#[derive(Drop)]
+struct Pause {
+    is_over: bool,
+}
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(&pin mut self, _context: &mut Context<'_>) -> Poll<()> {
+        if self.is_over {
+            return Poll::Ready(());
+        }
+        self.is_over = true;
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+fn pause() -> Pause {
+    Pause { is_over: false }
+}
+
+/// Prints when it is dropped.
+struct Guard(u32);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        println!("drop guard {}", self.0);
+    }
+}
+
+/// Polls the future at most `polls` times, and then drops it.
+fn run_for<F: Future + Drop>(mut polls: u32, mut future: F) -> (Option<F::Output>, u32) {
+    let mut context = Context::from_waker(Waker::noop());
+    let mut used = 0;
+    while polls > 0 {
+        used += 1;
+        if let Poll::Ready(output) = F::poll(&pin mut future, &mut context) {
+            return (Some(output), used);
+        }
+        polls -= 1;
+    }
+    (None, used)
+}
+
+async fn add_later(a: u64, b: u64) -> u64 {
+    pause().await;
+    a + b
+}
+
+async fn mixed(x: u8, y: f64, name: &str) -> String {
+    let words = vec![name.len() as u32, x as u32];
+    pause().await;
+    let scaled = y * x as f64;
+    pause().await;
+    format!("{} {} {:?} {}", name, x, words, scaled)
+}
+
+async fn counting(n: u32) -> u64 {
+    let mut total = 0u64;
+    let mut i = 0;
+    while i < n {
+        if i % 3 == 0 {
+            pause().await;
+            total += add_later(i as u64, 100).await;
+        } else {
+            total += i as u64;
+        }
+        i += 1;
+    }
+    total
+}
+
+async fn guarded(id: u32) -> u32 {
+    let _outer = Guard(id);
+    pause().await;
+    let _inner = Guard(id + 1);
+    pause().await;
+    id * 2
+}
+
+async fn nested(depth: u32) -> u32 {
+    let a = guarded(depth * 10).await;
+    let b = add_later(a as u64, 1).await;
+    b as u32 + depth
+}
+
+fn main() -> u8 {
+    let (r, polls) = run_for(10, add_later(black_box(40), 2));
+    println!("add_later {:?} in {}", r, polls);
+    let (r, polls) = run_for(10, mixed(black_box(7), 1.5, "seven"));
+    println!("mixed {:?} in {}", r, polls);
+    let (r, polls) = run_for(2, mixed(black_box(9), -0.25, "canceled"));
+    println!("mixed {:?} in {}", r, polls);
+    for n in [0u32, 1, 5, 10] {
+        let (r, polls) = run_for(100, counting(black_box(n)));
+        println!("counting {} {:?} in {}", n, r, polls);
+    }
+    for limit in 1..4 {
+        println!("guarded with {} polls", limit);
+        let (r, polls) = run_for(limit, guarded(black_box(limit * 100)));
+        println!("guarded {:?} in {}", r, polls);
+    }
+    for limit in [1u32, 3, 10] {
+        let (r, polls) = run_for(limit, nested(black_box(limit)));
+        println!("nested {:?} in {}", r, polls);
+    }
+    let base = black_box(5u64);
+    let (r, polls) = run_for(10, async move {
+        let x = add_later(base, base).await;
+        pause().await;
+        x * base
+    });
+    println!("block {:?} in {}", r, polls);
+    0
+}

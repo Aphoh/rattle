@@ -5,6 +5,7 @@
 
 mod arithmetic;
 mod floats;
+mod foreign;
 mod frame;
 mod memory;
 mod neon;
@@ -31,8 +32,10 @@ use std::fs;
 pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
     let mut crates = Vec::new();
     let mut main = None;
+    let mut borders = HashMap::new();
     for path in paths {
         let b = crate::load_rtb(path)?;
+        foreign::borders(&b, &mut borders);
         for def in b.functions() {
             if let Some(prefix) = def.name.as_str().strip_suffix("::main") {
                 if !prefix.contains("::") {
@@ -46,7 +49,18 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
         crates.push(b);
     }
     let entry = main.ok_or_else(|| "missing main".to_string())?;
-    let b = Bodies::program(crates, vec![entry]).map_err(
+    let mut exported = Vec::new();
+    for (id, border) in &borders {
+        if border.is_exported() {
+            exported.push((id.to_bits(), *id));
+        }
+    }
+    exported.sort();
+    let mut roots = vec![entry];
+    for (_, id) in &exported {
+        roots.push(*id);
+    }
+    let b = Bodies::program(crates, roots).map_err(
         |name| format!("duplicate definition of {}", name.as_str()),
     )?;
     let mut items = ItemMap::new(CompilationConfig::default());
@@ -79,16 +93,27 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
         bodies: Vec::new(),
         opened: HashMap::new(),
         opening: Vec::new(),
+        borders,
+        c_entries: HashMap::new(),
+        adapters: String::new(),
     };
     cx.intern(entry, Vec::new());
+    for (_, id) in &exported {
+        cx.c_entry(*id)?;
+    }
     loop {
         while let Some((id, args, number)) = cx.queue.pop() {
-            let def = functions
-                .get(&id)
-                .ok_or_else(|| format!("missing function {id:?}"))?;
+            let mark = cx.code.len();
+            while cx.bodies.len() <= number {
+                cx.bodies.push(String::new());
+            }
+            let Some(def) = functions.get(&id).filter(|_| !cx.is_import(id)) else {
+                cx.import(number, id, &args)?;
+                cx.bodies[number] = cx.code.split_off(mark);
+                continue;
+            };
             let name = def.name().as_str();
             let f = def.item().get();
-            let mark = cx.code.len();
             let seen = cx.table_list.len();
             cx.opening = Vec::new();
             cx.speculating = cx.speculative.contains(&number);
@@ -112,11 +137,7 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
             } else {
                 cx.opened.insert(number, (seen, traits));
             }
-            let text = cx.code.split_off(mark);
-            while cx.bodies.len() <= number {
-                cx.bodies.push(String::new());
-            }
-            cx.bodies[number] = text;
+            cx.bodies[number] = cx.code.split_off(mark);
         }
         let filled = cx.fill_tables();
         let reopened = cx.reopen();
@@ -127,6 +148,8 @@ pub fn compile(paths: &[String], output: &str) -> Result<(), String> {
     for text in std::mem::replace(&mut cx.bodies, Vec::new()) {
         cx.code.push_str(&text);
     }
+    let adapters = std::mem::replace(&mut cx.adapters, String::new());
+    cx.code.push_str(&adapters);
     cx.emit_tables();
     cx.head
         .push_str(".text\n.global __rt_main\n.set __rt_main,rt_f0\n");
@@ -191,6 +214,11 @@ struct Context<'a> {
     /// when each was compiled and the traits that it opens.
     opened: HashMap<usize, (usize, Vec<ItemId>)>,
     opening: Vec<ItemId>,
+    /// The functions that cross the C boundary.
+    borders: HashMap<ItemId, foreign::Border>,
+    /// The code that C calls for each `extern "C" fn` that it can reach.
+    c_entries: HashMap<ItemId, String>,
+    adapters: String,
 }
 
 pub(crate) enum Callee {
@@ -268,11 +296,18 @@ impl<'a> Context<'a> {
         f: Function<'_>,
         env: Environment,
     ) -> Result<(), String> {
-        if !matches!(f.entry, Entry::Start) {
-            return Err("unsupported coroutine".to_string());
-        }
-        if n == 0 && (f.parameters.len() != 0 || f.result != Ty::Int(mir::IntTy::U8)) {
-            return Err("expected main returning u8".to_string());
+        let plain = match f.entry {
+            Entry::Start => None,
+            Entry::Resume(..) => Some(resume::as_plain(&f).ok_or("coroutine with too many labels")?),
+        };
+        let f = match &plain {
+            Some(plain) => plain.get(),
+            None => f,
+        };
+        if n == 0
+            && (f.parameters.len() != 0 || !matches!(f.result, Ty::Int(mir::IntTy::U8) | Ty::Unit))
+        {
+            return Err("expected main returning u8 or ()".to_string());
         }
         let mut frame = self.frame(&f, env)?;
         self.code.push_str(&format!(
@@ -329,6 +364,9 @@ impl<'a> Context<'a> {
         }
         self.code.push_str(&rest);
         self.code.push_str(&format!("brk #0\n.L{}:\n",frame.end));
+        if n == 0 && f.result == Ty::Unit {
+            self.code.push_str("mov x0,#0\n");
+        }
         let mut pair = frame.pairs;
         while pair > 0 {
             pair -= 1;
@@ -374,8 +412,10 @@ impl<'a> Context<'a> {
                 }
                 Statement::Call(i, target, args) => {
                     let mut next = 0;
+                    let mut types = vec![frame.local(i).ty];
                     for arg in args {
                         let slot = frame.arg(arg)?;
+                        types.push(slot.ty);
                         let start = slot.allocate(&mut next);
                         for w in 0..slot.words() {
                             let reg = start + w;
@@ -400,6 +440,10 @@ impl<'a> Context<'a> {
                         FunctionRef::Indirect(ptr) => {
                             frame.load(&mut self.code, ptr, 16)?;
                             self.code.push_str("blr x16\n");
+                        }
+                        FunctionRef::Function(id, _) if self.is_adapter(id) => {
+                            let n = self.intern(id, types);
+                            self.code.push_str(&format!("bl rt_f{n}\n"));
                         }
                         named => match self.callee(&frame.env, named)? {
                             Callee::Static(n) => self.code.push_str(&format!("bl rt_f{n}\n")),

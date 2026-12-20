@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Run the programs that diff.sh built on AArch64 Linux, and compare their
-# output and exit status with the MIR interpreter's.
+# output and exit status with the expected ones.
 set -uo pipefail
 cd "$(dirname "$0")"
 [[ $(uname -m) == aarch64 ]] || { echo "not AArch64" >&2; exit 1; }
@@ -20,7 +20,7 @@ for expected in *.expected; do
         echo "$name: exit status $status, expected $want"
         failed=1
     elif ! cmp -s "$expected" "$name.actual"; then
-        echo "$name: output differs from the MIR interpreter"
+        echo "$name: output differs from the expected output"
         diff "$expected" "$name.actual" | head -n 20
         failed=1
     else
