@@ -6,16 +6,20 @@ use AArch64.Memory.{Mem-read8}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Std.BitVec
-use X86.Init.{Bool, List, [], ◌∷◌, false, true, addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌}
-from Arm64.RtSys use atSys, at_svc, saved_frame, svc_run, sysP, sysSvc, sysWords, sys_fits
+use X86.Init.{Bool, List, [], ◌∷◌, false, true, some, addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌}
+from Arm64.RtSys use atSys, at_svc, backAt, back_fits, back_run, ret_back, saved_frame, svc_run, sysBack, sysP, sysRetP,
+    sysSvc, sysWords, sys_fits
 from Arm64Refinement.A64Kernel use reg
 from Arm64Refinement.A64Wake use KeptRegs
 use AArch64.Memory.{Mem-readSized}
-from Arm64Refinement.A64Frame use fixed16, frame_perm16, pair_out16
+from Arm64Refinement.A64Frame use fixed16, frame_perm16, in_frame16, not_code16, pair_out16
+from Arm64Refinement.ArithWords use perm_rw
+use AArch64.Memory.{Mem-perm, Perm-rw, cellPerm}
+use AArch64.Proofs.Sym.{jump}
 from Arm64Refinement.Convention use arm64, sp_of
 from Arm64Refinement.Processor use Registers, lift
 from Arm64Refinement.Run use Stands, shape_of
-from Arm64Refinement.RunsSym use Unwritten, runs_sym
+from Arm64Refinement.RunsSym use Unwritten, runs_step, runs_sym
 from Arm64Refinement.SymRun use SafePlan
 from Prim.Native.Nat use ℕ, ◌%◌
 from RattleFunction.Processor use Cpu, Rights, Routine, plain
@@ -130,3 +134,78 @@ mod _ {room : Routine → ℕ} (build : Build (arm64 room)) (region : Region)
       let lo : 16 ≤ sp_of start = omega low in
       (pc_eq, rw sp_bits (grind (lo, BitVec.toNat_lt start.registers.sp)), x8,
        rw (mem_eq, sp_bits) sv.0, rw (mem_eq, sp_bits, e8) sv.1)
+
+mod _ {room : Routine → ℕ} (build : Build (arm64 room)) (region : Region)
+    (code_apart : (a : ℕ) → in_range region.stack a ≡ true → in_range build.host.image.code a ≡ false)
+    (start : Cpu Registers)
+    (deep : region.stack.start + 16 ≤ sp_of start)
+    (on : sp_of start ≤ end_of region.stack)
+    (sys_code : (rights : Rights) (cpu : Cpu Registers) (fails : List Bool)
+        → AllCode (lift build.host.image rights cpu fails).mem (0x4115f4 # 64) sysWords)
+    (readable writable : ℕ → Bool)
+    (sw : (a : ℕ) → stack_below build region (sp_of start) a ≡ true → writable a ≡ true)
+    (after : Cpu Registers)
+    (pc : after.registers.pc ≡ 0x411604 # 64)
+    (back_sp : sp_of after + 16 ≡ sp_of start)
+    (al : Bits.toNat after.registers.sp % 16 ≡ 0)
+    (low : 0x41160c ≤ sp_of after) where
+
+  abbrev pub bb : Arm64Refinement.Run.Model
+  bb = lift build.host.image (plain readable writable) after []
+
+  -- Back from Linux the frame is at sp, still read-write.
+  pub back_perm : (i : ℕ) → i < 16
+      → Mem-perm bb.mem (after.registers.sp - 0 # 64 + i # 64) ≡ some Perm-rw
+  unfolding Mem-perm lift cellPerm BitVec.toNat BitVec.sub BitVec.add BitVec.ofNat
+  back_perm i hi =
+      let n = Bits.toNat (after.registers.sp - 0 # 64 + i # 64) in
+      let at : n ≡ sp_of after + i = grind (hi, back_sp, BitVec.toNat_lt start.registers.sp, BitVec.toNat_lt after.registers.sp) in
+      let s = in_frame16 {room = room} build region code_apart start deep on n (grind (at, back_sp)) (grind (at, back_sp, hi)) in
+      let p = perm_rw build.host.image (plain readable writable) n
+          (not_code16 {room = room} build region code_apart start deep on n s) (sw n s) in
+      rw p refl
+
+  -- `ldp` and `ret` read only the frame and write nothing.
+  pub safe_back : (f l : Bits 64) → SafePlan (sysRetP f l) bb build.host.image (plain readable writable)
+  unfolding sysRetP AArch64.Proofs.Sym.permV AArch64.Proofs.Sym.inRws AArch64.Proofs.Sym.inFrame
+      AArch64.Proofs.Sym.inTls AArch64.Proofs.Sym.within AArch64.Proofs.Sym.val lift BitVec.toNat BitVec.add BitVec.sub
+      BitVec.ofNat
+  safe_back f l (AArch64.Proofs.Sym.lit y) n p _ _ = absurd (grind_qf only p)
+  safe_back f l (AArch64.Proofs.Sym.rel c) n p c2 fc =
+      let fo = fixed16 {room = room} build region code_apart start deep on readable writable sw c2 fc in
+      grind (p, fo, back_sp, deep, BitVec.toNat_lt start.registers.sp, BitVec.toNat_lt after.registers.sp,
+        BitVec.toNat_lt c, BitVec.toNat_lt c2)
+  safe_back f l (AArch64.Proofs.Sym.tls c) n p _ _ = absurd (grind p)
+  safe_back f l (AArch64.Proofs.Sym.arg i) n p _ _ = absurd (grind_qf only p)
+
+  abbrev pub Back : Condition build → AArch64.Proofs.Sym.Sym → Type 0
+  Back Then σ =
+      (last : Cpu Registers)
+      → Stands build.host.image (plain readable writable) last (gam bb σ)
+      → Unwritten (plain readable writable) after last
+      → RunsTo build (plain readable writable) Then last
+
+  -- With the saved x29/x30 in the frame, `ldp` reloads them and `ret` goes back to x30.
+  pub back_sys : {Then : Condition build} (f l : Bits 64)
+      → Mem-readSized bb.mem AArch64.Ops.X64 false after.registers.sp ≡ f
+      → Mem-readSized bb.mem AArch64.Ops.X64 false (after.registers.sp + 8 # 64) ≡ l
+      → Back Then (jump (sysBack after.registers.regs f l) l)
+      → RunsTo build (plain readable writable) Then after
+  unfolding lift gam AArch64.Proofs.Sym.val AArch64.Proofs.Sym.flagsOf AArch64.Proofs.Sym.applyW BitVec.toNat BitVec.add
+      BitVec.ofNat backAt
+  back_sys f l k0 k8 rest =
+      let r = after.registers.regs in
+      let rights = plain readable writable in
+      let sp_z : after.registers.sp + 0 # 64 ≡ after.registers.sp =
+          BitVec.ext _ _ (omega (BitVec.toNat_lt after.registers.sp)) in
+      let roof : Bits.toNat after.registers.sp + 16 < 2 ^ 64 =
+          grind (back_sp, BitVec.toNat_lt start.registers.sp) in
+      let F = back_fits bb f l al low roof back_perm (sys_code rights after []) (rw sp_z k0) k8 in
+      let S = shape_of build.host.image rights {cpu = after} {s = bb} (λ _. refl) in
+      let st0 : Stands build.host.image rights after (gam bb (backAt r)) =
+          λ fails. λ i. record (lift build.host.image rights after fails) { pc = pc i; sp = sym sp_z i } in
+      runs_sym build readable writable F S (safe_back f l) 1 (0x411608 # 64) (backAt r) (sysBack r f l) st0
+        (back_run r f l)
+        λ l1 s1 u1.
+      runs_step build readable writable F S (safe_back f l) (sysBack r f l) _ s1 (ret_back r f l)
+        λ l2 s2 u2. rest l2 s2 (λ n nw. u2 n nw ∙ u1 n nw)
