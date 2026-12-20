@@ -63,6 +63,10 @@ byte-specific proofs and rerun the native tests on the new file.
    modeled `sysinfo` reply, the checked policy selects a relational path
    to `__rt_main` or `BRK` with at most seven refusals. Runner
    correspondence and per-step ownership remain open.
+   The Linux process proof begins at `startProcess`, preserves the
+   sanitized launch signal mask, records the SIGPIPE installation,
+   and reaches `__rt_main` or the linked `SIGTRAP`. Given stack
+   headroom, the successful path continues to the first allocator call.
 4. **Connect stdin and stdout.** Add `read` requests and replies to the
    ARM Linux model. Connect them to the shared Rattle I/O trace. Cover
    short reads, EOF, errors, and calls that wait. Reuse the existing
@@ -71,8 +75,12 @@ byte-specific proofs and rerun the native tests on the new file.
    read site in `__rt_main` now has an entry-to-request proof and a
    reply-to-return proof. The latter covers short reads, EOF, and failure
    when the output buffer excludes the saved frame and the reply state has
-   a writable stack and intact text. The caller still needs to establish
-   the frame and buffer relations from the optimized MIR.
+   a writable stack and intact text. The argument proof reads the actual
+   vector descriptor and used length, checks the strict subtraction, and
+   follows the address-1 branch for a zero count. The MIR proofs check the
+   count, pointer rebase, and typed read request at their captured locals.
+   Establishing the vector's ownership, provenance, and disjointness at
+   that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
    linked instructions against MIR one operation at a time. Compose the
    checks through branches, calls, loops, and the runtime. Two strict
@@ -88,15 +96,17 @@ byte-specific proofs and rerun the native tests on the new file.
    simulation for a zero run at distances 2–31. For positive runs at those
    distances, a separate adapter constructs the actual MIR allocations,
    loads, stores, frees, and loop steps from an explicit access plan.
-   The single-iteration case `0 < run ≤ distance` now derives the plan
-   and the agreement of all 32 bytes, including padding, from explicit
-   ABI, window ownership, and layout premises. Instantiating the plan
-   for multiple iterations remains open.
+   The near-match proof for distances 2–31 derives the plan and the
+   agreement of every visible byte, including overlapping copies and
+   padding stores across multiple iterations, from explicit ABI, window
+   ownership, and layout premises. The caller still needs to establish
+   those premises.
    The arbitrary-call `Implements` proof is open. In `__rt_main`, the
    first direct allocator call now has a native proof from an admitted
    first-growth launch, given stack-limit headroom. A checked MIR
-   invocation has the same target and typed arguments. The preceding
-   storage scopes and allocator body still need simulation.
+   invocation has the same target and typed arguments. The MIR prefix
+   proof matches three storage allocations and a linked static lookup to
+   the native frame. Allocator execution and its continuation remain open.
 6. **Prove single-thread execution.** Establish that every reachable
    system-call instruction has a number that cannot create a thread.
    The direct control-flow audit found no reachable thread-creation call.
@@ -128,7 +138,7 @@ byte-specific proofs and rerun the native tests on the new file.
 | Obligation | Checked |
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
-| Optimized repeat routine | Native entry-to-return, shared zero-run and single-iteration near-match simulations. The shared multiple-iteration case is open. |
+| Optimized repeat routine | Native entry-to-return and shared simulation for every legal run at distances 2–31, with ABI and window premises. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |

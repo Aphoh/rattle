@@ -35,6 +35,7 @@ mv access/abi abi
 mv pad/proof proof
 patch --batch --forward --fuzz=0 -p0 < access/rights.patch
 patch --batch --forward --fuzz=0 -p0 < pad/snapshot.patch
+patch --batch --forward --fuzz=0 -p0 < multi/sequence.patch
 
 python3 -B lowering/check-sites.py --verify "$source/rattle/tools/arm64-asm/verify" "$elf" "$work/fixture/decompress.mir.gz"
 python3 -B leaf/check-leaf.py "$work/fixture"
@@ -57,7 +58,7 @@ fi
 
 ANTT_CACHE_DIR="$work/cache"
 export ANTT_CACHE_DIR
-for project in ref zero effect history; do
+for project in ref zero effect history multi; do
     (cd "$project" && antt check -j 4 src)
 done
 antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
@@ -65,4 +66,5 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show GraceZipZero.simulation \
     --show GraceZipEffect.Adapter.general \
     --show GraceZipHistory.Single.simulate \
+    --show GraceZipMulti.Bridge.reaches \
     "$ANTT_CACHE_DIR"

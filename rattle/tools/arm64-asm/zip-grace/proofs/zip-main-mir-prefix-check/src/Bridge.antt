@@ -1,0 +1,242 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Relate scoped source memory answers to the exact native caller frame.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, LinuxSvc
+from AArch64.Memory use Mem-read64, vmMetaUnit
+from AArch64.Proofs.Mem use toNat_add
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌-◌, ◌%◌, ◌<◌, ◌^◌
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use can_start, context_of, denotation, run_body
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Tables use builds_tables
+from RattleLanguage.Bytes use range
+from RattleLanguage.MemoryOp use allocate_stack, find_static
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use Generics, Ty, non_null, u8
+from RattleLanguage.Target use Target, address_space, bits64
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use BlockId, Pointer, ptr, uninit
+from RattleMemory.Memory use Block, Memory, find_block, holds_static, is_clear_of,
+    new_block, perform_memory, pointer_into, stack
+from RattleMemory.Result use done
+from X86.Base.Bits use toNat
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.BitVec
+from native.Bool use ltb, leb
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceMainEntry use TextIntact
+from ZipGraceMainFirstCall use FirstCall, MainStack, call_slots, first_call_for,
+    main_local_types, plan_fits
+from ZipGraceMainMirPrefix.Prefix use Remainders, ScopeLayout, Visits, alloc_op, main_body_prefix,
+    enter_to_take, main_visits_take, reserve_frame, reserve_tables, static_id, static_op, take_op, zip_main
+
+abbrev pub stack_range : ℕ → RattleLanguage.Bytes.Range
+stack_range a = range a 24
+
+abbrev pub pushed : Memory → ℕ → Memory
+pushed m a = m ++ (new_block stack (stack_range a) (λ _. uninit) ∷ [])
+
+abbrev pub scope_pointer : Memory → ℕ → Pointer
+scope_pointer m a = pointer_into (length m) a
+
+pub allocate_at : (target : Target) → (m : Memory) → (a : ℕ) →
+    0 < a → a % 8 ≡ 0 → a + 24 < address_space target →
+    all (is_clear_of (stack_range a)) m ≡ true →
+    perform_memory target (allocate_stack 24 8) a m ≡ done (scope_pointer m a, pushed m a)
+allocate_at target m a positive aligned below clear =
+    let low : ltb 0 a ≡ true = grind positive in
+    let high : ltb (a + 24) (address_space target) ≡ true = grind below in
+    rw (low, aligned, high, clear) refl
+
+-- Appended shadow stack blocks cannot change an existing successful lookup.
+pub found_append : (id start : ℕ) → (m n : Memory) → (binding : BlockId × Block) →
+    find_block (holds_static id) start m ≡ some binding →
+    find_block (holds_static id) start (m ++ n) ≡ some binding
+found_append id start [] n binding hit = absurd cc
+found_append id start (b ∷ m) n binding hit =
+    by_cases (holds_static id b)
+        (λ yes. rw yes (rw yes at hit))
+        (λ no. rw no (found_append id (start + 1) m n binding (rw no at hit)))
+
+pub record LinkedStatic (m : Memory) : Type 0 where
+    pub id : BlockId
+    pub block : Block
+    pub lookup : find_block (holds_static static_id) 0 m ≡ some (id, block)
+    pub address : block.addresses.start ≡ 0x4600b0
+    pub live : block.live ≡ true
+
+abbrev pub static_pointer : (m : Memory) → LinkedStatic m → Pointer
+static_pointer m linked = pointer_into linked.id linked.block.addresses.start
+
+abbrev pub slot_address : LinuxState → ℕ → ℕ
+slot_address s d = toNat s.sp - d
+
+abbrev pub prefix_memory1 : LinuxState → Memory → Memory
+prefix_memory1 s m = pushed m (slot_address s 656)
+
+abbrev pub prefix_memory2 : LinuxState → Memory → Memory
+prefix_memory2 s m = pushed (prefix_memory1 s m) (slot_address s 632)
+
+abbrev pub prefix_memory3 : LinuxState → Memory → Memory
+prefix_memory3 s m = pushed (prefix_memory2 s m) (slot_address s 608)
+
+pub record SourceSpace (s : LinuxState) (m : Memory) : Type 0 where
+    pub slot0 : all (is_clear_of (stack_range (slot_address s 656))) m ≡ true
+    pub slot1 : all (is_clear_of (stack_range (slot_address s 632))) (prefix_memory1 s m) ≡ true
+    pub slot2 : all (is_clear_of (stack_range (slot_address s 608))) (prefix_memory2 s m) ≡ true
+
+abbrev pub p0_of : LinuxState → Memory → Pointer
+p0_of s m = scope_pointer m (slot_address s 656)
+abbrev pub p1_of : LinuxState → Memory → Pointer
+p1_of s m = scope_pointer (prefix_memory1 s m) (slot_address s 632)
+abbrev pub p2_of : LinuxState → Memory → Pointer
+p2_of s m = scope_pointer (prefix_memory2 s m) (slot_address s 608)
+
+pub record SourceMemorySteps (target : Target) (s : LinuxState) (m : Memory)
+    (linked : LinkedStatic m) : Type 0 where
+    pub a0 : perform_memory target (allocate_stack 24 8) (slot_address s 656) m
+        ≡ done (p0_of s m, prefix_memory1 s m)
+    pub a1 : perform_memory target (allocate_stack 24 8) (slot_address s 632) (prefix_memory1 s m)
+        ≡ done (p1_of s m, prefix_memory2 s m)
+    pub a2 : perform_memory target (allocate_stack 24 8) (slot_address s 608) (prefix_memory2 s m)
+        ≡ done (p2_of s m, prefix_memory3 s m)
+    pub lookup : perform_memory target (find_static static_id) tt (prefix_memory3 s m)
+        ≡ done (static_pointer m linked, prefix_memory3 s m)
+
+pub source_memory_steps : (target : Target) → target.pointer_size ≡ bits64 →
+    (s : LinuxState) → MainStack s → (m : Memory) → SourceSpace s m → (linked : LinkedStatic m) →
+    SourceMemorySteps target s m linked
+source_memory_steps target width s native m clear linked =
+    let roof : address_space target ≡ 2 ^ 64 = rw width refl in
+    let lower = native.room in
+    let upper = BitVec.toNat_lt s.sp in
+    let aligned = native.align in
+    let bound = λ (d : ℕ). slot_address s d + 24 < address_space target in
+    let b0 : bound 656 = rw roof (omega (lower, upper)) in
+    let b1 : bound 632 = rw roof (omega (lower, upper)) in
+    let b2 : bound 608 = rw roof (omega (lower, upper)) in
+    let binding : BlockId × Block = (linked.id, linked.block) in
+    let h0 : find_block (holds_static static_id) 0 (prefix_memory1 s m) ≡ some binding = found_append static_id 0 m _ binding linked.lookup in
+    let h1 : find_block (holds_static static_id) 0 (prefix_memory2 s m) ≡ some binding = found_append static_id 0 (prefix_memory1 s m) _ binding h0 in
+    let h2 : find_block (holds_static static_id) 0 (prefix_memory3 s m) ≡ some binding = found_append static_id 0 (prefix_memory2 s m) _ binding h1 in
+    record {
+        a0 = allocate_at target m _ (omega lower) (grind (lower, upper, aligned)) b0 clear.slot0;
+        a1 = allocate_at target (prefix_memory1 s m) _ (omega lower) (grind (lower, upper, aligned)) b1 clear.slot1;
+        a2 = allocate_at target (prefix_memory2 s m) _ (omega lower) (grind (lower, upper, aligned)) b2 clear.slot2;
+        lookup = rw h2 refl;
+    }
+
+pub encodable_pointer : (c : Context) → c.declarations.target.pointer_size ≡ bits64 →
+    (p : Pointer) → 0 < p.address → p.address < 2 ^ 64 → has_type c (ptr p) non_null ≡ true
+encodable_pointer c width p positive below =
+    let not_null : leb 1 p.address ≡ true = grind positive in
+    let in_word : ltb p.address (2 ^ 64) ≡ true = grind below in
+    rw (width, not_null, in_word) refl
+
+pub record AddressAgreement (s c t : LinuxState) (m : Memory) (linked : LinkedStatic m) : Type 0 where
+    pub ptr0 : Mem-read64 t.mem (s.sp + 0xfffffffffffff6a0 # 64) ≡ (p0_of s m).address # 64
+    pub ptr1 : Mem-read64 t.mem (s.sp + 0xfffffffffffff6a8 # 64) ≡ (p1_of s m).address # 64
+    pub ptr2 : c.regs (19 # 5) ≡ (p2_of s m).address # 64
+    pub static_addr : Mem-read64 t.mem (s.sp + 0xfffffffffffff6b0 # 64) ≡ (static_pointer m linked).address # 64
+
+pub address_agreement : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → MainStack s → (m : Memory) → (linked : LinkedStatic m) →
+    (c t : LinuxState) → FirstCall s c t → AddressAgreement s c t m linked
+unfolding BitVec.toNat BitVec.ofNat
+address_agreement l ok s text native m linked c t call =
+    let slots = call_slots s c t (plan_fits l ok s text native) call in
+    record {
+        ptr0 = slots.ptr0 ∙ BitVec.ext _ _ (grind (toNat_add s.sp (0xfffffffffffffd70 # 64), native.room, BitVec.toNat_lt s.sp));
+        ptr1 = slots.ptr1 ∙ BitVec.ext _ _ (grind (toNat_add s.sp (0xfffffffffffffd88 # 64), native.room, BitVec.toNat_lt s.sp));
+        ptr2 = call.buffer2 ∙ BitVec.ext _ _ (grind (toNat_add s.sp (0xfffffffffffffda0 # 64), native.room, BitVec.toNat_lt s.sp));
+        static_addr = slots.static_ptr ∙ ap (λ n. n # 64) (sym linked.address);
+    }
+
+pub record CallerBoundary (context : Context) (types : List Ty) (r : Remainders)
+    (locals : Locals) (s c t : LinuxState) (m : Memory) (linked : LinkedStatic m) : Type 0 where
+    pub native_call : FirstCall s c t
+    pub address_match : AddressAgreement s c t m linked
+    pub source_memory : SourceMemorySteps context.declarations.target s m linked
+    pub source_calls : Visits (run_body context (main_local_types types) (main_body_prefix r) locals)
+        ((alloc_op, p0_of s m) ∷ (alloc_op, p1_of s m) ∷ (alloc_op, p2_of s m) ∷
+            (static_op, static_pointer m linked) ∷ []) take_op
+
+pub caller_boundary_for : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → s.pc ≡ 0x410dd0 # 64 → s.status ≡ Running →
+    TextIntact l s → MainStack s →
+    (context : Context) → context.declarations.target.pointer_size ≡ bits64 →
+    ScopeLayout context → (types : List Ty) → (r : Remainders) → (locals : Locals) →
+    (m : Memory) → SourceSpace s m → (linked : LinkedStatic m) →
+    (c t : LinuxState) × Steps svc s c × Steps svc c t ×
+        CallerBoundary context types r locals s c t m linked
+caller_boundary_for {svc} l ok s pc running text native context width layout types r locals m clear linked =
+    let call = first_call_for {svc = svc} l ok s pc running text native in
+    let c = call.0 in let t = call.1 in
+    let static = static_pointer m linked in
+    let typed0 = encodable_pointer context width (p0_of s m) (omega (native.room, BitVec.toNat_lt s.sp)) (omega (native.room, BitVec.toNat_lt s.sp)) in
+    let typed1 = encodable_pointer context width (p1_of s m) (omega (native.room, BitVec.toNat_lt s.sp)) (omega (native.room, BitVec.toNat_lt s.sp)) in
+    let typed2 = encodable_pointer context width (p2_of s m) (omega (native.room, BitVec.toNat_lt s.sp)) (omega (native.room, BitVec.toNat_lt s.sp)) in
+    let typed_static = encodable_pointer context width static (rw linked.address omega) (rw linked.address omega) in
+    (c, t, call.2, call.3, record {
+        native_call = call.4;
+        address_match = address_agreement l ok s text native m linked c t call.4;
+        source_memory = source_memory_steps context.declarations.target width s native m clear linked;
+        source_calls = main_visits_take context width layout types r locals (p0_of s m)
+            (p1_of s m) (p2_of s m) static typed0 typed1 typed2 typed_static;
+    })
+
+
+pub entered_caller_boundary_for : {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → s.pc ≡ 0x410dd0 # 64 → s.status ≡ Running →
+    TextIntact l s → MainStack s →
+    (context : Context) → context.declarations.target.pointer_size ≡ bits64 → ScopeLayout context →
+    (d : Declarations) → (g : Generics) → (types : List Ty) → (r : Remainders) →
+    context_of d (zip_main g types r) [] ≡ some context →
+    can_start context (zip_main g types r) ≡ true → builds_tables (zip_main g types r) ≡ true →
+    (m : Memory) → SourceSpace s m → (linked : LinkedStatic m) →
+    (c t : LinuxState) × Steps svc s c × Steps svc c t ×
+      CallerBoundary context types r (λ _. none) s c t m linked ×
+      Visits (denotation d (zip_main g types r) [] [] (scalar (Ty.int u8)))
+        ((reserve_frame, tt) ∷ (reserve_tables, tt) ∷ (alloc_op, p0_of s m) ∷
+          (alloc_op, p1_of s m) ∷ (alloc_op, p2_of s m) ∷
+          (static_op, static_pointer m linked) ∷ []) take_op
+entered_caller_boundary_for {svc} l ok s pc running text native context width layout d g types r resolved ready tables m clear linked =
+    let joined = caller_boundary_for {svc = svc} l ok s pc running text native context width layout types r (λ _. none) m clear linked in
+    let boundary = joined.4 in
+    let entered = enter_to_take d g types r context resolved ready tables _ boundary.source_calls in
+    (joined.0, joined.1, joined.2, joined.3, boundary, entered)
+
+pub caller_boundary : (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → s.pc ≡ 0x410dd0 # 64 → s.status ≡ Running →
+    TextIntact l s → MainStack s →
+    (context : Context) → context.declarations.target.pointer_size ≡ bits64 →
+    ScopeLayout context → (types : List Ty) → (r : Remainders) → (locals : Locals) →
+    (m : Memory) → SourceSpace s m → (linked : LinkedStatic m) →
+    (c t : LinuxState) × Steps LinuxSvc s c × Steps LinuxSvc c t ×
+        CallerBoundary context types r locals s c t m linked
+caller_boundary = caller_boundary_for {svc = LinuxSvc}
+
+pub entered_caller_boundary : (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → s.pc ≡ 0x410dd0 # 64 → s.status ≡ Running →
+    TextIntact l s → MainStack s →
+    (context : Context) → context.declarations.target.pointer_size ≡ bits64 → ScopeLayout context →
+    (d : Declarations) → (g : Generics) → (types : List Ty) → (r : Remainders) →
+    context_of d (zip_main g types r) [] ≡ some context →
+    can_start context (zip_main g types r) ≡ true → builds_tables (zip_main g types r) ≡ true →
+    (m : Memory) → SourceSpace s m → (linked : LinkedStatic m) →
+    (c t : LinuxState) × Steps LinuxSvc s c × Steps LinuxSvc c t ×
+      CallerBoundary context types r (λ _. none) s c t m linked ×
+      Visits (denotation d (zip_main g types r) [] [] (scalar (Ty.int u8)))
+        ((reserve_frame, tt) ∷ (reserve_tables, tt) ∷ (alloc_op, p0_of s m) ∷
+          (alloc_op, p1_of s m) ∷ (alloc_op, p2_of s m) ∷
+          (static_op, static_pointer m linked) ∷ []) take_op
+entered_caller_boundary = entered_caller_boundary_for {svc = LinuxSvc}

@@ -1,0 +1,188 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Source caller prefix for the pinned lean-zip optimised MIR main.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use
+    Flow, after_block, and_then, can_start, context_of, denotation, finish_with, normally, or_fault,
+    returned_value, run_body, write
+from RattleDenotation.Tables use builds_tables
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, update
+from RattleDenotation.Operations use Call, Op, call, for_frame, for_tables, on_memory, reserve
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.MemoryOp use allocate_stack, find_static
+from RattleLanguage.Syntax use Body, Function, Generics, Ty, block, non_null, raw_pointer, u8, u64, with_storage, ◌⨾◌
+from RattleLanguage.Target use bits64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleTrees.Node use Signature, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, trigger-bind
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use refl, sym, subst, ◌≡◌, ◌∙◌
+pub from ZipGraceMainMirPrefix.Captured use Remainders, body1, body2, body3, body4, body5,
+    body6, body7, main_body_prefix, static_id, storage_type
+from ZipGraceMainFirstCall use main_local_types, mir_calls_take, static_statement, take_callee, take_statement
+
+abbrev pub MainOps : Signature
+MainOps = Op ⊕ Call
+abbrev pub Operation : Type 0
+Operation = Signature.Operation MainOps
+abbrev pub Reply : Type 0
+Reply = (o : Operation) × Signature.Answer MainOps o
+
+-- Follow chosen answers and stop while the next operation is still pending.
+pub data Visits {A : Type 0} :
+    Tree MainOps A → List Reply → Operation → Type 0 where
+    now : (opn : Operation) → (k : Signature.Answer MainOps opn → Tree MainOps A) →
+        Visits (node (op opn k)) [] opn
+    replied : (opn : Operation) → (k : Signature.Answer MainOps opn → Tree MainOps A) →
+        (ans : Signature.Answer MainOps opn) → (past : List Reply) → (goal : Operation) →
+        Visits (k ans) past goal → Visits (node (op opn k)) ((opn, ans) ∷ past) goal
+
+pub under_bind : {A B : Type 0} → {t : Tree MainOps A} → {past : List Reply} →
+    {goal : Operation} → Visits t past goal →
+    (next : A → Tree MainOps B) → Visits (t >>= next) past goal
+under_bind (now opn k) next =
+    subst (λ t. Visits t [] opn) (sym (node-bind (op opn k) next))
+        (now opn (λ a. k a >>= next))
+under_bind (replied opn k ans past goal tail) next =
+    subst (λ t. Visits t ((opn, ans) ∷ past) goal) (sym (node-bind (op opn k) next))
+        (replied opn (λ a. k a >>= next) ans past goal (under_bind tail next))
+
+abbrev pub take_op : Operation
+take_op = inr (call take_callee
+    (int u64 (pos 524288) ∷ int u64 (pos 524288) ∷ int u64 (pos 1) ∷ [])
+    (scalar raw_pointer))
+
+pub record ScopeLayout (c : Context) : Type 0 where
+    pub ty : Concrete
+    pub at_term : RattleDenotation.Context.concrete c storage_type ≡ some ty
+    pub layout : Layout
+    pub found : layout_of c.declarations ty ≡ some layout
+    pub size : layout.size ≡ 24
+    pub align : layout.align ≡ 8
+
+pub begin_scope : (c : Context) → ScopeLayout c →
+    begin_storage c storage_type ≡ some (op (inl (on_memory (allocate_stack 24 8))) (λ p. some (ptr p)))
+begin_scope c frame = rw (frame.at_term, frame.found, frame.size, frame.align) refl
+
+abbrev pub alloc_op : Operation
+alloc_op = inl (on_memory (allocate_stack 24 8))
+
+abbrev pub static_op : Operation
+static_op = inl (on_memory (find_static static_id))
+
+pub in_scope : (c : Context) → (types : List Ty) → (local : ℕ) → (inside suffix : Body) →
+    (locals : Locals) → (p : Pointer) → ScopeLayout c →
+    write c types locals local (ptr p) ≡ some (update locals local (ptr p)) →
+    (past : List Reply) → (goal : Operation) →
+    Visits (run_body c types inside (update locals local (ptr p))) past goal →
+    Visits (run_body c types (with_storage local storage_type inside ⨾ suffix) locals)
+      ((alloc_op, p) ∷ past) goal
+in_scope c types local inside suffix locals p layout writable past goal visited =
+    let out = and_then (run_body c types suffix) in
+    let finish = λ (flow : Flow). RattleDenotation.Denotation.run_action (end_storage c storage_type (ptr p)) >>= λ _. pure flow in
+    let next = λ (value : Value). or_fault (write c types locals local value) >>= λ inner.
+        run_body c types inside inner >>= λ flow.
+            RattleDenotation.Denotation.run_action (end_storage c storage_type value) >>= λ _. pure flow in
+    let eq = pure-bind (ptr p) next ∙ rw writable
+        (pure-bind (update locals local (ptr p)) (λ inner. run_body c types inside inner >>= finish)) in
+    rw (begin_scope c layout, node-bind (op alloc_op (λ a. pure (ptr a))) next,
+        node-bind (op alloc_op (λ a. pure (ptr a) >>= next)) out)
+      (replied alloc_op (λ a. (pure (ptr a) >>= next) >>= out) p past goal
+        (subst (λ t. Visits (t >>= out) past goal) (sym eq) (under_bind (under_bind visited finish) out)))
+
+pub in_block : (c : Context) → (types : List Ty) → (inner suffix : Body) → (locals : Locals) →
+    (past : List Reply) → (goal : Operation) →
+    Visits (run_body c types inner locals) past goal →
+    Visits (run_body c types (block inner ⨾ suffix) locals) past goal
+in_block c types inner suffix locals past goal does =
+    under_bind (under_bind does (λ flow. pure (after_block flow))) (and_then (run_body c types suffix))
+
+pub after_static : (c : Context) → (types : List Ty) → (suffix : Body) →
+    (locals : Locals) → (p : Pointer) →
+    write c types locals 3 (ptr p) ≡ some (update locals 3 (ptr p)) →
+    (past : List Reply) → (goal : Operation) →
+    Visits (run_body c types suffix (update locals 3 (ptr p))) past goal →
+    Visits (run_body c types (static_statement ⨾ suffix) locals) ((static_op, p) ∷ past) goal
+after_static c types suffix locals p writable past goal visited =
+    let next = finish_with c types locals 3 in
+    let out = and_then (run_body c types suffix) in
+    let eq = pure-bind (ptr p) next ∙ rw writable refl in
+    let inner = pure-bind (normally (update locals 3 (ptr p))) out in
+    rw (node-bind (op static_op (λ a. pure (ptr a))) next,
+        node-bind (op static_op (λ a. pure (ptr a) >>= next)) out)
+      (replied static_op (λ a. (pure (ptr a) >>= next) >>= out) p past goal
+        (subst (λ t. Visits t past goal)
+          (sym (std.Path.ap (λ t. t >>= out) eq ∙ inner)) visited))
+
+pub at_take : (c : Context) → c.declarations.target.pointer_size ≡ bits64 →
+    (rest_types : List Ty) → (locals : Locals) → (suffix : Body) →
+    Visits (run_body c (main_local_types rest_types) (take_statement ⨾ suffix) locals) [] take_op
+at_take c width rest_types locals suffix =
+    let types = main_local_types rest_types in
+    let next = finish_with c types locals 4 in
+    let out = and_then (run_body c types suffix) in
+    rw (mir_calls_take c width rest_types locals, trigger-bind take_op next, node-bind (op take_op next) out)
+        (now take_op (λ v. next v >>= out))
+
+pub main_visits_take : (c : Context) → c.declarations.target.pointer_size ≡ bits64 →
+    ScopeLayout c → (rest_types : List Ty) → (r : Remainders) → (locals : Locals) →
+    (p0 p1 p2 st : Pointer) →
+    has_type c (ptr p0) non_null ≡ true → has_type c (ptr p1) non_null ≡ true →
+    has_type c (ptr p2) non_null ≡ true → has_type c (ptr st) non_null ≡ true →
+    Visits (run_body c (main_local_types rest_types) (main_body_prefix r) locals)
+      ((alloc_op, p0) ∷ (alloc_op, p1) ∷ (alloc_op, p2) ∷ (static_op, st) ∷ []) take_op
+main_visits_take c width layout rest_types r l0 p0 p1 p2 st w0 w1 w2 w3 =
+    let types = main_local_types rest_types in
+    let l1 = update l0 0 (ptr p0) in let l2 = update l1 1 (ptr p1) in
+    let l3 = update l2 2 (ptr p2) in let l4 = update l3 3 (ptr st) in
+    let c7 = at_take c width rest_types l4 r.depth7 in
+    let c6 = in_block c types (body7 r) r.depth6 l4 [] take_op c7 in
+    let c5b = in_block c types (body6 r) r.depth5 l4 [] take_op c6 in
+    let c5 = after_static c types (block (body6 r) ⨾ r.depth5) l3 st (rw w3 refl) [] take_op c5b in
+    let c4 = in_scope c types 2 (body5 r) r.depth4 l2 p2 layout (rw w2 refl) _ take_op c5 in
+    let c3 = in_block c types (body4 r) r.depth3 l2 _ take_op c4 in
+    let c2 = in_block c types (body3 r) r.depth2 l2 _ take_op c3 in
+    let c1 = in_scope c types 1 (body2 r) r.depth1 l1 p1 layout (rw w1 refl) _ take_op c2 in
+    in_scope c types 0 (body1 r) r.depth0 l0 p0 layout (rw w0 refl) _ take_op c1
+
+
+-- Entry conditions and declaration resolution are explicit so the statement
+-- proof applies to unabridged optimized main when its declarations are mounted.
+abbrev pub zip_main : Generics → List Ty → Remainders → Function
+zip_main g rest r = record {
+    generics = g; parameters = []; result = Ty.int u8;
+    variables = main_local_types rest; body = main_body_prefix r;
+}
+
+abbrev pub reserve_frame : Operation
+reserve_frame = inl (reserve for_frame)
+
+abbrev pub reserve_tables : Operation
+reserve_tables = inl (reserve for_tables)
+
+pub enter_to_take : (d : Declarations) → (g : Generics) → (types : List Ty) → (r : Remainders) →
+    (c : Context) → context_of d (zip_main g types r) [] ≡ some c →
+    can_start c (zip_main g types r) ≡ true → builds_tables (zip_main g types r) ≡ true →
+    (past : List Reply) →
+    Visits (run_body c (main_local_types types) (main_body_prefix r) (λ _. none)) past take_op →
+    Visits (denotation d (zip_main g types r) [] [] (scalar (Ty.int u8)))
+      ((reserve_frame, tt) ∷ (reserve_tables, tt) ∷ past) take_op
+enter_to_take d g types r c resolved ready tables past body_trace =
+    let stop = λ (flow : Flow). or_fault (returned_value c (Ty.int u8) flow) in
+    let body = run_body c (main_local_types types) (main_body_prefix r) (λ _. none) >>= stop in
+    let final = under_bind body_trace stop in
+    let after_frame = node (op reserve_tables (λ _. body)) in
+    let trace = replied reserve_frame (λ _. after_frame) tt _ take_op
+        (replied reserve_tables (λ _. body) tt past take_op final) in
+    let wrap = λ (b : Tree MainOps Value).
+        node (op reserve_frame (λ _. node (op reserve_tables (λ _. b)))) in
+    rw (tables, resolved)
+      (subst (λ t. Visits (wrap t) ((reserve_frame, tt) ∷ (reserve_tables, tt) ∷ past) take_op)
+         (sym (pure-bind c _ ∙ rw ready (pure-bind tt _ ∙ pure-bind (λ (_ : ℕ). none) _))) trace)

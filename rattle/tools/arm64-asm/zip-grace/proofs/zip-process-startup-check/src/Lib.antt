@@ -1,0 +1,519 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Decode use decode
+from AArch64.Eval use execInstPure, execSystem
+from AArch64.Linux.Abi use EFAULT, RLIMIT_STACK, SIGKILL, SIGSTOP, SIGTRAP, k64, pageBytes, rlimits,
+    sys_clone, sys_exit, sys_exit_group, sys_futex, sys_mmap, sys_mremap, sys_munmap, sys_ppoll,
+    sys_prlimit64, sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_sysinfo, sys_write
+from AArch64.Linux.Facts use room, sp_nat
+from AArch64.Linux.Load use Launch, launchOk, pageDown, stackGap, start
+from AArch64.Linux.Process use LinuxState, LinuxSvc, Proc, handled, le64, neg, prlimit, ret, stack_refused, writeBytes, x
+from AArch64.Linux.Threads use KernelEvent, ProcStep, ProcSteps, applyCpu, ev_none, ev_sigaction, fromCpu,
+    isBrk0, isClaimProbe64, isPlainSvc, mainThreadWith, mayBlock, nthThread, p_brk0, p_exec, p_stack_probe,
+    p_stay, p_step, p_svc_plain, procSteps_trans, setThread, singleProcWith, startProcess, svcEvent, threadAt, threadCpu, tx
+from AArch64.Memory use Mem-canRead, Mem-read64, vmMetaUnit
+from Arm64.Answers use wrap_ret
+from AArch64.Proofs.Sym use AllCode, HasWord, Fits, applyW, flagsOf, gam, run_ok, steps_app, val
+from AArch64.Semantics use Steps, evalSvcRel, exec, exec_svc, fetchMem, halt_unmapped, isSvc0, stay, step, wrapSvcState
+from AArch64.State use Halted, Running, Signaled, setMem, setStatus
+from AArch64.Syntax use Instr, system
+from GraceZipElf.Fresh use image, stack_above_image
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌, ◌-◌, ◌<◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, eqBits, ◌+◌, ◌#◌, ◌&&&◌, ◌<<<◌, ◌==◌, ◌|||◌, ~~~◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, sym, subst, ◌≡◌, ◌∙◌
+from Arm64.AddStart use add0
+from Arm64Refinement.ArithPreClaim use claim1P, claim1Start, claim1_run, claimAfterSvc, claim2P, claim2Start, claim2_brk_run, claim2_efault_run, claim2_svc_run
+from Arm64Refinement.ClaimProbe use spAt_bounds
+from ZipGraceMainEntry use ActionIntact, PipeTrap, pipe_reply, pipe_wrapped
+from ZipGraceMainLimit use StackLoopReady, fits_claim_branch, fits_claim_start, frame_code, same_frame, syscall_fetch
+from ZipGraceProbeGeometry use admit_probe_growth_readable, launch_probe_bounds, runtime_probe
+from ZipGraceProbeOutput use grown_answer
+from ZipGraceProbeRetry use after_faults, pinned_brk_word, pinned_probe_svc_word, retry_half_bound, retry_register_exact, retry_size, seven_refusals_bound, small_request_breaks
+from ZipGraceRetryCompose use ChooseProbe, TakesProbe, choose_by_growth_limits, probe_unreadable_from_loop
+from ZipGraceStartupReturn use ProbeAdmission
+from ZipGraceStart use after_limit, fetch_query, launch_cpu, query_arguments, query_cpu, query_writable, to_prlimit64, words_at
+from native.Bool use leb
+
+abbrev pub launch_mask : Launch → Bits 64
+launch_mask l = l.blocked &&& ~~~ (((1 # 64) <<< (SIGKILL - 1)) ||| ((1 # 64) <<< (SIGSTOP - 1)))
+
+pub start_process_agrees : (l : Launch) → startProcess k64 image l ≡ singleProcWith (launch_mask l) (launch_cpu l)
+unfolding startProcess
+start_process_agrees l = refl
+
+pub lift_exec_with_mask : (mask : Bits 64) → {s : LinuxState} {inst : Instr}
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some inst
+    → isSvc0 inst ≡ false → isBrk0 inst ≡ false
+    → ProcStep (singleProcWith mask s) ev_none (singleProcWith mask (execInstPure inst s))
+unfolding threadAt nthThread threadCpu fromCpu applyCpu setThread
+lift_exec_with_mask mask {s} {inst} running fetch regular nbrk =
+    p_exec {p = singleProcWith mask s} 0 {t = mainThreadWith mask s} running refl refl fetch regular nbrk
+
+pub lift_svc_plain_with_mask : (mask : Bits 64) → {s s' : LinuxState}
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
+    → isPlainSvc (x s 8) ≡ true → mayBlock (x s 8) ≡ false → evalSvcRel LinuxSvc s s'
+    → ProcStep (singleProcWith mask s) (svcEvent 1 s s') (singleProcWith mask s')
+unfolding threadAt nthThread threadCpu fromCpu applyCpu setThread tx x
+lift_svc_plain_with_mask mask {s} {s'} running fetch plain immediate reply =
+    p_svc_plain {p = singleProcWith mask s} 0 {t = mainThreadWith mask s} running refl refl fetch plain immediate reply
+
+pub lift_stack_with_mask : (mask : Bits 64) → {s s' : LinuxState}
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
+    → s.os.page ≡ k64
+    → x s 8 ≡ sys_rt_sigprocmask → x s 0 ≡ 3 # 64 → (x s 1 == 0 # 64) ≡ false
+    → x s 2 ≡ 0 # 64 → x s 3 ≡ 8 # 64 → evalSvcRel LinuxSvc s s'
+    → ProcStep (singleProcWith mask s) ev_none (singleProcWith mask s')
+unfolding threadAt nthThread threadCpu fromCpu applyCpu setThread tx x isClaimProbe64 pageBytes sys_rt_sigprocmask
+    BitVec.ofNat BitVec.toNat
+lift_stack_with_mask mask {s} {s'} running fetch page k8 how address old size reply =
+    let p = singleProcWith mask s in let t = mainThreadWith mask s in
+    let probe : isClaimProbe64 p t ≡ true = rw (page, k8, how, address, old, size) refl in
+    p_stack_probe {p = p} 0 {t = t} running refl refl fetch probe reply
+
+pub lift_brk_with_mask : (mask : Bits 64) → (s : LinuxState)
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system true (0 # 16))
+    → ProcStep (singleProcWith mask s) ev_none (singleProcWith mask (record s { status = Signaled (SIGTRAP # 7) }))
+unfolding threadAt nthThread
+lift_brk_with_mask mask s running fetch =
+    p_brk0 {p = singleProcWith mask s} 0 {t = mainThreadWith mask s} running refl refl fetch
+
+pub data StartupPlain (s : LinuxState) : Type 0 where
+    plain_prlimit : x s 8 ≡ sys_prlimit64 → StartupPlain s
+    plain_sysinfo : x s 8 ≡ sys_sysinfo → StartupPlain s
+    plain_sigaction : x s 8 ≡ sys_rt_sigaction → StartupPlain s
+
+pub startup_plain : (s : LinuxState) → StartupPlain s → (isPlainSvc (x s 8) ≡ true) × (mayBlock (x s 8) ≡ false)
+unfolding isPlainSvc mayBlock sys_exit sys_exit_group sys_clone sys_futex sys_rt_sigprocmask
+    sys_write sys_ppoll sys_read sys_prlimit64 sys_sysinfo sys_rt_sigaction BitVec.ofNat BitVec.toNat
+startup_plain s (plain_prlimit nr) = rw nr (refl, refl)
+startup_plain s (plain_sysinfo nr) = rw nr (refl, refl)
+startup_plain s (plain_sigaction nr) = rw nr (refl, refl)
+
+pub lift_startup_plain : (mask : Bits 64) → {s s' : LinuxState}
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
+    → StartupPlain s → evalSvcRel LinuxSvc s s'
+    → ProcStep (singleProcWith mask s) (svcEvent 1 s s') (singleProcWith mask s')
+lift_startup_plain mask {s} {s'} running fetch call reply =
+    let dispatch = startup_plain s call in
+    lift_svc_plain_with_mask mask running fetch dispatch.0 dispatch.1 reply
+
+pub lift_sigpipe_reply : (mask : Bits 64) (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → (at : PipeTrap s) → ActionIntact l s →
+    ProcStep (singleProcWith mask s) (ev_sigaction 1 13 ((handled s).os.handlers 13))
+        (singleProcWith mask (handled s))
+unfolding svcEvent handled ret x sys_write sys_mmap sys_munmap sys_mremap sys_ppoll sys_rt_sigaction
+    BitVec.ofNat BitVec.toNat
+lift_sigpipe_reply mask l ok s at keep =
+    let reply : evalSvcRel LinuxSvc s (handled s) = (handled s, pipe_reply l ok s at keep, sym (pipe_wrapped s)) in
+    let event : svcEvent 1 s (handled s) ≡ ev_sigaction 1 13 ((handled s).os.handlers 13) =
+        rw (at.nr, at.signal, at.action) refl in
+    subst (λ e. ProcStep (singleProcWith mask s) e (singleProcWith mask (handled s))) event
+        (lift_startup_plain mask at.running at.trap (plain_sigaction at.nr) reply)
+
+abbrev pub NoSvc : LinuxState → LinuxState → Type 0
+NoSvc _ _ = ⊥
+
+pub starts_running : {svc : LinuxState → LinuxState → Type 0} → {s t : LinuxState} →
+    Steps svc s t → t.status ≡ Running → s.status ≡ Running
+starts_running (stay _) end = end
+starts_running (step (exec running _ _) _) _ = running
+starts_running (step (exec_svc running _ _) _) _ = running
+starts_running (step (halt_unmapped running _) _) _ = running
+
+brk_halts : (s : LinuxState) (inst : Instr) → isBrk0 inst ≡ true →
+    (execInstPure inst s).status ≡ Halted
+unfolding execInstPure execSystem setStatus BitVec.ofNat BitVec.toNat
+brk_halts s (system true imm) halt =
+    let is_zero : imm ≡ 0 # 16 = eq_of_beq _ _ halt in rw is_zero refl
+brk_halts s _ halt = absurd (cc halt)
+
+pub record StartupProbe (s : LinuxState) : Type 0 where
+    pub page : s.os.page ≡ k64
+    pub number : x s 8 ≡ sys_rt_sigprocmask
+    pub how : x s 0 ≡ 3 # 64
+    pub address : (x s 1 == 0 # 64) ≡ false
+    pub oldset : x s 2 ≡ 0 # 64
+    pub length : x s 3 ≡ 8 # 64
+
+pub lift_stack_reply : (mask : Bits 64) → {s raw : LinuxState} →
+    s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16)) →
+    StartupProbe s → LinuxSvc s raw →
+    ProcStep (singleProcWith mask s) ev_none (singleProcWith mask (wrapSvcState s raw))
+lift_stack_reply mask {s} {raw} running fetch probe reply =
+    lift_stack_with_mask mask running fetch probe.page probe.number probe.how probe.address
+        probe.oldset probe.length (raw, reply, refl)
+
+-- This specialization constructs the same modeled refusal used by the retry proof.
+pub lift_stack_refusal : (mask : Bits 64) → (s : LinuxState)
+    → s.status ≡ Running → fetchMem {OsExt = Proc} s.mem s.pc ≡ some (system false (0 # 16))
+    → StartupProbe s → Mem-canRead s.mem (x s 1) 8 ≡ false
+    → ProcStep (singleProcWith mask s) ev_none (singleProcWith mask (ret s (neg EFAULT)))
+lift_stack_refusal mask s running fetch probe unread =
+    let refusal = stack_refused probe.number probe.how probe.oldset probe.length unread in
+    subst (λ q. ProcStep (singleProcWith mask s) ev_none (singleProcWith mask q))
+        (wrap_ret s (neg EFAULT)) (lift_stack_reply mask running fetch probe refusal)
+
+-- A raw step can carry just the extra classifier used by the process dispatch.
+-- Symbolic instruction runs are polymorphic in this relation.
+abbrev pub StartupSvc : LinuxState → LinuxState → Type 0
+StartupSvc s raw = LinuxSvc s raw × (StartupPlain s ⊎ StartupProbe s)
+
+lift_running : (mask : Bits 64) → {svc : LinuxState → LinuxState → Type 0}
+    → ((s raw : LinuxState) → svc s raw → StartupSvc s raw) → {s t : LinuxState} →
+    Steps svc s t → t.status ≡ Running →
+    (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask t)
+unfolding setStatus
+lift_running mask classify (stay s) running = ([], p_stay _)
+lift_running mask classify (step (exec {s} {inst} running fetch ordinary) tail) end =
+    by_cases (isBrk0 inst)
+      (λ yes. absurd (cc (sym (brk_halts s inst yes) ∙ starts_running tail end)))
+      (λ no. let rest = lift_running mask classify tail end in
+        (ev_none ∷ rest.0, p_step (lift_exec_with_mask mask running fetch ordinary no) rest.1))
+lift_running mask classify (step (exec_svc {s} {s' = t} running fetch response) tail) end =
+    let rest = lift_running mask classify tail end in
+    let raw = response.0 in let allowed = classify s raw response.1 in
+    let reply : evalSvcRel LinuxSvc s t = (raw, allowed.0, response.2) in
+    elim allowed.1 [
+      inl plain ↦
+        (svcEvent 1 s t ∷ rest.0, p_step (lift_startup_plain mask running fetch plain reply) rest.1)
+    | inr probe ↦
+        let dispatched = lift_stack_with_mask mask running fetch probe.page probe.number probe.how probe.address
+            probe.oldset probe.length reply in
+        (ev_none ∷ rest.0, p_step dispatched rest.1)
+    ]
+lift_running mask classify (step (halt_unmapped _ _) tail) end = absurd (cc (starts_running tail end))
+
+pub lift_startup_running : (mask : Bits 64) → {s t : LinuxState} →
+    Steps StartupSvc s t → t.status ≡ Running →
+    (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask t)
+lift_startup_running mask = lift_running mask (λ _ _ reply. reply)
+
+-- A pure prefix that ends running cannot have executed BRK or faulted.
+-- Instantiate symbolic traces with NoSvc to rule out any syscall.
+pub lift_pure_running : (mask : Bits 64) → {s t : LinuxState} →
+    Steps NoSvc s t → t.status ≡ Running →
+    (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask t)
+lift_pure_running mask = lift_running mask (λ _ _ impossible. absurd impossible)
+
+pub launch_process_reaches_prlimit : (l : Launch) → launchOk k64 image l ≡ true →
+    (events : List KernelEvent) × ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) (query_cpu l))
+unfolding gam
+launch_process_reaches_prlimit l ok =
+    let lead = lift_pure_running (launch_mask l) (to_prlimit64 NoSvc l ok) refl in
+    (lead.0, subst (λ p. ProcSteps p lead.0 (singleProcWith (launch_mask l) (query_cpu l)))
+        (sym (start_process_agrees l)) lead.1)
+
+-- Replay the real first prlimit reply after the pure startup prefix.
+pub launch_process_answers_prlimit : (l : Launch) → launchOk k64 image l ≡ true →
+    (events : List KernelEvent) × ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) (after_limit l))
+unfolding gam start stackGap RLIMIT_STACK rlimits BitVec.toNat BitVec.ofNat BitVec.sub
+launch_process_answers_prlimit l ok =
+    let prefix = launch_process_reaches_prlimit l ok in
+    let s = query_cpu l in let a = query_arguments l in
+    let r = room k64 image l ok in
+    let sz : 16 < toNat (launch_cpu l).sp = rw (sp_nat r) (grind (stack_above_image l ok, r.gap)) in
+    let not_zero : (x s 3 == 0 # 64) ≡ false = grind (a.4, sz, BitVec.toNat_lt (launch_cpu l).sp) in
+    let raw = ret (setMem s (writeBytes s.mem (x s 3) (le64 s.os.stackSoft ++ le64 s.os.stackHard))) (0 # 64) in
+    let supplied = prlimit s.os.stackSoft s.os.stackHard a.0 a.1 (rw a.2 refl)
+        a.3 not_zero (inl (a.2, refl, refl)) (query_writable l ok) in
+    let call = lift_startup_plain (launch_mask l) {s' = after_limit l} refl (fetch_query l ok) (plain_prlimit a.0) (raw, supplied, refl) in
+    (_, procSteps_trans prefix.1 (p_step call (p_stay _)))
+
+pub lift_startup_from_launch : (l : Launch) → {t : LinuxState}
+    → Steps StartupSvc (launch_cpu l) t → t.status ≡ Running
+    → (events : List KernelEvent) × ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) t)
+lift_startup_from_launch l {t} trace running =
+    let lifted = lift_startup_running (launch_mask l) trace running in
+    (lifted.0, subst (λ p. ProcSteps p lifted.0 (singleProcWith (launch_mask l) t))
+        (sym (start_process_agrees l)) lifted.1)
+
+claim_comparison : (s : LinuxState)
+    → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
+    → let c1 = claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+      (u : LinuxState) × Steps NoSvc s u × (u.pc ≡ 0x4105fc # 64)
+      × (u.status ≡ Running) × (u.sp ≡ s.sp) × (u.mem ≡ s.mem)
+      × (u.tpidrEl0 ≡ s.tpidrEl0) × (u.os ≡ s.os)
+      × (u.regs (10 # 5) ≡ s.regs (10 # 5)) × (u.regs (13 # 5) ≡ s.regs (13 # 5))
+      × (u.regs (14 # 5) ≡ c1.7.0) × (u.regs (16 # 5) ≡ c1.7.3) × (u.regs (17 # 5) ≡ s.sp)
+unfolding gam claim1Start applyW flagsOf val
+claim_comparison s pc running fits1 =
+    let c1 = claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+    let from1 = claim1Start s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+    let regs1 : (i : Bits 5) → val s (from1.regs i) ≡ s.regs i = λ i.
+        by_cases (i == 10 # 5)
+          (λ y. rw (y) (sym (ap s.regs (eq_of_beq i (10 # 5) y))))
+          (λ n. by_cases (i == 13 # 5)
+            (λ y. rw (n, y) (sym (ap s.regs (eq_of_beq i (13 # 5) y))))
+            (λ no. rw (n, no) refl)) in
+    let start1 : gam s from1 ≡ s = rw (fun_ext regs1, add0 s.sp, sym pc, sym running) refl in
+    let u = gam s c1.0 in
+    let sp1 : u.sp ≡ s.sp = ap (val s) c1.3 ∙ add0 s.sp in
+    let mem1 : u.mem ≡ s.mem = ap (applyW s) c1.8 in
+    let run1 = subst (λ old. Steps NoSvc old u) start1
+        (run_ok fits1 NoSvc 8 (0x4105fc # 64) from1 c1.0 c1.1) in
+    (u, run1, c1.2, refl, sp1, mem1, refl, refl, ap (val s) c1.4, ap (val s) c1.5,
+      ap (val s) c1.7.4, ap (val s) c1.7.7, ap (val s) c1.6 ∙ add0 s.sp)
+
+compare_seed : (u : LinuxState) (x16v spv : Bits 64)
+    → u.pc ≡ 0x4105fc # 64 → u.status ≡ Running
+    → u.regs (16 # 5) ≡ x16v → u.regs (17 # 5) ≡ spv
+    → gam u (claim2Start u.regs x16v spv) ≡ u
+unfolding gam claim2Start applyW flagsOf val
+compare_seed u x16v spv pc running r16 r17 =
+    let from2 = claim2Start u.regs x16v spv in
+    let regs2 : (i : Bits 5) → val u (from2.regs i) ≡ u.regs i = λ i.
+        by_cases (i == 16 # 5)
+          (λ y. rw (y) (sym r16 ∙ sym (ap u.regs (eq_of_beq i (16 # 5) y))))
+          (λ n. by_cases (i == 17 # 5)
+            (λ y. rw (n, y) (sym r17 ∙ sym (ap u.regs (eq_of_beq i (17 # 5) y))))
+            (λ no. rw (n, no) refl)) in
+    rw (fun_ext regs2, add0 u.sp, sym pc, sym running) refl
+
+-- Compose the exact loop instructions on the failing unsigned comparison.
+pub reaches_native_brk : (s : LinuxState)
+    → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
+    → ((q : LinuxState) → q.sp ≡ s.sp → q.mem ≡ s.mem → Fits claim2P q)
+    → toNat s.sp < toNat (claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5))).7.3
+    → (q : LinuxState) × Steps NoSvc s q × (q.pc ≡ 0x410638 # 64)
+      × (q.status ≡ Running) × (q.mem ≡ s.mem) × (q.tpidrEl0 ≡ s.tpidrEl0) × (q.os ≡ s.os)
+unfolding gam applyW flagsOf val
+reaches_native_brk s pc running fits1 fits2 bad =
+    let c1 = claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+    let cmp = claim_comparison s pc running fits1 in
+    let u = cmp.0 in
+    let c2 = claim2_brk_run u.regs c1.7.3 s.sp bad in
+    let from2 = claim2Start u.regs c1.7.3 s.sp in
+    let start2 = compare_seed u c1.7.3 s.sp cmp.2 cmp.3 cmp.11 cmp.12 in
+    let q = gam u c2.0 in
+    let run2 = subst (λ old. Steps NoSvc old q) start2
+        (run_ok (fits2 u cmp.4 cmp.5) NoSvc 2 (0x410638 # 64) from2 c2.0 c2.1) in
+    (q, steps_app cmp.1 run2, c2.2, refl, ap (applyW u) c2.3 ∙ cmp.5, cmp.6, cmp.7)
+
+-- Same symbolic stack-probe prefix with an empty SVC relation.
+pub runs_to_probe : (s : LinuxState)
+    → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
+    → ((u : LinuxState) → u.sp ≡ s.sp → u.mem ≡ s.mem → Fits claim2P u)
+    → toNat (claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5))).7.3 ≤ toNat s.sp
+    → (q : LinuxState) × Steps NoSvc s q
+      × (q.pc ≡ 0x410618 # 64) × (q.sp ≡ s.sp) × (q.mem ≡ s.mem)
+      × (x q 8 ≡ sys_rt_sigprocmask) × (x q 0 ≡ 3 # 64)
+      × (toNat (x q 1) ≡ runtime_probe s.regs) × (x q 2 ≡ 0 # 64) × (x q 3 ≡ 8 # 64) × (q.os ≡ s.os)
+      × (q.status ≡ Running) × (q.tpidrEl0 ≡ s.tpidrEl0)
+      × (x q 10 ≡ x s 10) × (x q 13 ≡ x s 13)
+unfolding gam claim1Start claim2Start AArch64.Proofs.Sym.applyW AArch64.Proofs.Sym.flagsOf val
+    x sys_rt_sigprocmask
+runs_to_probe s pc st fits1 fits2 take =
+    let c1 = claim1_run s.regs (s.regs (10 # 5)) (s.regs (13 # 5)) in
+    let cmp = claim_comparison s pc st fits1 in
+    let u = cmp.0 in
+    let c2 = claim2_svc_run u.regs c1.7.3 s.sp take in
+    let from2 = claim2Start u.regs c1.7.3 s.sp in
+    let start2 = compare_seed u c1.7.3 s.sp cmp.2 cmp.3 cmp.11 cmp.12 in
+    let q = gam u c2.0 in
+    let run2 = subst (λ old. Steps NoSvc old q) start2
+        (run_ok (fits2 u cmp.4 cmp.5) NoSvc 7 (0x410618 # 64) from2 c2.0 c2.1) in
+    (q, steps_app cmp.1 run2, c2.2, ap (val u) c2.3 ∙ add0 u.sp ∙ cmp.4,
+      ap (applyW u) c2.13 ∙ cmp.5, ap (val u) c2.4, ap (val u) c2.5,
+      ap toNat (ap (val u) c2.6 ∙ cmp.10), ap (val u) c2.7, ap (val u) c2.8, cmp.7, refl, cmp.6,
+      ap (val u) c2.9 ∙ cmp.8, ap (val u) c2.10 ∙ cmp.9)
+
+pub record ProcessProbe (s q : LinuxState) : Type 0 where
+    pub dispatch : StartupProbe q
+    pub fetch : fetchMem {OsExt = Proc} q.mem q.pc ≡ some (system false (0 # 16))
+    pub running : q.status ≡ Running
+    pub addr : toNat (x q 1) ≡ runtime_probe s.regs
+    pub takes : TakesProbe s
+    pub sp : q.sp ≡ s.sp
+    pub mem : q.mem ≡ s.mem
+    pub os : q.os ≡ s.os
+    pub pc : q.pc ≡ 0x410618 # 64
+    pub tp : q.tpidrEl0 ≡ s.tpidrEl0
+    pub reserve : x q 10 ≡ x s 10
+    pub top : x q 13 ≡ x s 13
+
+pub process_reaches_probe : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s : LinuxState) → StackLoopReady l entry query s → TakesProbe s →
+    (q : LinuxState) × (events : List KernelEvent) ×
+      ProcSteps (singleProcWith (launch_mask l) s) events (singleProcWith (launch_mask l) q) × ProcessProbe s q
+unfolding x start pageDown pageBytes BitVec.toNat BitVec.ofNat
+process_reaches_probe l ok entry query s f take =
+    let r = runs_to_probe s f.pc f.running (fits_claim_start l ok s f.frame)
+        (λ u sp mem. fits_claim_branch l ok u (same_frame l s u f.frame sp mem)) take in
+    let q = r.0 in
+    let geo = launch_probe_bounds l ok s.regs s.sp f.frame.stack f.top_ge_sp f.safe_top f.reserve_bound take in
+    let nonzero : (x q 1 == 0 # 64) ≡ false = grind (r.7, geo.0) in
+    let frame = same_frame l s q f.frame r.3 r.4 in
+    let call = syscall_fetch l ok q frame 0x410618 omega omega refl r.2 pinned_probe_svc_word in
+    let os = ap (λ o. o.page) (r.10 ∙ f.proc) in
+    let trace = lift_pure_running (launch_mask l) r.1 r.11 in
+    (q, trace.0, trace.1, record {
+        dispatch = record { page = os; number = r.5; how = r.6; address = nonzero; oldset = r.8; length = r.9 };
+        fetch = call; running = r.11; addr = r.7; takes = take; sp = r.3; mem = r.4; os = r.10; pc = r.2; tp = r.12; reserve = r.13; top = r.14
+    })
+
+pub process_grows_from_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s : LinuxState) → StackLoopReady l entry query s → ProbeAdmission s →
+    (q : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (singleProcWith (launch_mask l) s) events
+        (singleProcWith (launch_mask l) (wrapSvcState q (grown_answer q (pageDown k64 (toNat (x q 1)) # 64))))
+      × ProcessProbe s q
+unfolding x start
+process_grows_from_loop l ok entry query s f admitted =
+    let reached = process_reaches_probe l ok entry query s f admitted.takes_probe in
+    let q = reached.0 in let call = reached.3 in let dp = call.dispatch in
+    let geo = launch_probe_bounds l ok s.regs s.sp f.frame.stack f.top_ge_sp f.safe_top f.reserve_bound admitted.takes_probe in
+    let old_stack : q.os.stack ≡ l.top - l.size = ap (λ o. o.stack) (call.os ∙ f.proc) in
+    let gap : (a : Bits 64) → 0x490000 ≤ toNat a → toNat a < l.top - l.size
+          → q.mem.cells a ≡ (launch_cpu l).mem.cells a =
+        λ a lo hi. ap (λ m. m.cells a) call.mem ∙ f.gap a lo hi in
+    let reply = admit_probe_growth_readable l ok q dp.page old_stack dp.number dp.how dp.oldset dp.length gap
+        (rw call.addr geo.0) (rw call.addr geo.1)
+        (rw (call.addr, call.os) admitted.lowest) (rw (call.addr, call.os) admitted.soft_limit) in
+    let one = lift_stack_reply (launch_mask l) call.running call.fetch dp reply in
+    (q, _, procSteps_trans reached.2 (p_step one (p_stay _)), call)
+
+pub process_refuses_from_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s : LinuxState) → StackLoopReady l entry query s → TakesProbe s →
+    (q : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (singleProcWith (launch_mask l) s) events (singleProcWith (launch_mask l) (ret q (neg EFAULT)))
+      × ProcessProbe s q
+unfolding x
+process_refuses_from_loop l ok entry query s f take =
+    let reached = process_reaches_probe l ok entry query s f take in
+    let q = reached.0 in let call = reached.3 in
+    let addr : x q 1 ≡ (claim1_run s.regs (x s 10) (x s 13)).7.0 = BitVec.ext _ _ call.addr in
+    let unread : Mem-canRead q.mem (x q 1) 8 ≡ false =
+        rw (call.mem, addr) (probe_unreadable_from_loop l ok entry query s f take) in
+    let one = lift_stack_refusal (launch_mask l) q call.running call.fetch call.dispatch unread in
+    (q, _, procSteps_trans reached.2 (p_step one (p_stay _)), call)
+
+-- Continue the actual EFAULT branch with an empty SVC relation.
+retry_instructions : (s : LinuxState)
+    → s.pc ≡ 0x41061c # 64 → s.status ≡ Running → x s 0 ≡ 0xfffffffffffffff2 # 64
+    → Fits claim2P s
+    → (q : LinuxState) × Steps NoSvc s q × (q.pc ≡ 0x4105dc # 64)
+      × (q.status ≡ Running) × (q.sp ≡ s.sp) × (q.mem ≡ s.mem)
+      × (q.tpidrEl0 ≡ s.tpidrEl0) × (q.os ≡ s.os) × (x q 13 ≡ x s 13)
+      × (toNat (x q 10) ≡ retry_size (toNat (x s 10)))
+unfolding gam claimAfterSvc applyW flagsOf val x
+retry_instructions s pc running retcode fits =
+    let r = claim2_efault_run s.regs in
+    let from = claimAfterSvc s.regs (0xfffffffffffffff2 # 64) in
+    let regs : (i : Bits 5) → val s (from.regs i) ≡ s.regs i = λ i.
+        by_cases (i == 0 # 5)
+          (λ eq. rw eq (sym retcode ∙ sym (ap s.regs (eq_of_beq i (0 # 5) eq))))
+          (λ ne. rw ne refl) in
+    let start : gam s from ≡ s = rw (fun_ext regs, add0 s.sp, sym pc, sym running) refl in
+    let q = gam s r.0 in
+    let trace = subst (λ z. Steps NoSvc z q) start (run_ok fits NoSvc 7 (0x4105dc # 64) from r.0 r.1) in
+    (q, trace, r.2, refl, ap (val s) r.3 ∙ add0 s.sp, ap (applyW s) r.6,
+        refl, refl, ap (val s) r.4, ap (λ a. toNat (val s a)) r.5.1 ∙ retry_register_exact s.regs)
+
+pub process_retries_from_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s : LinuxState) → StackLoopReady l entry query s → TakesProbe s →
+    (out : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (singleProcWith (launch_mask l) s) events (singleProcWith (launch_mask l) out)
+      × StackLoopReady l entry query out × (toNat (x out 10) ≡ retry_size (toNat (x s 10)))
+unfolding x ret neg EFAULT BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub
+process_retries_from_loop l ok entry query s f takes =
+    let r = process_refuses_from_loop l ok entry query s f takes in
+    let q = r.0 in let call = r.3 in
+    let answered = ret q (neg EFAULT) in
+    let fit = fits_claim_branch l ok answered (same_frame l s answered f.frame call.sp call.mem) in
+    let after = retry_instructions answered (rw call.pc refl) call.running refl fit in
+    let lift = lift_pure_running (launch_mask l) after.1 after.3 in
+    let out = after.0 in
+    let sp = after.4 ∙ call.sp in let mem = after.5 ∙ call.mem in
+    let top : x out 13 ≡ x s 13 = after.8 ∙ call.top in
+    let request : toNat (x answered 10) ≡ toNat (x s 10) = ap toNat call.reserve in
+    let sized = after.9 ∙ ap retry_size request in
+    (out, _, procSteps_trans r.2 lift.1, record {
+        pc = after.2; running = after.3; frame = same_frame l s out f.frame sp mem;
+        reserve_bound = omega (sized, f.reserve_bound, retry_half_bound (toNat (x s 10)));
+        top_ge_sp = rw (sp, top) f.top_ge_sp; safe_top = rw top f.safe_top;
+        saved_fp = ap (λ m. Mem-read64 m out.sp) mem ∙ ap (Mem-read64 s.mem) sp ∙ f.saved_fp;
+        saved_lr = ap (λ m. Mem-read64 m (out.sp + 8 # 64)) mem
+            ∙ ap (λ a. Mem-read64 s.mem (a + 8 # 64)) sp ∙ f.saved_lr;
+        tp = after.6 ∙ call.tp ∙ f.tp;
+        proc = after.7 ∙ call.os ∙ f.proc;
+        lower_cells = λ a lo. ap (λ m. m.cells a) mem ∙ f.lower_cells a lo;
+        gap = λ a lo hi. ap (λ m. m.cells a) mem ∙ f.gap a lo hi;
+    }, sized)
+
+pub process_traps_from_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s : LinuxState) → StackLoopReady l entry query s →
+    toNat s.sp < toNat (claim1_run s.regs (x s 10) (x s 13)).7.3 →
+    (out : LinuxState) × (events : List KernelEvent) ×
+      ProcSteps (singleProcWith (launch_mask l) s) events (singleProcWith (launch_mask l) out)
+      × (out.status ≡ Signaled (SIGTRAP # 7)) × (out.pc ≡ 0x410638 # 64)
+unfolding x AArch64.Unfold.all fetchMem AllCode HasWord words_at BitVec.toNat BitVec.ofNat
+process_traps_from_loop l ok entry query s ready bad =
+    let raw = reaches_native_brk s ready.pc ready.running (fits_claim_start l ok s ready.frame)
+        (λ u sp mem. fits_claim_branch l ok u (same_frame l s u ready.frame sp mem)) bad in
+    let q = raw.0 in
+    let code = frame_code l ok s ready.frame 0x410638 1 omega omega in
+    let decoded : decode (0xd4200000 # 32) ≡ some (system true (0 # 16)) = refl in
+    let fetch : fetchMem {OsExt = Proc} q.mem q.pc ≡ some (system true (0 # 16)) =
+        rw (raw.2, raw.4, code.0) (ap decode (code.1 ∙ pinned_brk_word) ∙ decoded) in
+    let p = lift_pure_running (launch_mask l) raw.1 raw.3 in
+    let stop = lift_brk_with_mask (launch_mask l) q raw.3 fetch in
+    (record q { status = Signaled (SIGTRAP # 7) }, _, procSteps_trans p.1 (p_step stop (p_stay _)),
+        refl, raw.2)
+
+remaining_after_retry : (fuel n : ℕ) → after_faults fuel (retry_size n) ≡ after_faults (suc fuel) n
+unfolding after_faults
+remaining_after_retry zero n = refl
+remaining_after_retry (suc k) n = ap retry_size (remaining_after_retry k n)
+
+abbrev pub ProcessProbeOutcome : (l : Launch) (entry query s : LinuxState) (fuel : ℕ) → Type 0
+ProcessProbeOutcome l entry query s fuel =
+    (out : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (singleProcWith (launch_mask l) s) events (singleProcWith (launch_mask l) out)
+      × (refusals : ℕ) × (refusals ≤ fuel)
+      × (((loop probe : LinuxState) × StackLoopReady l entry query loop × ProcessProbe loop probe
+           × (out ≡ wrapSvcState probe (grown_answer probe (pageDown k64 (toNat (x probe 1)) # 64))))
+         ⊎ ((out.status ≡ Signaled (SIGTRAP # 7)) × (out.pc ≡ 0x410638 # 64)))
+
+pub finish_process_probe_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query : LinuxState) → ChooseProbe l entry query →
+    (fuel : ℕ) → (s : LinuxState) → StackLoopReady l entry query s →
+    after_faults fuel (toNat (x s 10)) ≤ 0x20000 → ProcessProbeOutcome l entry query s fuel
+unfolding after_faults x
+finish_process_probe_loop l ok entry query choose zero s f bound =
+    let bounds = spAt_bounds k64 image l ok in
+    let sp = f.frame.stack in
+    let no_underflow : toNat (x s 10) ≤ toNat (x s 13) =
+        omega (bounds.0, sp, f.reserve_bound, f.top_ge_sp) in
+    let bad = small_request_breaks s.regs s.sp (omega bound) no_underflow f.top_ge_sp f.safe_top in
+    let brk = process_traps_from_loop l ok entry query s f bad in
+    (brk.0, brk.1, brk.2, zero, omega, inr (brk.3, brk.4))
+finish_process_probe_loop l ok entry query choose (suc fuel) s f bound =
+    let test = toNat (claim1_run s.regs (x s 10) (x s 13)).7.3 in
+    by_cases (leb test (toNat s.sp))
+      (λ yes.
+        let take : TakesProbe s = grind yes in
+        elim (choose s f take) [
+          inl admit ↦
+            let grown = process_grows_from_loop l ok entry query s f admit in
+            (_, grown.1, grown.2, zero, omega, inl (s, grown.0, f, grown.3, refl))
+        | inr _ ↦
+            let retry = process_retries_from_loop l ok entry query s f take in
+            let size : after_faults fuel (toNat (x retry.0 10)) ≤ 0x20000 =
+                rw (retry.4, remaining_after_retry fuel (toNat (x s 10))) bound in
+            let rest = finish_process_probe_loop l ok entry query choose fuel retry.0 retry.3 size in
+            (rest.0, _, procSteps_trans retry.2 rest.2, suc rest.3, omega rest.4, rest.5)
+        ])
+      (λ no. let brk = process_traps_from_loop l ok entry query s f (grind no) in
+        (brk.0, brk.1, brk.2, zero, omega, inr (brk.3, brk.4)))
+
+pub resolve_process_probe_loop : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry query s : LinuxState) → StackLoopReady l entry query s → ProcessProbeOutcome l entry query s 7
+resolve_process_probe_loop l ok entry query s f =
+    finish_process_probe_loop l ok entry query (choose_by_growth_limits l ok entry query) 7 s f
+        (seven_refusals_bound (toNat (x s 10)))

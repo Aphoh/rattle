@@ -68,6 +68,11 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
 - `zip-retry-compose-check` derives unreadability from the launch gap
   and follows the growth-limit policy through at most seven refusals
   to `__rt_main` or the linked `BRK` in the relational model.
+- `zip-process-early-prefix-check` composes Linux process steps from
+  `startProcess` through the bounded probe loop and SIGPIPE setup to
+  `__rt_main` or `SIGTRAP`. With stack headroom the successful
+  execution continues to the first allocator. Its build script
+  regenerates the startup proofs with syscall dispatch evidence.
 - `zip-main-first-call-check` follows the actual `__rt_main` stack
   prologue to the first allocator call, given writable stack and
   sufficient headroom. It checks the callee, typed MIR arguments,
@@ -75,10 +80,19 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
 - `zip-launch-first-call-check` derives the main frame's permissions
   from the original stack mapping. It follows an admitted first-growth
   launch to the first allocator call with explicit stack-limit headroom.
+- `zip-main-mir-prefix-check` checks the captured MIR reservations,
+  three stack allocations, a static lookup, and the pending allocator
+  call. It matches the source addresses to the native frame and takes
+  explicit context, source memory, and layout premises. Its process
+  theorem reaches that same call from `startProcess` on the successful
+  stack path and pairs the actual allocator entry with the MIR invocation.
 - `zip-read-call-check` follows the linked stdin call through the actual
   blocking request and the stub return. It preserves the saved frame for
   all read replies with a disjoint output buffer and takes explicit stack
   permission, text, and argument slot premises.
+- `zip-read-args-check` derives those argument slots from the linked
+  vector descriptor and used length. It checks the optimized MIR
+  count, pointer rebase, and syscall expressions.
 - `zip-svc-check` checks all 49,152 aligned words in the executable mapping
   and proves that a finite modeled process trace stays single threaded if
   each executed `RET` targets a continuation of a certified direct call.
@@ -112,8 +126,33 @@ The native startup trace also checks the stored auxiliary-vector address,
 the thread pointer at `0x47eff0`, its zeroed TLS region, and the probe and
 stack mapping derived from the native `prlimit64` and `sysinfo` replies.
 It checks the restored SP, updated TLS words, and successful SIGPIPE
-installation after stack growth.
+installation after stack growth, as well as the linked stdin arguments
+and saved return word. The trace with a 524,288-byte compressed input
+also checks the read after the vector grows.
 Given a valid compressed file, run
 `python3 fixture/trace-arguments.py /path/to/decompress /path/to/zlib-stream /tmp/decoded empty`.
 Pass `populated` in place of `empty` for the populated argument and
 environment case.
+
+To reproduce the full-capacity input trace on Grace, generate an independent
+stored zlib stream that is exactly 524,288 bytes.
+
+```sh
+python3 - <<'PY'
+import zlib
+from pathlib import Path
+
+pattern = bytes(range(251)) * 2090
+for size in range(524288 - 160, 524288):
+    raw = pattern[:size]
+    compressed = zlib.compress(raw, 0)
+    if len(compressed) == 524288:
+        Path("input.zlib").write_bytes(compressed)
+        Path("expected").write_bytes(raw)
+        break
+else:
+    raise RuntimeError("No exact-size stream for this zlib build")
+PY
+python3 fixture/trace-arguments.py /path/to/decompress input.zlib decoded empty
+cmp decoded expected
+```

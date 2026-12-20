@@ -103,6 +103,7 @@ def trace(exe, stream, output, populated):
     before_probe = None
     probe_answered = False
     sigpipe_ignored = False
+    read_calls = 0
     pid = os.fork()
     if pid == 0:
         try:
@@ -135,6 +136,7 @@ def trace(exe, stream, output, populated):
             assert tls == 0x47eff0, tls
             assert probe_answered and expected_probe is not None
             assert sigpipe_ignored
+            assert read_calls > 0
             print(f"argc={argc} envc={envc} stack-top={selected:#x} argv={argv:#x} envp={envp:#x} tls={tls:#x} exit={os.WEXITSTATUS(status)}")
             return os.WEXITSTATUS(status)
         if os.WIFSIGNALED(status):
@@ -189,6 +191,22 @@ def trace(exe, stream, output, populated):
                             for address in range(0x47efb0, 0x47efe0, 8)]
                 assert contents == [limit_register, limit_register, stack_top, 1,
                                     limit_register, stack_top], contents
+            if pc - 4 == 0x4383b4:
+                frame = _sp + 16
+                registers = general_registers(pid)
+                assert registers[19] == frame + 1792
+                assert registers[30] == 0x412834
+                assert ptrace(PTRACE_PEEKDATA, pid, _sp + 8) == 0x412834
+                base = ptrace(PTRACE_PEEKDATA, pid, frame + 1792)
+                capacity = ptrace(PTRACE_PEEKDATA, pid, frame + 1808)
+                used = ptrace(PTRACE_PEEKDATA, pid, frame + 96)
+                assert 0 <= used <= capacity
+                available = capacity - used
+                destination = base + used if available else 1
+                assert number == 63 and args[:3] == [0, destination, available]
+                assert ptrace(PTRACE_PEEKDATA, pid, frame + 1384) == available
+                assert ptrace(PTRACE_PEEKDATA, pid, frame + 1392) == destination
+                read_calls += 1
         elif op == PTRACE_SYSCALL_INFO_EXIT:
             result, is_error = struct.unpack_from("=qB", info, 24)
             if pc - 4 == 0x4103e4 and pending == 261:
@@ -214,6 +232,8 @@ def trace(exe, stream, output, populated):
                 assert result == 0 and not is_error, (result, is_error)
                 sigpipe_ignored = True
                 print(f"SIGPIPE ignored at {pc - 4:#x}, restored SP={sp:#x}, stack TLS checked")
+            if pc - 4 == 0x4383b4 and pending == 63:
+                print(f"stdin {read_calls}: capacity={capacity} used={used} count={available} result={result}")
             pending = None
         else:
             raise ValueError(f"unexpected syscall trace operation {op}")

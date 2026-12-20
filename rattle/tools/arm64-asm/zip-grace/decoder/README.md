@@ -32,3 +32,7 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   the access plan and all 32 resulting bytes for `0 < run ≤ distance`
   and `1 < distance < 32`. Its premises describe the ABI entry, window
   layout, initialized source bytes, and memory access history.
+- [Near-match loop](projects/multi/src/Bridge.antt) covers every legal
+  run length at distances 2–31. Each iteration proves the overlapping
+  32-byte copy from the memory at that iteration, including the padding
+  stored by the last iteration.
