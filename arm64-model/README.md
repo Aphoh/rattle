@@ -112,10 +112,15 @@ candidate executions rather than modifying the sequential `AArch64.Semantics`:
   (`traceExec`, `stepsExec`, `scheduleExec`), and proves **SC ⊆ ARMv8** (`sc_implies_consistent`,
   `traceExec_consistent`, `procSteps_consistent`, `runSchedule_consistent`): every sequentially
   consistent interleaved run yields a candidate execution that is `Consistent` under `aarch64.cat`.
-- `DrfSc`: defines `ScExplainable`, `SynchronizesWith`, `HappensBefore`, `Conflicts`, and
-  `DataRaceFree`; proves `sc_explainable_implies_consistent`, `sw_implies_ob`, `rel_acq_chain_ob`,
-  and `drf_rel_acq_no_stale_read`; and states (without proof) the DRF-SC converse
-  `DRF_SC_Converse`.
+- `TopoSort`: constructive, axiom-free topological ranking (`rankFuel`, `topo_rank`,
+  `nodup_sublist_len`) for any acyclic decidable relation over a finite event list `elems`.
+- `DrfSc`: defines `ScExplainable`, `IsScAtomic` (`IsAcq ⊎ IsRel`, excluding `AcqPC`/`LDAPR`),
+  `RcScAtomics`, `SynchronizesWith`, `HappensBefore`, `Conflicts`, `DataRaceFree` (at least one
+  plain access; atomic-vs-atomic conflicts are not races), and `WellFormed`; proves
+  `sc_explainable_implies_consistent`, `sw_implies_ob`, `rel_acq_chain_ob`,
+  `drf_rel_acq_no_stale_read`, `scRel_acyclic`, **`drf_sc_converse`** (**DRF-SC for ARMv8 with
+  RCsc acquire/release atomics**, including RMW contraction for `rmw_adj`), and **`drf_sc_equiv`**
+  (`Consistent X ↔ ScExplainable X`).
 
 Not modelled yet: signal delivery and faults as signals, the vDSO, threads (`clone`), files and the
 other calls, and the random placement of the stack within its mapping. `rattle/tools/arm64-asm/proofs`
