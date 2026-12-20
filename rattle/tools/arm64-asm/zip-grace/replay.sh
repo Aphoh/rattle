@@ -64,6 +64,8 @@ python3 -B "$bundle/decoder/fixture/quote-second-stored.py" "$bundle/decoder/fix
 python3 -B "$bundle/decoder/fixture/quote-all-stored.py" "$bundle/decoder/fixture/decompress.mir.gz" \
     --check "$bundle/proofs/zip-main-read-mir-check/src/DecoderAllStored/Quote.antt"
 bash rattle/bootstrap/mounts/generate.sh
+python3 -B "$bundle/proofs/zip-checksum-block-check/prepare-math.py" "$source" \
+    "$source/rattle/tools/arm64-asm/proofs/zip-checksum-math"
 
 # Make the decoder's existing copy proof available against the same ELF
 # and model used by the runtime proof.
@@ -207,4 +209,9 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceDecoderStoredBackedge.Twice.process_second_copy_reaches_loop \
     --show ZipGraceDecoderStoredBackedge.Final.process_final_copy_reaches_trailer \
     --show ZipGraceChecksumBlock.Tail.tail_adds_byte \
+    --show ZipGraceChecksumBlock.ColumnGuard.column_checks_width \
+    --show ZipGraceChecksumBlock.CheckedColumn.executes_column \
+    --show ZipGraceChecksumBlock.Columns.column_loop_exits \
+    --show ZipGraceChecksumBlock.Pack.scalar_tail_packs \
+    --show ZipGraceChecksumBlock.Block.checksum_block_correct \
     "$ANTT_CACHE_DIR"

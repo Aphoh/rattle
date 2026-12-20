@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from native.Bool use ltb-eq-false_iff
+from std.Bool use true
+from std.Option use some
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.Guard use tail_checks_count
+from ZipGraceChecksumBlock.Iteration use scalar_tail_iteration
+from ZipGraceChecksumBlock.Tail use TailFrame
+from ZipGraceDecoderStoredSetup use frame_bytes
+from ZipGraceMainEntry use TextIntact
+
+unfoldable pub scalar_sums : (ℕ → Bits 8) → ℕ → ℕ → Bits 64 → Bits 64 → Bits 64 × Bits 64
+scalar_sums bytes index zero a b = (a, b)
+scalar_sums bytes index (suc remaining) a b =
+    let total = a + toNat (bytes index) # 64 in
+    scalar_sums bytes (suc index) remaining total (b + total)
+
+pub record TailAccess (s : LinuxState) (input : Bits 64) (bytes : ℕ → Bits 8) (count : ℕ) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 ≤ toNat s.sp
+    pub roof : toNat s.sp + frame_bytes < 2 ^ 64
+    pub writable : (i : ℕ) → i < 32 → Mem-perm s.mem (s.sp + i # 64) ≡ some Perm-rw
+    pub permission : (i : ℕ) → i < count → Mem-perm s.mem (input + i # 64) ≡ some Perm-rw
+    pub away : (i : ℕ) → i < count → Outside s.sp frame_bytes (input + i # 64)
+    pub contents : (i : ℕ) → i < count → Mem-read8 s.mem (input + i # 64) ≡ bytes i
+
+pub record TailExit (s q : LinuxState) (sums : Bits 64 × Bits 64) : Type 0 where
+    pub pc : q.pc ≡ 0x420648 # 64
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub frame_pointer : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub first : q.regs (27 # 5) ≡ sums.0
+    pub second : Mem-read64 q.mem (q.sp + 16 # 64) ≡ sums.1
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → Outside s.sp frame_bytes a → q.mem.cells a ≡ s.mem.cells a
+    pub outside_scratch : (a : Bits 64) → Outside s.sp 32 a → q.mem.cells a ≡ s.mem.cells a
+
+pub scalar_tail_exits :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (remaining : ℕ) → (s : LinuxState) →
+    TextIntact l s → s.pc ≡ 0x4205e0 # 64 → s.status ≡ Running →
+    (input : Bits 64) → (bytes : ℕ → Bits 8) → (index count : ℕ) →
+    index + remaining ≡ count → count < 2 ^ 64 →
+    TailAccess s input bytes count →
+    (a b : Bits 64) → Mem-read64 s.mem s.sp ≡ input → s.regs (22 # 5) ≡ index # 64 →
+    s.regs (23 # 5) ≡ count # 64 → s.regs (27 # 5) ≡ a →
+    Mem-read64 s.mem (s.sp + 16 # 64) ≡ b →
+    (q : LinuxState) × Steps svc s q × TailExit s q (scalar_sums bytes index remaining a b)
+unfolding scalar_sums BitVec.toNat BitVec.ofNat BitVec.add
+scalar_tail_exits {svc} l ok zero s text pc running input bytes index count span bounded access a b base i n first second =
+    let (q, path, guard) = tail_checks_count {svc = svc} l ok s text pc running access.aligned
+        (index # 64) (count # 64) i n in
+    let finished = (ltb-eq-false_iff (toNat (index # 64)) (toNat (count # 64))).1 (grind only (span, bounded)) in
+    (q, path, record {
+        pc = guard.pc ∙ (rw finished refl); running = guard.running; sp = guard.sp; frame_pointer = guard.frame_pointer;
+        first = guard.sum ∙ first;
+        second = rw (guard.sp, guard.memory) second;
+        permissions = λ address. rw guard.memory refl;
+        cells = λ address _. rw guard.memory refl;
+        outside_scratch = λ address _. rw guard.memory refl;
+    })
+scalar_tail_exits {svc} l ok (suc remaining) s text pc running input bytes index count span bounded access a b base i n first second =
+    let present : index < count = omega span in
+    let frame : TailFrame s input (index # 64) a b = record {
+        aligned = access.aligned; room = access.room; roof = access.roof; writable = access.writable;
+        base_word = base; second_word = second; first_register = first; index_register = i;
+        byte_permission = access.permission index present; byte_away = access.away index present;
+    } in
+    let (t, advance, step) = scalar_tail_iteration {svc = svc} l ok s text pc running input
+        (index # 64) (count # 64) a b frame n (grind only (present, bounded)) in
+    let kept = λ (j : ℕ) (small : j < count). step.cells (input + j # 64) (access.away j small) in
+    let later_access : TailAccess t input bytes count = record {
+        aligned = rw step.sp access.aligned; room = rw step.sp access.room; roof = rw step.sp access.roof;
+        writable = λ j small. step.permissions (t.sp + j # 64) ∙ (rw step.sp (access.writable j small));
+        permission = λ j small. step.permissions (input + j # 64) ∙ access.permission j small;
+        away = λ j small. rw step.sp (access.away j small);
+        contents = λ j small. read8_agree t.mem s.mem (input + j # 64) (kept j small) ∙ access.contents j small;
+    } in
+    let ttext : TextIntact l t = λ address low high.
+        step.cells address (grind only (high, access.room, access.roof, BitVec.toNat_lt address))
+        ∙ text address low high in
+    let next = a + toNat (bytes index) # 64 in
+    let same : a + toNat (Mem-read8 s.mem (input + index # 64)) # 64 ≡ next =
+        ap (λ v. a + toNat v # 64) (access.contents index present) in
+    let incr : (index # 64) + 1 # 64 ≡ suc index # 64 =
+        BitVec.ext _ _ (grind only (present, bounded)) in
+    let (q, rest, done) = scalar_tail_exits {svc = svc} l ok remaining t ttext step.pc step.running input bytes
+        (suc index) count (omega span) bounded later_access next (b + next) (step.saved_base ∙ base)
+        (step.next_index ∙ incr) (step.count ∙ n) (step.first_sum ∙ same)
+        (step.second_sum ∙ ap (λ x. b + x) same) in
+    (q, steps_app advance rest, record {
+        pc = done.pc; running = done.running; sp = done.sp ∙ step.sp; frame_pointer = done.frame_pointer ∙ step.frame_pointer;
+        first = done.first; second = done.second;
+        permissions = λ address. done.permissions address ∙ step.permissions address;
+        cells = λ address apart. done.cells address (rw step.sp apart) ∙ step.cells address apart;
+        outside_scratch = λ address apart. done.outside_scratch address (rw step.sp apart) ∙ step.outside_scratch address apart;
+    })

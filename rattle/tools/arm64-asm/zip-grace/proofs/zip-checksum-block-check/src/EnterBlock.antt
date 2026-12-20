@@ -1,0 +1,201 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Enter checksum::block and establish its linked frame and initial loop state.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, vmMetaUnit
+from AArch64.Ops use AddWithCarry64, ConditionHolds, CS, W64, X64
+from AArch64.Proofs.Insn use lsl_zero
+from AArch64.Proofs.Loop use pinR
+from AArch64.Proofs.Mem use Outside
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, Fits, Plan, Sym, Wr, arg, extF, ext_ok,
+    flagsOf, gam, jump, lit, look_ok, rel, run_ok, step_by, steps_app, symTo, val
+from AArch64.Semantics use Steps, step
+from AArch64.State use Running
+from AArch64.Syntax use Instr, SUBS, UXTX, addSubExt, bCond, gpr, sp, xzr
+from Arm64.Args use get
+from Arm64Refinement.Claim use pinV
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from GraceZipElf.Raw use packed_at, raw_byte
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Bits
+from X86.Init use addBits, subBits, addNat, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ~~~◌
+use X86.Std.BitVec
+from native.Bits use zero-bit_or
+from native.Bool use leb, leb-eq-true_iff
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.BlockBody use Initialized
+from ZipGraceChecksumBlock.ReturnBlock use CallWords, Saved
+from ZipGraceMainEntry use TextIntact, fresh_cpu, tiny
+from ZipGraceMainLimit use Away, WordWrites, loaded_code_in, writes_keep_cell, writes_keep_permissions
+from ZipGraceStart use words_at
+
+abbrev pub block_base : LinuxState → Bits 64
+block_base s = s.sp - 128 # 64
+
+pub record BlockStack (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 + 128 ≤ toNat s.sp
+    pub limit : toNat (s.regs (28 # 5)) ≤ toNat (block_base s)
+    pub writable : (i : ℕ) → i < 128 → Mem-perm s.mem (block_base s + i # 64) ≡ some Perm-rw
+
+unfoldable plan : Plan
+plan = record (tiny 0x4203b8 24) { below = 128; low = 0x490000; }
+
+abbrev entry : Sym
+entry = freshAt (0x4203b8 # 64)
+
+abbrev pinned : ℕ → Sym
+pinned count = pinR entry (2 # 5) (lit (count # 64))
+
+abbrev before_guard : ℕ → Sym
+before_guard count = get (symTo plan 8 (0x4203d8 # 64) (pinned count))
+
+abbrev check_stack : Instr
+check_stack = addSubExt W64 SUBS xzr sp (gpr (28 # 5)) UXTX 0
+
+abbrev after_compare : LinuxState → ℕ → Sym
+after_compare s count = extF s (before_guard count) SUBS sp (gpr (28 # 5))
+
+abbrev passed : LinuxState → ℕ → Sym
+passed s count = jump (after_compare s count) (0x4203e4 # 64)
+
+abbrev loop_entry : LinuxState → ℕ → Sym
+loop_entry s count = get (symTo plan 13 (0x420418 # 64) (passed s count))
+
+carry_of_ge : (a b : Bits 64) → ConditionHolds CS (AddWithCarry64 a (~~~ b) true).1 ≡ leb (toNat b) (toNat a)
+unfolding ConditionHolds AddWithCarry64 BitVec.toNat BitVec.ofNat Bits.msb BitVec.~~~◌ BitVec.add Bits.bit Bits.zext
+    BitVec.getLsbD BitVec.setWidth BitVec.◌>>>◌
+carry_of_ge a b = grind (BitVec.toNat_lt a, BitVec.toNat_lt b)
+
+stack_is_base : (s : LinuxState) → s.sp + 0xffffffffffffff80 # 64 ≡ block_base s
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+stack_is_base s = BitVec.ext _ _ (grind only (BitVec.toNat_lt s.sp))
+
+accepted : (s : LinuxState) → (count : ℕ) → BlockStack s →
+    ConditionHolds CS (gam s (after_compare s count)).pstate ≡ true
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan tiny words_at raw_byte packed_at freshAt get pinR
+    gam val flagsOf extF
+accepted s count frame =
+    let x28 = s.regs (28 # 5) in
+    let carry = λ (a b : Bits 64). ConditionHolds CS (AddWithCarry64 a (~~~ b) true).1 in
+    ap (λ a. carry a (BitVec.◌<<<◌ x28 0)) (stack_is_base s)
+      ∙ ap (carry (block_base s)) (lsl_zero x28)
+      ∙ carry_of_ge (block_base s) x28 ∙ (leb-eq-true_iff _ _).1 frame.limit
+
+abbrev spill : ℕ → ℕ → Wr
+spill offset register = record { w = X64; a = rel ((2 ^ 64 - offset) # 64); v = arg (register # 5) }
+
+unfoldable spills : List Wr
+spills = [
+    spill 120 1, spill 128 0, spill 96 27, spill 72 26, spill 80 25, spill 56 24, spill 64 23,
+    spill 40 22, spill 48 21, spill 24 20, spill 32 19, spill 8 30, spill 16 29
+]
+
+outside_writes : (s : LinuxState) → BlockStack s → (address : Bits 64) → Outside (block_base s) 128 address →
+    Away s (λ at. Outside at 8 address) spills
+unfolding Away spills val BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+outside_writes s frame address outside =
+    let keep = λ (i : ℕ) (lo : 8 ≤ i) (hi : i ≤ 128).
+        let apart : Outside (s.sp + (2 ^ 64 - i) # 64) 8 address =
+            grind only (lo, hi, outside, frame.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt address) in apart in
+    (keep 120 omega omega, (keep 128 omega omega, (keep 96 omega omega,
+      (keep 72 omega omega, (keep 80 omega omega, (keep 56 omega omega, (keep 64 omega omega,
+      (keep 40 omega omega, (keep 48 omega omega, (keep 24 omega omega, (keep 32 omega omega,
+      (keep 8 omega omega, (keep 16 omega omega, tt)))))))))))))
+
+unfoldable pub caller_words : LinuxState → CallWords
+caller_words s = record {
+    x19 = s.regs (19 # 5);
+    x20 = s.regs (20 # 5);
+    x21 = s.regs (21 # 5);
+    x22 = s.regs (22 # 5);
+    x23 = s.regs (23 # 5);
+    x24 = s.regs (24 # 5);
+    x25 = s.regs (25 # 5);
+    x26 = s.regs (26 # 5);
+    x27 = s.regs (27 # 5);
+    x29 = s.regs (29 # 5);
+    x30 = s.regs (30 # 5);
+}
+
+pub record BlockEntered (s q : LinuxState) (count : ℕ) : Type 0 where
+    pub pc : q.pc ≡ 0x420418 # 64
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ block_base s
+    pub saves : Saved q (caller_words s)
+    pub frame_pointer : q.regs (29 # 5) ≡ q.sp + 112 # 64
+    pub init : Initialized q (s.regs (0 # 5)) count
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → Outside (block_base s) 128 a → q.mem.cells a ≡ s.mem.cells a
+
+pub enters_checksum_block :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → s.pc ≡ 0x4203b8 # 64 → s.status ≡ Running →
+    (count : ℕ) → count < 2 ^ 64 → s.regs (2 # 5) ≡ count # 64 → BlockStack s →
+    (q : LinuxState) × Steps svc s q × BlockEntered s q count
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan tiny words_at raw_byte packed_at freshAt get pinR
+    gam val flagsOf extF AllKnown AllRo AllRw WordWrites spills BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub caller_words
+enters_checksum_block {svc} l ok s text pc running count bound len frame =
+    let fits : Fits plan s = record {
+        aligned = frame.aligned; base = omega frame.room; low_lt = omega; room = inr frame.room;
+        roof = grind (BitVec.toNat_lt s.sp); frame = λ i small. frame.writable i small;
+        code = loaded_code_in l ok s text 0x4203b8 24 omega omega;
+        rws = tt; ros = tt; known = tt; tls_roof = grind (BitVec.toNat_lt s.tpidrEl0);
+        tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+        tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+    } in
+    let warm = subst (λ at. gam s (freshAt at) ≡ s) pc (fresh_cpu s running) in
+    let ready = sym warm ∙ pinV s entry (2 # 5) (lit (count # 64)) len in
+    let first = run_ok fits svc 8 (0x4203d8 # 64) (pinned count) (before_guard count) refl in
+    let compare = step_by fits svc (before_guard count) (after_compare s count) check_stack refl refl
+        (ext_ok s (before_guard count) SUBS sp (gpr (28 # 5))) in
+    let branch = step_by fits svc (after_compare s count) (passed s count) (bCond CS (8 # 64)) refl refl
+        (rw (accepted s count frame) refl) in
+    let final = loop_entry s count in
+    let last = run_ok fits svc 13 (0x420418 # 64) (passed s count) final refl in
+    let q = gam s final in
+    let link = subst (λ from. Steps svc from q) (sym ready) (steps_app first (step compare (step branch last))) in
+    let wide : WordWrites final.ws =
+        (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))))))) in
+    let exact : final.ws ≡ spills = refl in
+    let stack = stack_is_base s in
+    let input = look_ok fits final.ws X64 (rel (0xffffffffffffff80 # 64)) (arg (0 # 5)) refl in
+    let saved : Mem-read64 q.mem q.sp ≡ s.regs (0 # 5) = input in
+    let locate : (i : ℕ) → i < 128 → q.sp + i # 64 ≡ s.sp + (2 ^ 64 - 128 + i) # 64 =
+        λ i small. BitVec.ext _ _ (grind only (ap toNat stack, small, BitVec.toNat_lt s.sp)) in
+    let save_word = λ (i : ℕ) (small : i < 128).
+        ap (Mem-read64 q.mem) (locate i small) in
+    (q, link, record {
+        pc = refl; running = refl; sp = stack;
+        frame_pointer = BitVec.ext _ _ (grind only (ap toNat stack, BitVec.toNat_lt s.sp));
+        saves = record {
+            x19 = save_word 96 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 96) # 64)) (arg (19 # 5)) refl;
+            x20 = save_word 104 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 104) # 64)) (arg (20 # 5)) refl;
+            x21 = save_word 80 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 80) # 64)) (arg (21 # 5)) refl;
+            x22 = save_word 88 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 88) # 64)) (arg (22 # 5)) refl;
+            x23 = save_word 64 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 64) # 64)) (arg (23 # 5)) refl;
+            x24 = save_word 72 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 72) # 64)) (arg (24 # 5)) refl;
+            x25 = save_word 48 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 48) # 64)) (arg (25 # 5)) refl;
+            x26 = save_word 56 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 56) # 64)) (arg (26 # 5)) refl;
+            x27 = save_word 32 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 32) # 64)) (arg (27 # 5)) refl;
+            x29 = save_word 112 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 112) # 64)) (arg (29 # 5)) refl;
+            x30 = save_word 120 omega ∙ look_ok fits final.ws X64 (rel ((2 ^ 64 - 128 + 120) # 64)) (arg (30 # 5)) refl;
+        };
+        init = record {
+            saved_base = saved; input_reg = refl;
+            length_reg = BitVec.ext _ _ (grind only (zero-bit_or, bound));
+            width_reg = BitVec.ext _ _ (grind only (zero-bit_or, bound));
+            index_reg = refl; all_reg = refl; above_reg = refl; left_reg = refl;
+        };
+        permissions = writes_keep_permissions s final.ws wide;
+        cells = λ a apart. writes_keep_cell s final.ws wide a
+            (subst (Away s (λ at. Outside at 8 a)) (sym exact) (outside_writes s frame a apart));
+    })

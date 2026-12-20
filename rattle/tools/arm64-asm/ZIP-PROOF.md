@@ -191,9 +191,13 @@ byte-specific proofs and rerun the native tests on the new file.
    on the same received input. The native backedge advances arbitrary
    admitted stored-block cursors and branches on the final bit. A separate
    native path covers final-block cleanup up to trailer handling. The
-   checksum block's scalar tail has a checked single-byte update for
-   both sums. The native proof still needs to connect all nine copies to
-   checksum completion and decoder return.
+   linked `checksum::block` routine now has an entry-to-return proof for
+   chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
+   checks both packed sums, and restores the caller's saved registers and
+   stack pointer. The proof assumes a writable stack and an input slice
+   with read/write permissions outside the frame. The native proof still
+   needs to connect all nine copies, the outer checksum loop, and decoder
+   return.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
