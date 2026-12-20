@@ -1,0 +1,142 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel requests of `A64Kernel` aren't ordinary instructions: code that may run is not at an
+-- `svc #0`, `udf #0` or `brk #0`, and the overflow and panic entries, where `brk #0` and `udf #0`
+-- are, end the process as overflowed and panicked.
+
+use AArch64.Decode.{decode}
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem-read8, Mem-read32, Mem-canExec}
+use AArch64.Semantics.{fetchMem, isSvc0}
+use AArch64.State.{Running, Halted, setStatus}
+use AArch64.Syntax.{Instr, system}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{addBits, ◌#◌, ◌+++◌, ◌!=◌}
+from Arm64Refinement.A64Kernel use has_byte, has_code, service_at
+from Arm64Refinement.Processor use MayRun, Registers, byte, fetched, lift
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from RattleBehavior.Behavior use overflowed, panicked
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleFunction.Proofs.Blocks use by_test
+use X86.Std.BitVec
+from RattleLanguage.Bytes use in_range
+from RattleThreads.Kernel use Service, ends_process
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+byte_of_case : (o : Option ℕ) (c : Bool) (dflt b : ℕ)
+    → (c && elim o [ | some it ↦ eqb it b | none ↦ false ]) ≡ true
+    → elim (cond c o none) [ | some b' ↦ b' | none ↦ dflt ] ≡ b
+byte_of_case none true _ _ h = absurd (grind_qf only h)
+byte_of_case (some it) true _ b h = grind h
+byte_of_case _ false _ _ h = absurd (grind_qf only h)
+
+-- The byte that `has_byte` names is the one the code has.
+pub byte_of : (image : Image) (cpu : Cpu Registers) (a b : ℕ)
+    → has_byte image a b ≡ true → byte image cpu a ≡ b
+unfolding byte has_byte
+byte_of image cpu a b h = byte_of_case (image.bytes a) (in_range image.code a) (cpu.bytes a) b h
+
+byte_clash : (image : Image) (a b c : ℕ)
+    → has_byte image a b ≡ true → has_byte image a c ≡ true → b ≡ c
+unfolding has_byte
+byte_clash image a b c hb hc =
+    sym (byte_of_case (image.bytes a) (in_range image.code a) 0 b hb)
+    ∙ byte_of_case (image.bytes a) (in_range image.code a) 0 c hc
+
+code_head : (image : Image) (start b : ℕ) (rest : List ℕ)
+    → has_code image start (b ∷ rest) ≡ true
+    → has_byte image start b ≡ true × has_code image (start + 1) rest ≡ true
+code_head image start b rest h =
+    by_test (has_byte image start b) (λ y. (y, rw y at h)) (λ n. absurd (grind_qf only (rw n at h)))
+
+-- Where the code has the four bytes of a word, an instruction fetched there is that word's.
+pub inst_at : (image : Image) (rights : Rights) (cpu : Cpu Registers) (inst : Instr)
+    (b0 b1 b2 b3 : ℕ) (w : Bits 32)
+    → fetched image rights cpu ≡ some inst
+    → has_code image (Bits.toNat cpu.registers.pc) [ b0, b1, b2, b3 ] ≡ true
+    → (Bits.ofNat 8 b3 +++ Bits.ofNat 8 b2 +++ Bits.ofNat 8 b1 +++ Bits.ofNat 8 b0) ≡ w
+    → decode w ≡ some inst
+unfolding fetched fetchMem lift Mem-read32 Mem-read8 BitVec.toNat BitVec.ofNat BitVec.add
+inst_at image rights cpu inst b0 b1 b2 b3 w f h cat =
+    let pc = Bits.toNat cpu.registers.pc in
+    let (h0, r1) = code_head image pc b0 [ b1, b2, b3 ] h in
+    let (h1, r2) = code_head image (pc + 1) b1 [ b2, b3 ] r1 in
+    let (h2, r3) = code_head image (pc + 1 + 1) b2 [ b3 ] r2 in
+    let (h3, _) = code_head image (pc + 1 + 1 + 1) b3 [] r3 in
+    by_test (X86.Init.◌!=◌ ⦃i = X86.Std.Nat.eqNat⦄ (Bits.toNat cpu.registers.pc % 4) 0)
+      (λ y. absurd (none-ne-some inst (rw y at f)))
+      (λ y. by_test (Mem-canExec (lift image rights cpu []).mem cpu.registers.pc 4)
+        (λ cx.
+          let lt = BitVec.toNat_lt cpu.registers.pc in
+          let a0 : Bits.toNat (X86.Init.◌+◌ cpu.registers.pc (0 # 64)) ≡ pc = grind (y, lt) in
+          let a1 : Bits.toNat (X86.Init.◌+◌ cpu.registers.pc (1 # 64)) ≡ pc + 1 = grind (y, lt) in
+          let a2 : Bits.toNat (X86.Init.◌+◌ cpu.registers.pc (2 # 64)) ≡ pc + 1 + 1 = grind (y, lt) in
+          let a3 : Bits.toNat (X86.Init.◌+◌ cpu.registers.pc (3 # 64)) ≡ pc + 1 + 1 + 1 = grind (y, lt) in
+          let rd : Mem-read32 (lift image rights cpu []).mem cpu.registers.pc ≡ w =
+              rw (a0, a1, a2, a3, byte_of image cpu _ _ h0, byte_of image cpu _ _ h1,
+                  byte_of image cpu _ _ h2, byte_of image cpu _ _ h3) cat in
+          rw (y, cx, rd) at f)
+        (λ cx. absurd (none-ne-some inst (rw (y, cx) at f))))
+
+mod _ (image : Image) where
+  -- Code that may run is no kernel request.
+  pub not_service : (rights : Rights) (cpu : Cpu Registers)
+      → MayRun image rights cpu → service_at image cpu.registers ≡ none
+  unfolding service_at decode BitVec.toNat BitVec.append BitVec.ofNat AArch64.Decode.matches
+      BitVec.◌&&&◌ Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌ isSvc0
+      execInstPure AArch64.Eval.execSystem setStatus
+  not_service rights cpu m =
+      let pc = Bits.toNat cpu.registers.pc in
+      by_test (has_code image pc [ 0x01, 0x00, 0x00, 0xd4 ])
+        (λ y.
+          let d = inst_at image rights cpu m.0 _ _ _ _ (0xd4000001 # 32) m.1 y refl in
+          let e : system false (0 # 16) ≡ m.0 = some-injective _ _ d in
+          absurd (grind_qf only (rw (sym e) at m.2)))
+        (λ n1. by_test (has_code image pc [ 0x00, 0x00, 0x00, 0x00 ])
+          (λ y. absurd (none-ne-some m.0 (inst_at image rights cpu m.0 _ _ _ _ (0 # 32) m.1 y refl)))
+          (λ n2. by_test (has_code image pc [ 0x00, 0x00, 0x20, 0xd4 ])
+            (λ y.
+              let d = inst_at image rights cpu m.0 _ _ _ _ (0xd4200000 # 32) m.1 y refl in
+              let e : system true (0 # 16) ≡ m.0 = some-injective _ _ d in
+              absurd (grind_qf only (rw (sym e) at (m.3 []))))
+            (λ n3. rw (n1, n2, n3) refl)))
+
+  -- At `brk #0`, the process ends as overflowed.
+  pub at_brk : (registers : Registers)
+      → has_code image (Bits.toNat registers.pc) [ 0x00, 0x00, 0x20, 0xd4 ] ≡ true
+      → service_at image registers ≡ some (ends_process overflowed)
+  unfolding service_at
+  at_brk registers h =
+      let pc = Bits.toNat registers.pc in
+      let (h0, r1) = code_head image pc 0 [ 0x00, 0x20, 0xd4 ] h in
+      let (h1, r2) = code_head image (pc + 1) 0 [ 0x20, 0xd4 ] r1 in
+      let (h2, r3) = code_head image (pc + 1 + 1) 0x20 [ 0xd4 ] r2 in
+      by_test (has_code image pc [ 0x01, 0x00, 0x00, 0xd4 ])
+        (λ y. let (s0, _) = code_head image pc 1 [ 0x00, 0x00, 0xd4 ] y in
+              absurd (grind_qf only (byte_clash image pc 1 0 s0 h0)))
+        (λ n1. by_test (has_code image pc [ 0x00, 0x00, 0x00, 0x00 ])
+          (λ y.
+            let (_, u1) = code_head image pc 0 [ 0x00, 0x00, 0x00 ] y in
+            let (_, u2) = code_head image (pc + 1) 0 [ 0x00, 0x00 ] u1 in
+            let (u2b, _) = code_head image (pc + 1 + 1) 0 [ 0x00 ] u2 in
+            absurd (grind_qf only (byte_clash image (pc + 1 + 1) 0 0x20 u2b h2)))
+          (λ n2. rw (n1, n2, h) refl))
+
+  -- At `udf #0`, the process ends as panicked.
+  pub at_udf : (registers : Registers)
+      → has_code image (Bits.toNat registers.pc) [ 0x00, 0x00, 0x00, 0x00 ] ≡ true
+      → service_at image registers ≡ some (ends_process panicked)
+  unfolding service_at
+  at_udf registers h =
+      let pc = Bits.toNat registers.pc in
+      let (h0, _) = code_head image pc 0 [ 0x00, 0x00, 0x00 ] h in
+      by_test (has_code image pc [ 0x01, 0x00, 0x00, 0xd4 ])
+        (λ y. let (s0, _) = code_head image pc 1 [ 0x00, 0x00, 0xd4 ] y in
+              absurd (grind_qf only (byte_clash image pc 1 0 s0 h0)))
+        (λ n1. rw (n1, h) refl)
