@@ -12,6 +12,7 @@ namespace X86.User
 abbrev ET_EXEC : Nat := 2
 abbrev ET_DYN : Nat := 3
 abbrev EM_X86_64 : Nat := 62
+abbrev EM_AARCH64 : Nat := 183
 abbrev PT_LOAD : Nat := 1
 abbrev PT_DYNAMIC : Nat := 2
 abbrev PT_INTERP : Nat := 3
