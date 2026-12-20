@@ -181,6 +181,15 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   the decoder with a zeroed payload, initialized metadata and the
   original stack pointer. The launch trace continues through this
   allocation under the stated cache and mapping premises.
+  Occupied caller bytes survive when they exclude the allocator's
+  960-byte stack interval, the sixteen medium-cache slots and the two
+  cache controls. The admitted mapping also excludes those bytes.
+  At the observed output mapping, the captured source allocator returns
+  with matching headers and zeroed output and preserves the input block.
+  A separate native proof starts at decoder allocation return and follows
+  the fixture's first stored-block header to the actual `__rt_copy`
+  call. With saved decoder arguments and valid frame and buffer rights,
+  it proves the first 65,531 output bytes and the return to `0x4196ac`.
 - `zip-write-call-check` checks the linked stdout request, the bytes
   offered to Linux, and the return from a modeled reply with SIGPIPE
   ignored. It records the bytes written on success and preserves the
@@ -214,7 +223,10 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   descriptor at that boundary from the original vector and the read
   and reply write footprints.
   The loop-header proof checks the capacity guard and reaches the read
-  when at least 256 KiB remain. The decoder entry proof checks the
+  when at least 256 KiB remain. A composed proof covers arbitrary positive
+  short reads totaling up to 256 KiB followed by EOF. It preserves every
+  received byte and passes the accumulated slice to the decoder under
+  the stated caller-frame and buffer premises. The decoder entry proof checks the
   stack guard and the saved link and argument slots. It then matches
   the first native allocation size to the captured MIR and checks the
   actual guard and the call with alignment one. The linked

@@ -1,0 +1,189 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleDenotation.Operations use on_world, plain
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Syntax use Body
+from RattleLanguage.Value use Value, unit
+from RattleMachine.Machine use StepBy, Steps, first_step, performs, is_asleep, no_steps, schedules
+from RattleMachine.World use World
+from RattleMachineTests.Run use ScriptState, ScriptThread, advance, at_root, by_cases, callers_of, live, state_of, thread_of, thread_present
+from RattleMachineTests.Script use Script, no_scripts, op_script, ret_script, scripted_body, then_script, tree_of
+from RattleMemory.Result use done
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from ZipGraceMainReadMir.DecoderAlloc.Env use context
+from ZipGraceMainReadMir.DecoderAlloc.Front use input_locals
+from ZipGraceMainReadMir.DecoderAlloc.Model use program, world
+from ZipGraceMainReadMir.DecoderAlloc.Quote use first_loop, output_return, sizing_setup
+from ZipGraceMainReadMir.DecoderAlloc.Types use types
+from ZipGraceMainReadMir.Eof.Checked use decoder_input
+from ZipGraceMapFullMir.Sizing use append
+
+abbrev pub foreign : RattleMachineTests.Script.ForeignScripts program
+foreign = no_scripts program
+
+abbrev pub State : Type 0
+State = ScriptState program foreign
+
+abbrev pub Walked : State → Type 0
+Walked initial = (out : State) × (Unit {0} → Steps program (state_of program foreign initial) (state_of program foreign out))
+
+abbrev pub step_until : (State → Bool) → (fuel : ℕ) → (s : State) → Option (Walked s)
+step_until stop zero _ = none
+step_until stop (suc fuel) (live (thread ∷ []) w) =
+    let threads = [ thread ] in
+    let current = live threads w in
+    elim (stop current) [
+      true ↦ some (current, λ _. no_steps _)
+    | false ↦ by_cases (is_asleep w 0) (λ _. none) λ awake.
+        elim (advance program foreign threads w 0 0 thread.0 thread.1) [
+          none ↦ none
+        | some (after, step) ↦ elim (step_until stop fuel after) [
+            none ↦ none
+          | some (last, reached) ↦ some (last, λ _. first_step
+                (schedules _ w 0 (thread_of thread)
+                    (thread_present threads 0 thread refl) (awake tt) (step tt))
+                (reached tt))
+          ]
+        ]
+    ]
+step_until _ (suc _) _ = none
+
+abbrev pub segment : Body → Script Value
+segment rest = then_script (scripted_body context types
+    (append sizing_setup (first_loop (output_return rest))) (input_locals decoder_input)).script
+    (λ _. ret_script unit)
+
+abbrev pub start : (ℕ → ℕ) → Body → State
+start bytes rest = live [ (segment rest, []) ] (world bytes)
+
+abbrev pub wants_map : State → Bool
+wants_map (live ((op_script (inl (on_world (plain (map_pages _)))) _, _) ∷ []) _) = true
+wants_map _ = false
+
+abbrev pub requested_pages : State → Option ℕ
+requested_pages (live ((op_script (inl (on_world (plain (map_pages size)))) _, _) ∷ []) _) = some size
+requested_pages _ = none
+
+abbrev pub map_request : (bytes : ℕ → ℕ) → Body → State
+map_request bytes rest = let s = start bytes rest in
+    elim (step_until wants_map 1600 s) [ some reached ↦ reached.0 | none ↦ s ]
+
+pub reaches_map_request : (bytes : ℕ → ℕ) → (rest : Body) →
+    Steps program (state_of program foreign (start bytes rest)) (state_of program foreign (map_request bytes rest))
+reaches_map_request bytes rest =
+    let s = start bytes rest in
+    elim (step_until wants_map 1600 s) as (λ steps.
+        Steps program (state_of program foreign s)
+            (state_of program foreign (elim steps [ some reached ↦ reached.0 | none ↦ s ]))) [
+      some reached ↦ reached.1 tt
+    | none ↦ no_steps _
+    ]
+
+pub requests_medium_pages : (bytes : ℕ → ℕ) → (rest : Body) →
+    requested_pages (map_request bytes rest) ≡ some 0x281000
+unfolding RattleCallTable.Linux.External.Rows.Signature-find RattleCallTable.Linux.External.Rows.Signature-external
+    RattleCallTable.Linux.External.Rows.transfers RattleCallTable.Linux.External.Signature.accepts
+    RattleCallTable.Linux.External.Signature.onFds RattleCallTable.Linux.External.Signature.locking
+    RattleCallTable.Linux.External.Signature.Param-accepts RattleCallTable.Linux.External.Signature.fd
+requests_medium_pages bytes rest = refl
+
+abbrev pub mapped_base : ℕ
+mapped_base = 0xf1a60dde0000
+
+-- Handle the map request with the observed Grace address.
+abbrev pub maps_here : (s : State) → Option (Walked s)
+maps_here (live ((op_script (inl (on_world (plain (map_pages extent)))) next, callers) ∷ []) w) =
+    let request = plain (map_pages extent) in
+    let thread : ScriptThread = (op_script (inl (on_world request)) next, callers) in
+    let threads = [ thread ] in
+    by_cases (is_asleep w 0) (λ _. none) λ awake.
+        let result = RattleMachine.World.perform program.declarations.target 0 request (some mapped_base) w in
+        (elim result as (λ found. (Unit {0} → result ≡ found) → Option (Walked (live threads w))) [
+          done (answer, after) ↦ λ equal.
+            let out = live [ (next answer, callers) ] after in
+            let step = at_root (λ before. StepBy program [ thread_of thread ] w 0 before
+                    (state_of program foreign out)) _ (callers_of callers)
+                (performs request (λ a. tree_of (next a)) (callers_of callers)
+                    (some mapped_base) answer after (equal tt)) in
+            some (out, λ _. first_step
+                (schedules _ w 0 (thread_of thread)
+                    (thread_present threads 0 thread refl) (awake tt) step)
+                (no_steps _))
+        | _ ↦ λ _. none
+        ]) (λ _. refl)
+maps_here _ = none
+
+abbrev pub returned_to_decoder : State → Bool
+returned_to_decoder (live ((ret_script _, (_ ∷ [])) ∷ []) _) = true
+returned_to_decoder _ = false
+
+abbrev pub returned_value : State → Option (Value × World)
+returned_value (live ((ret_script v, (_ ∷ [])) ∷ []) w) = some (v, w)
+returned_value _ = none
+
+abbrev steps_append : {start mid finish : RattleMachine.Machine.State} →
+    Steps program start mid → Steps program mid finish → Steps program start finish
+steps_append (no_steps _) rest = rest
+steps_append (first_step step more) rest = first_step step (steps_append more rest)
+
+abbrev pub map_then_return : (s : State) → Option (Walked s)
+map_then_return s = elim (maps_here s) [
+    none ↦ none
+  | some (after, mapped) ↦ elim (step_until returned_to_decoder 600 after) [
+      none ↦ none
+    | some (last, returned) ↦ some (last, λ _. steps_append (mapped tt) (returned tt))
+    ]
+]
+
+abbrev pub allocation_return : (bytes : ℕ → ℕ) → Body → State
+allocation_return bytes rest = let s = map_request bytes rest in
+    elim (map_then_return s) [ some out ↦ out.0 | none ↦ s ]
+
+pub through_allocator_return : (bytes : ℕ → ℕ) → (rest : Body) →
+    Steps program (state_of program foreign (start bytes rest)) (state_of program foreign (allocation_return bytes rest))
+through_allocator_return bytes rest =
+    let s = map_request bytes rest in
+    steps_append (reaches_map_request bytes rest)
+        (elim (map_then_return s) as (λ out. Steps program (state_of program foreign s)
+            (state_of program foreign (elim out [ some reached ↦ reached.0 | none ↦ s ]))) [
+            some reached ↦ reached.1 tt
+          | none ↦ no_steps _
+        ])
+
+abbrev pub memory_at : State → RattleMemory.Memory.Memory
+memory_at (live _ w) = w.memory
+memory_at _ = []
+
+abbrev pub output_id : (ℕ → ℕ) → Body → ℕ
+output_id bytes rest = native.List.length (memory_at (map_request bytes rest))
+
+abbrev pub output : (ℕ → ℕ) → Body → RattleLanguage.Value.Pointer
+output bytes rest = RattleMemory.Memory.pointer_into (output_id bytes rest) 0xf1a60dde0040
+
+abbrev pub world_at_return : (ℕ → ℕ) → Body → World
+world_at_return bytes rest = elim (returned_value (allocation_return bytes rest)) [
+    some out ↦ out.1
+  | none ↦ world bytes
+]
+
+pub returns_output : (bytes : ℕ → ℕ) → (rest : Body) →
+    returned_value (allocation_return bytes rest) ≡
+        some (ZipGraceMainReadMir.Growth.Env.mapped_result (output bytes rest), world_at_return bytes rest)
+unfolding RattleCallTable.Linux.External.Rows.Signature-find RattleCallTable.Linux.External.Rows.Signature-external
+    RattleCallTable.Linux.External.Rows.transfers RattleCallTable.Linux.External.Signature.accepts
+    RattleCallTable.Linux.External.Signature.onFds RattleCallTable.Linux.External.Signature.locking
+    RattleCallTable.Linux.External.Signature.Param-accepts RattleCallTable.Linux.External.Signature.fd
+returns_output bytes rest = refl
+
+pub preserves_input : (bytes : ℕ → ℕ) → (rest : Body) →
+    native.List.get_elem? (world_at_return bytes rest).memory 4 ≡
+        some (ZipGraceMainReadMir.Eof.Checked.payload_after_eof bytes)
+unfolding RattleCallTable.Linux.External.Rows.Signature-find RattleCallTable.Linux.External.Rows.Signature-external
+    RattleCallTable.Linux.External.Rows.transfers RattleCallTable.Linux.External.Signature.accepts
+    RattleCallTable.Linux.External.Signature.onFds RattleCallTable.Linux.External.Signature.locking
+    RattleCallTable.Linux.External.Signature.Param-accepts RattleCallTable.Linux.External.Signature.fd
+preserves_input bytes rest = refl

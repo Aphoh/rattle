@@ -97,3 +97,9 @@ python3 -B fixture/check-first-call.py /path/to/pr30-source /path/to/decompress
   from the bit buffer and checks the linked table read. It follows
   either selected hit through the successful far-copy join given
   the initialized table, caller layout and decoding premises.
+- [Nonliteral guards](projects/guards/src/Lib.antt) start at
+  `0x421124` and check the captured MIR's end-of-block and length-symbol
+  classification. The end-of-block branch reaches `0x421180` and the
+  reserved-symbol branch reaches the linked error continuation. With
+  the packed table and caller premises, valid symbols flow into the
+  direct or secondary table lookup and far-copy join.

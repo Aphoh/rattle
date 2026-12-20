@@ -153,6 +153,9 @@ byte-specific proofs and rerun the native tests on the new file.
    Given the descriptor, the loop-header proof checks the remaining
    capacity against the 256 KiB growth threshold and reaches the
    blocking read when the available space meets that threshold.
+   On that path, any sequence of positive short replies totaling at
+   most 256 KiB, followed by EOF, passes the accumulated bytes to the
+   decoder under the caller-frame and buffer premises.
    The decoder prologue checks its 3,968-byte frame guard and saves
    the input address and length, result address, and actual link.
    The linked sizing code computes the same saturating products, sum,
@@ -166,6 +169,16 @@ byte-specific proofs and rerun the native tests on the new file.
    decoder with the requested buffer, exact mapping metadata and
    zeroed payload. It takes the decoder frame, cache state and mapping
    availability as premises at that call.
+   At the observed mapping address, the captured decoder MIR also
+   returns from its first allocation with the same metadata and zeroed
+   extent and preserves the input block. The native allocator preserves
+   occupied caller bytes outside its stack and cache writes and proves
+   that the new mapping excludes those bytes.
+   With the fixture's stored-block header and the saved decoder arguments,
+   the linked decoder copies the first 65,531 payload bytes and returns
+   from `__rt_copy` to `0x4196ac`. The proof takes the output allocation,
+   input bytes, and frame permissions as premises at decoder allocation
+   return. The remaining blocks and checksum still need proofs.
    Establishing the vector's ownership, provenance, and disjointness at
    that point in the whole function remains open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
@@ -272,7 +285,8 @@ byte-specific proofs and rerun the native tests on the new file.
 |---|---|
 | Emitted MIR routines with a caller-facing `Implements` theorem | 1 of 83 (1.2%), with explicit setup premises |
 | Optimized repeat routine | Native entry-to-return at distances 1–31. Shared simulation covers all runs at distances 2–31 and lengths 1–15 at distance 1, with ABI and window premises. |
-| Optimized decoder's near-match dispatch | Checked invalid-distance rejection, the shared lookup and table load with layout and memory premises, inline copies, and helper calls through the join. |
+| Optimized decoder match dispatch | Checked end-of-block and reserved length-symbol classification, shared lookup and table loads with layout and memory premises, invalid-distance rejection, inline and far copies, and near-match helper calls through the join. |
+| First stored block of the 512 KiB fixture | Copies 65,531 bytes at the linked call, given the saved arguments, header bytes, memory and frame premises. |
 | Syscall sites in the audited direct closure with checked syscall numbers | 14 of 14, given entry through the setup instruction and intact text |
 | Syscall instructions in the full executable mapping | 27 of 27 identified by the model, including the clone stub |
 | End-to-end decompression theorem | Open |
