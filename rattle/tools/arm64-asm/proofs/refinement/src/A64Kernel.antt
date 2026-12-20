@@ -1,0 +1,469 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Linux on AArch64 is asked, in the shared protocol of `RattleThreads.Kernel`. A request is
+-- `svc #0` with the call's number in x8 and its arguments in x0 to x5; `udf #0` panics and `brk #0`
+-- reports a stack that overflowed. AArch64 numbers its calls as asm-generic does; each number is
+-- turned into the call's x86 number, so that the same rows serve both.
+from Arm64Refinement.Processor use Abi, Registers, aarch64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.linux.specs.Lemmas.Listed use list_service
+from Rattle.linux.specs.Lemmas.Operands use service_by
+from Rattle.linux.specs.Lemmas.Services use least_woken
+from Rattle.linux.specs.Observe use are_map_flags, is_page_advice, thread_flags
+from RattleBehavior.Behavior use exited, overflowed, panicked
+from RattleCallTable.Abi.Sysno use Sysno, number
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use bind, find, only_if
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleLinux.Proofs use Row, indirect_calls, indirect_row, rows
+from RattleThreads.Kernel use
+    Kernel, Service, advises, claims_stack, discards, ends_process, ends_thread, maps,
+    memory_size, reads_size, remaps, sets_up, stack_limit, starts_thread, unmaps, waits, wakes,
+    yields
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+use X86.Base.Bits
+
+abbrev pub reg : Registers → (index : ℕ) → ℕ
+reg registers index = Bits.toNat (registers.regs (Bits.ofNat 5 index))
+
+abbrev pub advice_service : (word : ℕ → ℕ) → Option Service
+advice_service word =
+    cond (eqb (word 2) 4)
+      (only_if (eqb (word 0 % 4096) 0 && ltb 0 (word 1)) (discards (range (word 0) (word 1))))
+      (only_if
+        (eqb (word 0 % 4096) 0 && leb 4096 (word 0) && ltb 0 (word 1) && is_page_advice (word 2))
+        (advises (range (word 0) (word 1))))
+
+-- The calls that the runtime makes for its own purposes, by their x86 numbers.
+abbrev pub own_services : (word : ℕ → ℕ) → List (ℕ × Option Service)
+own_services word = [
+  -- mmap, anywhere, of private zeros that can be read and written
+  (9,
+      only_if
+        (eqb (word 0) 0 && ltb 0 (word 1) && eqb (word 2) 3 && are_map_flags (word 3)
+          && eqb (word 5) 0)
+        (maps (word 1))),
+  (11, only_if (eqb (word 0 % 4096) 0 && ltb 0 (word 1)) (unmaps (range (word 0) (word 1)))),
+  -- rt_sigaction, for SIGPIPE
+  (13,
+      only_if (eqb (word 0) 13 && ltb 0 (word 1) && eqb (word 2) 0 && eqb (word 3) 8)
+        (sets_up (range (word 1) 32))),
+  (24, some yields),
+  -- mremap, to grow pages that may move
+  (25,
+      only_if
+        (ltb 0 (word 1) && leb (word 1) (word 2) && leb (word 2 + 8192) (2 ^ 47)
+          && eqb (word 3) 1)
+        (remaps (range (word 0) (word 1)) (word 2))),
+  -- madvise, with MADV_DONTNEED, or with MADV_HUGEPAGE or MADV_NOHUGEPAGE
+  (28, advice_service word),
+  (56, only_if (eqb (word 0) thread_flags && ltb 0 (word 1)) starts_thread),
+  (60, some ends_thread),
+  -- prlimit64 of this process's RLIMIT_STACK, setting nothing: AArch64 has no getrlimit
+  (302,
+      only_if (eqb (word 0) 0 && eqb (word 1) 3 && eqb (word 2) 0 && ltb 0 (word 3))
+        (reads_size stack_limit (word 3))),
+  (99, only_if (ltb 0 (word 0)) (reads_size memory_size (word 0))),
+  -- futex, with FUTEX_WAIT_PRIVATE or FUTEX_WAKE_PRIVATE
+  (202,
+      cond (eqb (word 1) 128)
+        (some (waits (word 0) (word 2 % 2 ^ 32) (only_if (ltb 0 (word 3)) (range (word 3) 16))))
+        (only_if (eqb (word 1) 129) (wakes (word 0) (least_woken (word 2 % 2 ^ 32))))),
+  (231, some (ends_process (exited (word 0 % 256)))),
+]
+
+abbrev pub list_services : (word : ℕ → ℕ) → List (ℕ × Option Service)
+list_services word = map (λ it. ((indirect_row it).number, list_service it word)) indirect_calls
+
+-- The runtime claims its stack by `rt_sigprocmask`, with an operation that doesn't exist.
+abbrev pub is_probe : (word : ℕ → ℕ) (number : ℕ) → Bool
+is_probe word number = eqb number 14 && eqb (word 0) 3
+
+abbrev pub probe_service : (word : ℕ → ℕ) → Option Service
+probe_service word =
+    only_if
+      (eqb (word 0) 3 && ltb 0 (word 1) && eqb (word 1 % 8) 0 && eqb (word 3) 8
+        && eqb (word 2) 0)
+      (claims_stack (word 1))
+
+abbrev pub row_service : (word : ℕ → ℕ) (number : ℕ) (probes : Bool) → Option Service
+row_service word number probes = cond probes (probe_service word) (service_by number word)
+
+abbrev pub services : (word : ℕ → ℕ) → List (ℕ × Option Service)
+services word =
+    own_services word
+    ++ list_services word
+    ++ map (λ (row : Row). (row.number, row_service word row.number (is_probe word row.number)))
+        rows
+
+-- AArch64's numbers for the calls it shares with x86.
+unfoldable pub numbers : List (ℕ × Sysno)
+numbers = [
+  (5, Sysno.setxattr),
+  (6, Sysno.lsetxattr),
+  (7, Sysno.fsetxattr),
+  (8, Sysno.getxattr),
+  (9, Sysno.lgetxattr),
+  (10, Sysno.fgetxattr),
+  (11, Sysno.listxattr),
+  (12, Sysno.llistxattr),
+  (13, Sysno.flistxattr),
+  (14, Sysno.removexattr),
+  (15, Sysno.lremovexattr),
+  (16, Sysno.fremovexattr),
+  (17, Sysno.getcwd),
+  (19, Sysno.eventfd2),
+  (20, Sysno.epoll_create1),
+  (21, Sysno.epoll_ctl),
+  (22, Sysno.epoll_pwait),
+  (23, Sysno.dup),
+  (24, Sysno.dup3),
+  (25, Sysno.fcntl),
+  (26, Sysno.inotify_init1),
+  (27, Sysno.inotify_add_watch),
+  (28, Sysno.inotify_rm_watch),
+  (29, Sysno.ioctl),
+  (30, Sysno.ioprio_set),
+  (31, Sysno.ioprio_get),
+  (32, Sysno.flock),
+  (33, Sysno.mknodat),
+  (34, Sysno.mkdirat),
+  (35, Sysno.unlinkat),
+  (36, Sysno.symlinkat),
+  (37, Sysno.linkat),
+  (38, Sysno.renameat),
+  (39, Sysno.umount2),
+  (40, Sysno.mount),
+  (41, Sysno.pivot_root),
+  (43, Sysno.statfs),
+  (44, Sysno.fstatfs),
+  (45, Sysno.truncate),
+  (46, Sysno.ftruncate),
+  (47, Sysno.fallocate),
+  (48, Sysno.faccessat),
+  (49, Sysno.chdir),
+  (50, Sysno.fchdir),
+  (51, Sysno.chroot),
+  (52, Sysno.fchmod),
+  (53, Sysno.fchmodat),
+  (54, Sysno.fchownat),
+  (55, Sysno.fchown),
+  (56, Sysno.openat),
+  (57, Sysno.close),
+  (58, Sysno.vhangup),
+  (59, Sysno.pipe2),
+  (60, Sysno.quotactl),
+  (61, Sysno.getdents64),
+  (62, Sysno.lseek),
+  (63, Sysno.read),
+  (64, Sysno.write),
+  (65, Sysno.readv),
+  (66, Sysno.writev),
+  (67, Sysno.pread64),
+  (68, Sysno.pwrite64),
+  (69, Sysno.preadv),
+  (70, Sysno.pwritev),
+  (71, Sysno.sendfile),
+  (72, Sysno.pselect6),
+  (73, Sysno.ppoll),
+  (74, Sysno.signalfd4),
+  (76, Sysno.splice),
+  (77, Sysno.tee),
+  (78, Sysno.readlinkat),
+  (79, Sysno.newfstatat),
+  (80, Sysno.fstat),
+  (81, Sysno.sync),
+  (82, Sysno.fsync),
+  (83, Sysno.fdatasync),
+  (84, Sysno.sync_file_range),
+  (85, Sysno.timerfd_create),
+  (86, Sysno.timerfd_settime),
+  (87, Sysno.timerfd_gettime),
+  (88, Sysno.utimensat),
+  (90, Sysno.capget),
+  (91, Sysno.capset),
+  (92, Sysno.personality),
+  (93, Sysno.exit),
+  (94, Sysno.exit_group),
+  (95, Sysno.waitid),
+  (96, Sysno.set_tid_address),
+  (97, Sysno.unshare),
+  (98, Sysno.futex),
+  (99, Sysno.set_robust_list),
+  (100, Sysno.get_robust_list),
+  (101, Sysno.nanosleep),
+  (102, Sysno.getitimer),
+  (103, Sysno.setitimer),
+  (107, Sysno.timer_create),
+  (108, Sysno.timer_gettime),
+  (109, Sysno.timer_getoverrun),
+  (110, Sysno.timer_settime),
+  (111, Sysno.timer_delete),
+  (112, Sysno.clock_settime),
+  (113, Sysno.clock_gettime),
+  (114, Sysno.clock_getres),
+  (115, Sysno.clock_nanosleep),
+  (116, Sysno.syslog),
+  (118, Sysno.sched_setparam),
+  (119, Sysno.sched_setscheduler),
+  (120, Sysno.sched_getscheduler),
+  (121, Sysno.sched_getparam),
+  (122, Sysno.sched_setaffinity),
+  (123, Sysno.sched_getaffinity),
+  (124, Sysno.sched_yield),
+  (125, Sysno.sched_get_priority_max),
+  (126, Sysno.sched_get_priority_min),
+  (127, Sysno.sched_rr_get_interval),
+  (128, Sysno.restart_syscall),
+  (129, Sysno.kill),
+  (130, Sysno.tkill),
+  (131, Sysno.tgkill),
+  (132, Sysno.sigaltstack),
+  (133, Sysno.rt_sigsuspend),
+  (134, Sysno.rt_sigaction),
+  (135, Sysno.rt_sigprocmask),
+  (136, Sysno.rt_sigpending),
+  (137, Sysno.rt_sigtimedwait),
+  (138, Sysno.rt_sigqueueinfo),
+  (139, Sysno.rt_sigreturn),
+  (140, Sysno.setpriority),
+  (141, Sysno.getpriority),
+  (143, Sysno.setregid),
+  (144, Sysno.setgid),
+  (145, Sysno.setreuid),
+  (146, Sysno.setuid),
+  (147, Sysno.setresuid),
+  (148, Sysno.getresuid),
+  (149, Sysno.setresgid),
+  (150, Sysno.getresgid),
+  (151, Sysno.setfsuid),
+  (152, Sysno.setfsgid),
+  (153, Sysno.times),
+  (154, Sysno.setpgid),
+  (155, Sysno.getpgid),
+  (156, Sysno.getsid),
+  (157, Sysno.setsid),
+  (158, Sysno.getgroups),
+  (159, Sysno.setgroups),
+  (160, Sysno.uname),
+  (161, Sysno.sethostname),
+  (162, Sysno.setdomainname),
+  (163, Sysno.getrlimit),
+  (164, Sysno.setrlimit),
+  (165, Sysno.getrusage),
+  (166, Sysno.umask),
+  (167, Sysno.prctl),
+  (168, Sysno.getcpu),
+  (169, Sysno.gettimeofday),
+  (170, Sysno.settimeofday),
+  (171, Sysno.adjtimex),
+  (172, Sysno.getpid),
+  (173, Sysno.getppid),
+  (174, Sysno.getuid),
+  (175, Sysno.geteuid),
+  (176, Sysno.getgid),
+  (177, Sysno.getegid),
+  (178, Sysno.gettid),
+  (179, Sysno.sysinfo),
+  (180, Sysno.mq_open),
+  (181, Sysno.mq_unlink),
+  (182, Sysno.mq_timedsend),
+  (183, Sysno.mq_timedreceive),
+  (184, Sysno.mq_notify),
+  (185, Sysno.mq_getsetattr),
+  (186, Sysno.msgget),
+  (187, Sysno.msgctl),
+  (188, Sysno.msgrcv),
+  (189, Sysno.msgsnd),
+  (190, Sysno.semget),
+  (191, Sysno.semctl),
+  (192, Sysno.semtimedop),
+  (193, Sysno.semop),
+  (194, Sysno.shmget),
+  (195, Sysno.shmctl),
+  (196, Sysno.shmat),
+  (197, Sysno.shmdt),
+  (198, Sysno.socket),
+  (199, Sysno.socketpair),
+  (200, Sysno.bind),
+  (201, Sysno.listen),
+  (202, Sysno.accept),
+  (203, Sysno.connect),
+  (204, Sysno.getsockname),
+  (205, Sysno.getpeername),
+  (206, Sysno.sendto),
+  (207, Sysno.recvfrom),
+  (208, Sysno.setsockopt),
+  (209, Sysno.getsockopt),
+  (210, Sysno.shutdown),
+  (211, Sysno.sendmsg),
+  (212, Sysno.recvmsg),
+  (213, Sysno.readahead),
+  (214, Sysno.brk),
+  (215, Sysno.munmap),
+  (216, Sysno.mremap),
+  (217, Sysno.add_key),
+  (218, Sysno.request_key),
+  (219, Sysno.keyctl),
+  (220, Sysno.clone),
+  (221, Sysno.execve),
+  (222, Sysno.mmap),
+  (223, Sysno.fadvise64),
+  (226, Sysno.mprotect),
+  (227, Sysno.msync),
+  (228, Sysno.mlock),
+  (229, Sysno.munlock),
+  (230, Sysno.mlockall),
+  (231, Sysno.munlockall),
+  (232, Sysno.mincore),
+  (233, Sysno.madvise),
+  (235, Sysno.mbind),
+  (236, Sysno.get_mempolicy),
+  (237, Sysno.set_mempolicy),
+  (240, Sysno.rt_tgsigqueueinfo),
+  (242, Sysno.accept4),
+  (243, Sysno.recvmmsg),
+  (260, Sysno.wait4),
+  (261, Sysno.prlimit64),
+  (264, Sysno.name_to_handle_at),
+  (266, Sysno.clock_adjtime),
+  (267, Sysno.syncfs),
+  (268, Sysno.setns),
+  (269, Sysno.sendmmsg),
+  (270, Sysno.process_vm_readv),
+  (271, Sysno.process_vm_writev),
+  (272, Sysno.kcmp),
+  (274, Sysno.sched_setattr),
+  (275, Sysno.sched_getattr),
+  (276, Sysno.renameat2),
+  (277, Sysno.seccomp),
+  (278, Sysno.getrandom),
+  (279, Sysno.memfd_create),
+  (281, Sysno.execveat),
+  (283, Sysno.membarrier),
+  (284, Sysno.mlock2),
+  (285, Sysno.copy_file_range),
+  (286, Sysno.preadv2),
+  (287, Sysno.pwritev2),
+  (289, Sysno.pkey_alloc),
+  (291, Sysno.statx),
+  (293, Sysno.rseq),
+  (424, Sysno.pidfd_send_signal),
+  (428, Sysno.open_tree),
+  (429, Sysno.move_mount),
+  (430, Sysno.fsopen),
+  (431, Sysno.fsconfig),
+  (432, Sysno.fsmount),
+  (433, Sysno.fspick),
+  (434, Sysno.pidfd_open),
+  (435, Sysno.clone3),
+  (436, Sysno.close_range),
+  (437, Sysno.openat2),
+  (438, Sysno.pidfd_getfd),
+  (439, Sysno.faccessat2),
+  (441, Sysno.epoll_pwait2),
+  (442, Sysno.mount_setattr),
+  (443, Sysno.quotactl_fd),
+  (444, Sysno.landlock_create_ruleset),
+  (445, Sysno.landlock_add_rule),
+  (446, Sysno.landlock_restrict_self),
+  (449, Sysno.futex_waitv),
+  (450, Sysno.set_mempolicy_home_node),
+  (451, Sysno.cachestat),
+  (452, Sysno.fchmodat2),
+  (457, Sysno.statmount),
+  (458, Sysno.listmount),
+  (459, Sysno.lsm_get_self_attr),
+  (461, Sysno.lsm_list_modules),
+  (462, Sysno.mseal),
+  (463, Sysno.setxattrat),
+  (464, Sysno.getxattrat),
+  (465, Sysno.listxattrat),
+  (466, Sysno.removexattrat),
+  (467, Sysno.open_tree_attr),
+  (468, Sysno.file_getattr),
+  (469, Sysno.file_setattr)
+]
+
+abbrev pub x86_number : (number : ℕ) → Option ℕ
+x86_number n = bind (find (λ (it : ℕ × Sysno). eqb it.0 n) numbers) λ it. some (number it.1)
+
+abbrev pub service_of_call : Registers → Option Service
+service_of_call registers =
+    bind (x86_number (reg registers 8)) λ wanted.
+    bind (find (λ (row : ℕ × Option Service). eqb row.0 wanted) (services (reg registers)))
+      λ row. row.1
+
+abbrev pub has_byte : Image → (address byte : ℕ) → Bool
+has_byte image address byte = in_range image.code address && elim (image.bytes address) [
+  | some it ↦ eqb it byte
+  | none ↦ false
+]
+
+abbrev pub has_code : Image → (start : ℕ) → List ℕ → Bool
+has_code _ _ [] = true
+has_code image start (first ∷ rest) = has_byte image start first && has_code image (start + 1) rest
+
+-- The new action lies among the code, and its handler is SIG_IGN.
+abbrev pub has_settings : Image → Service → Bool
+has_settings image (sets_up settings) = has_code image settings.start [ 1, 0, 0, 0, 0, 0, 0, 0 ]
+has_settings _ _ = true
+
+abbrev pub checked_call : Image → Registers → Option Service
+checked_call image registers =
+    bind (service_of_call registers) λ service. only_if (has_settings image service) service
+
+-- The next instruction is `svc #0`, `udf #0` or `brk #0`.
+unfoldable pub service_at : Image → Registers → Option Service
+service_at image registers =
+    let pc = Bits.toNat registers.pc in
+    cond (has_code image pc [ 0x01, 0x00, 0x00, 0xd4 ]) (checked_call image registers)
+      (cond (has_code image pc [ 0x00, 0x00, 0x00, 0x00 ]) (some (ends_process panicked))
+        (only_if (has_code image pc [ 0x00, 0x00, 0x20, 0xd4 ]) (ends_process overflowed)))
+
+-- Linux returns past the `svc` with the result in x0, and keeps every other register.
+pub record Resumes (before : Registers) (result : ℤ) (after : Registers) : Type 0 where
+  pub is_next : Bits.toNat after.pc ≡ Bits.toNat before.pc + 4
+  pub has_result : from_bits i64 (reg after 0) ≡ result
+  pub keeps_others : (index : ℕ) → index < 31
+      → after.regs (Bits.ofNat 5 (index + 1)) ≡ before.regs (Bits.ofNat 5 (index + 1))
+  pub keeps_sp : after.sp ≡ before.sp
+  pub keeps_vectors : after.vregs ≡ before.vregs
+  pub keeps_flags : after.pstate ≡ before.pstate
+  pub keeps_thread_pointer : after.tpidr ≡ before.tpidr
+
+-- The child starts on the stack that x1 names, as if the call had given zero. It keeps the
+-- parent's tpidr_el0 until it sets its own.
+abbrev pub Forks : (parent child : Registers) → Type 0
+Forks parent child = Resumes (record parent { sp = parent.regs (Bits.ofNat 5 1) }) (pos 0) child
+
+abbrev pub aarch64_kernel : (abi : Abi) → Image → Kernel (aarch64 abi)
+aarch64_kernel _ image = record {
+  service_at = service_at image;
+  Resumes = Resumes;
+  Forks = Forks;
+}
+
+-- The runtime's calls get the x86 rows they mean.
+pub runtime_numbers :
+    (x86_number 222 ≡ some 9) × (x86_number 215 ≡ some 11) × (x86_number 134 ≡ some 13)
+    × (x86_number 135 ≡ some 14) × (x86_number 124 ≡ some 24) × (x86_number 216 ≡ some 25)
+    × (x86_number 233 ≡ some 28) × (x86_number 220 ≡ some 56) × (x86_number 93 ≡ some 60)
+    × (x86_number 179 ≡ some 99) × (x86_number 98 ≡ some 202) × (x86_number 94 ≡ some 231)
+    × (x86_number 261 ≡ some 302) × (x86_number 64 ≡ some 1)
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+runtime_numbers =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- AArch64's 97 is unshare, not x86's getrlimit.
+pub not_getrlimit : x86_number 97 ≡ some 272
+unfolding numbers number RattleCallTable.Abi.Sysno.numbers
+not_getrlimit = refl
