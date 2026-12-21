@@ -274,8 +274,13 @@ byte-specific proofs and rerun the native tests on the new file.
    native header loads and the address and length calculations through
    this syscall and back to the keep epilogue. This assumes readable
    header words and the mapped allocation geometry at the end of the
-   scan. The band classifiers and preservation of the complete saved
-   frame across the unmap for the final keep return remain open.
+   scan. When the unmapped range is disjoint from the saved frame,
+   the proof continues through register restoration and returns to
+   the actual caller. The cache-band proofs check all 24 unsigned
+   comparisons and all 18 terminal index assignments. The composed
+   upper and lower decision trees start after the dedicated zero and
+   one tests. Connecting those entry tests and carrying the full
+   allocator invariants from the caller remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes

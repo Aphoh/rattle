@@ -295,4 +295,10 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.KeepUnmapMetadata.prepares_metadata_unmap \
     --show ZipGraceChecksumBlock.KeepUnmapMetadata.unmaps_displaced_allocation \
     --show ZipGraceChecksumBlock.KeepDisplaced.disposes_cache_displacement \
+    --show ZipGraceChecksumBlock.KeepDisplaced.returns_after_cache_displacement \
+    --show ZipGraceChecksumBlock.KeepBandGate.tests_cache_band \
+    --show ZipGraceChecksumBlock.KeepBandLeaf.installs_cache_band \
+    --show ZipGraceChecksumBlock.KeepBandTree.runs_band_tree \
+    --show ZipGraceChecksumBlock.KeepBandTree.upper_tree \
+    --show ZipGraceChecksumBlock.KeepBandTree.lower_tree \
     "$ANTT_CACHE_DIR"
