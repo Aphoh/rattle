@@ -2,26 +2,30 @@
 from AArch64.Linux.Abi use PageSize, k64
 from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Load use Launch, launchOk
-from AArch64.Linux.Process use Free, LinuxState
+from AArch64.Linux.Process use Free, LinuxState, inRange
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, p_step, singleProcWith
 from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, cellPerm, vmMetaUnit
+from AArch64.Proofs.Mem use Outside
+from Arm64.Mapped use hf_of
 from AArch64.Proofs.Sym use add_assoc, gam, steps_app
 from AArch64.State use Running
 from GraceZipElf.Fresh use image
 from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
 from X86.Base.Bits use Bits, toNat
-from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from X86.Init use addBits, addNat, subNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use X86.Std.BitVec
-from std.Bool use true
+from native.Bool use ltb
+from X86.Proofs.Basics use by_cases
+from std.Bool use false≢true, true
 from std.List use List
 from std.Option use some
 from std.Path use ap, sym, ◌≡◌, ◌∙◌
 from ZipGraceAfterFirstAllocator use map_return
 from ZipGraceFirstHeapMap use MmapReady, frame_size, process_first_mmap_success, request_bytes
-from ZipGraceHeapMapAny.Path use arbitrary_map_body_returns
+from ZipGraceHeapMapAny.Path use arbitrary_map_body_returns, header_end
 from ZipGraceHeapMapAny.Placement use admitted_alignment, fresh_header_byte, header_admission, writable_was_used
 from ZipGraceHeapMapAny.Sizing use BodyStack
-from ZipGraceHeapMapAny.Vector use makes_vector
+from ZipGraceHeapMapAny.Vector use makes_vector_with_cells
 from ZipGraceHeapMapReturn use mmap_reply, reply_preserves_bytes, reply_text, successful_syscall_returns
 from ZipGraceHeapMapReturn.Body use at_sizing, branches_on_pointer, sizing_endpoint
 from ZipGraceHeapMapReturn.Vector use VectorFrame, vector_pc
@@ -74,13 +78,59 @@ keeps_stack_word s a r fr f i within =
               BitVec.ext _ _ (grind (BitVec.toNat_lt s.sp, within, small)) in
           rw equal (keeps_stack_byte s a r fr f (i + k) (omega (within, small))))
 
-pub process_builds_input_vector_at :
+-- The end word in the 16-byte header lies immediately before this aligned
+-- payload. The release code uses its distance from the payload address.
+abbrev pub input_end : Bits 64 → Bits 64
+input_end base = base - 8 # 64
+
+pub record HeaderMemory (s : LinuxState) (base : Bits 64) : Type 0 where
+    pub aligned : toNat base % 16 ≡ 0
+    pub room : 64 ≤ toNat base
+    pub roof : toNat base + 1048512 ≤ 2 ^ 48
+    pub word : Mem-read64 s.mem (input_end base) - base ≡ 1048512 # 64
+    pub writable : (i : ℕ) → i < 8 → Mem-perm s.mem (input_end base + i # 64) ≡ some Perm-rw
+
+abbrev pub HeaderSeparate : LinuxState → Bits 64 → Type 0
+HeaderSeparate call base = (i : ℕ) → i < 8 → Outside (call.sp - 16 # 64) 1832 (input_end base + i # 64)
+
+pub move_header :
+    (s t : LinuxState) → (base : Bits 64) → HeaderMemory s base →
+    ((i : ℕ) → i < 8 → t.mem.cells (input_end base + i # 64) ≡ s.mem.cells (input_end base + i # 64)) →
+    HeaderMemory t base
+unfolding Mem-perm
+move_header s t base from_header keep = record {
+    aligned = from_header.aligned; room = from_header.room; roof = from_header.roof;
+    word = ap (λ v. v - base) (read64_agree t.mem s.mem (input_end base) keep) ∙ from_header.word;
+    writable = λ i h. ap cellPerm (keep i h) ∙ from_header.writable i h;
+}
+
+-- Derive disjointness from the free mapping and the caller's mapped stack.
+-- No ordering between the mapping and stack is needed.
+header_outside_stack :
+    (s : LinuxState) → (a : Bits 64) → Free s a request_bytes → BeforeAnyReply s →
+    (q : LinuxState) → q.sp ≡ s.sp + frame_size # 64 → HeaderSeparate q (a + 64 # 64)
+unfolding inRange BitVec.add BitVec.sub BitVec.ofNat BitVec.toNat
+header_outside_stack s a free f q sp i small =
+    let b = input_end (a + 64 # 64) + i # 64 in
+    let b_nat : toNat b ≡ toNat a + 56 + i = grind only (free.1, small) in
+    let fresh = hf_of s.mem request_bytes a (omega free.1) free.2 b (grind only (b_nat, small)) in
+    let j = (toNat b + 2 ^ 64 - toNat s.sp) % 2 ^ 64 in
+    by_cases (ltb j stack_bytes)
+      (λ inside.
+        let bound : j < stack_bytes = grind only inside in
+        let at : s.sp + j # 64 ≡ b = BitVec.ext _ _ (grind only (b_nat, f.roof, bound, free.1, small)) in
+        let used = writable_was_used s b (rw (sym at) (f.stack j bound)) in
+        absurd (false≢true (sym used ∙ fresh)))
+      (λ out. grind only (out, ap toNat sp, b_nat, free.1, small, f.roof, f.above_text))
+
+pub process_builds_input_vector_with_header :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) → (a : Bits 64) →
     (r : MmapReady s) → Free s a request_bytes → TextIntact l s → BeforeAnyReply s →
     (q : LinuxState) × (events : List KernelEvent) ×
       ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × InputVector s q a × TextIntact l q
+      × HeaderMemory q (a + 64 # 64) × HeaderSeparate q (a + 64 # 64)
 unfolding Mem-perm BitVec.add BitVec.sub BitVec.ofNat BitVec.toNat cellPerm
-process_builds_input_vector_at l ok mask s a r free text f =
+process_builds_input_vector_with_header l ok mask s a r free text f =
     let mw = successful_syscall_returns {svc = NoSvc} l ok s a r free text f.aligned f.above_text in
     let helper_text : TextIntact l mw.0 = λ b lo hi.
         ap (λ m. m.cells b) mw.6 ∙ reply_text l ok s a r free text b lo hi in
@@ -124,9 +174,25 @@ process_builds_input_vector_at l ok mask s a r free text f =
         slot = ret.6 ∙ word 432 omega ∙ f.vector_slot ∙
             add_assoc s.sp (frame_size # 64) (0x700 # 64) ∙ sym (ap (λ z. z + 0x700 # 64) main_sp);
     } in
-    let vec = makes_vector {svc = NoSvc} l ok ret.0 (a + 64 # 64) (grind free.1) ret.2 ret.3 ret.5 ret.9 vframe in
+    let vec = makes_vector_with_cells {svc = NoSvc} l ok ret.0 (a + 64 # 64) (grind free.1) ret.2 ret.3 ret.5 ret.9 vframe in
     let pure = lift_pure_running mask (steps_app mw.1 (steps_app branches (steps_app ret.1 vec.1))) vec.3 in
     let vector_sp = vec.4 ∙ main_sp in
+    let separate = header_outside_stack s a free f vec.0 vector_sp in
+    let base = a + 64 # 64 in
+    let address : input_end base ≡ header_end a = BitVec.ext _ _ (grind only free.1) in
+    let header : HeaderMemory vec.0 base = record {
+        aligned = grind only (free.1, admitted_alignment s a f.page free);
+        room = grind only free.1; roof = grind only free.1;
+        word = ap (λ v. v - base) (read64_agree vec.0.mem ret.0.mem (input_end base) (λ i h.
+            vec.11 (input_end base + i # 64)
+                (grind only (separate i h, main_sp_nat, ap toNat vec.4, f.above_text, f.roof,
+                    BitVec.toNat_lt (input_end base + i # 64)))) ∙ ap (Mem-read64 ret.0.mem) address ∙ ret.8)
+            ∙ BitVec.ext _ _ (grind only free.1);
+        writable = λ i small.
+            let target = input_end base + i # 64 in
+            vec.9 target ∙ ret.10 target ∙ ap (λ m. Mem-perm m target) mem ∙
+                ap cellPerm (fresh_header_byte s a target r free (grind only (free.1, small)) (grind only (free.1, small)));
+    } in
     (vec.0, _, p_step (process_first_mmap_success mask s a r free) pure.1, record {
       pc = vec.2; running = vec.3; sp = vector_sp;
       slot = vec.5 ∙ sym (ap (λ z. z + 0x700 # 64) vec.4);
@@ -141,4 +207,14 @@ process_builds_input_vector_at l ok mask s a r free text f =
           let same : target ≡ w.sp + (448 + i) # 64 =
               BitVec.ext _ _ (grind (ap toNat vector_sp, ap toNat sp, f.roof, f.above_text, small)) in
           vec.9 target ∙ ret.10 target ∙ ap (Mem-perm w.mem) same ∙ same_perm (448 + i) (omega small);
-    }, vec.10)
+    }, vec.10, header, separate)
+
+pub process_builds_input_vector_at :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) → (a : Bits 64) →
+    (r : MmapReady s) → Free s a request_bytes → TextIntact l s → BeforeAnyReply s →
+    (q : LinuxState) × (events : List KernelEvent) ×
+      ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × InputVector s q a × TextIntact l q
+process_builds_input_vector_at l ok mask s a r free text f =
+    let (q, events, path, vector, intact, _, _) =
+        process_builds_input_vector_with_header l ok mask s a r free text f in
+    (q, events, path, vector, intact)

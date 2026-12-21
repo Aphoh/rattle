@@ -49,6 +49,10 @@ project(
 )
 format_mount = {"Rattle.format.specs": "../format"}
 project(
+    "common-runs", "Rattle.common.specs", {}, rattle / "examples/zlib/common/specs", ["Runs.antt"],
+    "pub mod Runs\n",
+)
+project(
     "checksum", "Rattle.checksum.specs", format_mount,
     rattle / "third_party/adler2/checksum/specs", ["Lib.antt", "Labels.antt"],
 )

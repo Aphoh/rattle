@@ -1386,3 +1386,32 @@ Both kernels passed 120,727 items and 1,049 axiom-free audits in the
 integrated replay. The optional mixed-thread replay passed 105,767 items
 and 61 axiom-free audits in both kernels. These use the same fixed ELF
 and the existing 64 KiB Grace fixture receipts.
+
+The cold bin-81 proof now connects the linked medium constructor at
+0x425c44 to first-page activation at 0x42cff4. It checks the original
+mmap, the direct aligned result or an unmap and adjusted mmap, the
+segment ABI return, all four initialized headers, and selection of
+the first page for 20,480-byte blocks. Mapping success and admissible
+placement are explicit. The same ELF's local 4 KiB native trace in
+zip-grace/fixture/mixed-cold-medium.log records the retry route. The
+64 KiB Grace evidence uses the unchanged ELF and its earlier fixtures.
+The warm bin-87 proof separately reaches the refill caller at 0x422588
+after resetting and publishing the second page. The cold first-page
+block reset and both block returns are the subsequent connections.
+
+The launch proof now carries the actual input allocator's readable
+end-header word and all 17 writable input bytes through the two modeled
+stdin replies to decoder entry. It establishes the header distance of
+1,048,512 bytes directly from the linked stores. The decoder allocator
+entry still uses explicit decoder stack headroom and buffer separation.
+
+The actual dynamic header run tables match the codec's base and
+extra-bit lists in the ELF and at load time. The wide reader path checks
+eight native byte loads, reservoir updates and the first packed HCLEN
+root lookup, and proves the resulting symbol obeys the codec relation.
+It requires a populated root table and sufficient input bytes.
+The native root fill invariant and short reader path remain open.
+
+The integrated replay passed 121,359 items and 1,086 named axiom-free
+audits in both kernels. The optional mixed-thread replay passed
+105,821 items and 61 named axiom-free audits in both kernels.

@@ -23,13 +23,13 @@ from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 from ZipGraceFirstHeapMap use MapHeadroom, frame_size, request_bytes
 from ZipGraceHeapMapAny.Placement use writable_was_used
-from ZipGraceHeapMapAny.Success use process_builds_input_vector_at
+from ZipGraceHeapMapAny.Success use HeaderMemory, HeaderSeparate, move_header, process_builds_input_vector_with_header
 from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap, process_launch_prepared_request
 from ZipGraceImage use executable_cells
 from ZipGraceLaunchMain use LaunchMainReady
 from ZipGraceProcessStartup use NoSvc, launch_mask, lift_pure_running
 from ZipGraceReadArgs use selected_buffer
-from ZipGraceReadArgs.InputStart use InitialVector, vector_requests_first_read
+from ZipGraceReadArgs.InputStart use InitialVector, vector_requests_first_read_with_cells
 from ZipGraceReadArgs.Decode use DecoderEntry
 from ZipGraceReadArgs.Growth use GrowthRequest, full_vector_requests_growth, initial_capacity
 from ZipGraceReadArgs.Loop use can_read
@@ -59,14 +59,15 @@ pub record WaitingInput (l : Launch) (trap : LinuxState) (base : Bits 64) : Type
     pub descriptor : ReadDescriptor call base (524288 # 64) (524288 # 64)
     pub width : toNat base + 524288 ≤ 2 ^ 64
 
-pub mapped_vector_requests_read :
+pub mapped_vector_requests_read_with_header :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) →
     (a : Bits 64) → PreparedRequest l s → Free s a request_bytes →
     (trap : LinuxState) × (events : List KernelEvent) ×
-        ProcSteps (singleProcWith mask s) events (reading mask trap) × WaitingInput l trap (a + 64 # 64)
+        ProcSteps (singleProcWith mask s) events (reading mask trap) × (waiting : WaitingInput l trap (a + 64 # 64))
+        × HeaderMemory trap (a + 64 # 64) × HeaderSeparate waiting.call (a + 64 # 64)
 unfolding Mem-readSized BitVec.toNat BitVec.ofNat AArch64.Linux.Load.start isFree
-mapped_vector_requests_read l ok mask s a r free =
-    let v = process_builds_input_vector_at l ok mask s a r.mmap free r.text r.frame in
+mapped_vector_requests_read_with_header l ok mask s a r free =
+    let v = process_builds_input_vector_with_header l ok mask s a r.mmap free r.text r.frame in
     let q = v.0 in
     let f = r.frame in
     let b = a + 64 # 64 in
@@ -78,7 +79,7 @@ mapped_vector_requests_read l ok mask s a r free =
         stack = v.3.caller_permissions; read_stack = v.3.lower_pair_permissions;
         descriptor = v.3.slot; pointer = v.3.address; reserved = v.3.length; capacity = v.3.capacity;
     } in
-    let read = vector_requests_first_read mask l ok q v.3.pc v.3.running v.4 b initial in
+    let read = vector_requests_first_read_with_cells mask l ok q v.3.pc v.3.running v.4 b initial in
     let call = read.0 in
     let caller_sp = read.5 ∙ v.3.sp in
     let exact_address = λ (i : ℕ) (small : i < 1832).
@@ -100,7 +101,37 @@ mapped_vector_requests_read l ok mask s a r free =
     (read.1, _, procSteps_trans v.2 read.3,
         record { call = call; read = read.4; caller = read.6 room; separate = separate;
           writable = λ i small. read.7 (b + i # 64) ∙ v.3.payload_permissions i small;
-          descriptor = read.8; width = grind (free.1, toNat_add a (64 # 64)) })
+          descriptor = read.8; width = grind (free.1, toNat_add a (64 # 64)) },
+        move_header q read.1 b v.5 (λ i h. read.9 room _ (v.6 i h)),
+        λ i h. rw read.5 (v.6 i h))
+
+pub mapped_vector_requests_read :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) → (s : LinuxState) →
+    (a : Bits 64) → PreparedRequest l s → Free s a request_bytes →
+    (trap : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask s) events (reading mask trap) × WaitingInput l trap (a + 64 # 64)
+mapped_vector_requests_read l ok mask s a r free =
+    let (trap, events, path, waiting, _, _) = mapped_vector_requests_read_with_header l ok mask s a r free in
+    (trap, events, path, waiting)
+
+pub launch_requests_read_with_header :
+    (l : Launch) → launchOk k64 image l ≡ true → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → (a : Bits 64) × Free s a request_bytes) →
+    (out : ProcessState) × (events : List KernelEvent) × ProcSteps (startProcess k64 image l) events out ×
+        (((trap : LinuxState) × (a : Bits 64) × (out ≡ reading (launch_mask l) trap) ×
+          (waiting : WaitingInput l trap (a + 64 # 64)) × HeaderMemory trap (a + 64 # 64) × HeaderSeparate waiting.call (a + 64 # 64))
+        ⊎ ((s : LinuxState) × (out ≡ singleProcWith (launch_mask l) s) × StartupTrap s))
+launch_requests_read_with_header l ok bytes count headroom place =
+    let first = process_launch_prepared_request l ok bytes count headroom in
+    let mask = launch_mask l in
+    elim first.5 [
+      inl ready ↦
+        let chosen = place first.0 ready in
+        let input = mapped_vector_requests_read_with_header l ok mask first.0 chosen.0 ready chosen.1 in
+        (reading mask input.0, _, procSteps_trans first.2 input.2, inl (input.0, chosen.0, refl, input.3, input.4, input.5))
+    | inr trapped ↦ (singleProcWith mask first.0, first.1, first.2, inr (first.0, refl, trapped))
+    ]
 
 pub launch_requests_read_at :
     (l : Launch) → launchOk k64 image l ≡ true → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
@@ -110,15 +141,11 @@ pub launch_requests_read_at :
         (((trap : LinuxState) × (a : Bits 64) × (out ≡ reading (launch_mask l) trap) × WaitingInput l trap (a + 64 # 64))
         ⊎ ((s : LinuxState) × (out ≡ singleProcWith (launch_mask l) s) × StartupTrap s))
 launch_requests_read_at l ok bytes count headroom place =
-    let first = process_launch_prepared_request l ok bytes count headroom in
-    let mask = launch_mask l in
-    elim first.5 [
-      inl ready ↦
-        let chosen = place first.0 ready in
-        let input = mapped_vector_requests_read l ok mask first.0 chosen.0 ready chosen.1 in
-        (reading mask input.0, _, procSteps_trans first.2 input.2, inl (input.0, chosen.0, refl, input.3))
-    | inr trapped ↦ (singleProcWith mask first.0, first.1, first.2, inr (first.0, refl, trapped))
-    ]
+    let (out, events, path, result) = launch_requests_read_with_header l ok bytes count headroom place in
+    (out, events, path, elim result [
+        inl reached ↦ inl (reached.0, reached.1, reached.2, reached.3)
+      | inr trapped ↦ inr trapped
+    ])
 
 pub resume_first_read :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →

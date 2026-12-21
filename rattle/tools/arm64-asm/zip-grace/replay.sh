@@ -835,6 +835,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodeSortingInput.prepares_fixed_code_sorting \
     --show ZipGraceChecksumBlock.FixedCodeLengths.linked_reverse_byte \
     --show ZipGraceChecksumBlock.FixedCodeLengths.loaded_reverse_byte \
+    --show ZipGraceChecksumBlock.DynamicRunTables.linked_hclen_bases \
+    --show ZipGraceChecksumBlock.DynamicRunTables.linked_hclen_extras \
+    --show ZipGraceChecksumBlock.DynamicRunTables.loaded_hclen_base_bytes \
+    --show ZipGraceChecksumBlock.DynamicRunTables.loaded_hclen_extra_byte \
     --show ZipGraceChecksumBlock.FixedCodeSortMath.positions_distinct \
     --show ZipGraceChecksumBlock.FixedCodeSortPrefix.writes_fixed_sort_symbol \
     --show ZipGraceChecksumBlock.FixedCodeSortWire.computes_fixed_wire_word \
@@ -883,6 +887,16 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTableFillEpilogue.returns_from_fixed_table_fill \
     --show ZipGraceChecksumBlock.FixedFillEndToEnd.fills_and_returns_fixed_table \
     --show ZipGraceChecksumBlock.FixedFillRootSpec.fixed_root_resolves_word \
+    --show ZipGraceChecksumBlock.DynamicLengthRootLoad.loads_dynamic_hclen_root \
+    --show ZipGraceChecksumBlock.DynamicLengthRootDirect.follows_dynamic_direct_hclen_root \
+    --show ZipGraceChecksumBlock.DynamicLengthRoot.resolves_dynamic_hclen_root \
+    --show ZipGraceChecksumBlock.StoredRefillContract.refines_wide_reader_values \
+    --show ZipGraceChecksumBlock.DynamicLengthWideEntry.enters_hclen_symbol_wide_refill \
+    --show ZipGraceChecksumBlock.DynamicLengthWideWord.same_hclen_symbol_refill_load_words \
+    --show ZipGraceChecksumBlock.DynamicLengthWideWord.reads_hclen_symbol_wide_word \
+    --show ZipGraceChecksumBlock.DynamicLengthWideCommit.commits_hclen_wide_refill \
+    --show ZipGraceChecksumBlock.DynamicLengthWideRoot.dynamic_wide_commit_resolves_hclen_root \
+    --show ZipGraceChecksumBlock.DynamicLengthWideRead.reads_dynamic_hclen_wide_root \
     --show ZipGraceChecksumBlock.FixedFillRootSpec.fixed_root_not_sentinel \
     --show ZipGraceChecksumBlock.FixedFillRootSpec.fixed_root_symbol_unique \
     --show ZipGraceChecksumBlock.TableGuardBridge.table_restore \
@@ -1152,6 +1166,29 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedQuietReleasePair.quiet_release_pair_at \
     --show ZipGraceChecksumBlock.MixedFooterInputRelease.carries_input_release_from_footer \
     --show ZipGraceChecksumBlock.MixedFooterInputRelease.releases_mixed_buffers_from_footer \
+    --show ZipGraceChecksumBlock.FixedMediumRetryInstall.installs_returned_medium_with_stack \
+    --show ZipGraceChecksumBlock.MixedColdOutputMapReturn.cold_output_segment_after_retry \
+    --show ZipGraceChecksumBlock.MixedColdOutputMapReturn.cold_output_segment_from_aligned_map \
+    --show ZipGraceChecksumBlock.MixedColdOutputMapReturn.cold_output_prepares_page_headers \
+    --show ZipGraceChecksumBlock.MixedColdOutputPageHeaders.initializes_cold_bin81_page_headers \
+    --show ZipGraceChecksumBlock.MixedColdFirstPageTake.takes_cold_first_medium_page \
+    --show ZipGraceChecksumBlock.MixedColdFirstPageFlow.cold_bin81_takes_first_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondGeometryFlow.second_medium_page_reaches_initialization \
+    --show ZipGraceChecksumBlock.MixedWarmSecondResetFlow.resets_warm_second_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondAttach.returns_warm_second_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondConstructorReturn.returns_warm_second_page_to_refill \
+    --show ZipGraceHeapMapAny.Vector.makes_vector_with_cells \
+    --show ZipGraceHeapMapAny.Success.move_header \
+    --show ZipGraceHeapMapAny.Success.process_builds_input_vector_with_header \
+    --show ZipGraceReadArgs.InputStart.vector_requests_first_read_with_cells \
+    --show ZipGraceHeapMapFrame.ReadPath.mapped_vector_requests_read_with_header \
+    --show ZipGraceHeapMapFrame.ReadPath.launch_requests_read_with_header \
+    --show ZipGraceHeapMapFrame.RepeatPath.accumulates_one_read_with_cells \
+    --show ZipGraceHeapMapFrame.RepeatPath.accumulated_prefix_enters_decoder_with_cells \
+    --show ZipGraceHeapMapFrame.ShortInputLaunch.launch_with_exact_short_input_and_header \
+    --show ZipGraceChecksumBlock.MixedInputBacking.mapped_input_header \
+    --show ZipGraceChecksumBlock.MixedInputBacking.launch_mixed_input_with_header \
+    --show ZipGraceChecksumBlock.MixedInputBacking.launch_mixed_allocator_with_header \
     --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_literal_word \
     --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_end_word \
     --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_reference_stream \
