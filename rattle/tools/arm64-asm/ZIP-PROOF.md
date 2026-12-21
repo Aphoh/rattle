@@ -897,14 +897,29 @@ the upstream `At` witness for every populated sorted slot.
 `Table::fill`, decoder execution from launch, and whole-program thread
 exclusion remain open.
 
+## Fixed Huffman table fill
+
+The exact native decoder reaches the first fixed-table fill setup from
+`0x419798` given backed caller and heap regions and the linked read-only input.
+The call constructs the distance-number descriptor and enters `Table::fill`.
+Checked steps cover the prologue, callee-save slots, and frame-local descriptor.
+Separately, each of the eleven root widening steps calls the checked native
+copy routine and duplicates the initialized prefix. The subsequent limit read
+and cursor gate either enter symbol handling or advance to another root level.
+The bundle also checks the initial root seed, sorted symbol and reversed-code
+loads, and the two linked extra-bit arrays against the upstream specification.
+The symbol entry writes and full table fill are still open.
+
 ## Saved return addresses and thread exclusion
 
 The single-thread trace proof derives the live return-address and TLS invariants
 from launch when successful paired restores load one of 391 allowed normal
 call continuations. The static checks cover 76 paired restores. The theorem
 excludes the two inner TLS continuations from stack restore targets, where the
-required x7 value need not be available. Establishing membership of the saved
-return slot at every reachable paired restore remains open.
+required x7 value need not be available. The active-frame lemmas derive membership when intervening steps preserve the
+saved slot. Three of the 76 restore sites have an exact three-instruction
+process suffix under the saved-word, mapping, and readable-stack premises.
+Establishing membership at every reachable paired restore remains open.
 
 ## Proof artifacts
 

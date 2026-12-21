@@ -792,6 +792,23 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodePairGuards.reaches_fixed_table_fill_setup \
     --show ZipGraceChecksumBlock.FixedCodeSpecMath.spec_code \
     --show ZipGraceChecksumBlock.FixedCodeSpecMath.spec_listed_symbol \
+    --show ZipGraceChecksumBlock.FixedDecoderBeforeFill.fixed_decoder_reaches_fill_setup \
+    --show ZipGraceChecksumBlock.FixedTableFirstFillCall.calls_fixed_distance_fill \
+    --show ZipGraceChecksumBlock.FixedTableFillFrame.enters_fixed_fill_frame \
+    --show ZipGraceChecksumBlock.FixedTableFillEntry.prepares_fixed_table_fill \
+    --show ZipGraceChecksumBlock.FixedFillWidenCall.calls_fixed_fill_widen_copy \
+    --show ZipGraceChecksumBlock.FixedFillWiden.widens_fixed_root \
+    --show ZipGraceChecksumBlock.FixedFillLimitRead.loads_fixed_fill_limit \
+    --show ZipGraceChecksumBlock.FixedFillSymbolGate.tests_fixed_fill_symbol_gate \
+    --show GraceZipReturnSlotSyscalls.ActiveFrame.activate \
+    --show GraceZipReturnSlotSyscalls.ActiveFrame.span \
+    --show GraceZipReturnSlotSyscalls.ActiveFrame.discharge \
+    --show GraceZipReturnSlotSyscalls.FixedRestores.fixed_slot \
+    --show GraceZipReturnSlotSyscalls.RestoreSuffix.suffix \
+    --show ZipGraceChecksumBlock.FixedTableFillLoopEntry.enters_fixed_root_loop \
+    --show ZipGraceChecksumBlock.FixedTableFillCodeReads.reads_fixed_fill_code_field \
+    --show ZipGraceChecksumBlock.FixedTableFillCodeReads.buffers_fixed_sorted_symbol \
+    --show ZipGraceChecksumBlock.FixedFillExtras.launch_has_fixed_extras \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \
