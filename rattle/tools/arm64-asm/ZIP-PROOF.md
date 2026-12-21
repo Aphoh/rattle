@@ -925,6 +925,16 @@ establishes both exact root tables, the saved heap pair, and the caller's
 frame under explicit memory and linked extra-bit premises. The subsequent
 decoder execution and connection to launch remain open.
 
+The first empty-cache path continues through installing the pair, the
+actual `symbols` call, and the guarded 1648-byte frame and reader setup to
+the refill guard at `0x41e490`. It assumes the initial cache slot, reader
+words, caller memory and the previously stated heap and read-only memory
+premises. A separate exact native segment runs from `0x41e69c` through
+the modulo-2048 root load and direct-hit selection at `0x41e768`.
+It supplies the upstream `At` witness for the buffered word and checks
+the packed entry visible to the next instruction. The refill, consumption
+and remaining process composition are still open.
+
 ## Saved return addresses and thread exclusion
 
 The single-thread trace proof derives the live return-address and TLS invariants

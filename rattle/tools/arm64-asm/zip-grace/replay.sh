@@ -831,6 +831,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedFillPair.fills_fixed_pair_and_returns \
     --show ZipGraceChecksumBlock.FixedDecoderTablesReady.decoder_builds_fixed_tables \
     --show ZipGraceChecksumBlock.FixedDecoderTablesReady.lookup_fixed_native_root \
+    --show ZipGraceChecksumBlock.FixedDecoderCacheHandoff.installs_fixed_table_in_empty_cache \
+    --show ZipGraceChecksumBlock.FixedDecoderSymbolsCall.calls_fixed_symbols \
+    --show ZipGraceChecksumBlock.FixedDecoderFirstCall.decoder_enters_first_fixed_symbols \
+    --show ZipGraceChecksumBlock.FixedSymbolsRefillEntry.prepares_first_symbols_refill \
+    --show ZipGraceChecksumBlock.FixedDecoderIntoRefill.decoder_prepares_first_fixed_refill \
+    --show ZipGraceChecksumBlock.FixedDecoderLookupLoad.loads_fixed_decoder_root \
+    --show ZipGraceChecksumBlock.FixedDecoderLookupSelect.selects_fixed_root_hit \
+    --show ZipGraceChecksumBlock.FixedDecoderFirstLookup.decoder_takes_direct_fixed_root \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \
