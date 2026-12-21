@@ -234,10 +234,13 @@ byte-specific proofs and rerun the native tests on the new file.
    mismatched complement and a truncated payload. One native theorem now
    connects the admitted eight-byte refill through the block type,
    aligned length pair, payload capacity checks, positive-length copy
-   and decoder backedge. It checks the copied bytes and both cursors
-   with the incoming buffer, placement, bounds and phase premises still
-   explicit. Iteration across arbitrary block sequences remains open.
-   The linked `checksum::block` routine now has an entry-to-return proof for
+   and decoder backedge. Both empty and positive lengths take their
+   linked routes. The positive-length route agrees with the codec
+   parser and, for a nonfinal stored block, re-establishes the native
+   refill state and preserves the input byte list. These results
+   retain the incoming buffer, placement, bounds and phase premises.
+   Discharging those premises for arbitrary sequences of blocks and
+   checking the Huffman bodies remain open. The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
    stack pointer. The proof assumes a writable stack and an input slice

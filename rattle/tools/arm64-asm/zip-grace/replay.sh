@@ -420,4 +420,13 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.JoinedBlockHeader.fast_refill_reads_codec_header \
     --show ZipGraceChecksumBlock.StoredBlockPrefix.fast_stored_prefix_checks_lengths \
     --show ZipGraceChecksumBlock.StoredBlockComplete.completes_positive_stored_block \
+    --show ZipGraceChecksumBlock.StoredPayloadEmpty.valid_empty_lengths_reach_backedge \
+    --show ZipGraceChecksumBlock.StoredBlockComplete.prepares_stored_payload \
+    --show ZipGraceChecksumBlock.StoredBlockComplete.completes_empty_stored_block \
+    --show ZipGraceChecksumBlock.StoredBlockLoop.restores_stored_refill_invariant \
+    --show ZipGraceChecksumBlock.StoredPositiveLoop.positive_stored_block_reenters_refill \
+    --show ZipGraceChecksumBlock.StoredBlockGeometry.empty_stored_length_cursor \
+    --show ZipGraceChecksumBlock.StoredBlockGeometry.low_header_from_first_byte \
+    --show ZipGraceChecksumBlock.StoredBlockGeometry.stored_kind_from_first_byte \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.completed_stored_block_refines_codec \
     "$ANTT_CACHE_DIR"
