@@ -249,10 +249,13 @@ byte-specific proofs and rerun the native tests on the new file.
    the actual optimized `Table::new` MIR, executes its initial five
    assignments in the Rattle denotation, and proves that every byte
    of those locals agrees with the corresponding native stack bytes.
-   The proof takes
-   writable stack space and stack-limit bounds for both frames as
-   premises. Copying these arrays into the final table representation
-   and populating the decoding tables remain open.
+   The native packing proof follows the linked copy calls and inline
+   stores into the 1,552-byte stack `Code`. It checks the five packed
+   arrays against the same MIR locals and the zero symbols field.
+   The proofs take writable stack space and stack-limit bounds as
+   premises. The remaining `Table::new` work includes the step arrays,
+   aggregate return, and relation to their MIR values. Populating and
+   using the decoding tables are still open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

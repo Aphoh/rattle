@@ -453,4 +453,14 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.TableArrayRefinement.scratch_arrays_match_mir \
     --show ZipGraceChecksumBlock.TableArrayRefinement.native_code_arrays_refine_mir \
     --show ZipGraceChecksumBlock.TableArrayRefinement.fixed_huffman_arrays_refine_mir \
+    --show ZipGraceChecksumBlock.TableArrayCopy.copies_array \
+    --show ZipGraceChecksumBlock.TableBulkCopies.calls_array_copy \
+    --show ZipGraceChecksumBlock.TableBulkCopies.copies_bulk_field \
+    --show ZipGraceChecksumBlock.TableInlineCopies.copies_inline_fields \
+    --show ZipGraceChecksumBlock.TableInlineBytes.inline_used_bytes \
+    --show ZipGraceChecksumBlock.TableInlineBytes.inline_first_bytes \
+    --show ZipGraceChecksumBlock.TableInlineBytes.inline_symbols_bytes \
+    --show ZipGraceChecksumBlock.TablePackCode.packs_code \
+    --show ZipGraceChecksumBlock.TablePackedRefinement.packed_arrays_match_mir \
+    --show ZipGraceChecksumBlock.TablePackedRefinement.assembled_code_arrays_refine_mir \
     "$ANTT_CACHE_DIR"
