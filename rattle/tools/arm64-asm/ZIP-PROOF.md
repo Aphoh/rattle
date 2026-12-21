@@ -205,8 +205,10 @@ byte-specific proofs and rerun the native tests on the new file.
    with the captured source, input limit, and return buffer. Given a
    writable caller and callee frame, the proof checks the helper's
    stack-limit branch, callee saves, input reader copy, and the linked
-   call and return that zeroes all eight scratch bytes. Copying the
-   remaining input and returning the new reader are open. The
+   call and return that zeroes all eight scratch bytes. Both the fast
+   path and the helper's entry through scratch zeroing have Linux
+   process traces with a single thread and no possible syscall.
+   Copying the remaining input and returning the new reader are open. The
    linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
