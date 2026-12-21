@@ -434,11 +434,15 @@ byte-specific proofs and rerun the native tests on the new file.
    update, null next-pointer write and free-list insertion. It pops
    that same block, clears the head, advances the used count to one,
    and places the payload address in `x0` at the real epilogue entry
-   `0x422a9c`. The theorem takes the initialized page fields, writable
-   payload word, and writable caller frame as premises. Linking those
-   facts from the constructor, restoring the allocator's caller frame,
-   other allocation outcomes, whole-process thread exclusion, and
-   Huffman composition remain open.
+   `0x422a9c`. A composed process theorem now derives the linked
+   page fields and writable payload from the real constructor and its
+   admitted mmap replies. It carries the allocator's writable spill
+   frame across the calls and mapping steps. Starting with the guarded
+   constructor stack, the initially empty class-87 bin, and the caller's
+   writable spill frame, it supplies `second + 4608` in `x0`, with a
+   single live block on the initialized page. Restoring the allocator's
+   caller frame, other allocation outcomes, whole-process thread
+   exclusion, and Huffman composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

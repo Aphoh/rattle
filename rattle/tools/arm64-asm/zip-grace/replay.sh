@@ -707,6 +707,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedMediumBlockRefill.puts_first_block_in_return_register \
     --show ZipGraceChecksumBlock.FixedMediumBlockRefill.pops_first_free_block \
     --show ZipGraceChecksumBlock.FixedMediumBlockRefill.allocates_first_block_from_constructed_page \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.initialized_first_block_word \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.preserve_initial_block_words \
+    --show ZipGraceChecksumBlock.FixedMediumRetryInstall.fresh_segment_disjoint_from_frame \
+    --show ZipGraceChecksumBlock.FixedFirstMediumRetryFlow.first_page_supplies_first_allocator_block \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \
