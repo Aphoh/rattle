@@ -311,4 +311,9 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.KeepHeaderToScan.reaches_scan_from_controls \
     --show ZipGraceChecksumBlock.KeepStartScan.starts_cache_scan \
     --show ZipGraceChecksumBlock.KeepAbsorbed.keeps_without_displacement \
+    --show ZipGraceChecksumBlock.KeepAbsorbed.keeps_with_displacement \
+    --show ZipGraceChecksumBlock.LargeDropReturn.drops_large_without_displacement \
+    --show ZipGraceChecksumBlock.LargeDropReturn.drops_large_with_displacement \
+    --show ZipGraceChecksumBlock.LargeDropReturn.drops_large \
+    --show ZipGraceChecksumBlock.MainDropLarge.large_main_release \
     "$ANTT_CACHE_DIR"

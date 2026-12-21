@@ -289,9 +289,15 @@ byte-specific proofs and rerun the native tests on the new file.
    pointer, the header is readable and disjoint from the new frame,
    and the cache table is readable and writable. If the scan absorbs
    the pointer, this path restores the saved register frame and
-   returns to the original caller without a syscall. The complete
-   entry-to-return composition for a displaced pointer, the matching
-   control cases, and both main cleanup calls remain open.
+   returns to the original caller without a syscall. If a pointer
+   remains at the end of the scan, another theorem follows its header
+   into Linux unmapping and then restores the same saved frame.
+   These paths compose with large `rt_f7` and either main cleanup
+   call site through its actual return. This assumes capacity above
+   0x3f000, nonmatching controls, valid allocation metadata, and that
+   a displaced mapping excludes the relevant executable and stack
+   bytes. The matching-control cases, smaller allocations, and
+   composition of both cleanup calls with exit remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
