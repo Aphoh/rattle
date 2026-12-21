@@ -306,8 +306,13 @@ byte-specific proofs and rerun the native tests on the new file.
    prefix, both vector releases, and Linux process exit with that status.
    It takes the saved main frame and verified allocator release
    continuations as premises. The matching-control
-   cases, smaller allocations, and the establishment of the
-   deallocator premises at both calls remain open.
+   cases and the establishment of the deallocator premises at both
+   calls remain open. For capacities from 1 through 0x3f000 and byte
+   alignment, a linked proof follows the entry through the TLS cache
+   pointer load. It proves the exact pointer and native call to rt_f15
+   when the TLS slot is zero, or the entry to the nonzero cache branch.
+   The proof assumes a readable TLS slot separated from the stack.
+   The release and return after this dispatch remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
