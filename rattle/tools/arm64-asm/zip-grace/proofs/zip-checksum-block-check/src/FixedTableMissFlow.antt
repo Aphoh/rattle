@@ -1,0 +1,178 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Preserve verified table results and saved slots across the first TLS-cache miss.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree, read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Free, LinuxState, pages
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-perm, Mem-read8
+from AArch64.Proofs.Mem use add_add
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Types use Declarations
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use true
+from std.List use List
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedArenaId use id_slot
+from ZipGraceChecksumBlock.FixedArenaLocalOpen use spare_slot
+from ZipGraceChecksumBlock.FixedArenaMap use LocalMmap, mapped_bytes as arena_bytes
+from ZipGraceChecksumBlock.FixedFallbackFlow use AllocatorWord, FirstFallbackStack, InitialStartupTls
+from ZipGraceChecksumBlock.FixedFallbackTls use read16_cells_agree, read32_cells_agree
+from ZipGraceChecksumBlock.FixedMediumMapCall use medium_spare
+from ZipGraceChecksumBlock.FixedMediumMmap use MediumMmap, mapped_bytes as segment_bytes, request_bytes
+from ZipGraceChecksumBlock.FixedMediumRetry use remainder
+from ZipGraceChecksumBlock.FixedPageSweepCall use spare_page
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.FixedPairAllocationEntry use stages_tables_and_routes_allocation
+from ZipGraceChecksumBlock.FixedTableAllocationRoute use Routed, destination
+from ZipGraceChecksumBlock.FixedTableEpilogue use TableCaller, TableSaveSlots, first_fallback_entry_to_decoder_with_heap_tables, table_return, transfer_table_slots
+from ZipGraceChecksumBlock.FixedTablePair use TablePairResult
+from ZipGraceChecksumBlock.SmallCache use TLSCache
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceChecksumBlock.TableFunctionRefinement use EncodesAt
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+
+pub record FirstTableMiss (s t q : LinuxState) (caller : TableCaller) : Type 0 where
+    pub route : Routed t q (0 # 64) true
+    pub stack : q.sp ≡ s.sp
+    pub tls : q.tpidrEl0 ≡ s.tpidrEl0
+    pub page : q.os ≡ s.os
+    pub frame : InitStack q 112816
+    pub fallback : FirstFallbackStack q
+    pub saved : TableSaveSlots q caller
+    pub permissions : (b : Bits 64) → Mem-perm q.mem b ≡ Mem-perm s.mem b
+    pub low_cells : (b : Bits 64) → toNat b < 0x490000 → q.mem.cells b ≡ s.mem.cells b
+
+pub table_pair_calls_first_fallback :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (b a c s : LinuxState) → TextIntact l s → (d : Declarations) → (before : Locals) →
+    (pair : TablePairResult b a c s d before) → InitStack s 112816 → FirstFallbackStack s →
+    (caller : TableCaller) → TableSaveSlots s caller →
+    toNat s.tpidrEl0 + 32 ≤ 0x490000 → TLSCache s (0 # 64) →
+    (t q : LinuxState) × (history : List KernelEvent) ×
+    ProcSteps (singleProcWith mask s) history (singleProcWith mask q) ×
+    FirstTableMiss s t q caller × TextIntact l q ×
+    EncodesAt q q.sp pair.literal_table.bytes ×
+    EncodesAt q (q.sp + 28176 # 64) pair.distance_table.bytes
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub destination
+table_pair_calls_first_fallback l ok mask b a c s text d before pair frame below caller saved tls_low cache =
+    let lower = transfer_stack_size s s 112816 112712 omega frame refl (λ _. refl) in
+    let (t, q, native, staged, route, _, _) =
+        stages_tables_and_routes_allocation {svc = NoSvc} l ok b a c s text d before pair lower tls_low (0 # 64) cache in
+    let sp = route.sp ∙ staged.stack in
+    let limit = route.limit ∙ staged.guard in
+    let rights = λ (addr : Bits 64). route.permissions addr ∙ staged.permissions addr in
+    let low_cell = λ (addr : Bits 64) (low : toNat addr < 0x490000).
+        route.outside addr (grind only (low, frame.room, frame.roof, ap toNat staged.stack)) ∙
+        staged.outside addr (grind only (low, frame.room, frame.roof)) in
+    let slots = transfer_table_slots s q caller saved sp (route.fp ∙ staged.frame_ptr) (λ i lo hi.
+        let addr = s.sp + i # 64 in
+        route.outside addr (grind only (lo, hi, frame.roof, ap toNat staged.stack)) ∙
+        staged.outside addr (grind only (lo, hi, frame.roof))) in
+    let copy_prefix = λ (i : ℕ) (small : i < 56352).
+        let addr = s.sp + i # 64 in
+        read8_agree q.mem s.mem addr
+            (route.outside addr (grind only (small, frame.roof, ap toNat staged.stack)) ∙
+            staged.outside addr (grind only (small, frame.roof))) in
+    let literal : EncodesAt q q.sp pair.literal_table.bytes = λ i small.
+        let ptr = pair.literal_result_slot ∙ sym pair.original_stack in
+        let byte = ap (λ p. Mem-read8 q.mem (p + i # 64)) sp ∙
+            copy_prefix i (omega small) ∙ ap (λ p. Mem-read8 s.mem (p + i # 64)) (sym ptr) in
+        rw byte (pair.literal_table_preserved i small) in
+    let dist : EncodesAt q (q.sp + 28176 # 64) pair.distance_table.bytes = λ i small.
+        let ptr = pair.result_distance ∙
+            ap (λ p. p + 28176 # 64) (pair.literal_result_slot ∙ sym pair.original_stack) in
+        let byte = ap (λ p. Mem-read8 q.mem (p + 28176 # 64 + i # 64)) sp ∙
+            ap (Mem-read8 q.mem) (add_add s.sp 28176 i) ∙ copy_prefix (28176 + i) (omega small) ∙
+            ap (Mem-read8 s.mem) (sym (add_add s.sp 28176 i)) ∙
+            ap (λ p. Mem-read8 s.mem (p + i # 64)) (sym ptr) in
+        rw byte (pair.distance_table.related i small) in
+    let (events, process) = lift_pure_running mask native route.running in
+    (t, q, events, process, record {
+        route = route; stack = sp; tls = route.tp ∙ staged.tls; page = route.os ∙ staged.os;
+        frame = transfer_stack_size s q 112816 112816 omega frame sp rights;
+        fallback = record {
+            aligned = rw sp below.aligned; room = rw sp below.room; guard = rw (sp, limit) below.guard;
+            writable = λ i small. rights (q.sp - 5632 # 64 + i # 64) ∙
+                ap (λ p. Mem-perm s.mem (p - 5632 # 64 + i # 64)) sp ∙ below.writable i small;
+        };
+        saved = slots; permissions = rights; low_cells = low_cell;
+    }, (λ addr lo hi. low_cell addr (omega hi) ∙ text addr lo hi), literal, dist)
+
+pub record EncodedHeapTables (q : LinuxState) (caller : TableCaller) (block : Bits 64)
+    (b a c s : LinuxState) (d : Declarations) (before : Locals) (pair : TablePairResult b a c s d before) : Type 0 where
+    pub pc : q.pc ≡ table_return caller
+    pub running : q.status ≡ Running
+    pub value : q.regs (0 # 5) ≡ block
+    pub stack : q.sp ≡ s.sp + 112816 # 64
+    pub literal : EncodesAt q block pair.literal_table.bytes
+    pub distance : EncodesAt q (block + 28176 # 64) pair.distance_table.bytes
+
+pub table_pair_returns_mir_tables_after_first_retry :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (b a c s : LinuxState) → TextIntact l s → (d : Declarations) → (before : Locals) →
+    (pair : TablePairResult b a c s d before) → InitStack s 112816 → FirstFallbackStack s →
+    (caller : TableCaller) → TableSaveSlots s caller →
+    s.tpidrEl0 ≡ 0x47eff0 # 64 → s.os.page ≡ k64 → TLSCache s (0 # 64) → InitialStartupTls s →
+    AllocatorWord s spare_slot (0 # 64) → AllocatorWord s id_slot (1 # 64) →
+    AllocatorWord s spare_page (0 # 64) → AllocatorWord s medium_spare (0 # 64) →
+    (mid entry : LinuxState) × FirstTableMiss s mid entry caller ×
+    ((arena : Bits 64) → 0x460000 ≤ toNat arena → toNat arena + 2104 ≤ toNat (entry.sp - 5632 # 64) →
+        ((t : LinuxState) → LocalMmap t → Free t arena arena_bytes) →
+        (t : LinuxState) × MediumMmap t ×
+        ((first : Bits 64) → Free t first segment_bytes → 0 < toNat first → 0 < remainder first →
+            (retry : LinuxState) ×
+            ((second : Bits 64) → Free retry second (pages k64 (request_bytes + remainder first)) →
+                0x4383f0 ≤ toNat second → remainder second ≡ 0 →
+                toNat second + 640 ≤ toNat (entry.sp - 880 # 64) →
+                (q : LinuxState) × (events : List KernelEvent) ×
+                ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
+                EncodedHeapTables q caller (second + 4608 # 64) b a c s d before pair × TextIntact l q)))
+unfolding BitVec.toNat BitVec.ofNat BitVec.add destination
+table_pair_returns_mir_tables_after_first_retry l ok mask b a c s text d before pair frame below caller saved tp page cache tls
+    local_spare identifier page_spare retry_spare =
+    let (mid, entry, events, prefix, miss, code, literal, distance) =
+        table_pair_calls_first_fallback l ok mask b a c s text d before pair frame below caller saved (rw tp omega) cache in
+    let entry_tls : InitialStartupTls entry = record {
+        writable = λ i small. miss.permissions (0x47eff0 # 64 + i # 64) ∙ tls.writable i small;
+        head_empty = read64_agree entry.mem s.mem (0x47f000 # 64)
+            (λ i small. miss.low_cells (0x47f000 # 64 + i # 64) (grind only small)) ∙ tls.head_empty;
+        state_zero = read32_cells_agree entry.mem s.mem (0x47f030 # 64)
+            (λ i small. miss.low_cells (0x47f030 # 64 + i # 64) (grind only small)) ∙ tls.state_zero;
+        flags_zero = read16_cells_agree entry.mem s.mem (0x47f034 # 64)
+            (λ i small. miss.low_cells (0x47f034 # 64 + i # 64) (grind only small)) ∙ tls.flags_zero;
+    } in
+    let word = λ (addr value : Bits 64) (below_stack : toNat addr + 8 ≤ 0x490000) (old : AllocatorWord s addr value).
+        let updated : AllocatorWord entry addr value = record {
+            writable = λ i small. miss.permissions (addr + i # 64) ∙ old.writable i small;
+            word = read64_agree entry.mem s.mem addr (λ i small. miss.low_cells (addr + i # 64)
+                (grind only (below_stack, small))) ∙ old.word;
+        } in updated in
+    (mid, entry, miss, λ arena above below admits.
+        let (t, request, take_first) = first_fallback_entry_to_decoder_with_heap_tables
+            l ok mask entry code miss.route.pc miss.route.running (ap (λ os. os.page) miss.page ∙ page)
+            (miss.route.link refl) (miss.route.count refl) (miss.route.alignment refl) miss.fallback entry_tls (miss.tls ∙ tp)
+            (word spare_slot (0 # 64) omega local_spare) (word id_slot (1 # 64) omega identifier)
+            (word spare_page (0 # 64) omega page_spare) (word medium_spare (0 # 64) omega retry_spare)
+            arena above below admits miss.frame caller miss.saved in
+        (t, request, λ first first_free positive misaligned.
+            let (retry, take_second) = take_first first first_free positive misaligned in
+            (retry, λ second admitted high aligned lower.
+                let block = second + 4608 # 64 in
+                let (q, _, returned, heap, q_text) = take_second second admitted high aligned lower in
+                let lit : EncodesAt q block pair.literal_table.bytes = λ i small.
+                    rw (heap.bytes i (omega small)) (literal i small) in
+                let dist : EncodesAt q (block + 28176 # 64) pair.distance_table.bytes = λ i small.
+                    rw (ap (Mem-read8 q.mem) (add_add block 28176 i), heap.bytes (28176 + i) (omega small),
+                        ap (Mem-read8 entry.mem) (sym (add_add entry.sp 28176 i))) (distance i small) in
+                (q, _, procSteps_trans prefix returned, record {
+                    pc = heap.pc; running = heap.running; value = heap.value;
+                    stack = heap.stack ∙ ap (λ ptr. ptr + 112816 # 64) miss.stack;
+                    literal = lit; distance = dist;
+                }, q_text))))

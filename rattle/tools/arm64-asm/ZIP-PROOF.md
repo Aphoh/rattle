@@ -502,9 +502,15 @@ byte-specific proofs and rerun the native tests on the new file.
    stack pointer, preserves the copied heap bytes, and returns the
    pointer in `x0` at either linked decoder continuation,
    `0x419798` or `0x419d78`. A separate lemma derives the slot values
-   at the native constructor prologue. Bringing those values and the
-   launch-established TLS state to the fallback entry, and composing
-   this process trace with the full decoder, remain open.
+   at the native constructor prologue. From the already refined native
+   table results, another checked trace follows staging and the empty
+   TLS cache branch into the allocator and back to the decoder. This
+   transports the saved slots, TLS fields and allocator words from the
+   pair-result point and relates the returned heap regions to the
+   captured MIR encodings of both tables. It assumes initialized
+   runtime state and the saved slots at that point. The connection
+   from prologue and launch, other allocation outcomes, and the full
+   decoder contract remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
