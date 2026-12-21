@@ -914,7 +914,13 @@ corresponding root slot at the bit-reversed canonical word. It establishes
 the existing codec's `At` relation for that code and preserves cells outside
 the root word and the frame scratch interval. The theorem assumes the checked
 Code fields, descriptor, linked extra bits, and writable stack and table.
-Composition across all levels and the rest of the decoder remains open.
+A composite native theorem checks all eleven root levels, skips the four
+empty long-code ranges, and restores the caller's stack and saved registers
+on return from `Table::fill`. For the literal/length and distance tables, the
+root memory represents `filled_words` at width eleven. A companion proof
+shows that every root entry carries its unique upstream `At` symbol and exact
+packed fields, with no sentinel in either fixed alphabet. The connected
+`Tables::set` caller and remainder of the decoder are still open.
 
 ## Saved return addresses and thread exclusion
 
@@ -927,7 +933,8 @@ saved slot. Three of the 76 restore sites have an exact three-instruction
 process suffix under the saved-word, mapping, and readable-stack premises.
 The `Table::new` path also has a frame proof deriving its return slot from the
 actual prologue store and carrying it across the recorded write ranges.
-It assumes the admitted body trace, matching frame and footprint facts.
+The native adapter derives the slot from the checked prologue and body
+records. It assumes the body trace, matching frame and mapping premises.
 Establishing membership at every reachable paired restore remains open.
 
 ## Proof artifacts
