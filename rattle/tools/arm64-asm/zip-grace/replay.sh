@@ -301,4 +301,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.KeepBandTree.runs_band_tree \
     --show ZipGraceChecksumBlock.KeepBandTree.upper_tree \
     --show ZipGraceChecksumBlock.KeepBandTree.lower_tree \
+    --show ZipGraceChecksumBlock.KeepBandHead.tests_zero_or_one \
+    --show ZipGraceChecksumBlock.KeepBandClassify.classifies_band \
+    --show ZipGraceChecksumBlock.KeepBandEntry.prepares_scanning \
+    --show ZipGraceChecksumBlock.KeepBandEntry.sizes_and_prepares_scan \
     "$ANTT_CACHE_DIR"

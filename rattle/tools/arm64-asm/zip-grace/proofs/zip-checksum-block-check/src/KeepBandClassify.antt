@@ -1,0 +1,134 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Classify a cache size through the native small-index cases and range tree.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, vmMetaUnit
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from X86.Base.Bits use Bits
+from X86.Init use addBits, ◌#◌, ◌+◌
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from X86.Proofs.Basics use by_cases
+from ZipGraceChecksumBlock.KeepBandHead use HeadGate, HeadResult, gate_entry, gate_input, gate_target, matches, tests_zero_or_one
+    , upper_zero, upper_one, lower_zero, lower_one
+from ZipGraceChecksumBlock.KeepBandLeaf use Leaf, LeafFrame, BandIndex, entry_pc, installs_cache_band, upper_bound
+    , upper_0, upper_16, lower_0, lower_16
+from ZipGraceChecksumBlock.KeepBandTree use Search, all_on_side, terminal, terminal_side, runs_band_tree, upper_tree, lower_tree
+from ZipGraceMainEntry use TextIntact
+
+abbrev pub first_gate : Bool → HeadGate
+first_gate top = cond top upper_zero lower_zero
+
+abbrev second_gate : Bool → HeadGate
+second_gate top = cond top upper_one lower_one
+
+abbrev first_leaf : Bool → Leaf
+first_leaf top = cond top upper_0 lower_0
+
+abbrev second_leaf : Bool → Leaf
+second_leaf top = cond top upper_16 lower_16
+
+pub tree : (top : Bool) → Search (gate_input (first_gate top)) (gate_target (second_gate top) false)
+tree true = upper_tree
+tree false = lower_tree
+
+abbrev pub chosen_leaf : Bool → Bits 64 → Leaf
+chosen_leaf top value =
+    cond (matches (first_gate top) value) (first_leaf top)
+        (cond (matches (second_gate top) value) (second_leaf top) (terminal (tree top) value))
+
+layout_agrees : (top : Bool) →
+    (gate_target (first_gate top) true ≡ entry_pc (first_leaf top)) ×
+    (gate_target (first_gate top) false ≡ gate_entry (second_gate top)) ×
+    (gate_target (second_gate top) true ≡ entry_pc (second_leaf top)) ×
+    (gate_input (second_gate top) ≡ 9 # 5)
+layout_agrees true = (refl, refl, refl, refl)
+layout_agrees false = (refl, refl, refl, refl)
+
+first_keeps : (top : Bool) → (s t : LinuxState) → (value : Bits 64) →
+    HeadResult (first_gate top) s t value (matches (first_gate top) value) →
+    t.regs (gate_input (first_gate top)) ≡ value
+unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+first_keeps true s t value first = first.upper
+first_keeps false s t value first = first.lower
+
+second_keeps : (top : Bool) → (s t : LinuxState) → (value : Bits 64) →
+    HeadResult (second_gate top) s t value (matches (second_gate top) value) →
+    t.regs (gate_input (first_gate top)) ≡ s.regs (gate_input (first_gate top))
+unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+second_keeps true s t value second = second.upper
+second_keeps false s t value second = second.lower
+
+pull_frame : {g : HeadGate} → {s t : LinuxState} → {value : Bits 64} →
+    LeafFrame s → HeadResult g s t value (matches g value) → LeafFrame t
+pull_frame {s = s} {t = t} frame seen = record {
+    aligned = rw seen.sp frame.aligned; room = rw seen.sp frame.room; roof = rw seen.sp frame.roof;
+    writable = λ i small. ap (λ m. Mem-perm m (t.sp + i # 64)) seen.mem ∙ (rw seen.sp (frame.writable i small));
+}
+
+pull_index : {g : HeadGate} → {s t q : LinuxState} → {value : Bits 64} → {leaf : Leaf} →
+    HeadResult g s t value (matches g value) → BandIndex leaf t q → BandIndex leaf s q
+pull_index first leaf = record {
+    pc = leaf.pc; running = leaf.running; sp = leaf.sp ∙ first.sp;
+    pointer = leaf.pointer ∙ first.pointer; limit = leaf.limit; first = leaf.first;
+    unchanged_limit = λ h. leaf.unchanged_limit h ∙ first.bound_word;
+    mem_upper = λ h. leaf.mem_upper h ∙ first.mem;
+    permissions = λ a. leaf.permissions a ∙ ap (λ m. Mem-perm m a) first.mem;
+    guard = leaf.guard ∙ first.guard; fp = leaf.fp ∙ first.fp; link = leaf.link ∙ first.link; os = leaf.os ∙ first.os;
+    cells = λ a away. leaf.cells a (rw first.sp away) ∙ ap (λ m. m.cells a) first.mem;
+}
+
+pub classifies_band :
+    {svc : LinuxState → LinuxState → Type 0} → (top : Bool) →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s → LeafFrame s →
+    s.pc ≡ gate_entry (first_gate top) → s.status ≡ Running →
+    (value : Bits 64) → s.regs (gate_input (first_gate top)) ≡ value →
+    (q : LinuxState) × Steps svc s q × BandIndex (chosen_leaf top value) s q
+classifies_band {svc} top l ok s text frame pc running value source =
+    let map = layout_agrees top in
+    let (a, first, first_test) = tests_zero_or_one {svc = svc} (first_gate top) l ok s text pc running frame.aligned value source in
+    let text_a : TextIntact l a = λ at lo hi. ap (λ m. m.cells at) first_test.mem ∙ text at lo hi in
+    let frame_a = pull_frame frame first_test in
+    by_cases (matches (first_gate top) value)
+        (λ small.
+            let (q, tail, leaf) = installs_cache_band {svc = svc} (first_leaf top) l ok a text_a
+                (first_test.pc ∙ (rw small refl) ∙ map.0) first_test.running frame_a in
+            (q, steps_app first tail, rw small (pull_index first_test leaf)))
+        (λ larger.
+            let (b, second, second_test) = tests_zero_or_one {svc = svc} (second_gate top) l ok a text_a
+                (first_test.pc ∙ (rw larger refl) ∙ map.1) first_test.running frame_a.aligned
+                value (ap a.regs map.3 ∙ first_test.copy) in
+            let text_b : TextIntact l b = λ at lo hi. ap (λ m. m.cells at) second_test.mem ∙ text_a at lo hi in
+            let frame_b = pull_frame frame_a second_test in
+            by_cases (matches (second_gate top) value)
+                (λ small.
+                    let (q, tail, leaf) = installs_cache_band {svc = svc} (second_leaf top) l ok b text_b
+                        (second_test.pc ∙ (rw small refl) ∙ map.2) second_test.running frame_b in
+                    (q, steps_app first (steps_app second tail), rw (larger, small) (pull_index first_test (pull_index second_test leaf))))
+                (λ larger_again.
+                    let cursor = second_keeps top a b value second_test ∙ first_keeps top s a value first_test in
+                    let (q, tail, leaf) = runs_band_tree {svc = svc} (tree top) l ok b text_b
+                        (second_test.pc ∙ (rw larger_again refl)) second_test.running frame_b value cursor in
+                    (q, steps_app first (steps_app second tail), rw (larger, larger_again) (pull_index first_test (pull_index second_test leaf)))))
+
+consistent_side : (top : Bool) → all_on_side (tree top) top
+unfolding all_on_side upper_tree lower_tree tree
+
+consistent_side true = ((refl, ((refl, ((refl, ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))), ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl))))), ((refl, ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))), ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))))), ((refl, ((refl, ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))), ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl))))), ((refl, ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))), ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl))))))
+consistent_side false = ((refl, ((refl, ((refl, ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))), ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl))))), ((refl, ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))), ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))))), ((refl, ((refl, ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))), ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl))))), ((refl, ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl)))), ((refl, ((refl, ((refl, refl), refl)), ((refl, refl), refl))), ((refl, ((refl, refl), refl)), ((refl, refl), refl))))))
+
+small_sides : (top : Bool) → (upper_bound (first_leaf top) ≡ top) × (upper_bound (second_leaf top) ≡ top)
+small_sides true = (refl, refl)
+small_sides false = (refl, refl)
+
+pub chosen_side : (top : Bool) → (value : Bits 64) → upper_bound (chosen_leaf top value) ≡ top
+chosen_side top value =
+    by_cases (matches (first_gate top) value)
+        (λ found. rw found (small_sides top).0)
+        (λ absent. by_cases (matches (second_gate top) value)
+            (λ found. rw (absent, found) (small_sides top).1)
+            (λ absent_again. rw (absent, absent_again) (terminal_side (tree top) top (consistent_side top) value)))

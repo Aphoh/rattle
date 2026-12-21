@@ -278,9 +278,13 @@ byte-specific proofs and rerun the native tests on the new file.
    the proof continues through register restoration and returns to
    the actual caller. The cache-band proofs check all 24 unsigned
    comparisons and all 18 terminal index assignments. The composed
-   upper and lower decision trees start after the dedicated zero and
-   one tests. Connecting those entry tests and carrying the full
-   allocator invariants from the caller remain open.
+   upper and lower decision trees include the dedicated zero and one
+   tests. The composed linked proof starts at the cache size choice
+   and finishes at the scan loop head with both exact bounds. It
+   assumes the requested capacity and remaining allocation extent
+   have already been loaded, plus a writable keep frame. Establishing
+   those premises from allocator entry and connecting the allocator
+   return to both main cleanup calls remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
