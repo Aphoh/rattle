@@ -157,6 +157,11 @@ byte-specific proofs and rerun the native tests on the new file.
    mapping also keeps the received bytes outside the decoder frame,
    so the new call preserves those bytes. The decoder allocator's
    reply and continuation remain separate obligations.
+   A separate checked empty-input path follows the zero-size
+   allocation return and the decoder's short-header rejection without
+   reading an input byte. It verifies the same rejection in the
+   existing zlib contract. This path uses a backed allocator frame
+   and stops at the linked decoder error dispatch before cleanup.
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.

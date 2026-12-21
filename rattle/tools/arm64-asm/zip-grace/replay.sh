@@ -67,6 +67,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-read.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-eof.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-input.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-reads-through-eof.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-input.path.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1683,6 +1684,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.projects_launch_backed_mmap \
     --show ZipGraceExit.LinkedLaunch.projects_launch_backed_decoder_entry \
     --show ZipGraceExit.LinkedLaunch.projects_launch_calls_backed_allocator \
+    --show ZipGraceDecoderNativeAlloc.Entry.decoder_zero_allocation_returns \
+    --show ZipGraceExit.LinkedLaunch.projects_empty_allocation_return \
+    --show ZipGraceChecksumBlock.EmptyHeader.empty_input_rejected_by_contract \
+    --show ZipGraceChecksumBlock.EmptyHeader.decoder_rejects_empty_header \
+    --show ZipGraceChecksumBlock.EmptyInputPath.projects_empty_input_rejection \
     --show ZipGraceHeapMapFrame.LaunchPath.prepare_reached_request \
     --show ZipGraceFirstHeapMap.pure_main_first_mmap \
     --show ZipGraceNullKeep.pure_main_first_map \
