@@ -171,6 +171,8 @@ pub record CopiedTablePair (s q : LinuxState) (block : Bits 64) : Type 0 where
     pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
     pub limit : q.regs (28 # 5) ≡ s.regs (28 # 5)
     pub permissions : (b : Bits 64) → Mem-perm q.mem b ≡ Mem-perm s.mem b
+    pub above_copies : (b : Bits 64) → toNat s.sp + 112704 ≤ toNat b →
+        Outside block 56352 b → q.mem.cells b ≡ s.mem.cells b
     pub literal : (i : ℕ) → i < 28176 → Mem-read8 q.mem (block + i # 64) ≡ Mem-read8 s.mem (s.sp + i # 64)
     pub distance : (i : ℕ) → i < 28176 → Mem-read8 q.mem (block + (28176 + i) # 64) ≡
         Mem-read8 s.mem (s.sp + (28176 + i) # 64)
@@ -261,6 +263,10 @@ copies_allocated_table_pair {svc} l ok s text pc live frame block pointer backin
         fp = copied.preserved (29 # 5) refl refl refl refl refl refl ∙ distance_copy.frame_ptr ∙ literal.frame_ptr;
         limit = copied.preserved (28 # 5) refl refl refl refl refl refl ∙ distance_copy.guard ∙ literal.guard;
         permissions = λ b. copied.memory.rights b ∙ perm_u b;
+        above_copies = λ b above away.
+            copied.memory.outside b (subst (λ ptr. Outside ptr 56352 b) (sym to_heap) away) ∙
+            distance_copy.outside b (grind only (above, ap toNat literal.stack, frame.roof, BitVec.toNat_lt b)) ∙
+            literal.outside b (grind only (above, frame.roof, BitVec.toNat_lt b));
         literal = literal_byte; distance = distance_byte;
     }, λ b lo hi. copied.memory.outside b
         (grind only (hi, ap toNat to_heap, backing.above_code, backing.high, BitVec.toNat_lt b)) ∙ u_text b lo hi)
@@ -271,20 +277,24 @@ pub record CallerTablesCopied (s q : LinuxState) (block : Bits 64) : Type 0 wher
     pub stack : q.sp ≡ s.sp
     pub pair : q.regs (23 # 5) ≡ block
     pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub frame : InitStack q 112816
+    pub below_stack : toNat block + 56352 ≤ toNat s.sp
+    pub saved_cells : (i : ℕ) → 112752 ≤ i → i < 112816 →
+        q.mem.cells (q.sp + i # 64) ≡ s.mem.cells (s.sp + i # 64)
     pub bytes : (i : ℕ) → i < 56352 → Mem-read8 q.mem (block + i # 64) ≡ Mem-read8 s.mem (s.sp + i # 64)
 
 pub copies_tables_after_first_fallback :
     {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
-    (s ready : LinuxState) → TextIntact l ready → InitStack s 112720 →
+    (s ready : LinuxState) → TextIntact l ready → InitStack s 112816 →
     (segment : Bits 64) → 0x4383f0 ≤ toNat segment → toNat segment + 4608 < 2 ^ 64 →
     FallbackCallerRestored s ready segment →
     (q : LinuxState) × Steps svc ready q × CallerTablesCopied s q (segment + 4608 # 64) × TextIntact l q
 unfolding BitVec.toNat BitVec.ofNat BitVec.add Mem-perm cellPerm
 copies_tables_after_first_fallback {svc} l ok s ready text frame segment high no_wrap returned =
     let block = segment + 4608 # 64 in
-    let backed_cell = λ (i : ℕ) (small : i < 112720).
+    let backed_cell = λ (i : ℕ) (small : i < 112816).
         returned.caller_cells (s.sp + i # 64) (grind only (small, frame.roof)) (frame.writable i small) in
-    let f : InitStack ready 112720 = record {
+    let f : InitStack ready 112816 = record {
         aligned = rw returned.stack frame.aligned;
         room = rw returned.stack frame.room;
         roof = rw returned.stack frame.roof;
@@ -292,15 +302,15 @@ copies_tables_after_first_fallback {svc} l ok s ready text frame segment high no
             ap cellPerm (backed_cell i small) ∙ frame.writable i small;
     } in
     let (saved, save, slot, saved_text) = saves_table_allocator_result {svc = svc}
-        l ok ready text returned.pc returned.running f block returned.value in
-    let sf = transfer_stack_size ready saved 112720 112720 omega f slot.stack slot.permissions in
+        l ok ready text returned.pc returned.running (transfer_stack_size ready ready 112816 112720 omega f refl (λ _. refl)) block returned.value in
+    let sf = transfer_stack_size ready saved 112816 112720 omega f slot.stack slot.permissions in
     let nonzero : (block == 0 # 64) ≡ false =
         grind only (high, no_wrap) in
     let (entry, select, copy, entry_text) = selects_nonnull_table_block {svc = svc}
         l ok saved saved_text slot.pc slot.running sf block slot.saved nonzero in
     let sp = copy.stack ∙ slot.stack ∙ returned.stack in
     let rights = λ (b : Bits 64). ap (λ m. Mem-perm m b) copy.mem ∙ slot.permissions b in
-    let entry_frame = transfer_stack_size ready entry 112720 112704 omega f (copy.stack ∙ slot.stack) rights in
+    let entry_frame = transfer_stack_size ready entry 112816 112704 omega f (copy.stack ∙ slot.stack) rights in
     let backing : TableAllocationBacking entry block = record {
         high = grind only (returned.payload_below, BitVec.toNat_lt s.sp);
         above_code = grind only (high, no_wrap);
@@ -317,8 +327,20 @@ copies_tables_after_first_fallback {svc} l ok s ready text frame segment high no
         read8_agree saved.mem ready.mem at (slot.outside at
             (grind only (small, ap toNat returned.stack, frame.roof))) ∙
         read8_agree ready.mem s.mem at (backed_cell i (omega small)) in
+    let end_sp = paired.stack ∙ sp in
     (q, steps_app save (steps_app select copies), record {
-        pc = paired.pc; running = paired.running; stack = paired.stack ∙ sp; pair = paired.dest_reg;
+        pc = paired.pc; running = paired.running; stack = end_sp; pair = paired.dest_reg;
+        frame = transfer_stack_size ready q 112816 112816 omega f (paired.stack ∙ copy.stack ∙ slot.stack)
+            (λ b. paired.permissions b ∙ rights b);
+        below_stack = grind only returned.payload_below;
+        saved_cells = λ i lower upper.
+            let b = s.sp + i # 64 in
+            ap (λ ptr. q.mem.cells (ptr + i # 64)) end_sp ∙
+            paired.above_copies b (grind only (ap toNat sp, lower, upper, frame.roof))
+                (grind only (lower, upper, returned.payload_below, frame.roof, BitVec.toNat_lt s.sp)) ∙
+            ap (λ m. m.cells b) copy.mem ∙
+            slot.outside b (grind only (lower, upper, ap toNat returned.stack, frame.roof)) ∙
+            backed_cell i upper;
         fp = paired.fp ∙ copy.fp ∙ slot.fp ∙ returned.x29;
         bytes = λ i small. by_cases (ltb i 28176)
             (λ front. paired.literal i (grind only front) ∙ original i small)
@@ -331,7 +353,7 @@ copies_tables_after_first_fallback {svc} l ok s ready text frame segment high no
 
 pub first_fallback_trace_copies_table_bytes :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
-    (s ready : LinuxState) → TextIntact l ready → InitStack s 112720 →
+    (s ready : LinuxState) → TextIntact l ready → InitStack s 112816 →
     (segment : Bits 64) → 0x4383f0 ≤ toNat segment → toNat segment + 4608 < 2 ^ 64 →
     (events : List KernelEvent) → ProcSteps (singleProcWith mask s) events (singleProcWith mask ready) →
     FallbackCallerRestored s ready segment →

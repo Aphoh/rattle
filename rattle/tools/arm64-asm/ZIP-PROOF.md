@@ -496,9 +496,15 @@ byte-specific proofs and rerun the native tests on the new file.
    through this continuation. It checks that the heap contains all 56,352
    bytes of the caller's two original tables, in order. The proof uses
    the backed caller frame and an admitted mapping whose returned
-   payload lies below that frame. The launch-to-allocator handoff,
-   the table constructor epilogue and its consumers still need to be
-   composed with the decoder.
+   payload lies below that frame. With the constructor's saved slots
+   present at the fallback entry, the composed process trace also checks
+   the constructor epilogue. It restores the saved registers and
+   stack pointer, preserves the copied heap bytes, and returns the
+   pointer in `x0` at either linked decoder continuation,
+   `0x419798` or `0x419d78`. A separate lemma derives the slot values
+   at the native constructor prologue. Bringing those values and the
+   launch-established TLS state to the fallback entry, and composing
+   this process trace with the full decoder, remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

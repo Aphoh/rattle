@@ -735,6 +735,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTableAllocationReturn.copies_allocated_table_pair \
     --show ZipGraceChecksumBlock.FixedTableAllocationReturn.copies_tables_after_first_fallback \
     --show ZipGraceChecksumBlock.FixedTableAllocationReturn.first_fallback_trace_copies_table_bytes \
+    --show ZipGraceChecksumBlock.FixedTableEpilogue.returns_table_block_to_decoder \
+    --show ZipGraceChecksumBlock.FixedTableEpilogue.table_slots_from_constructor \
+    --show ZipGraceChecksumBlock.FixedTableEpilogue.finishes_copy_and_returns_original_table_bytes \
+    --show ZipGraceChecksumBlock.FixedTableEpilogue.first_fallback_trace_returns_heap_tables \
+    --show ZipGraceChecksumBlock.FixedTableEpilogue.first_fallback_entry_to_decoder_with_heap_tables \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \
