@@ -7,6 +7,7 @@ ulimit -s "$(ulimit -Hs)"
 fixture=table
 caller=0
 symbols=0
+hit=0
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
         fixture=fill-last
@@ -23,6 +24,13 @@ case "${1:-}" in
         caller=1
         shift
         ;;
+    --fill-last-symbols-hit)
+        fixture=fill-last
+        symbols=1
+        caller=1
+        hit=1
+        shift
+        ;;
     --fill-last-caller)
         fixture=fill-last
         caller=1
@@ -30,7 +38,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -96,6 +104,11 @@ ANTT
             printf '\npub mod SymbolsFillLastCallsite\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFillLastCallsite use process_symbols_short_refill' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.SymbolsFillLastCallsite.process_symbols_short_refill
+        fi
+        if [ "$hit" -eq 1 ]; then
+            printf '\npub mod SymbolsFirstShortHit\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFirstShortHit use first_short_hit' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.SymbolsFirstShortHit.first_short_hit
         fi
         ;;
     table:0)

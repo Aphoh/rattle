@@ -135,6 +135,20 @@ of zero to seven bytes. It gives the single-thread process path, output
 words at SP + 120, frame and permission preservation, and the two
 write bounds. The decoder must still establish the entry conditions.
 
+Run `sh replay.sh --fill-last-symbols-hit "$PR30_SOURCE" "$OUT/baseline.elf"`
+on a prepared Grace tree containing the fixed decoder and symbols call
+proofs. This also checks `SymbolsFirstShortHit.first_short_hit`.
+It starts at `0x419798` with the constructor-return state, decoder memory
+and slots, original Bits words, intact text, the read-only length and
+extra tables, and incoming count below 64. It requires an ordered,
+readable suffix of zero to seven bytes below the stack and outside the
+table pair. The deepest helper frame needs 1,952 bytes below entry SP.
+The proof reuses the existing 1,776-byte region and requires room,
+stack guard and write permissions for the additional 176 bytes.
+It derives the short branch, refill, join and literal/length root hit
+at `0x41e768`, retaining the refilled Bits and capacity. This lookup
+selects a symbol before checking whether enough bits remain to consume it.
+
 For a branch register change, run the rebuild with `--fill-last` before
 its three arguments and pass its new `variant.elf` to the same replay.
 This build uses x10 in place of x9 for the two conditional branch tests.

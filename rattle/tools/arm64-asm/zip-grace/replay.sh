@@ -874,6 +874,21 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedSymbolsMatchLength.computes_match_length \
     --show ZipGraceChecksumBlock.FixedSymbolsDistanceSymbol.tests_distance_symbol \
     --show ZipGraceChecksumBlock.FixedSymbolsDistanceCount.tests_distance_count \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.root_request_at_index \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.root_loads_encoded_entry \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.root_loads_packed_entry_at \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.packed_entry_word \
+    --show ZipGraceChecksumBlock.FixedDecoderDistanceLoad.loads_fixed_distance_root \
+    --show ZipGraceChecksumBlock.FixedDecoderDistanceSelect.selects_fixed_distance_root_hit \
+    --show ZipGraceChecksumBlock.FixedDecoderDistanceLookup.decoder_selects_fixed_distance_root \
+    --show ZipGraceChecksumBlock.FixedDecoderFirstMatch.decoder_matches_first_fixed_distance \
+    --show ZipGraceChecksumBlock.FixedMatchEntryFields.read_fixed_entry_fields \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchDistance.match_distance_field \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchDistance.fixed_distance_range \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchDistance.computes_fixed_match_distance \
+    --show ZipGraceChecksumBlock.FixedDecoderMatchValues.distance_entry_total \
+    --show ZipGraceChecksumBlock.FixedDecoderMatchValues.computes_first_fixed_match_values \
+    --show ZipGraceChecksumBlock.FixedDecoderFirstMatchProcess.process_computes_first_wide_fixed_match \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

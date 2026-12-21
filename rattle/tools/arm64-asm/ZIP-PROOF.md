@@ -947,16 +947,32 @@ suite and the stored-growth test.
 The wide path connects the original compressed bytes to the existing
 buffered-bit and Huffman decoder specifications. For a literal symbol and
 a writable in-range output slot, the native path reaches the byte store at
-`0x41e840`. The decoded symbol determines exactly the emitted byte and the
+`0x41e844`. The decoded symbol determines exactly the emitted byte and the
 number of bits consumed. The captured slow-symbols MIR quote separately
 checks the root index, count guard and arithmetic on the admitted consume
-path. Its executable root load uses a concrete checked entry. General
-matching of arbitrary native loads to MIR is still open.
+path. Its captured MIR root load reads four bytes at the computed address
+under the packed-entry memory premise. The linked native lookup derives the
+entry from the verified table. An arbitrary-load correspondence remains open.
 
 The [short refill caller replay](checker/) checks the linked helper body
 under the slow symbols layout from `0x41e628` to `0x41e69c` in both kernels.
 It starts with the checked caller reader words, frame and readable suffix
 premises. [Caller replay receipt](zip-grace/fill-last-caller/symbols-replay.log)
+
+A wide-refill match continuation now reaches `0x41ebb4` from the native
+constructor under the same heap, stack and reader premises, read-only base
+table preservation, and stream witnesses for a valid length and distance.
+The proof selects the distance entry from the native root table, derives its
+upstream Huffman decode, and computes the linked run length and distance
+under the length and distance gates. It gives a one-thread process witness
+up to the output-end check. Copy bounds, writes, the decoder loop and
+whole-program refinement remain open.
+
+The [short root replay](zip-grace/fill-last-caller/symbols-hit-replay.log)
+also composes the short helper with the constructor, refilled Bits and
+first root lookup at `0x41e768`. The proof requires readable input suffix
+bytes and 176 additional writable bytes below the existing 1,776-byte stack
+region. Its count check and consumption are open at this checkpoint.
 
 ## Saved return addresses and thread exclusion
 

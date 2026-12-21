@@ -93,6 +93,7 @@ def quote(path, helpers):
     variables = listing([ty(t) for t in pieces(sig[4])])
     fragments = {
         "root_index": root[:2],
+        "root_load": root[2:],
         "root_lookup": root,
         "direct_and_link_selection": select,
         "count_guard": guard,
