@@ -368,8 +368,15 @@ byte-specific proofs and rerun the native tests on the new file.
    writable header, and disjoint spill from the constructor and
    admitted placements. It covers the full caller frame across the
    mappings and the unmap. It reaches the first iteration with
-   index zero, four pages, and flag one. The page header loop,
-   final allocation, and Huffman paths remain open.
+   index zero, four pages, and flag one. A separate native loop
+   proof checks the five field writes in all four page headers.
+   It checks the first payload offset of 4,608 and the next
+   offsets at 512 KiB intervals, advances the index to four, and
+   reaches the loop exit at `0x42cef8`. This theorem starts at
+   `0x42ce30` and takes the writable header and live registers as
+   premises. Connecting that entry to the checked runtime prefix,
+   returning the allocation, and composing Huffman decoding remain
+   open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
