@@ -1515,6 +1515,17 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceArgStores.stores_argv_envp_after_top \
     --show ZipGraceArgStores.stores_argv_envp \
     --show ZipGraceExit.LinkedLaunch.projects_argv_envp_stores \
+    --show ZipGraceExit.LinkedLaunch.projects_initial_tls \
+    --show ZipGraceExit.LinkedLaunch.projects_second_limit_query \
+    --show ZipGraceMainLimit.enters_main_limit_with \
+    --show ZipGraceTlsConnect.follows_headers_with \
+    --show ZipGraceAuxv.walks_auxv_with \
+    --show ZipGraceExit.LinkedLaunch.projects_env_walk \
+    --show ZipGraceArgStores.arguments_stored_after_top \
+    --show ZipGraceArgBounds.scans_last_arg_after_stores \
+    --show ZipGraceArgZero.zero_arguments_after_stores \
+    --show ZipGraceArgJoin.reaches_env_walk_after_stores \
+    --show ZipGraceArgJoin.reaches_env_walk_state \
     --show ZipGraceExit.LinkedLaunch.projects_arg_env_scans \
     --show ZipGraceExit.LinkedLaunch.projects_find_top_call \
     --show ZipGraceExit.LinkedLaunch.projects_first_limit_reply \

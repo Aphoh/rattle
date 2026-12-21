@@ -59,7 +59,7 @@ for _, (name, slug) in projects.items():
 main = bind_local_imports(text_for('limit-main'))
 main = main.replace("from ZipGraceEarlyPrefix.Startup use ", "from ZipGraceStart use ")
 main = main[:main.index('pub probe_offset')]
-main = main.replace('main_limit_plan_words, reaches_native_probe, relocated_clamp_words, post_tls_calls_limit',
+main = main.replace('main_limit_plan_words, reaches_native_probe, relocated_clamp_words, post_tls_calls_limit_with',
                     'main_limit_plan_words, relocated_clamp_words, post_tls_bl_word')
 for start, finish in [('pub record MainFrame', 'pub write_bytes_below'), ('pub record StackLoopReady', 'pub launch_reaches_stack_loop')]:
     a, b = main.index(start), main.index(finish)
@@ -70,7 +70,7 @@ bl = bl[bl.index('pub post_tls_calls_limit'):bl.index('abbrev pub runtime_probe'
 main = (
     main[:i]
     .replace('from AArch64.Decode use decode', 'from AArch64.Decode use decode\nfrom AArch64.Eval use execInstPure\nfrom ZipGraceMainLimit use MainFrame, StackLoopReady')
-    .replace('use Steps, exec_svc', 'use Steps, exec, exec_svc')
+    .replace('use Steps, SvcRel, exec_svc', 'use Steps, SvcRel, exec, exec_svc')
     .replace('use system', 'use bl, system')
     + bl + main[i:]
 )

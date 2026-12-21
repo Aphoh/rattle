@@ -1933,9 +1933,19 @@ be composed.
 [Stack-top return replay](zip-grace/fixture/grace-find-top-return-replay.log) ·
 [Argument stores replay](zip-grace/fixture/grace-argv-envp-stores-replay.log)
 
-The integrated replay checked 143,463 items in both AnTT kernels
-and all six newly audited declarations reported no axioms. The separate
-mixed-input replay checked 112,096 items and audited 105 declarations
+The startup path now carries both empty and nonempty argument and
+environment paths into the auxiliary vector and program-header scan.
+It uses the checked TLS runtime to establish `TPIDR_EL0 = 0x47eff0` and
+then reaches the second `prlimit64` trap with a checked frame and
+request registers. The same shared process relation follows each pure
+suffix. The reply to the second query and the later sizing and mapping
+services still need to be connected here.
+[Argument bound join replay](zip-grace/fixture/grace-argument-bound-join-replay.log) ·
+[TLS and query replay](zip-grace/fixture/grace-tls-second-limit-replay.log)
+
+The integrated replay checked 143,655 items in both AnTT kernels and
+reported no axioms for 11 new named declarations. The separate
+mixed-input replay checked 112,218 items and audited 105 declarations
 with no axioms.
 [Integrated replay](zip-grace/replay.log) ·
 [Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)
