@@ -331,9 +331,15 @@ byte-specific proofs and rerun the native tests on the new file.
    `0x1ffff0` bytes, which maps 2 MiB with 64 KiB pages. The proof
    assumes guarded stack space, the stated fresh arena fields, and
    a writable empty medium spare slot. It checks the modeled successful
-   reply for an admitted placement and the ENOMEM reply. The mapping
-   alignment and retry logic, allocation return, table population,
-   and Huffman decoding remain open.
+   reply for an admitted placement and the ENOMEM reply. The arena
+   and medium-segment paths share the proof of the successful return
+   from the mmap wrapper. For a positive first placement, the linked
+   segment mapper computes its remainder modulo 2 MiB. The aligned
+   path keeps the mapping. For a misaligned first placement, the
+   composed process proof reaches the linked unmap wrapper with the
+   original address and the `0x1ffff0`-byte request. The unmap and
+   retry, installation and allocation return, table population, and
+   Huffman decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
