@@ -202,8 +202,11 @@ byte-specific proofs and rerun the native tests on the new file.
    the input list, the incoming bit-reader invariant, and the stack and
    permission premises. For zero to seven remaining bytes, the linked
    branch builds the three-word reader on the stack and calls `rt_f14`
-   with the captured source, input limit, and return buffer. The helper
-   execution and return still need to be connected. The
+   with the captured source, input limit, and return buffer. Given a
+   writable caller and callee frame, the proof checks the helper's
+   stack-limit branch, callee saves, input reader copy, and the linked
+   call and return that zeroes all eight scratch bytes. Copying the
+   remaining input and returning the new reader are open. The
    linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
