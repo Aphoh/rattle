@@ -450,6 +450,16 @@ byte-specific proofs and rerun the native tests on the new file.
    guarded 960-byte stack range, the initialized empty arena, and the
    stated mmap outcomes. Other allocator outcomes, whole-process
    thread exclusion, and Huffman composition remain open.
+   A further composed trace begins at the first local-arena constructor.
+   It obtains the arena words, guard, 64 KiB page mode and allocator
+   arguments through the native arena mmap and the actual fallback
+   call. It composes that call with the allocator theorem and the
+   fallback's two stack stores. The result at `0x421ed8` is a writable
+   57,344-byte block recorded in the fallback result slot. This trace
+   assumes the initial protected globals and guarded stack, an admitted
+   first arena below the stack, and the existing two medium mapping
+   placement premises. The fallback's TLS registration and return
+   still need to be composed.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

@@ -1,23 +1,24 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- From an empty arena pool, the singleton process maps space and claims ID one.
-from AArch64.Linux.Abi use k64
+from AArch64.Linux.Abi use k64, pageBytes
 from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Load use Launch, launchOk
-from AArch64.Linux.Process use Free, LinuxState, isFree
+from AArch64.Linux.Process use Free, LinuxState, aligned, isFree
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
 from AArch64.Proofs.Mem use Outside, add_add
 from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Perm-rw, cellPerm, vmMetaUnit
 from AArch64.State use Running
 from GraceZipElf.Fresh use image
-from Prim.Native.Nat use ℕ, ◌^◌, ◌*◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌, ◌^◌, ◌*◌
 from X86.Base.Bits use Bits, toNat
 from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use X86.Std.BitVec
+from native.Bool use eqb-eq-true_iff
 from std.Bool use false, true
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
-from std.Path use ap, subst, sym, ◌≡◌, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 from ZipGraceChecksumBlock.FixedArenaBody use ArenaTarget, builds_and_returns_native_arena
 from ZipGraceChecksumBlock.FixedArenaHeapCopy use InstalledArena
 from ZipGraceChecksumBlock.FixedArenaPacked use PackedArena
@@ -38,6 +39,10 @@ pub record FirstArenaReady (l : Launch) (s q : LinuxState) (a : Bits 64) : Type 
     pub text : TextIntact l q
     pub frame : InitStack q 5424
     pub target : ArenaTarget q a
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub page : q.os.page ≡ s.os.page
+    pub base_align : toNat a % 65536 ≡ 0
+    pub high : toNat a + 2104 < 2 ^ 48
     pub stack : q.sp ≡ s.sp - 5424 # 64
     pub saved : s.regs (30 # 5) ≡ return_pc → SavedArenaRegs q
     pub saved_count : (lr : s.regs (30 # 5) ≡ return_pc) → (saved lr).x23 ≡ s.regs (23 # 5)
@@ -54,12 +59,13 @@ pub process_maps_first_arena_and_claims_id :
     (a : Bits 64) → 0 < toNat a → ((t : LinuxState) → LocalMmap t → Free t a mapped_bytes) →
     (u q : LinuxState) × (events : List KernelEvent) ×
     ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × ClaimedId u q a × FirstArenaReady l s q a
-unfolding Mem-perm isFree BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub transfers_saved_arena_regs
+unfolding Mem-perm isFree BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub transfers_saved_arena_regs aligned pageBytes
 process_maps_first_arena_and_claims_id l ok mask s text pc live frame page id_permissions id a positive admits =
-    let (t, first, req, source_sp, text_t, tf, os, saves, saved_count, perm, cells) =
+    let (t, first, req, source_sp, text_t, tf, os, saves, saved_count, perm, cells, guard_t) =
         empty_local_arena_requests_page {svc = NoSvc} l ok s text pc live frame in
     let free = admits t req in
-    let (r, u, _, mapped, choice, usp, ufp, uf, text_u, arena, kept) = process_maps_and_selects_arena l ok mask t a req
+    let mapped_at_page = free.0 in
+    let (r, u, _, mapped, choice, usp, ufp, uf, text_u, arena, kept, guard_u, page_u) = process_maps_and_selects_arena l ok mask t a req
         (ap (λ o. o.page) os ∙ page) free text_t positive tf in
     let same = λ (i : ℕ) (small : i < 8).
         let b = id_slot + i # 64 in
@@ -99,6 +105,10 @@ process_maps_first_arena_and_claims_id l ok mask s text pc live frame page id_pe
             kept b (grind only (lo, hi, small, tf.roof, BitVec.toNat_lt t.sp)) (writable_was_used t b w)) in
     (u, q, _, procSteps_trans head (procSteps_trans mapped finish), claimed, record {
         text = qt; frame = qf; target = target; stack = sp ∙ source_sp;
+        guard = claimed.guard ∙ guard_u ∙ guard_t;
+        page = ap (λ o. o.page) claimed.os ∙ page_u ∙ ap (λ o. o.page) os;
+        base_align = (eqb-eq-true_iff (toNat a % 65536) 0).0 (rw (ap (λ o. o.page) os ∙ page) at mapped_at_page);
+        high = omega free.1;
         saved = λ lr. transfers_saved_arena_regs t q (saves lr) sp (claimed.fp ∙ ufp) words;
         saved_count = saved_count;
         protected = λ b outer spare ident used.
@@ -123,9 +133,19 @@ pub record FirstArenaReturned (l : Launch) (s q : LinuxState) (a : Bits 64) : Ty
     pub segments : Mem-read64 q.mem (a + 8 # 64) ≡ 0 # 64
     pub delayed : Mem-read64 q.mem (a + 1872 # 64) ≡ 0 # 64
     pub bins : (i : ℕ) → i < 98 → Mem-read64 q.mem (a + (32 + 8 * i) # 64) ≡ 0 # 64
+    pub unfilled : Mem-read64 q.mem (a + 1856 # 64) ≡ 0 # 64
+    pub id : Mem-read64 q.mem (a + 1880 # 64) ≡ 1 # 64
+    pub until : Mem-read64 q.mem (a + 1888 # 64) ≡ 0 # 64
+    pub plain : Mem-read64 q.mem (a + 1896 # 64) ≡ 0 # 64
+    pub sweeps : Mem-read64 q.mem (a + 2056 # 64) ≡ 0 # 64
+    pub gains : Mem-read64 q.mem (a + 2096 # 64) ≡ 0 # 64
     pub stack_writable : (i : ℕ) → i < 5424 → Mem-perm q.mem (s.sp - 5424 # 64 + i # 64) ≡ some Perm-rw
     pub separates_stack : (toNat a + 2104 ≤ toNat (s.sp - 5424 # 64)) ⊎ (toNat s.sp ≤ toNat a)
     pub extent : toNat a + 2104 < 2 ^ 64
+    pub high : toNat a + 2104 < 2 ^ 48
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub page : q.os.page ≡ s.os.page
+    pub base_align : toNat a % 65536 ≡ 0
     pub mapped : (i : ℕ) → i < 2104 → Mem-perm q.mem (a + i # 64) ≡ some Perm-rw
     pub protected : (b : Bits 64) → Outside (s.sp - 5424 # 64) 5424 b →
         Outside spare_slot 8 b → Outside id_slot 8 b → isFree s.mem b ≡ false →
@@ -141,7 +161,7 @@ pub process_creates_first_local_arena :
     (u p v q : LinuxState) × (events : List KernelEvent) ×
     ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × PackedArena u p × InstalledArena p v a ×
     ((r : SavedArenaRegs v) × ArenaReturned v q r) × FirstArenaReturned l s q a
-unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-read64
 process_creates_first_local_arena l ok mask s text pc live frame page lr id_permissions id a positive admits =
     let (_, u, _, front, claimed, at) = process_maps_first_arena_and_claims_id l ok mask s text pc live frame page id_permissions id a positive admits in
     let (p, v, q, back, packed, installed, returned, result, sp) = builds_and_returns_native_arena {svc = NoSvc}
@@ -167,6 +187,21 @@ process_creates_first_local_arena l ok mask s text pc live frame page lr id_perm
         copy_byte 1872 i (omega small) ∙ ap (Mem-read8 p.mem) (
             add_add p.sp 3256 (1872 + i) ∙ ap (λ off. p.sp + off # 64) displaced ∙
             sym (add_add p.sp 5112 (16 + i))) ∙ packed.delayed_flags (16 + i) (omega small)) in
+    let copied_word = λ (off : ℕ) (within : off + 8 ≤ 2104).
+        let byte = λ (i : ℕ) (small : i < 8).
+            copy_byte off i (omega (within, small)) ∙
+            ap (Mem-read8 p.mem) (sym (add_add (p.sp + 3256 # 64) off i)) in
+        let same : Mem-read64 q.mem (a + off # 64) ≡ Mem-read64 p.mem (p.sp + 3256 # 64 + off # 64) =
+            rw (byte 0 omega, byte 1 omega, byte 2 omega, byte 3 omega,
+                byte 4 omega, byte 5 omega, byte 6 omega, byte 7 omega) refl in
+        same in
+    let zero_from = λ (off begin end : ℕ) (fit : off + 8 ≤ 2104)
+        (displacement : 3256 + off ≡ begin + end)
+        (known : (i : ℕ) → i < 8 → Mem-read8 p.mem (p.sp + begin # 64 + (end + i) # 64) ≡ 0 # 8).
+        zero_word q (a + off # 64) (λ i small.
+            copy_byte off i (omega (fit, small)) ∙ ap (Mem-read8 p.mem) (
+                add_add p.sp 3256 (off + i) ∙ ap (λ n. p.sp + n # 64) (omega displacement) ∙
+                sym (add_add p.sp begin (end + i))) ∙ known i small) in
     let remains_separate : (toNat a + 2104 ≤ toNat (s.sp - 5424 # 64)) ⊎ (toNat s.sp ≤ toNat a) = elim at.target.separates_stack [
         inl low ↦ inl (subst (λ sp. toNat a + 2104 ≤ toNat sp) at.stack low)
         | inr high ↦ inr (grind only (high, ap toNat at.stack, frame.room, BitVec.toNat_lt s.sp)) ] in
@@ -178,13 +213,21 @@ process_creates_first_local_arena l ok mask s text pc live frame page lr id_perm
         packed, installed, (returned.0, returned.1), record {
             pc = returned.1.pc; running = returned.1.running; pointer = result; stack = sp ∙ restore;
             count = returned.1.x23 ∙ returned.2 ∙ at.saved_count lr; table_bin = zero_bins 87 omega; segments = zero_segments; delayed = zero_delayed; bins = zero_bins; text = text_q;
+            unfilled = zero_from 1856 5112 0 omega refl (λ i small. packed.delayed_flags (0 + i) (omega small));
+            id = copied_word 1880 omega ∙ ap (Mem-read64 p.mem) (add_add p.sp 3256 1880) ∙ packed.id;
+            until = zero_from 1888 5144 0 omega refl (λ i small. packed.run (0 + i) (omega small));
+            plain = zero_from 1896 5144 8 omega refl (λ i small. packed.run (8 + i) (omega small));
+            sweeps = zero_from 2056 5160 152 omega refl (λ i small. packed.lending_front (152 + i) (omega small));
+            gains = zero_from 2096 5160 192 omega refl (λ i small. packed.lending_front (192 + i) (omega small));
             separates_stack = remains_separate;
             stack_writable = λ i within.
                 let address = u.sp + i # 64 in
                 ap (λ sp. Mem-perm q.mem (sp + i # 64)) (sym at.stack) ∙
                 ap (λ m. Mem-perm m address) returned.1.mem ∙ installed.permissions address ∙
                 packed.permissions address ∙ at.frame.writable i within;
-            extent = at.target.extent;
+            extent = at.target.extent; high = at.high; base_align = at.base_align;
+            guard = returned.1.limit ∙ installed.guard ∙ packed.guard ∙ at.guard;
+            page = ap (λ o. o.page) (returned.1.os ∙ installed.os ∙ packed.os) ∙ at.page;
             mapped = λ i bound. ap (λ m. Mem-perm m (a + i # 64)) returned.1.mem ∙
                 installed.permissions (a + i # 64) ∙ packed.permissions (a + i # 64) ∙ at.target.mapped i bound;
             protected = λ b outer spare ident used.
