@@ -213,17 +213,28 @@ ANTT
             mkdir "$work/run"
             cp "$project/src/FixedSymbolsLiteralRun.antt" "$project/src/FixedSymbolsShortTerminal.antt" "$work/run/"
             patch --batch --forward -F0 -p0 -d "$work/run" < "$checker/iteration/wide-short-continuation.patch"
-            cp "$checker/iteration/FixedSymbolsShortRun.antt" "$work/run/"
+            cp "$checker/iteration/FixedSymbolsShortRun.antt" "$checker/iteration/FixedSymbolsShortDecision.antt" "$checker/iteration/FixedSymbolsShortExample.antt" "$checker/iteration/FixedSymbolsFastShortExample.antt" "$work/run/"
             for proof in "$work/run"/*.antt; do
                 mv "$proof" "$project/src/$(basename "$proof")"
             done
-            printf '\npub mod FixedSymbolsShortRun\n' >> "$project/src/Lib.antt.new"
+            printf '\npub mod FixedSymbolsShortRun\npub mod FixedSymbolsShortDecision\npub mod FixedSymbolsShortExample\npub mod FixedSymbolsFastShortExample\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.FixedSymbolsShortRun use returns_short_literal_run' >> "$project/src/CheckerAudit.antt"
+            printf '%s\n' 'from ZipGraceChecksumBlock.FixedSymbolsShortDecision use short_literal_run_length, commits_short_literal_run, fixed_handoff_commits_short_literal_block' >> "$project/src/CheckerAudit.antt"
+            printf '%s\n' 'from ZipGraceChecksumBlock.FixedSymbolsShortExample use zero_literal_codes, commits_zero_then_short_end' >> "$project/src/CheckerAudit.antt"
+            printf '%s\n' 'from ZipGraceChecksumBlock.FixedSymbolsFastShortExample use fixture_codes, commits_first_nonfinal_block' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.FixedSymbolsLiteralRun.returns_wide_literal_run \
                 --show ZipGraceChecksumBlock.FixedSymbolsLiteralRun.prepend_wide_literal \
                 --show ZipGraceChecksumBlock.FixedSymbolsShortTerminal.returns_short_end_iteration_with_dispatch \
                 --show ZipGraceChecksumBlock.FixedSymbolsShortRun.readable_short_suffix \
-                --show ZipGraceChecksumBlock.FixedSymbolsShortRun.returns_short_literal_run
+                --show ZipGraceChecksumBlock.FixedSymbolsShortRun.returns_short_literal_run \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortDecision.short_literal_run_length \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortDecision.commits_short_literal_run \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortDecision.fixed_handoff_commits_short_literal_block \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortExample.zero_literal_codes \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortExample.commits_zero_then_short_end \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortRun.return_short_literal_end \
+                --show ZipGraceChecksumBlock.FixedSymbolsFastShortExample.fixture_codes \
+                --show ZipGraceChecksumBlock.FixedSymbolsFastShortExample.commits_first_nonfinal_block
         fi
         ;;
     table:0:0)

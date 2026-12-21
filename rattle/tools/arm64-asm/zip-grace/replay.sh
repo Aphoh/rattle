@@ -764,6 +764,17 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicCodeSetListingInput.copies_dynamic_code_lengths \
     --show ZipGraceChecksumBlock.DynamicCodeSetListingInput.prepares_dynamic_code_listing \
     --show ZipGraceChecksumBlock.DynamicCodeListingCount.advances_listing_after_length_load \
+    --show ZipGraceChecksumBlock.DynamicCodeListingWriteLoad.writes_dynamic_listing_symbol \
+    --show ZipGraceChecksumBlock.DynamicCodeListingWriteLoad.loads_dynamic_listing_length \
+    --show ZipGraceChecksumBlock.DynamicCodeListingStep.advances_dynamic_code_listing \
+    --show ZipGraceChecksumBlock.DynamicCodeListingStep.takes_first_dynamic_listing_step \
+    --show ZipGraceChecksumBlock.DynamicCodeListingRank.find_listed_symbol \
+    --show ZipGraceChecksumBlock.DynamicCodeListingLoop.extends_dynamic_symbol_list \
+    --show ZipGraceChecksumBlock.DynamicCodeListingLoop.lists_dynamic_symbols_up_to \
+    --show ZipGraceChecksumBlock.FixedCodeListIteration.leaves_code_symbol_listing \
+    --show ZipGraceChecksumBlock.DynamicCodeHistogramStart.reaches_dynamic_histogram_start \
+    --show ZipGraceChecksumBlock.DynamicCodeHistogramStart.starts_dynamic_histogram_after_listing \
+    --show ZipGraceChecksumBlock.DynamicCodeHistogramStart.dynamic_code_set_reaches_histogram_start \
     --show ZipGraceChecksumBlock.FixedCodedScratch.code_set_prepares_fixed_symbol_listing \
     --show ZipGraceChecksumBlock.FixedCodeListIteration.lists_one_fixed_symbol \
     --show ZipGraceChecksumBlock.FixedCodeListing.extends_fixed_symbol_list \
@@ -1035,6 +1046,17 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedLiteralOutput.exits_fixed_literal_output_after_release \
     --show ZipGraceChecksumBlock.FixedTableReleaseLocal.prepares_fixed_local_release \
     --show ZipGraceChecksumBlock.FixedTableReleasePush.pushes_fixed_table_and_dispatches \
+    --show ZipGraceChecksumBlock.BlockHeaderContract.header_reader_is_buffered \
+    --show ZipGraceChecksumBlock.FixedHeaderDispatch.header_enters_block_branch \
+    --show ZipGraceChecksumBlock.JoinedBlockHeader.process_wide_refill_enters_codec_branch \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideFastStep.process_reloops_wide_literal_after_fast_skip \
+    --show ZipGraceChecksumBlock.StoredBlockComplete.prepares_dispatched_stored_payload \
+    --show ZipGraceChecksumBlock.StoredBlockComplete.copies_prepared_positive_stored_payload \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_stored_block_refines_codec \
+    --show ZipGraceChecksumBlock.FixedRetireQuiet.returns_after_quiet_fixed_retire \
+    --show ZipGraceChecksumBlock.FixedTableReleaseFooter.finishes_pushed_quiet_retire \
+    --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.releases_quiet_fixed_table \
+    --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.process_releases_quiet_fixed_table \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

@@ -1213,3 +1213,39 @@ lengths, sets the native symbol count and initializes the listing
 scratch and counters. A generic native listing-count step covers
 each three-bit length at an admitted loaded entry. The complete
 dynamic listing, measurement, sort and table population remain open.
+
+### Quiet fixed-table release and a valid mixed stream
+
+The quiet local fixed-table release now runs from the final cache
+selection at `0x41b28c` to the cleanup join at `0x41b74c`. It
+preserves the footer words and output buffer and supplies the process
+trace used by the checksum and output proof. The admitted page has
+one live table, a matching owner, an empty delayed list, no neighbors,
+and the recorded separation of the heap, output and stack. The
+connector follows the real local stores, guard branches, retire call
+and return.
+
+The linked wide fixed literal proof now includes the case where
+the fast helper is called with sufficient capacity but the exact
+input cursor forces the no-work branch. The optional checker applies
+this to the first nonfinal fixed block of the valid zlib stream
+`78016200040400fbff0000000000050001`. It emits a zero byte and
+reaches the next block after a short end-of-block refill, with the
+CLI-sized capacity and explicit initial native-memory premises. The
+stored-path proof now also accepts the branch after the header
+dispatch, preserves the preceding output prefix, copies the payload
+and returns the existing codec's stored-block result. The connection
+from this fixture's second short header to the stored-path entry is
+a separate proof.
+
+The same fixed ELF decoded the mixed fixture to five zero bytes in
+local ARM64 Linux with 4 KiB pages, independently cross-checked with
+Python zlib. Reproduce with
+`python3 zip-grace/fixture/mixed-fixed-stored-fixture.py FIXED_DECOMPRESS_ELF`.
+The original 64 KiB NVIDIA Grace evidence is recorded separately.
+
+The dynamic listing now follows all 19 code-length entries through
+the linked `Code::set` loop and its exit to the histogram start
+at `0x41f720`. The proof gives the ordered nonzero prefix, every
+occupied slot, exact count and all 16 initially zero histogram
+buckets, under the documented caller frame and length premises.
