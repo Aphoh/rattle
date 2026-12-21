@@ -1,0 +1,83 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Recover both allocator release frames from the original reserved main stack.
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Perm-rw
+from Prim.Native.Nat use ℕ, ◌%◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Option use some
+from std.Path use ap, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.EmptyDecodeEffects use EmptyDecodeEffects
+from ZipGraceChecksumBlock.LargeDropReturn use drop_stack_base
+from ZipGraceChecksumBlock.LargeGiveBack use KeepCall
+from ZipGraceChecksumBlock.MainReject use DropsRejectedInput
+from ZipGraceDecoderNativeAlloc.Entry use all_frames
+from ZipGraceHeapMapFrame.DecoderBudget use ReservedCaller
+from ZipGraceNullKeep use KeepStack, base
+from ZipGraceReadArgs.GrowthGiveBack use GiveBackFrame
+
+pub record ReleaseStack (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 + 384 ≤ toNat s.sp
+    pub guard : toNat (s.regs (28 # 5)) ≤ toNat s.sp - 384
+    pub writable : (i : ℕ) → i < 384 → Mem-perm s.mem (drop_stack_base s + i # 64) ≡ some Perm-rw
+
+pub backed_rejection_stack :
+    (s decoder out : LinuxState) → (top : Bits 64) →
+    ReservedCaller all_frames s top → decoder.sp ≡ top → decoder.regs (28 # 5) ≡ s.regs (28 # 5) →
+    ((a : Bits 64) → Mem-perm s.mem a ≡ some Perm-rw → Mem-perm decoder.mem a ≡ some Perm-rw) →
+    EmptyDecodeEffects decoder out → ReleaseStack out
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+backed_rejection_stack s decoder out top reserve sp guard permit result =
+    let physical = result.sp ∙ sp in
+    let bottom_out : toNat out.sp ≡ toNat top = ap toNat physical in
+    record {
+        aligned = ap (λ at. toNat at % 16) physical ∙ reserve.aligned;
+        room = omega (bottom_out, reserve.room);
+        guard = omega (ap toNat (result.guard ∙ guard), bottom_out, reserve.guard);
+        writable = λ i short.
+            let a = drop_stack_base out + i # 64 in
+            let original : a ≡ top - (3968 + all_frames) # 64 + (3968 + all_frames - 384 + i) # 64 =
+                BitVec.ext _ _ (grind only (short, bottom_out, reserve.room, reserve.upper)) in
+            result.permissions a ∙ permit a
+                (ap (Mem-perm s.mem) original ∙ reserve.writable (3968 + all_frames - 384 + i) (omega short));
+    }
+
+pub rejected_release_outer :
+    (s t : LinuxState) → (pointer : Bits 64) → ReleaseStack s → DropsRejectedInput s t pointer →
+    GiveBackFrame t
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+rejected_release_outer s t pointer stack call =
+    let sp' = ap toNat call.sp in
+    record {
+        aligned = ap (λ at. toNat at % 16) call.sp ∙ stack.aligned;
+        room = omega (sp', stack.room);
+        limit = grind only (sp', ap toNat call.limit, stack.guard, stack.room, BitVec.toNat_lt t.sp);
+        stack = λ i short.
+            let a = t.sp - 128 # 64 + i # 64 in
+            let address : a ≡ drop_stack_base s + (256 + i) # 64 =
+                BitVec.ext _ _ (grind only (sp', stack.room, short, BitVec.toNat_lt s.sp)) in
+            call.permissions a ∙ ap (Mem-perm s.mem) address ∙ stack.writable (256 + i) (omega short);
+    }
+
+pub rejected_release_inner :
+    (s t keep : LinuxState) → (pointer capacity : Bits 64) →
+    ReleaseStack s → DropsRejectedInput s t pointer → KeepCall t keep pointer capacity →
+    KeepStack keep
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+rejected_release_inner s t keep pointer capacity stack call entry =
+    let sp' = ap toNat call.sp in
+    let sp_keep : toNat keep.sp + 128 ≡ toNat s.sp =
+        grind only (ap toNat entry.sp, sp', stack.room, BitVec.toNat_lt t.sp) in
+    record {
+        aligned = grind only (sp_keep, stack.aligned);
+        room = omega (sp_keep, stack.room);
+        guard = grind only (sp_keep, ap toNat (entry.stack_limit ∙ call.limit), stack.guard,
+            stack.room, BitVec.toNat_lt keep.sp);
+        writable = λ i short.
+            let a = base keep + i # 64 in
+            let same : a ≡ drop_stack_base s + i # 64 =
+                BitVec.ext _ _ (grind only (sp_keep, stack.room, short, BitVec.toNat_lt s.sp)) in
+            entry.perms a ∙ call.permissions a ∙ ap (Mem-perm s.mem) same ∙ stack.writable i (omega short);
+    }

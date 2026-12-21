@@ -186,6 +186,17 @@ byte-specific proofs and rerun the native tests on the new file.
    Release still needs the reached control words, cache permissions,
    and original input metadata.
    [Immediate-EOF launch replay](zip-grace/fixture/grace-empty-launch-replay.log)
+
+   The immediate-EOF launch proof now preserves the actual input
+   pointer, capacity, mapping header and main's saved return address
+   through the decoder. The fresh mapping stays disjoint from the
+   backed native decoder and return slots. The two release call frames
+   come from that same stack reserve. A separate shared refinement
+   follows the absorbed-input cleanup and `exit_group(2)` with
+   stdout unchanged, using the existing shared exit service.
+   Connecting the two results still requires the reached main frame
+   pointer, allocator control words, and cache access premises.
+   [Cleanup and shared exit replay](zip-grace/fixture/grace-empty-cleanup-replay.log)
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.

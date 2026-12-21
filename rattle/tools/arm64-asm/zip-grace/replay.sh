@@ -70,6 +70,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-reads-through-eof.p
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-input.path.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-launch.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-cleanup.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1702,6 +1703,19 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.EmptyStackBacking.allocator_stack_backing \
     --show ZipGraceChecksumBlock.EmptyLaunch.projects_launch_empty_returns_none \
     --show ZipGraceChecksumBlock.EmptyCacheRelease.retains_initial_input_in_cache \
+    --show ZipGraceChecksumBlock.ReadProjectionStates.projected_read_input \
+    --show ZipGraceChecksumBlock.ReadProjectionStates.projected_eof_decoder \
+    --show ZipGraceChecksumBlock.ImmediateEofResources.immediate_eof_retains_release_data \
+    --show ZipGraceChecksumBlock.MatchedEofResources.matched_eof_retains_release_data \
+    --show ZipGraceChecksumBlock.EmptyDecodeEffects.combines_empty_decode_effects \
+    --show ZipGraceChecksumBlock.InitialHeaderPlacement.initial_header_separate_from_decoder_and_result \
+    --show ZipGraceChecksumBlock.ReturnPreparedResources.recovers_main_rejection_frame \
+    --show ZipGraceChecksumBlock.RejectedReleaseStack.backed_rejection_stack \
+    --show ZipGraceChecksumBlock.RejectedReleaseStack.rejected_release_outer \
+    --show ZipGraceChecksumBlock.RejectedReleaseStack.rejected_release_inner \
+    --show ZipGraceChecksumBlock.EmptyLaunch.projects_launch_empty_rejection \
+    --show ZipGraceChecksumBlock.MainRejectFinish.releases_rejected_input_and_returns \
+    --show ZipGraceChecksumBlock.SharedMainRejection.projects_rejected_input_exit \
     --show ZipGraceHeapMapFrame.LaunchPath.prepare_reached_request \
     --show ZipGraceFirstHeapMap.pure_main_first_mmap \
     --show ZipGraceNullKeep.pure_main_first_map \
