@@ -405,4 +405,6 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredPayloadCall.skips_zero_stored_copy \
     --show ZipGraceChecksumBlock.StoredPayloadCopy.copies_stored_payload \
     --show ZipGraceChecksumBlock.StoredPayloadComplete.stored_copy_advances_reader \
+    --show ZipGraceChecksumBlock.StoredPayloadComplete.valid_stored_lengths_reach_backedge \
+    --show ZipGraceChecksumBlock.StoredPayloadFinal.final_stored_payload_reaches_trailer \
     "$ANTT_CACHE_DIR"

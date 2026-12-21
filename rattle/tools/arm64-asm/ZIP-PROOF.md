@@ -221,9 +221,13 @@ byte-specific proofs and rerun the native tests on the new file.
    positive length, the linked copy and existing decoder backedge agree
    on the bytes written and the updated reader and output cursors,
    with admitted permissions, disjoint stack and output, and the
-   caller's block-ending flag. Connecting these premises across each
-   decoder iteration and through the final block remains open. The
-   linked `checksum::block` routine now has an entry-to-return proof for
+   caller's block-ending flag. The positive-length path from the accepted
+   length pair includes the input and output capacity checks. For a
+   positive final stored block with no allocated Huffman tables, the
+   proof continues from copy setup through the native trailer entry
+   and preserves every copied byte. Iteration across arbitrary block
+   sequences and the empty final-block return remain open. The linked
+   `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
    stack pointer. The proof assumes a writable stack and an input slice
