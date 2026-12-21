@@ -1801,6 +1801,48 @@ shared steps and the final process observation at 64 KiB. The proof
 starts from an incoming process match, a matching host code map, and
 the reached main result. [Exit replay](zip-grace/fixture/grace-shared-exit-replay.log)
 
-The integrated replay checked 129,696 items in both kernels and audited
-36 changed roots with no axioms. The optional mixed-process replay
+## Matching the checked MIR rewrite
+
+The captured pre-optimization input has 603 functions. The optimizer
+changes 446 and adds 189, leaving 157 unchanged. The replay checks the
+complete row partition and unmodified metadata. The shared MIR
+optimizer theorem now proves the actual isolated rewrite of
+`Tables::drop` directly. The whole-table theorem discharges that row
+and uses the same shared composition rule for the others. It still
+requires the instance map and derivations for the other 634 changed
+rows. The compiler replay reproduces the fixed assembly from the
+captured inputs. [Optimizer replay](zip-grace/fixture/fixed-optimizer-replay.log)
+
+## Checked operands for the linked refill call
+
+The exact 19-instruction setup reaches the call at `0x418e30`. The
+proof takes X0, X1, X2 and X8 and the reader's three saved words from
+that state and constructs the shared `Passes` witness for
+`Bits::fill_last`. It uses the quoted MIR call and returns a
+continuation writing local 97. The caller's live MIR state, register
+and load agreement, private frame, and pointer provenance are still
+premises. [Refill call replay](zip-grace/fixture/grace-refill-passes-replay.log)
+
+The long-distance proof checks the initial sentinel for a prefix with
+no short code, then follows the native allocation branch and writes
+the subtable index into the correct root word. A separate native rule
+checks a physical subtable replica store and applies to either
+alphabet. The proof still needs the intervening sentinel initialization,
+the same-prefix reuse path, and loop composition.
+[First long writes](zip-grace/fixture/dynamic-distance-first-long-replay.log)
+
+## Shared launch state
+
+The launch adapter constructs the shared host's initial immutable bytes
+and memory rights from the ELF modeled loader. Its Grace instance checks
+the executable permissions for every address and constructs a matching
+one-thread shared state for each launch admitted by the 64 KiB model.
+It then reuses the pure-step checker from the entry point through the
+first native `prlimit64` request. The host's routine, static and
+instance bindings still come from the caller-supplied link information.
+The next boundary is the matching syscall reply and its memory writes.
+[Launch replay](zip-grace/fixture/grace-shared-launch-replay.log)
+
+The integrated replay checked 142,718 items in both kernels and audited
+33 changed roots with no axioms. The optional mixed-process replay
 checked 112,034 items and audited 105 roots with no axioms.

@@ -40,6 +40,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/linked-spawn.patch"
 python3 -B "$bundle/quote-mir-spawn.py" "$bundle/decoder/fixture" \
     --check "$bundle/proofs/zip-mir-spawn-check/src/Captured.antt"
 python3 -B "$bundle/complete-mir/prepare.py" "$source"
+python3 -B "$bundle/optimizer/prepare.py" "$source"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-request.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-reply.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-rematch.patch"
@@ -48,7 +49,9 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-pure-resume.pat
 patch --batch --forward --fuzz=0 -p1 < "$bundle/checked-function-body.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-exit-at.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/ordinary-call.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-launch-host.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-refill-call.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-passes.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -135,7 +138,7 @@ fi
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
 jobs=${ANTT_JOBS:-4}
-for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-native-attempt-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
+for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimizer-check zip-native-attempt-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
     zip-process-main-tail-check zip-launch-main-check zip-deterministic-startup-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
@@ -939,6 +942,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecodedDistanceFillWrite.fills_decoded_distance_symbol_range \
     --show ZipGraceChecksumBlock.DecodedDistanceShortFill.fills_decoded_distance_short_levels \
     --show ZipGraceChecksumBlock.DecodedDistanceShortFill.fills_accepted_decoded_distance_root \
+    --show ZipGraceChecksumBlock.DecodedLongRoot.long_code_root_is_sentinel \
+    --show ZipGraceChecksumBlock.DecodedLongRoot.long_code_root_halfword_is_sentinel \
+    --show ZipGraceChecksumBlock.LongFillSentinelBranch.takes_long_subtable_alloc_branch \
+    --show ZipGraceChecksumBlock.LongFillSentinelBranch.reaches_first_long_allocation \
+    --show ZipGraceChecksumBlock.LongFillSubtableStore.long_subtable_backing \
+    --show ZipGraceChecksumBlock.LongFillSubtableStore.stores_long_subtable_slot \
+    --show ZipGraceChecksumBlock.LongFillAllocatePointer.stores_new_long_root_pointer \
+    --show ZipGraceChecksumBlock.LongFillSentinelBranch.stores_pointer_for_fresh_long_prefix \
     --show ZipGraceChecksumBlock.FixedTableFillFrame.enters_fixed_fill_frame \
     --show ZipGraceChecksumBlock.FixedTableFillEntry.prepares_fixed_table_fill \
     --show ZipGraceChecksumBlock.FixedFillWidenCall.calls_fixed_fill_widen_copy \
@@ -1410,6 +1421,18 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceCompleteMir.Result.complete_units_checked \
     --show ZipGraceCompleteMir.Result.optimized_mir_cannot_spawn \
     --show ZipGraceCompleteMir.Result.optimized_mir_excludes_thread_service \
+    --show ZipGraceOptimizer.Result.original_units_checked \
+    --show ZipGraceOptimizer.Drop.drop_before \
+    --show ZipGraceOptimizer.Drop.drop_after \
+    --show ZipGraceOptimizer.Drop.copies_drop \
+    --show ZipGraceOptimizer.Drop.derived_drop \
+    --show ZipGraceOptimizer.Rows.same_rows \
+    --show ZipGraceOptimizer.Rows.same_rest \
+    --show ZipGraceOptimizer.Rows.unchanged \
+    --show ZipGraceOptimizer.Result.derived_table \
+    --show ZipGraceOptimizer.Result.optimized_mir_preserves \
+    --show ZipGraceOptimizer.Single.only_drop_derived \
+    --show ZipGraceOptimizer.Single.drop_preserves \
     --show ZipGraceNativeAttempts.Numbers.thread_number_served \
     --show ZipGraceNativeAttempts.Admission.ready_svc_excludes_thread_number \
     --show ZipGraceNativeAttempts.Admission.matched_svc_excludes_thread_number \
@@ -1429,6 +1452,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.reaches_exit_trap \
     --show ZipGraceExit.finishes_exit_trap \
     --show ZipGraceExit.SharedExit.admits_shared_exit \
+    --show Arm64Refinement.LaunchHost.launch_host_explained \
+    --show ZipGraceExit.LinkedLaunch.executable_permissions \
+    --show ZipGraceExit.LinkedLaunch.fixed_launch_explained \
+    --show ZipGraceExit.LinkedLaunch.projects_first_limit_query \
     --show ZipGraceExit.SharedExit.linked_exit_refines \
     --show Arm64Refinement.A64ExecStep.running_exec_step_at \
     --show RattleFunction.Proofs.OrdinaryCall.enters_call \
@@ -1437,6 +1464,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show Arm64Refinement.LinkedOrdinaryCall.linked_ordinary_call \
     --show ZipGraceChecksumBlock.GraceRefillCall.linked_refill_word \
     --show ZipGraceChecksumBlock.GraceRefillCall.refill_call \
+    --show ZipGraceChecksumBlock.StoredRefillShort.prepares_short_refill \
+    --show ZipGraceMainReadMir.DecoderRefillMir.refill_invocation \
+    --show ZipGraceMainReadMir.DecoderRefillMir.live_refill_node \
+    --show ZipGraceMainReadMir.DecoderRefillHolds.captured_reader_holds \
+    --show ZipGraceMainReadMir.DecoderRefillHolds.captured_slice_holds \
+    --show ZipGraceMainReadMir.DecoderRefillPasses.refill_passes \
+    --show ZipGraceChecksumBlock.DecoderRefillNative.refill_abi_from_native \
+    --show ZipGraceChecksumBlock.DecoderRefillNative.prepared_refill_calls \
     --show ZipGraceChecksumBlock.GraceRefillCall.refill_return_abi \
     --show Arm64Refinement.CheckedBody.checked_body \
     --show Arm64Refinement.Straight.checked_function \
