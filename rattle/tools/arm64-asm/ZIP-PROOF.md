@@ -296,8 +296,14 @@ byte-specific proofs and rerun the native tests on the new file.
    call site through its actual return. This assumes capacity above
    0x3f000, nonmatching controls, valid allocation metadata, and that
    a displaced mapping excludes the relevant executable and stack
-   bytes. The matching-control cases, smaller allocations, and
-   composition of both cleanup calls with exit remain open.
+   bytes. The zero-capacity bypass is also verified. The native
+   cleanup composition takes verified execution of each release
+   at its actual caller state, carries the input vector and saved
+   registers across those calls, and emits the exact exit code.
+   It includes stdout writing status 0 before cleanup and the
+   existing status 1 on the write-failure path. The matching-control
+   cases, smaller allocations, and the establishment of the
+   deallocator premises at both calls remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
