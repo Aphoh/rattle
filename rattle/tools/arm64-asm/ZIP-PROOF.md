@@ -321,8 +321,15 @@ byte-specific proofs and rerun the native tests on the new file.
    exactly the counter word at bin + 24, and branches on the updated
    count. It assumes the bin is already selected, its counter is mapped
    for reading and writing, and the counter is outside the executable.
-   Computing the bin from metadata, linking the block into the free
-   list, and completing the three callee bodies remain open.
+   With the local branch selected, a composed proof also verifies
+   both writes that link the block into the free list, then executes
+   the decrement and selects its native branch. If the count stays
+   nonzero, the proof restores the caller registers and returns to
+   the original saved link with exactly those three memory writes.
+   The bin fields and block must be readable and writable, and the
+   writes must spare the executable and the saved frame. Computing
+   the bin from metadata, proving the local owner and flag checks,
+   and completing the three callee bodies remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
