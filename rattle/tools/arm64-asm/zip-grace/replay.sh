@@ -945,6 +945,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenLoopFrame.short_stack_covers_hclen_code_call \
     --show ZipGraceChecksumBlock.DynamicHclenMixedLengthLoop.runs_mixed_hclen_length_loop_with_frame \
     --show ZipGraceChecksumBlock.DynamicHclenMixedExit.mixed_dynamic_lengths_call_literal_code_with_initial_backing \
+    --show ZipGraceChecksumBlock.DynamicHclenFirstReaderEntry.sets_up_dynamic_hclen_length_loop_head \
+    --show ZipGraceChecksumBlock.DynamicHclenSourceEntry.enters_dynamic_length_loop_from_hclen_fill \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.successful_codec_admits_hclen_symbol \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.hands_off_short_hclen_length_iteration \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.finishes_hclen_length_loop \
@@ -1293,7 +1295,17 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedColdFullMetadata.cold_metadata_at_decoder \
     --show ZipGraceChecksumBlock.MixedColdInitial.launch_positions_cold_allocator_reserving \
     --show ZipGraceChecksumBlock.MixedColdFullRights.cold_output_preserves_rw \
+    --show ZipGraceProcessStartup.pure_lift_no_attempts \
+    --show ZipGraceProcessStartup.startup_lift_no_attempts \
+    --show ZipGraceProcessStartup.probe_loop_no_attempts \
+    --show ZipGraceHeapMapFrame.DecoderBudget.initial_request_in_stack_no_attempts \
+    --show ZipGraceEarlyPrefix.launch_main_no_attempts \
+    --show ZipGraceEarlyPrefix.launch_first_call_no_attempts \
+    --show ZipGraceChecksumBlock.GuardedEvents.no_attempts_counts \
+    --show ZipGraceChecksumBlock.GuardedEvents.no_attempts_launch_split \
+    --show ZipGraceChecksumBlock.GuardedEvents.guarded_launch_no_attempts \
     --show ZipGraceChecksumBlock.FixedMediumEpilogue.guarded_medium_epilogue \
+    --show ZipGraceChecksumBlock.MixedColdFullRights.cold_output_preserves_main_stack \
     --show ZipGraceChecksumBlock.MixedColdFullRights.cold_heap_below_reserve \
     --show ZipGraceChecksumBlock.MixedColdLaunch.launch_calls_cold_medium_reserving \
     --show ZipGraceChecksumBlock.MixedColdOrigin.medium_entry_reaches_cold_output_with \

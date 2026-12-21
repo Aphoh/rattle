@@ -39,6 +39,9 @@ from ZipGraceRetryCompose use ChooseProbe, TakesProbe, choose_by_growth_limits, 
 from ZipGraceStartupReturn use ProbeAdmission
 from ZipGraceStart use after_limit, fetch_query, launch_cpu, query_arguments, query_cpu, query_writable, to_prlimit64, words_at
 from native.Bool use leb
+from ZipGraceProcessStartup.CloneEvents use NoCloneAttempts, append_no_attempts, empty_trace, prepend_event, svc_event_no_attempt
+
+pub mod CloneEvents
 
 abbrev pub launch_mask : Launch → Bits 64
 launch_mask l = l.blocked &&& ~~~ (((1 # 64) <<< (SIGKILL - 1)) ||| ((1 # 64) <<< (SIGSTOP - 1)))
@@ -167,39 +170,53 @@ StartupSvc s raw = LinuxSvc s raw × (StartupPlain s ⊎ StartupProbe s)
 lift_running : (mask : Bits 64) → {svc : LinuxState → LinuxState → Type 0}
     → ((s raw : LinuxState) → svc s raw → StartupSvc s raw) → {s t : LinuxState} →
     Steps svc s t → t.status ≡ Running →
-    (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask t)
+    (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask t) × NoCloneAttempts events
 unfolding setStatus
-lift_running mask classify (stay s) running = ([], p_stay _)
+lift_running mask classify (stay s) running = ([], p_stay _, empty_trace)
 lift_running mask classify (step (exec {s} {inst} running fetch ordinary) tail) end =
     by_cases (isBrk0 inst)
       (λ yes. absurd (cc (sym (brk_halts s inst yes) ∙ starts_running tail end)))
       (λ no. let rest = lift_running mask classify tail end in
-        (ev_none ∷ rest.0, p_step (lift_exec_with_mask mask running fetch ordinary no) rest.1))
+        (ev_none ∷ rest.0, p_step (lift_exec_with_mask mask running fetch ordinary no) rest.1, prepend_event refl rest.2))
 lift_running mask classify (step (exec_svc {s} {s' = t} running fetch response) tail) end =
     let rest = lift_running mask classify tail end in
     let raw = response.0 in let allowed = classify s raw response.1 in
     let reply : evalSvcRel LinuxSvc s t = (raw, allowed.0, response.2) in
     elim allowed.1 [
       inl plain ↦
-        (svcEvent 1 s t ∷ rest.0, p_step (lift_startup_plain mask running fetch plain reply) rest.1)
+        (svcEvent 1 s t ∷ rest.0, p_step (lift_startup_plain mask running fetch plain reply) rest.1, prepend_event (svc_event_no_attempt 1 s t) rest.2)
     | inr probe ↦
         let dispatched = lift_stack_with_mask mask running fetch probe.page probe.number probe.how probe.address
             probe.oldset probe.length reply in
-        (ev_none ∷ rest.0, p_step dispatched rest.1)
+        (ev_none ∷ rest.0, p_step dispatched rest.1, prepend_event refl rest.2)
     ]
 lift_running mask classify (step (halt_unmapped _ _) tail) end = absurd (cc (starts_running tail end))
 
 pub lift_startup_running : (mask : Bits 64) → {s t : LinuxState} →
     Steps StartupSvc s t → t.status ≡ Running →
     (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask t)
-lift_startup_running mask = lift_running mask (λ _ _ reply. reply)
+lift_startup_running mask path end =
+    let run = lift_running mask (λ _ _ reply. reply) path end in (run.0, run.1)
+
+pub startup_lift_no_attempts : (mask : Bits 64) → {s t : LinuxState} →
+    (path : Steps StartupSvc s t) → (end : t.status ≡ Running) →
+    NoCloneAttempts (lift_startup_running mask path end).0
+unfolding lift_startup_running
+startup_lift_no_attempts mask path end = (lift_running mask (λ _ _ reply. reply) path end).2
 
 -- A pure prefix that ends running cannot have executed BRK or faulted.
 -- Instantiate symbolic traces with NoSvc to rule out any syscall.
 pub lift_pure_running : (mask : Bits 64) → {s t : LinuxState} →
     Steps NoSvc s t → t.status ≡ Running →
     (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask t)
-lift_pure_running mask = lift_running mask (λ _ _ impossible. absurd impossible)
+lift_pure_running mask path end =
+    let run = lift_running mask (λ _ _ impossible. absurd impossible) path end in (run.0, run.1)
+
+pub pure_lift_no_attempts : (mask : Bits 64) → {s t : LinuxState} →
+    (path : Steps NoSvc s t) → (end : t.status ≡ Running) →
+    NoCloneAttempts (lift_pure_running mask path end).0
+unfolding lift_pure_running
+pure_lift_no_attempts mask path end = (lift_running mask (λ _ _ impossible. absurd impossible) path end).2
 
 pub launch_process_reaches_prlimit : (l : Launch) → launchOk k64 image l ≡ true →
     (events : List KernelEvent) × ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) (query_cpu l))
@@ -232,6 +249,24 @@ lift_startup_from_launch l {t} trace running =
     let lifted = lift_startup_running (launch_mask l) trace running in
     (lifted.0, subst (λ p. ProcSteps p lifted.0 (singleProcWith (launch_mask l) t))
         (sym (start_process_agrees l)) lifted.1)
+
+pub from_launch_no_attempts : (l : Launch) → {t : LinuxState} →
+    (trace : Steps StartupSvc (launch_cpu l) t) → (running : t.status ≡ Running) →
+    NoCloneAttempts (lift_startup_from_launch l trace running).0
+unfolding lift_startup_from_launch
+from_launch_no_attempts l trace running = startup_lift_no_attempts (launch_mask l) trace running
+
+pub reaches_prlimit_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    NoCloneAttempts (launch_process_reaches_prlimit l ok).0
+unfolding launch_process_reaches_prlimit gam
+reaches_prlimit_no_attempts l ok = pure_lift_no_attempts (launch_mask l) (to_prlimit64 NoSvc l ok) refl
+
+pub answers_prlimit_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    NoCloneAttempts (launch_process_answers_prlimit l ok).0
+unfolding launch_process_answers_prlimit
+answers_prlimit_no_attempts l ok =
+    append_no_attempts (reaches_prlimit_no_attempts l ok)
+        (prepend_event (svc_event_no_attempt 1 (query_cpu l) (after_limit l)) empty_trace)
 
 claim_comparison : (s : LinuxState)
     → s.pc ≡ 0x4105dc # 64 → s.status ≡ Running → Fits claim1P s
@@ -480,20 +515,69 @@ ProcessProbeOutcome l entry query s fuel =
            × (out ≡ wrapSvcState probe (grown_answer probe (pageDown k64 (toNat (x probe 1)) # 64))))
          ⊎ ((out.status ≡ Signaled (SIGTRAP # 7)) × (out.pc ≡ 0x410638 # 64)))
 
-pub finish_process_probe_loop : (l : Launch) → launchOk k64 image l ≡ true →
+
+pub reaches_probe_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry query s : LinuxState) → (f : StackLoopReady l entry query s) → (take : TakesProbe s) →
+    NoCloneAttempts (process_reaches_probe l ok entry query s f take).1
+unfolding process_reaches_probe
+reaches_probe_no_attempts l ok entry query s f take =
+    let r = runs_to_probe s f.pc f.running (fits_claim_start l ok s f.frame)
+        (λ u sp mem. fits_claim_branch l ok u (same_frame l s u f.frame sp mem)) take in
+    pure_lift_no_attempts (launch_mask l) r.1 r.11
+
+pub grows_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry query s : LinuxState) → (f : StackLoopReady l entry query s) → (admit : ProbeAdmission s) →
+    NoCloneAttempts (process_grows_from_loop l ok entry query s f admit).1
+unfolding process_grows_from_loop
+grows_no_attempts l ok entry query s f admit =
+    append_no_attempts (reaches_probe_no_attempts l ok entry query s f admit.takes_probe)
+        (prepend_event refl empty_trace)
+
+pub refuses_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry query s : LinuxState) → (f : StackLoopReady l entry query s) → (take : TakesProbe s) →
+    NoCloneAttempts (process_refuses_from_loop l ok entry query s f take).1
+unfolding process_refuses_from_loop
+refuses_no_attempts l ok entry query s f take =
+    append_no_attempts (reaches_probe_no_attempts l ok entry query s f take) (prepend_event refl empty_trace)
+
+pub retries_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry query s : LinuxState) → (f : StackLoopReady l entry query s) → (takes : TakesProbe s) →
+    NoCloneAttempts (process_retries_from_loop l ok entry query s f takes).1
+unfolding process_retries_from_loop x ret neg EFAULT BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub
+retries_no_attempts l ok entry query s f takes =
+    let r = process_refuses_from_loop l ok entry query s f takes in
+    let q = r.0 in let call = r.3 in
+    let answered = ret q (neg EFAULT) in
+    let fit = fits_claim_branch l ok answered (same_frame l s answered f.frame call.sp call.mem) in
+    let after = retry_instructions answered (rw call.pc refl) call.running refl fit in
+    append_no_attempts (refuses_no_attempts l ok entry query s f takes)
+        (pure_lift_no_attempts (launch_mask l) after.1 after.3)
+
+pub traps_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry query s : LinuxState) → (ready : StackLoopReady l entry query s) →
+    (bad : toNat s.sp < toNat (claim1_run s.regs (x s 10) (x s 13)).7.3) →
+    NoCloneAttempts (process_traps_from_loop l ok entry query s ready bad).1
+unfolding process_traps_from_loop
+traps_no_attempts l ok entry query s ready bad =
+    let raw = reaches_native_brk s ready.pc ready.running (fits_claim_start l ok s ready.frame)
+        (λ u sp mem. fits_claim_branch l ok u (same_frame l s u ready.frame sp mem)) bad in
+    append_no_attempts (pure_lift_no_attempts (launch_mask l) raw.1 raw.3) (prepend_event refl empty_trace)
+
+checked_probe_loop : (l : Launch) → launchOk k64 image l ≡ true →
     (entry query : LinuxState) → ChooseProbe l entry query →
     (fuel : ℕ) → (s : LinuxState) → StackLoopReady l entry query s →
-    after_faults fuel (toNat (x s 10)) ≤ 0x20000 → ProcessProbeOutcome l entry query s fuel
+    after_faults fuel (toNat (x s 10)) ≤ 0x20000 →
+    (outcome : ProcessProbeOutcome l entry query s fuel) × NoCloneAttempts outcome.1
 unfolding after_faults x
-finish_process_probe_loop l ok entry query choose zero s f bound =
+checked_probe_loop l ok entry query choose zero s f bound =
     let bounds = spAt_bounds k64 image l ok in
     let sp = f.frame.stack in
     let no_underflow : toNat (x s 10) ≤ toNat (x s 13) =
         omega (bounds.0, sp, f.reserve_bound, f.top_ge_sp) in
     let bad = small_request_breaks s.regs s.sp (omega bound) no_underflow f.top_ge_sp f.safe_top in
     let brk = process_traps_from_loop l ok entry query s f bad in
-    (brk.0, brk.1, brk.2, zero, omega, inr (brk.3, brk.4))
-finish_process_probe_loop l ok entry query choose (suc fuel) s f bound =
+    ((brk.0, brk.1, brk.2, zero, omega, inr (brk.3, brk.4)), traps_no_attempts l ok entry query s f bad)
+checked_probe_loop l ok entry query choose (suc fuel) s f bound =
     let test = toNat (claim1_run s.regs (x s 10) (x s 13)).7.3 in
     by_cases (leb test (toNat s.sp))
       (λ yes.
@@ -501,19 +585,37 @@ finish_process_probe_loop l ok entry query choose (suc fuel) s f bound =
         elim (choose s f take) [
           inl admit ↦
             let grown = process_grows_from_loop l ok entry query s f admit in
-            (_, grown.1, grown.2, zero, omega, inl (s, grown.0, f, grown.3, refl))
+            ((_, grown.1, grown.2, zero, omega, inl (s, grown.0, f, grown.3, refl)), grows_no_attempts l ok entry query s f admit)
         | inr _ ↦
             let retry = process_retries_from_loop l ok entry query s f take in
             let size : after_faults fuel (toNat (x retry.0 10)) ≤ 0x20000 =
                 rw (retry.4, remaining_after_retry fuel (toNat (x s 10))) bound in
-            let rest = finish_process_probe_loop l ok entry query choose fuel retry.0 retry.3 size in
-            (rest.0, _, procSteps_trans retry.2 rest.2, suc rest.3, omega rest.4, rest.5)
+            let (rest, tail) = checked_probe_loop l ok entry query choose fuel retry.0 retry.3 size in
+            ((rest.0, _, procSteps_trans retry.2 rest.2, suc rest.3, omega rest.4, rest.5),
+                append_no_attempts (retries_no_attempts l ok entry query s f take) tail)
         ])
-      (λ no. let brk = process_traps_from_loop l ok entry query s f (grind no) in
-        (brk.0, brk.1, brk.2, zero, omega, inr (brk.3, brk.4)))
+      (λ no.
+        let bad : toNat s.sp < test = grind no in
+        let brk = process_traps_from_loop l ok entry query s f bad in
+        ((brk.0, brk.1, brk.2, zero, omega, inr (brk.3, brk.4)), traps_no_attempts l ok entry query s f bad))
+
+pub finish_process_probe_loop : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query : LinuxState) → ChooseProbe l entry query →
+    (fuel : ℕ) → (s : LinuxState) → StackLoopReady l entry query s →
+    after_faults fuel (toNat (x s 10)) ≤ 0x20000 → ProcessProbeOutcome l entry query s fuel
+finish_process_probe_loop l ok entry query choose fuel s f bound =
+    (checked_probe_loop l ok entry query choose fuel s f bound).0
 
 pub resolve_process_probe_loop : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
     (entry query s : LinuxState) → StackLoopReady l entry query s → ProcessProbeOutcome l entry query s 7
 resolve_process_probe_loop l ok entry query s f =
     finish_process_probe_loop l ok entry query (choose_by_growth_limits l ok entry query) 7 s f
         (seven_refusals_bound (toNat (x s 10)))
+
+pub probe_loop_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry query s : LinuxState) → (f : StackLoopReady l entry query s) →
+    NoCloneAttempts (resolve_process_probe_loop l ok entry query s f).1
+unfolding resolve_process_probe_loop finish_process_probe_loop
+probe_loop_no_attempts l ok entry query s f =
+    (checked_probe_loop l ok entry query (choose_by_growth_limits l ok entry query) 7 s f
+        (seven_refusals_bound (toNat (x s 10)))).1

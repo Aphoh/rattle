@@ -30,6 +30,8 @@ from ZipGraceMainEntry use FrameSame, MainEntry, PipeTrap, SuffixFrame, at_actio
     fetches_main, frame_trans, fresh_cpu, fresh_link, installs_sigpipe, main_call_eval, pipe_prefix_eval,
     pipe_return, pipe_return_eval, svc_word, tiny, tiny_in_frame
 from ZipGraceProcessStartup use NoSvc, ProcessProbe, launch_mask, lift_pure_running, lift_sigpipe_reply, resolve_process_probe_loop
+from ZipGraceProcessStartup use pure_lift_no_attempts, probe_loop_no_attempts
+from ZipGraceProcessStartup.CloneEvents use NoCloneAttempts, append_no_attempts, prepend_event
 from ZipGraceStartupReturn use StartupStackReady
 from ZipGraceLaunchMain use LaunchMainReady
 from ZipGraceStart use launch_cpu, words_at
@@ -102,13 +104,13 @@ returns_and_calls_main l ok s pc running ret_addr f =
       refl, refl)
 
 
-pub process_startup_to_main : (l : Launch) → launchOk k64 image l ≡ true →
+checked_startup_main : (l : Launch) → launchOk k64 image l ≡ true →
     (entry probe s : LinuxState) → StartupStackReady l entry probe s →
-    (t : LinuxState) × (events : List KernelEvent)
+    (outcome : (t : LinuxState) × (events : List KernelEvent)
       × ProcSteps (singleProcWith (launch_mask l) s) events (singleProcWith (launch_mask l) t)
-      × LaunchMainReady l probe t
+      × LaunchMainReady l probe t) × NoCloneAttempts outcome.1
 unfolding start sigaction_size
-process_startup_to_main l ok entry probe s restored =
+checked_startup_main l ok entry probe s restored =
     let mask = launch_mask l in
     let frame : SuffixFrame l s = record {
         text = λ a lo hi. restored.lower_cells a (omega hi);
@@ -131,7 +133,7 @@ process_startup_to_main l ok entry probe s restored =
     let entered : MainEntry s t = record {
         pc = last.2.pc; running = last.2.running; link = last.2.link; frame = kept;
     } in
-    (t, _, procSteps_trans before.1 (p_step pipe tail.1), record {
+    ((t, _, procSteps_trans before.1 (p_step pipe tail.1), record {
         pc = entered.pc; running = entered.running; sp = kept.sp ∙ restored.sp;
         link = entered.link; tp = kept.tp ∙ restored.tp;
         stack_register = kept.limit ∙ restored.stack_register;
@@ -141,16 +143,31 @@ process_startup_to_main l ok entry probe s restored =
         kept_cells = λ a lo hi. ap (λ m. m.cells a) kept.mem ∙ restored.kept_cells a lo hi;
         tls_cells = λ i small. ap (λ m. m.cells (0x47eff0 # 64 + i # 64)) kept.mem ∙ restored.tls_cells i small;
         lower_cells = λ a lo. ap (λ m. m.cells a) kept.mem ∙ restored.lower_cells a lo;
-    })
+    }), append_no_attempts
+        (pure_lift_no_attempts mask first.1 first.2.running)
+        (prepend_event refl (pure_lift_no_attempts mask last.1 last.2.running)))
 
-pub process_restores_after_growth : (l : Launch) → launchOk k64 image l ≡ true →
+pub process_startup_to_main : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry probe s : LinuxState) → StartupStackReady l entry probe s →
+    (t : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (singleProcWith (launch_mask l) s) events (singleProcWith (launch_mask l) t)
+      × LaunchMainReady l probe t
+process_startup_to_main l ok entry probe s restored = (checked_startup_main l ok entry probe s restored).0
+
+pub startup_main_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry probe s : LinuxState) → (restored : StartupStackReady l entry probe s) →
+    NoCloneAttempts (process_startup_to_main l ok entry probe s restored).1
+unfolding process_startup_to_main
+startup_main_no_attempts l ok entry probe s restored = (checked_startup_main l ok entry probe s restored).1
+
+checked_restore_growth : (l : Launch) → launchOk k64 image l ≡ true →
     (entry query s q : LinuxState) → StackLoopReady l entry query s → ProcessProbe s q →
     let reply = wrapSvcState q (grown_answer q (pageDown k64 (toNat (x q 1)) # 64)) in
-    (out : LinuxState) × (events : List KernelEvent)
+    (outcome : (out : LinuxState) × (events : List KernelEvent)
       × ProcSteps (singleProcWith (launch_mask l) reply) events (singleProcWith (launch_mask l) out)
-      × StartupStackReady l entry q out
+      × StartupStackReady l entry q out) × NoCloneAttempts outcome.1
 unfolding start stackGap Mem-readSized Mem-perm x pageDown pageBytes BitVec.toNat BitVec.ofNat
-process_restores_after_growth l ok entry query s q f call =
+checked_restore_growth l ok entry query s q f call =
     let frame = same_frame l s q f.frame call.sp call.mem in
     let proc = call.os ∙ f.proc in
     let old_base : q.os.stack ≡ l.top - l.size = ap (λ p. p.stack) proc in
@@ -199,11 +216,48 @@ process_restores_after_growth l ok entry query s q f call =
         ∙ ap cellPerm (grown_cells_outside q base a (inr (rw old_base high)))
         ∙ frame.perms a in
     let lift = lift_pure_running (launch_mask l) tail.1 tail.10 in
-    (tail.0, lift.0, lift.1, record {
+    ((tail.0, lift.0, lift.1, record {
         pc = tail.2; sp = sp; running = tail.10; fp = tail.5; link = tail.6; tp = tail.4;
         stack_register = tail.7; os = tail.9 ∙ ap (λ n. record q.os { stack = n }) exact_base;
         mem = tail.8; lower_cells = lower; kept_cells = kept; tls_cells = tls_cells; old_stack_permissions = permissions;
-    })
+    }), pure_lift_no_attempts (launch_mask l) tail.1 tail.10)
+
+pub process_restores_after_growth : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s q : LinuxState) → StackLoopReady l entry query s → ProcessProbe s q →
+    let reply = wrapSvcState q (grown_answer q (pageDown k64 (toNat (x q 1)) # 64)) in
+    (out : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (singleProcWith (launch_mask l) reply) events (singleProcWith (launch_mask l) out)
+      × StartupStackReady l entry q out
+process_restores_after_growth l ok entry query s q f call = (checked_restore_growth l ok entry query s q f call).0
+
+pub restore_growth_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry query s q : LinuxState) → (f : StackLoopReady l entry query s) → (call : ProcessProbe s q) →
+    NoCloneAttempts (process_restores_after_growth l ok entry query s q f call).1
+unfolding process_restores_after_growth
+restore_growth_no_attempts l ok entry query s q f call = (checked_restore_growth l ok entry query s q f call).1
+
+checked_loop_main : (l : Launch) → launchOk k64 image l ≡ true →
+    (entry query s : LinuxState) → StackLoopReady l entry query s →
+    (outcome : (out : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (singleProcWith (launch_mask l) s) events (singleProcWith (launch_mask l) out)
+      × (refusals : ℕ) × (refusals ≤ 7)
+      × (((probe : LinuxState) × LaunchMainReady l probe out)
+         ⊎ ((out.status ≡ Signaled (SIGTRAP # 7)) × (out.pc ≡ 0x410638 # 64)))) × NoCloneAttempts outcome.1
+checked_loop_main l ok entry query s f =
+    let resolve = resolve_process_probe_loop l ok entry query s f in
+    elim resolve.5 [
+      inl grown ↦
+        let tail = process_restores_after_growth l ok entry query grown.0 grown.1 grown.2 grown.3 in
+        let main = process_startup_to_main l ok entry grown.1 tail.0 tail.3 in
+        let to_reply = subst (λ cpu. ProcSteps (singleProcWith (launch_mask l) s) resolve.1
+            (singleProcWith (launch_mask l) cpu)) grown.4 resolve.2 in
+        ((main.0, _, procSteps_trans to_reply (procSteps_trans tail.2 main.2),
+            resolve.3, resolve.4, inl (grown.1, main.3)), append_no_attempts
+            (probe_loop_no_attempts l ok entry query s f)
+            (append_no_attempts (restore_growth_no_attempts l ok entry query grown.0 grown.1 grown.2 grown.3)
+                (startup_main_no_attempts l ok entry grown.1 tail.0 tail.3)))
+    | inr signal ↦ ((resolve.0, resolve.1, resolve.2, resolve.3, resolve.4, inr signal), probe_loop_no_attempts l ok entry query s f)
+    ]
 
 pub process_loop_reaches_main_or_traps : (l : Launch) → launchOk k64 image l ≡ true →
     (entry query s : LinuxState) → StackLoopReady l entry query s →
@@ -212,18 +266,13 @@ pub process_loop_reaches_main_or_traps : (l : Launch) → launchOk k64 image l �
       × (refusals : ℕ) × (refusals ≤ 7)
       × (((probe : LinuxState) × LaunchMainReady l probe out)
          ⊎ ((out.status ≡ Signaled (SIGTRAP # 7)) × (out.pc ≡ 0x410638 # 64)))
-process_loop_reaches_main_or_traps l ok entry query s f =
-    let resolve = resolve_process_probe_loop l ok entry query s f in
-    elim resolve.5 [
-      inl grown ↦
-        let tail = process_restores_after_growth l ok entry query grown.0 grown.1 grown.2 grown.3 in
-        let main = process_startup_to_main l ok entry grown.1 tail.0 tail.3 in
-        let to_reply = subst (λ cpu. ProcSteps (singleProcWith (launch_mask l) s) resolve.1
-            (singleProcWith (launch_mask l) cpu)) grown.4 resolve.2 in
-        (main.0, _, procSteps_trans to_reply (procSteps_trans tail.2 main.2),
-            resolve.3, resolve.4, inl (grown.1, main.3))
-    | inr signal ↦ (resolve.0, resolve.1, resolve.2, resolve.3, resolve.4, inr signal)
-    ]
+process_loop_reaches_main_or_traps l ok entry query s f = (checked_loop_main l ok entry query s f).0
+
+pub loop_main_no_attempts : (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (entry query s : LinuxState) → (f : StackLoopReady l entry query s) →
+    NoCloneAttempts (process_loop_reaches_main_or_traps l ok entry query s f).1
+unfolding process_loop_reaches_main_or_traps
+loop_main_no_attempts l ok entry query s f = (checked_loop_main l ok entry query s f).1
 
 -- The remaining caller obligation is the process trace corresponding to
 -- the already checked launch and sizing prefix, ending at the exact loop.

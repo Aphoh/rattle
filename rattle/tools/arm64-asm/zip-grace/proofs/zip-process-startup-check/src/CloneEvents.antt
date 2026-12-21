@@ -1,0 +1,91 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Both Linux clone outcomes are observable. The failure case consumes no new ID.
+from AArch64.Linux.Abi use sys_mmap, sys_mremap, sys_munmap, sys_ppoll, sys_rt_sigaction, sys_read, sys_write, ENOMEM
+from AArch64.Linux.Process use LinuxState, x, neg, readBytes
+from AArch64.Linux.Threads use KernelEvent, ev_spawn, ev_spawn_refused, ev_sigpipe, ev_write,
+    firstSent, svcEvent, callEvent, returnEvent, writeAnswer
+from AArch64.State use ExecStatus, Signaled
+from Prim.Native.Nat use ℕ
+from X86.Base.Bits use Bits, toNat
+from X86.Init use eqBits, ◌==◌, ◌#◌, ◌&&◌, !◌
+from X86.Proofs.Basics use by_cases
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, subst, ◌≡◌
+
+abbrev pub clone_attempt : KernelEvent → Bool
+clone_attempt (ev_spawn _ _) = true
+clone_attempt (ev_spawn_refused _) = true
+clone_attempt _ = false
+
+pub data NoCloneAttempts : List KernelEvent → Type 0 where
+    empty_trace : NoCloneAttempts []
+    prepend_event : {e : KernelEvent} {events : List KernelEvent} →
+        clone_attempt e ≡ false → NoCloneAttempts events → NoCloneAttempts (e ∷ events)
+
+pub append_no_attempts : {a b : List KernelEvent} →
+    NoCloneAttempts a → NoCloneAttempts b → NoCloneAttempts (a ++ b)
+unfolding ◌++◌
+append_no_attempts empty_trace rest = rest
+append_no_attempts (prepend_event ok tail) rest = prepend_event ok (append_no_attempts tail rest)
+
+pub transport_no_attempts : {a b : List KernelEvent} → a ≡ b → NoCloneAttempts a → NoCloneAttempts b
+transport_no_attempts eq = subst NoCloneAttempts eq
+
+pub split_no_attempts : (a b : List KernelEvent) → NoCloneAttempts (a ++ b) →
+    NoCloneAttempts a × NoCloneAttempts b
+unfolding ◌++◌
+split_no_attempts [] b safe = (empty_trace, safe)
+split_no_attempts (e ∷ a) b (prepend_event ok rest) =
+    let split = split_no_attempts a b rest in (prepend_event ok split.0, split.1)
+
+pub no_attempt_at : (a : List KernelEvent) → (e : KernelEvent) → (b : List KernelEvent) →
+    NoCloneAttempts (a ++ (e ∷ b)) → clone_attempt e ≡ false
+unfolding ◌++◌
+no_attempt_at [] e b (prepend_event ok _) = ok
+no_attempt_at (x ∷ a) e b (prepend_event _ tail) = no_attempt_at a e b tail
+
+write_quiet : {tid : ℕ} {fd result : Bits 64} {bytes : List (Bits 8)} {status : ExecStatus} →
+    clone_attempt (writeAnswer tid fd bytes result status) ≡ false
+unfolding writeAnswer
+write_quiet {status = Signaled _} = refl
+write_quiet = refl
+
+plain_write : {tid : ℕ} {fd result : Bits 64} {bytes : List (Bits 8)} {status : ExecStatus} →
+    clone_attempt (elim status [ Signaled _ ↦ ev_sigpipe tid | _ ↦ ev_write tid fd bytes result ]) ≡ false
+plain_write {status = Signaled _} = refl
+plain_write = refl
+
+
+pub svc_event_no_attempt : (tid : ℕ) → (s q : LinuxState) → clone_attempt (svcEvent tid s q) ≡ false
+unfolding svcEvent
+svc_event_no_attempt tid s q =
+    by_cases (x s 8 == sys_write)
+      (λ w. rw w (plain_write {tid = tid} {fd = x s 0} {result = x q 0}
+          {bytes = readBytes s.mem (x s 1) (toNat (x s 2))} {status = q.status}))
+      (λ w. by_cases (x s 8 == sys_mmap)
+        (λ m. by_cases (x q 0 == neg ENOMEM)
+            (λ err. rw (w, m, err) refl) (λ ok. rw (w, m, ok) refl))
+        (λ m. by_cases (x s 8 == sys_munmap)
+          (λ u. by_cases (x q 0 == 0 # 64)
+              (λ ok. rw (w, m, u, ok) refl) (λ err. rw (w, m, u, err) refl))
+          (λ u. by_cases (x s 8 == sys_mremap)
+            (λ r. rw (w, m, u, r) refl)
+            (λ r. by_cases (x s 8 == sys_ppoll)
+              (λ poll. rw (w, m, u, r, poll) refl)
+              (λ poll. by_cases (x s 8 == sys_rt_sigaction)
+                (λ sig. by_cases (x q 0 == 0 # 64 && ! (x s 1 == 0 # 64))
+                    (λ ok. rw (w, m, u, r, poll, sig, ok) refl) (λ err. rw (w, m, u, r, poll, sig, err) refl))
+                (λ sig. rw (w, m, u, r, poll, sig) refl))))))
+
+pub call_event_no_attempt : (tid : ℕ) → (s : LinuxState) → clone_attempt (callEvent tid s) ≡ false
+unfolding callEvent
+call_event_no_attempt tid s = by_cases (x s 8 == sys_write) (λ w. rw w refl) (λ w. by_cases (x s 8 == sys_read)
+    (λ r. rw (w, r) refl) (λ r. rw (w, r) refl))
+
+pub return_event_no_attempt : (tid : ℕ) → (sent : List (List (Bits 8))) → (s q : LinuxState) →
+    clone_attempt (returnEvent tid sent s q) ≡ false
+unfolding returnEvent
+return_event_no_attempt tid sent s q = by_cases (x s 8 == sys_write)
+    (λ w. rw w (write_quiet {tid = tid} {fd = x s 0} {result = x q 0} {bytes = firstSent sent} {status = q.status}))
+    (λ w. by_cases (x s 8 == sys_read) (λ r. rw (w, r) refl) (λ r. rw (w, r) refl))

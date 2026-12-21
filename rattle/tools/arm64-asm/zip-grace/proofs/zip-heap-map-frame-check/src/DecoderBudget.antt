@@ -1,6 +1,9 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- A launch has 131072 mapped bytes below the initial stack pointer.  The
 -- guard at the reached main state must also admit the two active frames.
+from ZipGraceProcessStartup.CloneEvents use NoCloneAttempts, append_no_attempts
+from ZipGraceFirstHeapMap use main_first_mmap_no_attempts
+from ZipGraceEarlyPrefix use launch_main_no_attempts
 from AArch64.Linux.Abi use k64, sysinfo_size
 from AArch64.Linux.Facts use read64_agree, layout, perm_stack, room, sp_nat
 from AArch64.Linux.Load use Launch, launchOk, spAt, stackGap, start
@@ -42,6 +45,7 @@ pub record ReservedCaller (extra : ℕ) (s : LinuxState) (top : Bits 64) : Type 
     pub aligned : toNat top % 16 ≡ 0
     pub room : 0x490000 + (3968 + extra) ≤ toNat top
     pub upper : toNat top + 2400 ≤ 2 ^ 48
+    pub caller : (i : ℕ) → i < 2400 → Mem-perm s.mem (top + i # 64) ≡ some Perm-rw
     pub guard : toNat (s.regs (28 # 5)) + (3968 + extra) ≤ toNat top
     pub writable : (i : ℕ) → i < (3968 + extra) → Mem-perm s.mem (top - (3968 + extra) # 64 + i # 64) ≡ some Perm-rw
 
@@ -78,6 +82,13 @@ from_main_reserving_in_stack extra l ok extent probe main s ready context frame 
         aligned = ap (λ x. toNat x % 16) restored ∙ frame.aligned;
         room = omega (position, above, extent, bounds.0, bounds.1, bounds.2);
         upper = omega (position, bounds.0, bounds.1, bounds.2, start_ok.roof);
+        caller = λ i small.
+            let a = top + i # 64 in
+            let at : toNat a + 2400 ≡ spAt k64 image l + i =
+                grind only (position, small, bounds.0, bounds.1, bounds.2, start_ok.roof) in
+            let high : l.top - l.size ≤ toNat a = omega (at, extent) in
+            request_permissions s a ∙ context.permissions a ∙ ready.old_stack_permissions a high ∙
+                perm_stack start_ok a high (omega (at, small, bounds.0, bounds.1, bounds.2));
         guard = omega (ap toNat (request_limit s ∙ context.x28), position, budget);
         writable = λ i small.
             let a = top - (3968 + extra) # 64 + i # 64 in
@@ -148,18 +159,18 @@ move_initial_heap l s t initial tp kept =
         empty = read64_agree t.mem s.mem (0x47c870 # 64) slot ∙ initial.empty;
     }
 
-pub launch_prepares_initial_request_in_stack :
+checked_initial_request_in_stack :
     (extra : ℕ) →
     (l : Launch) → (ok : launchOk k64 image l ≡ true) → (bytes : List (Bits 8)) → (count : length bytes ≡ sysinfo_size) →
     LaunchStackExtent l extra → LaunchAllowance extra l ok bytes count →
-    (out : LinuxState) × (events : List KernelEvent) ×
+    (outcome : (out : LinuxState) × (events : List KernelEvent) ×
     ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
-    ((PreparedRequest l out × ReservedCaller extra out (out.sp + frame_size # 64) × InitialHeap l out) ⊎ StartupTrap out)
+    ((PreparedRequest l out × ReservedCaller extra out (out.sp + frame_size # 64) × InitialHeap l out) ⊎ StartupTrap out)) × NoCloneAttempts outcome.1
 unfolding Mem-perm cellPerm BitVec.toNat BitVec.add BitVec.ofNat
-launch_prepares_initial_request_in_stack extra l ok bytes count extent budget =
+checked_initial_request_in_stack extra l ok bytes count extent budget =
     let prefix = process_launch_reaches_main_or_traps l ok bytes count in
     elim prefix.5 [
-      inr trapped ↦ (prefix.0, prefix.1, prefix.2, inr trapped)
+      inr trapped ↦ ((prefix.0, prefix.1, prefix.2, inr trapped), launch_main_no_attempts l ok bytes count)
     | inl ready ↦
         let depth = budget ready.1.pc in
         let guard : MapHeadroom l ready.0 = omega (depth, ap toNat ready.1.stack_register) in
@@ -191,7 +202,7 @@ launch_prepares_initial_request_in_stack extra l ok bytes count extent budget =
             empty = read64_agree r.0.mem entry.1.mem (0x47c870 # 64) (λ i small.
                 below _ (grind only (toNat_add (0x47c870 # 64) (i # 64), small, BitVec.toNat_ofNat 64 i))) ∙ context.empty;
         } in
-        (r.0, events, steps, inl (record {
+        ((r.0, events, steps, inl (record {
           mmap = r.3;
           frame = subst BeforeAnyReply (sym entry.4) request_frame;
           text = subst (TextIntact l) (sym entry.4) (request_preserves_text l entry.1 f context.text);
@@ -199,8 +210,26 @@ launch_prepares_initial_request_in_stack extra l ok bytes count extent budget =
               ∙ request_preserves_lower entry.1 f a (omega hi)
               ∙ context.gate_cells a lo hi
               ∙ initial_gate_byte l ok a lo hi;
-        }, subst (λ q. ReservedCaller extra q (q.sp + frame_size # 64)) (sym entry.4) backed, initial))
+        }, subst (λ q. ReservedCaller extra q (q.sp + frame_size # 64)) (sym entry.4) backed, initial)), append_no_attempts
+            (launch_main_no_attempts l ok bytes count)
+            (main_first_mmap_no_attempts l ok ready.0 prefix.0 ready.1 guard))
     ]
+
+pub launch_prepares_initial_request_in_stack :
+    (extra : ℕ) →
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (bytes : List (Bits 8)) → (count : length bytes ≡ sysinfo_size) →
+    LaunchStackExtent l extra → LaunchAllowance extra l ok bytes count →
+    (out : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+    ((PreparedRequest l out × ReservedCaller extra out (out.sp + frame_size # 64) × InitialHeap l out) ⊎ StartupTrap out)
+launch_prepares_initial_request_in_stack extra l ok bytes count extent budget = (checked_initial_request_in_stack extra l ok bytes count extent budget).0
+
+pub initial_request_in_stack_no_attempts : (extra : ℕ) → (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (bytes : List (Bits 8)) → (count : length bytes ≡ sysinfo_size) →
+    (extent : LaunchStackExtent l extra) → (budget : LaunchAllowance extra l ok bytes count) →
+    NoCloneAttempts (launch_prepares_initial_request_in_stack extra l ok bytes count extent budget).1
+unfolding launch_prepares_initial_request_in_stack
+initial_request_in_stack_no_attempts extra l ok bytes count extent budget = (checked_initial_request_in_stack extra l ok bytes count extent budget).1
 
 pub launch_prepares_initial_request :
     (extra : ℕ) → extra + 6368 ≤ 131072 →
@@ -211,6 +240,14 @@ pub launch_prepares_initial_request :
     ((PreparedRequest l out × ReservedCaller extra out (out.sp + frame_size # 64) × InitialHeap l out) ⊎ StartupTrap out)
 launch_prepares_initial_request extra fits l ok bytes count budget =
     launch_prepares_initial_request_in_stack extra l ok bytes count (launch_stack_extent_from_minimum l ok extra fits) budget
+
+pub initial_request_no_attempts : (extra : ℕ) → (fits : extra + 6368 ≤ 131072) →
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (bytes : List (Bits 8)) → (count : length bytes ≡ sysinfo_size) →
+    (budget : LaunchAllowance extra l ok bytes count) →
+    NoCloneAttempts (launch_prepares_initial_request extra fits l ok bytes count budget).1
+unfolding launch_prepares_initial_request
+initial_request_no_attempts extra fits l ok bytes count budget =
+    initial_request_in_stack_no_attempts extra l ok bytes count (launch_stack_extent_from_minimum l ok extra fits) budget
 
 pub launch_prepares_reserved_request :
     (extra : ℕ) → extra + 6368 ≤ 131072 →
@@ -267,7 +304,7 @@ pub decoder_from_reserve :
     (extra : ℕ) → (s : LinuxState) → (top : Bits 64) → ReservedCaller extra s top → BackedCaller s top
 unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
 decoder_from_reserve extra s top reserve = record {
-    aligned = reserve.aligned; room = omega reserve.room; upper = reserve.upper; guard = omega reserve.guard;
+    aligned = reserve.aligned; room = omega reserve.room; upper = reserve.upper; caller = reserve.caller; guard = omega reserve.guard;
     writable = λ i small.
         let same : top - 3968 # 64 + i # 64 ≡ top - (3968 + extra) # 64 + (extra + i) # 64 =
             BitVec.ext _ _ (grind only (reserve.room, small, BitVec.toNat_lt top)) in

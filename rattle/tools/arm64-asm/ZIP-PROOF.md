@@ -1630,3 +1630,29 @@ audits. The optional replay accepted 110,961 items and 88 named
 axiom-free audits. Both checked the same fixed ELF used for the native
 Grace fixtures. Whole-program thread exclusion and the full
 decompression contract remain open.
+
+## Native return frame and first mmap events
+
+The main replay now rules out both successful and refused clone attempts
+on the constructed path from ELF launch through startup and main's first
+mmap request or startup trap. This extends the event-level result to
+the mmap boundary. Whole-program thread exclusion remains open.
+
+The dynamic HCLEN driver takes its initial 324 zero bytes and saved
+counts from the linked `Table::fill` entry, with the native wide and
+short stack bounds. Short-refill backing at each call remains a premise
+in this replay.
+
+The optional mixed fixture proof derives more of the native return frame
+from the original launch. It carries the high caller stack from the
+actual cold output allocation and constructs the input-release facts
+from its reached input header, cache slot, and writable cache band.
+The post-stdout output release uses reached gate, list, and retire
+conditions. It still requires thread-pointer preservation and first
+output-page facts at that point. The initial allocator, host I/O, and
+remaining saved caller words are explicit premises.
+
+The isolated main replay accepted 125,231 items and 1,272 named
+axiom-free audits. The optional mixed and thread replay accepted 111,250
+items and 99 named axiom-free audits. Both used the same fixed ELF as
+the Grace run.

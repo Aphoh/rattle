@@ -95,7 +95,8 @@ trap 'rm -rf "$work"' EXIT
 cp "$elf" "$work/input.elf"
 hash=$(sha256sum < "$work/input.elf")
 hash=${hash%% *}
-cp -al "$baseline" "$work/source"
+# An overlay must not modify the prepared main replay through hard links.
+cp -a --reflink=auto "$baseline" "$work/source"
 source_tree="$work/source"
 ln -sfn "$source_tree" "$source_tree/zip-growth-copy/proof-base"
 python3 -B - "$baseline" "$source_tree" <<'PYPROJECT'
@@ -441,8 +442,13 @@ ANTT
             set -- "$@" --show ZipGraceChecksumBlock.MixedReservedLayout.cold_mappings_give_warm_layout
             cp "$checker/fill-last/MixedReservedExit.antt" "$project/src/"
             printf '%s\n' 'pub mod MixedReservedExit' >> "$project/src/Lib.antt.new"
-            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReservedExit use launch_runs_mixed_fixture_serially' >> "$project/src/CheckerAudit.antt"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReservedExit use launch_runs_mixed_fixture_serially, launch_runs_mixed_fixture_with_native_return' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedReservedExit.launch_runs_mixed_fixture_serially
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReservedExit.launch_runs_mixed_fixture_with_native_return
+            cp "$checker/fill-last/MixedReachedInputRelease.antt" "$project/src/"
+            printf '%s\n' 'pub mod MixedReachedInputRelease' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedInputRelease use reached_mixed_input_release' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedInputRelease.reached_mixed_input_release
             cp "$checker/fill-last/MixedLaunchSerial.antt" "$project/src/"
             printf '\npub mod MixedLaunchSerial\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedLaunchSerial use serial_mixed_launch_through_input' >> "$project/src/CheckerAudit.antt"
@@ -467,6 +473,56 @@ ANTT
             set -- "$@" --show ZipGraceChecksumBlock.MixedQuietCloseEffects.separates_mixed_quiet_closes
             set -- "$@" --show ZipGraceChecksumBlock.MixedQuietCloseEffects.carries_mixed_close_facts
             set -- "$@" --show ZipGraceChecksumBlock.MixedQuietCloseEffects.mixed_quiet_closes_keep_input_words
+            mkdir "$work/return-controls"
+            for module in FillLastHeader FillLastProcess FixedDecoderBlockDecision FixedDecoderLiteralBlock \
+                FixedSymbolsFastShortExample FixedSymbolsLiteralRun FixedSymbolsShortRun FixedTablePair \
+                FixedTablesEntry MixedDecoderSetup MixedReachedWarmExit MixedStoredJoin \
+                MixedWarmCallerTransport MixedWarmConstructorAdapter MixedWarmDecoderEntry MixedWarmTableCopyReturn \
+                MixedWarmToExit MixedWarmUnlinkExit MixedWarmUnlinkFirstLiteral StoredRefillShort; do
+                cp "$project/src/$module.antt" "$work/return-controls/"
+            done
+            patch --batch --forward -F0 -p0 -d "$work/return-controls" < "$checker/mixed-return-controls.patch"
+            for proof in "$work/return-controls/"*.antt; do
+                mv "$proof" "$project/src/$(basename "$proof")"
+            done
+            cp "$checker/fill-last/MixedReachedReturnFrame.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedReachedReturnFrame" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedReturnFrame use builds_native_precopy_return' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedReturnFrame.builds_native_precopy_return
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedWarmExit use cold_output_runs_mixed_exit_with_return' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedWarmExit.cold_output_runs_mixed_exit_with_return
+            cp "$checker/fill-last/MixedReachedColdReturnSource.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedReachedColdReturnSource" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedColdReturnSource use cold_output_has_native_return_source' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedColdReturnSource.cold_output_has_native_return_source
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedColdReturnSource use cold_origin_supplies_precopy_return' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedColdReturnSource.cold_origin_supplies_precopy_return
+            cp "$checker/fill-last/MixedColdExitFromReturnSource.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedColdExitFromReturnSource" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedColdExitFromReturnSource use cold_output_exits_with_native_return' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedColdExitFromReturnSource.cold_output_exits_with_native_return
+            cp "$checker/fill-last/MixedOutputQuietMetadata.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedOutputQuietMetadata" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedOutputQuietMetadata use carries_quiet_output_memory' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedOutputQuietMetadata.carries_quiet_output_memory
+            cp "$checker/fill-last/MixedOutputQuietGate.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedOutputQuietGate" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedOutputQuietGate use prepares_native_quiet_output_resources' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedOutputQuietGate.prepares_native_quiet_output_resources
+            cp "$checker/fill-last/MixedReachedOutputGate.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedReachedOutputGate" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedOutputGate use quiet_output_resources_at_reached_cleanup' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedOutputGate.quiet_output_resources_at_reached_cleanup
+            mkdir "$work/output-footer"
+            for module in MixedWarmToExit MixedWarmUnlinkExit MixedReachedWarmExit MixedColdExitFromReturnSource; do
+                cp "$project/src/$module.antt" "$work/output-footer/"
+            done
+            patch --batch --forward -F0 -p0 -d "$work/output-footer" < "$checker/mixed-output-footer.patch"
+            for proof in "$work/output-footer/"*.antt; do
+                mv "$proof" "$project/src/$(basename "$proof")"
+            done
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedColdExitFromReturnSource use cold_output_exits_with_native_return_and_quiet_output' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedColdExitFromReturnSource.cold_output_exits_with_native_return_and_quiet_output
         fi
         ;;
     table:0:0)
