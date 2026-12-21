@@ -357,4 +357,11 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.KeepControlLoads.loads_second_keep_control \
     --show ZipGraceChecksumBlock.KeepControlLoads.runs_first_keep_control \
     --show ZipGraceChecksumBlock.KeepControlLoads.runs_second_keep_control \
+    --show ZipGraceChecksumBlock.KeepControlPair.checks_both_keep_controls \
+    --show ZipGraceChecksumBlock.KeepControlPair.continues_nonzero_pointer \
+    --show ZipGraceChecksumBlock.KeepHeaderToScan.continues_scan_from_header \
+    --show ZipGraceChecksumBlock.KeepControlsToScan.reaches_scan_after_both_controls \
+    --show ZipGraceChecksumBlock.KeepEntryWithControls.starts_scan_with_matching_controls \
+    --show ZipGraceChecksumBlock.KeepFinishWithControls.keeps_after_controls_without_displacement \
+    --show ZipGraceChecksumBlock.KeepFinishWithControls.keeps_after_controls_with_displacement \
     "$ANTT_CACHE_DIR"
