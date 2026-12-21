@@ -210,6 +210,25 @@ Both results are generic over the service relation. They stop before
 dispatch or error handling. The loop may be entered after an arbitrary
 verified prefix. The proofs do not assume a first constructor call.
 
+Run `sh replay.sh --fill-last-symbols-terminal "$PR30_SOURCE" "$OUT/baseline.elf"`
+to check three `FixedSymbolsShortTerminal` theorems. They start at
+`0x41e490` with the short iteration's loop and stream premises. If the
+prepared tree lacks `FixedSymbolsErrorToCaller`, the replay mounts
+the five error-path modules from `iteration/fixed-symbols-error-return.patch`
+in a private copy.
+
+* `returns_short_end_iteration` uses a source match for symbol 256
+  with seven bits in bounds. It proves the return at `0x419b8c`,
+  `decode_one` success, and `Buffered` at the next position using
+  the actual word and count at returned SP+896 and SP+904.
+* `returns_short_invalid_iteration` takes a padded source match
+  whose full width exceeds the available input. It proves exhaustion
+  and a return at `0x419b8c` with tag 1 and reason 0. It makes no
+  source-level claim about how the caller handles that error.
+* `resolves_short_iteration` requires no chosen symbol or count outcome.
+  It proves one of those native returns or stops at `0x41e7cc` with
+  a successfully consumed non-end symbol and the stream witness.
+
 For a branch register change, run the rebuild with `--fill-last` before
 its three arguments and pass its new `variant.elf` to the same replay.
 This build uses x10 in place of x9 for the two conditional branch tests.

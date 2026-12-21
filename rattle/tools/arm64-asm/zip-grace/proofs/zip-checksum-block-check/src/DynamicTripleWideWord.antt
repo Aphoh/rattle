@@ -1,0 +1,289 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Replay the shared eight-byte refill lowering at the dynamic triples site.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-allPerm, Mem-canRead, Mem-read8, Mem-read64, Mem-readSized, Option-r, vmMetaUnit
+from AArch64.Eval use AddrMode-baseReg
+from AArch64.Ops use B8, MemWidth-bytes, W32
+from AArch64.Syntax use Offset, gpr, ldr
+from AArch64.Proofs.Loop use pinR
+from AArch64.Proofs.Mem use add_zero, canRead_unit
+from AArch64.Proofs.Sym use Fits, Plan, Sym, adv, applyW, eamV, fetchV, gam, ldr_by, lit, run_ok, step_by, steps_app, symTo, val, wrW
+from AArch64.Semantics use Steps, isSvc0, stay, step
+from AArch64.State use Running
+from Arm64.Args use get
+from Arm64Refinement.Claim use pinV
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from GraceZipElf.Raw use packed_at, raw_byte
+from Prim.Native.Nat use ℕ, ◌%◌
+from X86.Base.Bits use Bits, toNat, zext
+use X86.Base.Bits
+from X86.Init use addBits, addNat, mulNat, ◌#◌, ◌+◌, ◌*◌, ◌<◌
+use X86.Std.BitVec
+from native.Bits use zero-bit_or
+from std.Bool use false, true
+from std.List use []
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.StoredRefillWord use byte_write, join_words, mask_byte, mask_half
+from ZipGraceDecoderStoredResume.Wire use after_byte
+from ZipGraceDecoderStoredSetup use get_address
+from ZipGraceMainEntry use TextIntact, fresh_cpu, tiny, tiny_fits
+from ZipGraceMainLimit use loaded_code_in
+from ZipGraceStart use words_at
+
+pub same_triple_refill_load_words : words_at 0x41a454 64 ≡ words_at 0x41e4e0 64
+unfolding AArch64.Unfold.all words_at packed_at raw_byte
+same_triple_refill_load_words = refl
+
+pub record TripleWideFrame (s : LinuxState) (address : Bits 64) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub permissions : (i : ℕ) → i < 8 → Mem-allPerm s.mem Option-r (address + i # 64) 1 ≡ true
+
+pub record TripleWideWord (s q : LinuxState) (address : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ 0x41a554 # 64
+    pub running : q.status ≡ Running
+    pub value : q.regs (0 # 5) ≡ Mem-read64 s.mem address
+    pub mem : q.mem ≡ s.mem
+    pub sp : q.sp ≡ s.sp
+    pub window : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub limit : q.regs (22 # 5) ≡ s.regs (22 # 5)
+    pub count : q.regs (25 # 5) ≡ s.regs (25 # 5)
+    pub cursor : q.regs (20 # 5) ≡ s.regs (20 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub tp : q.tpidrEl0 ≡ s.tpidrEl0
+    pub os : q.os ≡ s.os
+
+read_byte :
+    {svc : LinuxState → LinuxState → Type 0} → (s : LinuxState) → (p : Plan) → Fits p s →
+    (w : Sym) → (r : Bits 5) → (a : Bits 64) → (v : Bits 8) →
+    Mem-read8 s.mem a ≡ v → Mem-allPerm s.mem Option-r a 1 ≡ true → w.ws ≡ [] →
+    val s (get_address w) ≡ a →
+    eamV w (Offset (gpr (12 # 5)) (0 # 64)) ≡ some (get_address w, none) →
+    fetchV p w.ws w.pc ≡ some (ldr W32 B8 false (gpr r) (Offset (gpr (12 # 5)) (0 # 64))) →
+    wrW w W32 (gpr r) (lit (toNat v # 64)) ≡ some (after_byte w r v) →
+    Steps svc (gam s w) (gam s (adv (after_byte w r v)))
+unfolding AArch64.Proofs.Sym.run Mem-readSized AddrMode-baseReg MemWidth-bytes isSvc0 BitVec.toNat BitVec.ofNat zext BitVec.setWidth
+read_byte {svc} s p fit w r a v byte permission empty address mode fetched result =
+    let actual = val s (get_address w) in
+    let readable = ap (λ ws. Mem-canRead (applyW s ws) actual 1) empty ∙
+        ap (λ b. Mem-canRead s.mem b 1) address ∙ canRead_unit s.mem a 1 ∙ permission in
+    let loaded = ap (λ ws. Mem-readSized (applyW s ws) B8 false actual) empty ∙
+        ap (λ b. Mem-readSized s.mem B8 false b) address ∙ ap (zext 64) byte in
+    let reg = gpr r in
+    let at = Offset (gpr (12 # 5)) (0 # 64) in
+    let value = lit (toNat v # 64) in
+    step (step_by fit svc w (adv (after_byte w r v)) (ldr W32 B8 false reg at) fetched refl
+        (ldr_by fit w (after_byte w r v) W32 B8 reg at (get_address w, none) value
+            refl mode readable loaded result)) (stay _)
+
+abbrev upper_pair_eval : Bits 64 → Bits 8 → Bits 8 → Sym
+upper_pair_eval addr a b =
+    let p = tiny 0x41a454 64 in
+    let seed = pinR (freshAt (0x41a4d4 # 64)) (0 # 5) (lit addr) in
+    let s = adv (after_byte seed (2 # 5) a) in
+    let t = get (symTo p 4 (0x41a4e8 # 64) s) in
+    get (symTo p 8 (0x41a50c # 64) (adv (after_byte t (3 # 5) b)))
+
+upper_pair_ok : (s : LinuxState) → (addr : Bits 64) → (a b : Bits 8) →
+    (gam s (upper_pair_eval addr a b)).regs (2 # 5) ≡ (toNat a + toNat b * 256) # 64
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run tiny words_at packed_at raw_byte freshAt get pinR
+    BitVec.toNat BitVec.ofNat BitVec.◌|||◌ BitVec.◌<<<◌ BitVec.◌&&&◌
+    BitVec.setWidth Bits.zext Bits.bit Bits.slice BitVec.getLsbD BitVec.add BitVec.◌>>>◌
+upper_pair_ok s addr a b =
+    let h = join_words 8 (toNat a) (toNat b) (BitVec.toNat_lt a) in
+    BitVec.ext _ _ (simp (zero-bit_or, mask_byte, mask_half)
+        (grind only (h, BitVec.toNat_lt a, BitVec.toNat_lt b)))
+
+abbrev upper_word_eval : Bits 64 → Bits 64 → Bits 8 → Bits 8 → Sym
+upper_word_eval addr lo a b =
+    let p = tiny 0x41a454 64 in
+    let seed = pinR (freshAt (0x41a50c # 64)) (0 # 5) (lit addr) in
+    let start = pinR seed (2 # 5) (lit lo) in
+    let s = adv (after_byte start (3 # 5) a) in
+    let t = get (symTo p 4 (0x41a520 # 64) s) in
+    get (symTo p 10 (0x41a54c # 64) (adv (after_byte t (0 # 5) b)))
+
+upper_word_ok : (s : LinuxState) → (addr lo : Bits 64) → (a b : Bits 8) → toNat lo < 65536 →
+    (gam s (upper_word_eval addr lo a b)).regs (0 # 5) ≡ (toNat lo + (toNat a + toNat b * 256) * 65536) # 64
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run tiny words_at packed_at raw_byte freshAt get pinR
+    BitVec.toNat BitVec.ofNat BitVec.◌|||◌ BitVec.◌<<<◌ BitVec.◌&&&◌
+    BitVec.setWidth Bits.zext Bits.bit Bits.slice BitVec.getLsbD BitVec.add BitVec.◌>>>◌
+upper_word_ok s addr lo a b small =
+    let hi = toNat a + toNat b * 256 in
+    let h = join_words 8 (toNat a) (toNat b) (BitVec.toNat_lt a) in
+    let joined = join_words 16 (toNat lo) hi small in
+    BitVec.ext _ _ (simp (zero-bit_or, mask_byte, mask_half)
+        (grind only (h, joined, small, BitVec.toNat_lt a, BitVec.toNat_lt b)))
+
+abbrev word_eval : Bits 64 → Bits 64 → Sym
+word_eval lo hi =
+    let p = tiny 0x41a454 64 in
+    let a = pinR (freshAt (0x41a54c # 64)) (0 # 5) (lit hi) in
+    let b = pinR a (1 # 5) (lit lo) in
+    get (symTo p 2 (0x41a554 # 64) b)
+
+word_ok : (s : LinuxState) → (lo hi : Bits 64) → toNat lo < 4294967296 → toNat hi < 4294967296 →
+    (gam s (word_eval lo hi)).regs (0 # 5) ≡ (toNat lo + toNat hi * 4294967296) # 64
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run tiny words_at packed_at raw_byte freshAt get pinR
+    BitVec.toNat BitVec.ofNat BitVec.◌|||◌ BitVec.◌<<<◌ Bits.zext Bits.bit Bits.slice BitVec.getLsbD BitVec.add BitVec.◌>>>◌ BitVec.setWidth
+word_ok s lo hi small_lo small_hi =
+    let joined = join_words 32 (toNat lo) (toNat hi) small_lo in
+    BitVec.ext _ _ (grind only (joined, small_lo, small_hi, zero-bit_or))
+
+pub reads_triple_wide_word :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x41a454 # 64 → s.status ≡ Running →
+    (address : Bits 64) → s.regs (12 # 5) ≡ address → s.regs (0 # 5) ≡ address → TripleWideFrame s address →
+    (q : LinuxState) × Steps svc s q × TripleWideWord s q address
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run tiny words_at packed_at raw_byte freshAt get pinR
+    BitVec.toNat BitVec.ofNat BitVec.◌|||◌ BitVec.◌<<<◌ BitVec.◌&&&◌ BitVec.add BitVec.◌>>>◌ BitVec.append
+    BitVec.setWidth Mem-read64 Bits.zext Bits.bit Bits.slice BitVec.getLsbD
+reads_triple_wide_word {svc} l ok s text pc live address cursor origin frame =
+    let p = tiny 0x41a454 64 in
+    let fits = tiny_fits s 0x41a454 64 frame.aligned (loaded_code_in l ok s text 0x41a454 64 omega omega) in
+    let seed = freshAt (0x41a454 # 64) in
+    let at_origin = pinR seed (0 # 5) (lit address) in
+    let before_0 = pinR at_origin (12 # 5) (lit address) in
+    let warm = sym (pinV s at_origin (12 # 5) (lit address) cursor) ∙
+        sym (pinV s seed (0 # 5) (lit address) origin) ∙
+        ap (λ at. gam s (freshAt at)) (sym pc) ∙ fresh_cpu s live in
+    let addr_0 = address + 0 # 64 in
+    let byte_0 = Mem-read8 s.mem addr_0 in
+    let after_0 = adv (after_byte before_0 (1 # 5) byte_0) in
+    let addr_ok_0 : val s (get_address before_0) ≡ addr_0 =
+        BitVec.ext _ _ (grind only (BitVec.toNat_lt address, zero-bit_or)) in
+    let load_0 = read_byte {svc = svc} s p fits before_0 (1 # 5) addr_0 byte_0
+        refl (frame.permissions 0 omega) refl addr_ok_0 refl refl (byte_write before_0 (1 # 5) byte_0) in
+    let before_1 = get (symTo p 4 (0x41a468 # 64) after_0) in
+    let advance_0 = run_ok fits svc 4 (0x41a468 # 64) after_0 before_1 refl in
+    let prefix_0 = steps_app (subst (λ t. Steps svc t (gam s after_0)) warm load_0) advance_0 in
+    let addr_1 = address + 1 # 64 in
+    let byte_1 = Mem-read8 s.mem addr_1 in
+    let after_1 = adv (after_byte before_1 (2 # 5) byte_1) in
+    let addr_ok_1 : val s (get_address before_1) ≡ addr_1 =
+        BitVec.ext _ _ (grind only (BitVec.toNat_lt address, zero-bit_or)) in
+    let load_1 = read_byte {svc = svc} s p fits before_1 (2 # 5) addr_1 byte_1
+        refl (frame.permissions 1 omega) refl addr_ok_1 refl refl (byte_write before_1 (2 # 5) byte_1) in
+    let pair_end = get (symTo p 8 (0x41a48c # 64) after_1) in
+    let advance_1 = run_ok fits svc 8 (0x41a48c # 64) after_1 pair_end refl in
+    let pair_value = (toNat byte_0 + toNat byte_1 * 256) # 64 in
+    let pair_join = join_words 8 (toNat byte_0) (toNat byte_1) (BitVec.toNat_lt byte_0) in
+    let pair_ok : (gam s pair_end).regs (1 # 5) ≡ pair_value =
+        BitVec.ext _ _ (simp (zero-bit_or, mask_byte, mask_half)
+            (grind only (pair_join, BitVec.toNat_lt byte_0, BitVec.toNat_lt byte_1))) in
+    let before_2 = pinR pair_end (1 # 5) (lit pair_value) in
+    let prefix_1 = subst (Steps svc s) (pinV s pair_end (1 # 5) (lit pair_value) pair_ok)
+        (steps_app prefix_0 (steps_app load_1 advance_1)) in
+    let addr_2 = address + 2 # 64 in
+    let byte_2 = Mem-read8 s.mem addr_2 in
+    let after_2 = adv (after_byte before_2 (2 # 5) byte_2) in
+    let addr_ok_2 : val s (get_address before_2) ≡ addr_2 =
+        BitVec.ext _ _ (grind only (BitVec.toNat_lt address, zero-bit_or)) in
+    let load_2 = read_byte {svc = svc} s p fits before_2 (2 # 5) addr_2 byte_2
+        refl (frame.permissions 2 omega) refl addr_ok_2 refl refl (byte_write before_2 (2 # 5) byte_2) in
+    let before_3 = get (symTo p 4 (0x41a4a0 # 64) after_2) in
+    let advance_2 = run_ok fits svc 4 (0x41a4a0 # 64) after_2 before_3 refl in
+    let prefix_2 = steps_app prefix_1 (steps_app load_2 advance_2) in
+    let addr_3 = address + 3 # 64 in
+    let byte_3 = Mem-read8 s.mem addr_3 in
+    let after_3 = adv (after_byte before_3 (3 # 5) byte_3) in
+    let addr_ok_3 : val s (get_address before_3) ≡ addr_3 =
+        BitVec.ext _ _ (grind only (BitVec.toNat_lt address, zero-bit_or)) in
+    let load_3 = read_byte {svc = svc} s p fits before_3 (3 # 5) addr_3 byte_3
+        refl (frame.permissions 3 omega) refl addr_ok_3 refl refl (byte_write before_3 (3 # 5) byte_3) in
+    let low_end = get (symTo p 12 (0x41a4d4 # 64) after_3) in
+    let advance_3 = run_ok fits svc 12 (0x41a4d4 # 64) after_3 low_end refl in
+    let low_pair = toNat byte_0 + toNat byte_1 * 256 in
+    let low_upper = toNat byte_2 + toNat byte_3 * 256 in
+    let low = low_pair + low_upper * 65536 in
+    let low_word = low # 64 in
+    let low_upper_join = join_words 8 (toNat byte_2) (toNat byte_3) (BitVec.toNat_lt byte_2) in
+    let low_join = join_words 16 low_pair low_upper (omega (BitVec.toNat_lt byte_0, BitVec.toNat_lt byte_1)) in
+    let low_ok : (gam s low_end).regs (1 # 5) ≡ low_word =
+        BitVec.ext _ _ (simp (zero-bit_or, mask_byte, mask_half)
+            (grind only (low_upper_join, low_join, BitVec.toNat_lt byte_0, BitVec.toNat_lt byte_1,
+                BitVec.toNat_lt byte_2, BitVec.toNat_lt byte_3))) in
+    let before_4 = pinR low_end (1 # 5) (lit low_word) in
+    let prefix_3 = subst (Steps svc s) (pinV s low_end (1 # 5) (lit low_word) low_ok)
+        (steps_app prefix_2 (steps_app load_3 advance_3)) in
+    let addr_4 = address + 4 # 64 in
+    let byte_4 = Mem-read8 s.mem addr_4 in
+    let after_4 = adv (after_byte before_4 (2 # 5) byte_4) in
+    let addr_ok_4 : val s (get_address before_4) ≡ addr_4 =
+        BitVec.ext _ _ (grind only (BitVec.toNat_lt address, zero-bit_or)) in
+    let load_4 = read_byte {svc = svc} s p fits before_4 (2 # 5) addr_4 byte_4
+        refl (frame.permissions 4 omega) refl addr_ok_4 refl refl (byte_write before_4 (2 # 5) byte_4) in
+    let before_5 = get (symTo p 4 (0x41a4e8 # 64) after_4) in
+    let advance_4 = run_ok fits svc 4 (0x41a4e8 # 64) after_4 before_5 refl in
+    let prefix_4 = steps_app prefix_3 (steps_app load_4 advance_4) in
+    let addr_5 = address + 5 # 64 in
+    let byte_5 = Mem-read8 s.mem addr_5 in
+    let after_5 = adv (after_byte before_5 (3 # 5) byte_5) in
+    let addr_ok_5 : val s (get_address before_5) ≡ addr_5 =
+        BitVec.ext _ _ (grind only (BitVec.toNat_lt address, zero-bit_or)) in
+    let load_5 = read_byte {svc = svc} s p fits before_5 (3 # 5) addr_5 byte_5
+        refl (frame.permissions 5 omega) refl addr_ok_5 refl refl (byte_write before_5 (3 # 5) byte_5) in
+    let upper_pair_end = get (symTo p 8 (0x41a50c # 64) after_5) in
+    let advance_5 = run_ok fits svc 8 (0x41a50c # 64) after_5 upper_pair_end refl in
+    let high_pair = toNat byte_4 + toNat byte_5 * 256 in
+    let high_pair_word = high_pair # 64 in
+    let high_pair_ok : (gam s upper_pair_end).regs (2 # 5) ≡ high_pair_word =
+        upper_pair_ok s address byte_4 byte_5 in
+    let before_6 = pinR upper_pair_end (2 # 5) (lit high_pair_word) in
+    let prefix_5 = subst (Steps svc s) (pinV s upper_pair_end (2 # 5) (lit high_pair_word) high_pair_ok)
+        (steps_app prefix_4 (steps_app load_5 advance_5)) in
+    let addr_6 = address + 6 # 64 in
+    let byte_6 = Mem-read8 s.mem addr_6 in
+    let after_6 = adv (after_byte before_6 (3 # 5) byte_6) in
+    let addr_ok_6 : val s (get_address before_6) ≡ addr_6 =
+        BitVec.ext _ _ (grind only (BitVec.toNat_lt address, zero-bit_or)) in
+    let load_6 = read_byte {svc = svc} s p fits before_6 (3 # 5) addr_6 byte_6
+        refl (frame.permissions 6 omega) refl addr_ok_6 refl refl (byte_write before_6 (3 # 5) byte_6) in
+    let before_7 = get (symTo p 4 (0x41a520 # 64) after_6) in
+    let advance_6 = run_ok fits svc 4 (0x41a520 # 64) after_6 before_7 refl in
+    let prefix_6 = steps_app prefix_5 (steps_app load_6 advance_6) in
+    let addr_7 = address + 7 # 64 in
+    let byte_7 = Mem-read8 s.mem addr_7 in
+    let after_7 = adv (after_byte before_7 (0 # 5) byte_7) in
+    let addr_ok_7 : val s (get_address before_7) ≡ addr_7 =
+        BitVec.ext _ _ (grind only (BitVec.toNat_lt address, zero-bit_or)) in
+    let load_7 = read_byte {svc = svc} s p fits before_7 (0 # 5) addr_7 byte_7
+        refl (frame.permissions 7 omega) refl addr_ok_7 refl refl (byte_write before_7 (0 # 5) byte_7) in
+    let high_end = get (symTo p 10 (0x41a54c # 64) after_7) in
+    let advance_7 = run_ok fits svc 10 (0x41a54c # 64) after_7 high_end refl in
+    let high_upper = toNat byte_6 + toNat byte_7 * 256 in
+    let high = high_pair + high_upper * 65536 in
+    let high_word = high # 64 in
+    let high_pair_small : toNat high_pair_word < 65536 = omega (BitVec.toNat_lt byte_4, BitVec.toNat_lt byte_5) in
+    let pair_nat : toNat high_pair_word ≡ high_pair = omega (BitVec.toNat_lt byte_4, BitVec.toNat_lt byte_5) in
+    let high_ok : (gam s high_end).regs (0 # 5) ≡ high_word =
+        upper_word_ok s address high_pair_word byte_6 byte_7 high_pair_small ∙
+        ap (λ n. (n + high_upper * 65536) # 64) pair_nat in
+    let before_join = pinR high_end (0 # 5) (lit high_word) in
+    let prefix_7 = subst (Steps svc s) (pinV s high_end (0 # 5) (lit high_word) high_ok)
+        (steps_app prefix_6 (steps_app load_7 advance_7)) in
+    let end = get (symTo p 2 (0x41a554 # 64) before_join) in
+    let suffix = run_ok fits svc 2 (0x41a554 # 64) before_join end refl in
+    let q = gam s end in
+    let packed = (low + high * 4294967296) # 64 in
+    let low_small : low < 4294967296 = omega (BitVec.toNat_lt byte_0, BitVec.toNat_lt byte_1,
+        BitVec.toNat_lt byte_2, BitVec.toNat_lt byte_3) in
+    let high_small : high < 4294967296 = omega (BitVec.toNat_lt byte_4, BitVec.toNat_lt byte_5,
+        BitVec.toNat_lt byte_6, BitVec.toNat_lt byte_7) in
+    let lo_eq : toNat low_word ≡ low = omega low_small in
+    let hi_eq : toNat high_word ≡ high = omega high_small in
+    let native_word : q.regs (0 # 5) ≡ packed =
+        word_ok s low_word high_word (omega low_small) (omega high_small) ∙
+        ap (λ n. (n + toNat high_word * 4294967296) # 64) lo_eq ∙
+        ap (λ n. (low + n * 4294967296) # 64) hi_eq in
+    let wire_word : packed ≡ Mem-read64 s.mem address = BitVec.ext _ _
+        (omega only (BitVec.toNat_lt byte_0, BitVec.toNat_lt byte_1, BitVec.toNat_lt byte_2, BitVec.toNat_lt byte_3,
+            BitVec.toNat_lt byte_4, BitVec.toNat_lt byte_5, BitVec.toNat_lt byte_6, BitVec.toNat_lt byte_7)) in
+    (q, steps_app prefix_7 suffix, record {
+        pc = refl; running = refl; value = native_word ∙ wire_word; window = refl; limit = refl; count = refl; cursor = refl; fp = refl; guard = refl; tp = refl; mem = refl; sp = add_zero s.sp; os = refl;
+    })
+

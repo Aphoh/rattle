@@ -1044,6 +1044,29 @@ using the upstream code-length and reader invariants. It assumes the
 checked refill join can be reached at each iteration. The initialization,
 refill connection and final code-length array copy remain open here.
 
+The finite wide literal-run proof now also starts at the native fixed-table
+constructor return `0x419798`, derives the fixed loop frame, table and
+caller state, and returns through the actual saved caller frame. It requires
+the allocator and caller premises listed at the constructor cut, with input
+below the frame and disjoint from the table and output. The same proof
+carries the existing stream witnesses through to the returned reader.
+A MIR correspondence lemma agrees on the root index and address offset,
+the four actual linked table bytes, direct entry selection, count check,
+and remaining word and count. It relates the captured MIR fragments to
+these native operations under the supplied table-object association.
+
+The [short terminal replay](zip-grace/fill-last-caller/symbols-terminal-replay.log)
+checks an arbitrary admitted short iteration through normal end, an
+exhausted invalid result, or non-end dispatch. The [fast no-work proof](zip-grace/fixture/fixed-fast-no-work-replay.log)
+follows the actual call, checks both early-stop gates, and returns the
+same reader and output end to the slow loop. It requires the linked fast
+callee's backed frame. The fast branch that processes symbols remains open.
+
+The native wide HCLEN refill now reaches its join and the next indexed
+iteration, reusing the checked reader relation under the explicit
+eight-byte input premises. The short refill and proof that each reachable
+iteration satisfies its source-memory premises are pending here.
+
 ## Saved return addresses and thread exclusion
 
 The single-thread trace proof derives the live return-address and TLS invariants

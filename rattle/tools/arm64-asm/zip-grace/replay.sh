@@ -968,6 +968,16 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedSymbolsErrorCopy.copies_symbols_error_result \
     --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_symbols_packed_error_to_caller \
     --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_symbols_error_to_caller \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.selects_generic_direct_entry \
+    --show ZipGraceChecksumBlock.FixedDecoderLiteralBlock.enters_first_fixed_symbol_loop \
+    --show ZipGraceChecksumBlock.FixedDecoderLiteralBlock.process_returns_fixed_constructor_literal_block \
+    --show ZipGraceChecksumBlock.FixedSymbolsMirNative.native_fixed_entry_bytes \
+    --show ZipGraceChecksumBlock.FixedSymbolsMirNative.wide_iteration_matches_captured_mir \
+    --show ZipGraceChecksumBlock.DynamicTripleWideWord.same_triple_refill_load_words \
+    --show ZipGraceChecksumBlock.DynamicTripleWideRefill.wide_triple_refill \
+    --show ZipGraceChecksumBlock.DynamicTripleWideRefill.advances_wide_hclen_iteration \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastNoWork.returns_fast_no_work \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastNoWork.reloops_after_fast_no_work \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

@@ -12,6 +12,7 @@ consume=0
 stream=0
 end=0
 iteration=0
+terminal=0
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
         fixture=fill-last
@@ -28,11 +29,14 @@ case "${1:-}" in
         caller=1
         shift
         ;;
-    --fill-last-symbols-hit|--fill-last-symbols-consume|--fill-last-symbols-stream|--fill-last-symbols-end|--fill-last-symbols-iteration)
+    --fill-last-symbols-hit|--fill-last-symbols-consume|--fill-last-symbols-stream|--fill-last-symbols-end|--fill-last-symbols-iteration|--fill-last-symbols-terminal)
         if [ "$1" != --fill-last-symbols-hit ]; then consume=1; fi
         if [ "$1" = --fill-last-symbols-stream ]; then stream=1; fi
         if [ "$1" = --fill-last-symbols-end ]; then stream=1; end=1; fi
-        if [ "$1" = --fill-last-symbols-iteration ]; then stream=1; end=1; iteration=1; fi
+        if [ "$1" = --fill-last-symbols-iteration ] || [ "$1" = --fill-last-symbols-terminal ]; then
+            stream=1; end=1; iteration=1
+        fi
+        if [ "$1" = --fill-last-symbols-terminal ]; then terminal=1; fi
         fixture=fill-last
         symbols=1
         caller=1
@@ -46,7 +50,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -159,6 +163,23 @@ ANTT
             printf '%s\n' 'from ZipGraceChecksumBlock.FixedSymbolsShortIteration use runs_short_symbols_iteration, consumes_short_symbols_iteration' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.FixedSymbolsShortIteration.runs_short_symbols_iteration \
                 --show ZipGraceChecksumBlock.FixedSymbolsShortIteration.consumes_short_symbols_iteration
+        fi
+        if [ "$terminal" -eq 1 ]; then
+            # Older prepared sources predate the linked invalid-result path.
+            if ! grep -Eq '^(pub )?mod FixedSymbolsErrorToCaller$' "$project/src/Lib.antt.new"; then
+                mkdir -p "$work/errors/src"
+                patch --batch --forward -F0 -p1 -d "$work/errors" < "$checker/iteration/fixed-symbols-error-return.patch"
+                for module in FixedSymbolsErrorPack FixedSymbolsErrorDispatch FixedSymbolsErrorResult \
+                    FixedSymbolsErrorCopy FixedSymbolsErrorToCaller; do
+                    mv "$work/errors/src/$module.antt" "$project/src/$module.antt"
+                    printf '\npub mod %s\n' "$module" >> "$project/src/Lib.antt.new"
+                done
+            fi
+            printf '\npub mod FixedSymbolsShortTerminal\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.FixedSymbolsShortTerminal use returns_short_end_iteration, returns_short_invalid_iteration, resolves_short_iteration' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.FixedSymbolsShortTerminal.returns_short_end_iteration \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortTerminal.returns_short_invalid_iteration \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortTerminal.resolves_short_iteration
         fi
         ;;
     table:0)
