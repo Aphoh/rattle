@@ -477,4 +477,10 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.TableStepArrays.builds_step_tables \
     --show ZipGraceChecksumBlock.TableObjectCopies.calls_table_object_copy \
     --show ZipGraceChecksumBlock.TableObjectCopies.copies_table_object \
+    --show ZipGraceChecksumBlock.TableReturnCopy.calls_return_copy \
+    --show ZipGraceChecksumBlock.TableReturnCopy.copies_table_to_caller \
+    --show ZipGraceChecksumBlock.TableEpilogue.returns_from_table_builder \
+    --show ZipGraceChecksumBlock.TableReturn.returns_built_table \
+    --show ZipGraceChecksumBlock.TableAssemble.assembles_table \
+    --show ZipGraceChecksumBlock.TableResult.assembles_and_returns_table \
     "$ANTT_CACHE_DIR"

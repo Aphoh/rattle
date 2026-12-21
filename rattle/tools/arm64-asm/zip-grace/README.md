@@ -270,9 +270,11 @@ The replay re-quotes the optimized `Table::new` MIR and checks each native
 scratch byte against the denoted value of the corresponding MIR array.
 It also checks the five packed arrays and zero symbols field in the stack
 `Code` object and the native root table and subtables from their seeds to every
-entry. The replay includes proofs for the three copies assembling the
-outer stack object. The final result copy, function return and decoding
-table population remain open.
+entry. The replay checks the three copies assembling the outer stack
+object, the full result copy and the native epilogue. Those return
+theorems take the saved frame words and writable result slot as
+premises. The complete MIR result relation and decoding table
+population remain open.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer

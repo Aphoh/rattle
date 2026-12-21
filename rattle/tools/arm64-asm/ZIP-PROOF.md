@@ -257,9 +257,14 @@ byte-specific proofs and rerun the native tests on the new file.
    seed and all 2,048 repeated entries in the root table, plus the
    288 subtables of 16 entries each. The combined native theorem preserves
    the stack `Code` object. Separate proofs check all three copies
-   that assemble the outer `Table` on the stack. The final aggregate
-   return and the link from the packed entry bytes to their MIR values
-   remain open. Populating and using the decoding tables are open.
+   that assemble the outer `Table` on the stack. The native return
+   theorem checks a 28,176-byte copy into the caller's result slot,
+   preservation of the root and subtable bytes, and restoration of
+   the frame and return address at both call sites. It starts with
+   initialized arrays and assumes the saved frame words, the saved
+   result pointer and mapped writable stack. The chain from entry
+   that discharges those premises, the MIR relation for the complete
+   aggregate, and table population and decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
