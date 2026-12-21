@@ -19,9 +19,10 @@ PTRACE_CONT = 7
 PTRACE_POKETEXT = 4
 PTRACE_SINGLESTEP = 9
 BRANCH = 0x41C6B8
-KNOWN_ELFS = {
-    "3fd7c2daf0bfa247db0a6507f3d36dc71f3064c8dc75b565eb44dedf96d2a866",
-    "8d42c1048e677ea73125c1f9fb651c09987483695353dc6584c6fb9ddec1b169",
+BRANCH_REGISTER = {
+    "3fd7c2daf0bfa247db0a6507f3d36dc71f3064c8dc75b565eb44dedf96d2a866": 9,
+    "8d42c1048e677ea73125c1f9fb651c09987483695353dc6584c6fb9ddec1b169": 9,
+    "ea226b358bb92b8025d5a6a2781e7b566606c634f97e8facd2a1ed3aa3646d74": 10,
 }
 
 
@@ -42,7 +43,7 @@ def stop_child(pid):
     os.waitpid(pid, 0)
 
 
-def trace(binary, data):
+def trace(binary, data, branch_register):
     with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout:
         stdin.write(zlib.compress(data))
         stdin.seek(0)
@@ -61,7 +62,7 @@ def trace(binary, data):
             wait_for_trap(pid)
             ptrace(helpers["PTRACE_SETOPTIONS"], pid, 0, helpers["PTRACE_O_EXITKILL"])
             original = ptrace(helpers["PTRACE_PEEKDATA"], pid, BRANCH)
-            if original & 0xFFFFFFFF != 0xB5000049:
+            if original & 0xFFFFFFFF != (0xB5000040 | branch_register):
                 raise RuntimeError("the expected CBNZ instruction is absent")
             breakpoint = (original & ~0xFFFFFFFF) | 0xD4200000
             ptrace(PTRACE_POKETEXT, pid, BRANCH, breakpoint)
@@ -76,7 +77,7 @@ def trace(binary, data):
                     raise RuntimeError(f"unexpected stop {os.WSTOPSIG(status)}")
                 registers = general_registers(pid)
                 count = registers[20]
-                if registers[32] != BRANCH or count >= 8 or registers[9] != int(count != 0):
+                if registers[32] != BRANCH or count >= 8 or registers[branch_register] != int(count != 0):
                     raise RuntimeError("the observed conditional copy has unexpected machine state")
                 counts.add(count)
                 ptrace(PTRACE_POKETEXT, pid, BRANCH, original)
@@ -100,15 +101,15 @@ def main():
     parser.add_argument("elf", type=Path)
     binary = parser.parse_args().elf.resolve()
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    if digest not in KNOWN_ELFS:
-        parser.error("the ELF hash does not match either accepted build")
+    if digest not in BRANCH_REGISTER:
+        parser.error("the ELF hash does not match a recorded build")
     if os.uname().machine != "aarch64" or os.sysconf("SC_PAGE_SIZE") != 65536:
         parser.error("expected AArch64 Linux with 64 KiB pages")
     print(f"ELF SHA-256 {digest}")
     observed = set()
     for size in range(256):
         data = bytes(range(size))
-        counts = trace(binary, data)
+        counts = trace(binary, data, BRANCH_REGISTER[digest])
         for count in sorted(counts - observed):
             print(f"input size {size}: x20={count}, {'copy' if count else 'skip'}")
         observed.update(counts)

@@ -5,12 +5,14 @@ set -eu
 ulimit -s "$(ulimit -Hs)"
 
 fixture=table
-if [ "${1:-}" = --fill-last-prefix ]; then
-    fixture=fill-last
-    shift
-fi
+case "${1:-}" in
+    --fill-last|--fill-last-prefix)
+        fixture=fill-last
+        shift
+        ;;
+esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last-prefix] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -75,17 +77,22 @@ ANTT
     fill-last)
         python3 -B "$checker/quote-fill-last.py" "$checker/../zip-grace/decoder/fixture/decompress.mir.gz" \
             --check "$checker/fill-last/FillLastMir.antt"
-        for module in FillLastBranch FillLastPrefix FillLastSetup LinkedPrefixCopy; do
+        for module in FillLastBranch FillLastPrefix FillLastSetup LinkedPrefixCopy \
+            FillLastWord FillLastUpdate FillLastReturn FillLastFull FillLastPacked; do
             printf '\nmod %s\n' "$module" >> "$project/src/Lib.antt.new"
         done
-        printf '\npub mod FillLastInit\npub mod FillLastMir\npub mod FillLastTaken\n' >> "$project/src/Lib.antt.new"
+        for module in FillLastInit FillLastMir FillLastTaken FillLastResult; do
+            printf '\npub mod %s\n' "$module" >> "$project/src/Lib.antt.new"
+        done
         cat > "$project/src/CheckerAudit.antt" <<'ANTT'
 from ZipGraceChecksumBlock.FillLastInit use initialize
 from ZipGraceChecksumBlock.FillLastMir use fill_last
 from ZipGraceChecksumBlock.FillLastTaken use fill_last_taken
+from ZipGraceChecksumBlock.FillLastResult use native_fill_last
 ANTT
         set -- --show ZipGraceChecksumBlock.FillLastInit.initialize \
-            --show ZipGraceChecksumBlock.FillLastTaken.fill_last_taken
+            --show ZipGraceChecksumBlock.FillLastTaken.fill_last_taken \
+            --show ZipGraceChecksumBlock.FillLastResult.native_fill_last
         ;;
 esac
 printf '\nmod CheckerAudit\n' >> "$project/src/Lib.antt.new"

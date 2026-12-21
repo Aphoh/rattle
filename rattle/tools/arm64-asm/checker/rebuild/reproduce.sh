@@ -2,8 +2,13 @@
 # Run on Linux x86-64 with the rattle-3237c1496 release and binutils 2.42.
 set -euo pipefail
 
+fixture=table
+if [[ ${1:-} == --fill-last ]]; then
+    fixture=fill-last
+    shift
+fi
 if (($# != 3)); then
-    echo "usage: $0 PR27_SOURCE_ARCHIVE RTB_DIRECTORY NEW_OUTPUT_DIRECTORY" >&2
+    echo "usage: $0 [--fill-last] PR27_SOURCE_ARCHIVE RTB_DIRECTORY NEW_OUTPUT_DIRECTORY" >&2
     exit 2
 fi
 
@@ -35,15 +40,30 @@ printf '%s  %s\n' \
     3fd7c2daf0bfa247db0a6507f3d36dc71f3064c8dc75b565eb44dedf96d2a866 "$out/baseline.elf" |
     sha256sum --check
 
-python3 -B "$scripts/change-emitter.py" tools/arm64-asm/src/whole.rt
+if [[ $fixture == fill-last ]]; then
+    mutation=change-branch.py
+    symbol=rt_f14
+else
+    mutation=change-emitter.py
+    symbol=rt_f28
+fi
+python3 -B "$scripts/$mutation" tools/arm64-asm/src/whole.rt
 tools/arm64-asm/build.sh > "$out/variant-build.log" 2>&1
 build/arm64_asm --whole "$out/variant.s" "${inputs[@]}"
 ARM64_ASM="$PWD/build/arm64_asm" tools/arm64-asm/arm64 --whole -o "$out/variant.elf" "${inputs[@]}"
 
 for build in baseline variant; do
-    "${CROSS_COMPILE-aarch64-linux-gnu-}objdump" -d --disassemble=rt_f28 \
-        "$out/$build.elf" > "$out/$build-table.dis"
+    "${CROSS_COMPILE-aarch64-linux-gnu-}objdump" -d --disassemble="$symbol" \
+        "$out/$build.elf" > "$out/$build-$symbol.dis"
 done
+
+if [[ $fixture == fill-last ]]; then
+    printf '%s  %s\n' \
+        cb8cc1ea362fbaf694450ad747ca612f8ece441137e46ea2281bf6c66b1233d9 "$out/variant.s" \
+        ea226b358bb92b8025d5a6a2781e7b566606c634f97e8facd2a1ed3aa3646d74 "$out/variant.elf" |
+        sha256sum --check
+    exit
+fi
 
 python3 - "$out" <<'PY'
 from pathlib import Path
@@ -62,7 +82,7 @@ if body.count(old) != 1 or variant != prefix + "rt_f28:\n" + body.replace(old, n
 if (output / "baseline.elf").read_bytes() == (output / "variant.elf").read_bytes():
     raise SystemExit("the rebuilt ELFs are identical")
 def words(label: str) -> dict[str, str]:
-    disassembly = (output / f"{label}-table.dis").read_text()
+    disassembly = (output / f"{label}-rt_f28.dis").read_text()
     return dict(re.findall(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s", disassembly, re.MULTILINE))
 
 

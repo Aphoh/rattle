@@ -5,12 +5,13 @@ An item counts as checked after a replay proves its stated scope in both AnTT
 kernels. They measure coverage within these fixtures. A general MIR
 lowering rule also needs its own positive and negative tests before
 it can count toward backend-wide coverage in issue #93.
-The [native Grace fixtures](grace/fixtures.log) passed 17 of 17 per ELF.
+The [native Grace fixtures](grace/fixtures.log) and [x10 rebuild fixtures](grace/fill-last-variant.log)
+passed 17 of 17 per ELF.
 
 | Measure | Checked | Evidence |
 | --- | --- | --- |
 | MIR forms | 2/23 (9%) | MIR-03 and MIR-04. The table proof also covers the parts of MIR-01, MIR-02, MIR-05 and MIR-23 used by `Table::new`. |
-| ABI obligations | 5/6 (83%) | ABI-01, ABI-02, ABI-03, ABI-05 and ABI-06. ABI-04 still needs complete coverage of `Bits::fill_last`. |
+| ABI obligations | 6/6 | The two named native paths, including both branch outcomes and their linked helper targets. |
 | Runtime helper cases | 4/4 | RT-01 through RT-04 for the two named paths and their stated premises. |
 | Fixed ELF obligations | 1/10 (10%) | ELF-01 in the Linux model. The proof bundle records partial coverage and explicit premises for the other modeled paths. |
 

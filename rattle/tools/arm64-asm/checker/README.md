@@ -74,7 +74,7 @@ on the baseline and run the table replay on `redirected.elf`. AnTT rejects
 the first repeat-call proof because the machine branch now targets
 `__rt_copy`. The altered file is only an input to the checker.
 
-## Next case
+## Input-dependent branch and runtime calls
 
 `Bits::fill_last` branches on the input length and conditionally calls the
 linked copy helper. The [MIR quotation](fill-last/FillLastMir.antt) is
@@ -86,20 +86,40 @@ python3 quote-fill-last.py ../zip-grace/decoder/fixture/decompress.mir.gz \
     --check fill-last/FillLastMir.antt
 ```
 
-Run `sh replay.sh --fill-last-prefix "$PR30_SOURCE" "$OUT/baseline.elf"`
-to check the native prefix. The entry proof assumes the compiler's caller
-frame layout, a readable input suffix of zero to seven bytes, and a stack
-disjoint from those input bytes. It follows linked `__rt_repeat`, skips or
-takes the linked `__rt_copy` call, and gives the exact eight scratch bytes.
-A separate native lemma computes how many bytes fit in the bit reservoir
-when the incoming bit count is below 64.
+The pinned emitter reported a 24-byte `Bits` value with fields at offsets
+0, 8, and 16, and a 16-byte slice with fields at offsets 0 and 8.
+Run `sh rebuild/capture-fill-last-layout.sh "$PR27_ARCHIVE" "$RTBS"`
+to regenerate the [type declarations and layout report](fill-last/layout.txt)
+and check that the emitted assembly is unchanged.
+
+Run `sh replay.sh --fill-last "$PR30_SOURCE" "$OUT/baseline.elf"` to
+check the native function. It starts at `0x41c554` and returns to the
+decoder at `0x418e34`. The theorem assumes the stated caller frame and
+return slot, a readable input suffix of zero to seven bytes, a stack
+disjoint from those input bytes, and an incoming bit count below 64.
+It follows linked `__rt_repeat`, skips or takes the linked `__rt_copy`
+call, and proves the exact eight scratch bytes. It proves the native result
+fields, restored frame and saved registers, and the memory footprint.
+The cursor advances by the smaller of the available byte count and the
+number of whole bytes that fit. The returned word combines the previous
+word with the shifted, zero-padded little-endian input.
+
+For a branch register change, run the rebuild with `--fill-last` before
+its three arguments and pass its new `variant.elf` to the same replay.
+This build uses x10 in place of x9 for the two conditional branch tests.
+Six instruction words change. The assembly SHA-256 is
+`cb8cc1ea362fbaf694450ad747ca612f8ece441137e46ea2281bf6c66b1233d9` and the
+ELF SHA-256 is
+`ea226b358bb92b8025d5a6a2781e7b566606c634f97e8facd2a1ed3aa3646d74`.
 
 On Grace, `python3 grace/trace-fill-last.py ELF` observes the exact branch
 and checks both successors. This test sets a temporary breakpoint in the
-traced child. Each ELF hit the skip and six-byte copy cases while decoding
-an independently compressed empty output. [Branch trace](grace/fill-last-branches.log)
+traced child. All three ELFs hit the skip and six-byte copy cases while
+decoding an independently compressed empty output. The x10 build also
+passed the 17 independent fixtures. [Branch trace](grace/fill-last-branches.log),
+[x10 fixtures](grace/fill-last-variant.log)
 
-The full function proof still needs the input-dependent return values
-linked to MIR and a replay after a rebuild changes this function.
+The native result still needs a checked connection to the full denotation
+of the captured MIR, including memory effects and the return encoding.
 Whole-program decompression and thread exclusion are tracked with the
 [fixed ELF proof](../ZIP-PROOF.md).
