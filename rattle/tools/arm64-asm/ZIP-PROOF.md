@@ -282,9 +282,16 @@ byte-specific proofs and rerun the native tests on the new file.
    tests. The composed linked proof starts at the cache size choice
    and finishes at the scan loop head with both exact bounds. It
    assumes the requested capacity and remaining allocation extent
-   have already been loaded, plus a writable keep frame. Establishing
-   those premises from allocator entry and connecting the allocator
-   return to both main cleanup calls remain open.
+   have already been loaded, plus a writable keep frame. A further
+   composition starts at the actual keep entry, checks the stack guard,
+   and reaches the native scan by reading the allocation header.
+   It applies when neither control word equals the nonzero allocation
+   pointer, the header is readable and disjoint from the new frame,
+   and the cache table is readable and writable. If the scan absorbs
+   the pointer, this path restores the saved register frame and
+   returns to the original caller without a syscall. The complete
+   entry-to-return composition for a displaced pointer, the matching
+   control cases, and both main cleanup calls remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes

@@ -305,4 +305,10 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.KeepBandClassify.classifies_band \
     --show ZipGraceChecksumBlock.KeepBandEntry.prepares_scanning \
     --show ZipGraceChecksumBlock.KeepBandEntry.sizes_and_prepares_scan \
+    --show ZipGraceChecksumBlock.KeepEntry.enters_keep \
+    --show ZipGraceChecksumBlock.KeepControls.reaches_keep_header \
+    --show ZipGraceChecksumBlock.KeepExtent.reads_keep_extent \
+    --show ZipGraceChecksumBlock.KeepHeaderToScan.reaches_scan_from_controls \
+    --show ZipGraceChecksumBlock.KeepStartScan.starts_cache_scan \
+    --show ZipGraceChecksumBlock.KeepAbsorbed.keeps_without_displacement \
     "$ANTT_CACHE_DIR"
