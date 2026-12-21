@@ -76,7 +76,9 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-syscall-requests.pa
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-request-thread-exclusion.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-long-distance-all-symbols.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-distance-row-reuse-and-svc-opcode.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-long-rank-control.patch"
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod LongRankGate\npub mod LongRankWord\npub mod LongWidthAdvance\npub mod LongRankControl\npub mod LongRootChoice\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -993,6 +995,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LongDistancePairFixture.fixture_shared_root_and_neighbor_lanes \
     --show ZipGraceChecksumBlock.LongDistancePairFixture.fixture_packs_and_writes_neighbor_lane \
     --show ZipGraceChecksumBlock.LongDistancePairFixture.fixture_second_reuses_first_subtable \
+    --show ZipGraceChecksumBlock.LongRankGate.tests_native_long_rank \
+    --show ZipGraceChecksumBlock.LongRankWord.prepares_native_long_rank \
+    --show ZipGraceChecksumBlock.LongWidthAdvance.advances_native_long_width \
+    --show ZipGraceChecksumBlock.LongRankControl.tests_codec_long_rank \
+    --show ZipGraceChecksumBlock.LongRankControl.prepares_codec_long_rank \
+    --show ZipGraceChecksumBlock.LongRankControl.advances_exhausted_codec_long_width \
+    --show ZipGraceChecksumBlock.LongRootChoice.classifies_long_codec_root \
     --show ZipGraceChecksumBlock.LongDistanceFixtureExtras.loads_fixture_long_distance_extra \
     --show ZipGraceChecksumBlock.LongDistanceFixtureChain.fixture_reuses_then_writes_second_distance \
     --show ZipGraceChecksumBlock.LongFillReplicaGate.exits_empty_long_replica_loop \

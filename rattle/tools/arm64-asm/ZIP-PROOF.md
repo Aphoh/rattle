@@ -2179,6 +2179,17 @@ other rows. The general long-width loop still needs to supply each
 next rank and join the finished table to the decoder.
 [Existing-row replay](zip-grace/replay.log)
 
+The long-width control proof reads the cutoff and ranked wire word from
+the native table backed by the canonical codec invariant. For widths
+12 through 15 it checks the linked branches that prepare the root
+address or advance the exhausted width. The word preparation preserves
+table ownership and writes the wire word and root index in the two
+expected stack slots. The codec proof classifies the root entry as
+empty or an already allocated subtable link. Repeating insertion over
+all ranks and connecting the returned tables to the decoder are
+still open.
+[Long-width control replay](zip-grace/replay.log)
+
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
 `rt_sigaction` instruction and immutable SIGPIPE action bytes, then
