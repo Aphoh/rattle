@@ -440,9 +440,16 @@ byte-specific proofs and rerun the native tests on the new file.
    frame across the calls and mapping steps. Starting with the guarded
    constructor stack, the initially empty class-87 bin, and the caller's
    writable spill frame, it supplies `second + 4608` in `x0`, with a
-   single live block on the initialized page. Restoring the allocator's
-   caller frame, other allocation outcomes, whole-process thread
-   exclusion, and Huffman composition remain open.
+   single live block on the initialized page. The composed allocator
+   theorem starts at `rt_f30` entry `0x4221a0`. It checks the guarded
+   prologue, initial empty-bin search and sweep, constructor call, and
+   the full admitted retry and refill through the return to `rt_f29`
+   at `0x421eb4`. It derives the saved slots from the actual prologue
+   and restores the original SP and `x19`–`x27` and `x29`. The result
+   points to a writable 57,344-byte block. The proof requires the
+   guarded 960-byte stack range, the initialized empty arena, and the
+   stated mmap outcomes. Other allocator outcomes, whole-process
+   thread exclusion, and Huffman composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

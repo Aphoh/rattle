@@ -55,7 +55,7 @@ from ZipGraceChecksumBlock.FixedMediumBlockRefill use FirstAllocatedBlock, First
     block_field_offset, list_head, blocks_used, block_capacity, block_start, block_size, block_reserve,
     initial_block_field_range, initial_block_field_away_from_owner, initialized_first_block_word, preserve_initial_block_words
 from ZipGraceChecksumBlock.FixedMediumConstructorReturn use returns_first_constructed_page
-from ZipGraceChecksumBlock.FixedMediumEpilogue use SavedMediumRegs, constructor, pages as page_frame, return_to,
+from ZipGraceChecksumBlock.FixedMediumEpilogue use SavedMediumRegs, allocator, constructor, pages as page_frame, return_to, returns_through_medium_epilogue,
     transfer_saved_medium, transfer_saved_medium_cells
 from ZipGraceChecksumBlock.FixedMediumRoute use MediumCalled
 from ZipGraceChecksumBlock.TableArrayZero use InitStack
@@ -212,8 +212,8 @@ pub record ConstructorStack (root out : LinuxState) (arena segment : Bits 64) : 
     pub writable : (i : ℕ) → i < 176 → Mem-perm out.mem (entered.sp + i # 64) ≡ some Perm-rw
     pub payload : FirstPayloadRights out segment
     pub mapping_position : (toNat segment + mapped_bytes ≤ toNat (root.sp - 656 # 64)) ⊎ (toNat root.sp ≤ toNat segment)
-    pub caller_permission : (b : Bits 64) → toNat root.sp ≤ toNat b →
-        Mem-perm root.mem b ≡ some Perm-rw → Mem-perm out.mem b ≡ some Perm-rw
+    pub caller_cells : (b : Bits 64) → toNat root.sp ≤ toNat b →
+        Mem-perm root.mem b ≡ some Perm-rw → out.mem.cells b ≡ root.mem.cells b
 
 pub record ConstructorContinuation (root out : LinuxState) (arena segment fp : Bits 64) : Type 0 where
     pub stack : ConstructorStack root out arena segment
@@ -225,14 +225,16 @@ unfoldable advance_constructor_stack :
     ((i : ℕ) → 80 ≤ i → i < 176 →
         to.mem.cells (parent.entered.sp + i # 64) ≡ from.mem.cells (parent.entered.sp + i # 64)) →
     ((b : Bits 64) → Mem-perm to.mem b ≡ Mem-perm from.mem b) →
+    ((b : Bits 64) → toNat root.sp ≤ toNat b → Mem-perm root.mem b ≡ some Perm-rw →
+        to.mem.cells b ≡ from.mem.cells b) →
     ConstructorStack root to arena segment
-advance_constructor_stack root from to arena segment parent same perms = record {
+advance_constructor_stack root from to arena segment parent same perms above = record {
     entered = parent.entered; called = parent.called;
     cells = λ i lo hi. same i lo hi ∙ parent.cells i lo hi;
     writable = λ i hi. perms (parent.entered.sp + i # 64) ∙ parent.writable i hi;
     payload = λ i hi. perms (segment + (4608 + i) # 64) ∙ parent.payload i hi;
     mapping_position = parent.mapping_position;
-    caller_permission = λ b above write. perms b ∙ parent.caller_permission b above write;
+    caller_cells = λ b outside write. above b outside write ∙ parent.caller_cells b outside write;
 }
 
 advance_attachment :
@@ -247,7 +249,8 @@ advance_attachment root from to arena segment fp frame physical parent same perm
     stack = advance_constructor_stack root from to arena segment parent.stack (λ i lo hi.
         let b = parent.stack.entered.sp + i # 64 in
         same b (grind only (lo, hi, ap toNat physical, ap toNat parent.stack.called.stack,
-            frame.room, BitVec.toNat_lt root.sp))) perms;
+            frame.room, BitVec.toNat_lt root.sp))) perms
+        (λ b above _. same b (grind only (above, ap toNat physical, frame.room, BitVec.toNat_lt root.sp)));
     frame_pointer = parent.frame_pointer;
 }
 
@@ -439,11 +442,9 @@ first_page_reaches_headers_with_permissions l ok mask s text pc live a arg bin f
                         inl left ↦ inl (omega (left, ap toNat (retry_state.stack ∙ t_sp)))
                       | inr right ↦ inr (grind only (right, ap toNat (retry_state.stack ∙ t_sp), frame.room, BitVec.toNat_lt s.sp))
                     ];
-                    caller_permission = λ b above_slot write.
-                        let (same, _) = preserve b write
-                            (grind only (above_slot, frame.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt b))
-                            (grind only (above_slot, frame.room, BitVec.toNat_lt b)) in
-                        ap cellPerm same ∙ write;
+                    caller_cells = λ b above_slot write. (preserve b write
+                        (grind only (above_slot, frame.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt b))
+                        (grind only (above_slot, frame.room, BitVec.toNat_lt b))).0;
                  };
                  parent_fp = caller.outer_frame_pointer link;
              })))
@@ -638,7 +639,12 @@ first_page_returns_segment_ready_for_attach l ok mask s text pc live a arg bin f
                             ap toNat caller.sp, frame.room, BitVec.toNat_lt s.sp)
                     ] in
                     ap (λ m. m.cells b) (memory ∙ finished.mem) ∙ headers_keep_cells ready.mem second b high away)
-                (λ b. ap (λ m. Mem-perm m b) (memory ∙ finished.mem) ∙ headers_keep_permissions ready.mem second b) in
+                (λ b. ap (λ m. Mem-perm m b) (memory ∙ finished.mem) ∙ headers_keep_permissions ready.mem second b)
+                (λ b above_slot write.
+                    let clear = (caller.outside b write
+                        (grind only (above_slot, frame.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt b))
+                        (grind only (above_slot, frame.room, BitVec.toNat_lt b))).1 in
+                    ap (λ m. m.cells b) (memory ∙ finished.mem) ∙ headers_keep_cells ready.mem second b high clear) in
             let (_, native) = lift_pure_running mask (steps_app pure return_path) returned.running in
             (loop, out, _, procSteps_trans path native, returned.pc, returned.running, value, sp_out, memory, text_out,
              record {
@@ -755,7 +761,9 @@ first_page_enters_attach_with_frame l ok mask s text pc live a arg bin first_fla
             let next_stack = advance_constructor_stack s r out a second root_stack (λ i lo hi.
                 let b = root_stack.entered.sp + i # 64 in
                 call.outside b (grind only (lo, hi, ap toNat sp_r, ap toNat root_stack.called.stack,
-                    frame.room, BitVec.toNat_lt s.sp))) call.permissions in
+                    frame.room, BitVec.toNat_lt s.sp))) call.permissions
+                (λ b above_slot _. call.outside b
+                    (grind only (above_slot, ap toNat sp_r, frame.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt b))) in
             let (_, native) = lift_pure_running mask pure call.running in
             (out, _, procSteps_trans path native, call.pc, call.running, call.arena ∙ ready.arena_register,
              call.mapped_segment, call.block_size ∙ ready.size, call.bin ∙ ready.bin, call.return_address, flag, intact, call.sp ∙ sp_r, saved_frame, rights, count_word, geometry, disjoint, preserved,
@@ -895,7 +903,15 @@ first_page_takes_blank_with_geometry l ok mask s text pc live a arg bin first_fl
                 ] in
                 taken.keeps_cells b clear_frame (grind only (clear_segment, high, BitVec.toNat_lt b))
                     (grind only (clear_segment, high, BitVec.toNat_lt b)) (grind only (clear_segment, high, BitVec.toNat_lt b)))
-                taken.permissions in
+                taken.permissions (λ b above_slot write.
+                    let below : Outside (s.sp - 656 # 64) 656 b =
+                        grind only (above_slot, frame.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt b) in
+                    let aside : Outside medium_spare 8 b = grind only (above_slot, frame.room, BitVec.toNat_lt b) in
+                    let clear = (arena_cells b write below aside).1 in
+                    let off_frame : Outside (entry.sp - 192 # 64) 192 b =
+                        grind only (above_slot, ap toNat entry_sp, frame.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt b) in
+                    taken.keeps_cells b off_frame (grind only (clear, high, BitVec.toNat_lt b))
+                        (grind only (clear, high, BitVec.toNat_lt b)) (grind only (clear, high, BitVec.toNat_lt b))) in
             let (_, native) = lift_pure_running mask pure taken.running in
             (entry, selected, out, _, procSteps_trans path native, taken, intact, entry_sp, frame_out,
                 (λ i small. taken.permissions (second + i # 64) ∙ rights i small), geom, counts, kept_cells, taken.saved link,
@@ -2162,7 +2178,7 @@ first_page_returns_attached_page_after_retry l ok mask s text pc live a arg bin 
             let (_, native) = lift_pure_running mask pure returned.running in
             let next_stack = advance_constructor_stack s ready out a second parent.stack
                 (λ b _ _. ap (λ m. m.cells (parent.stack.entered.sp + b # 64)) mem)
-                (λ b. ap (λ m. Mem-perm m b) mem) in
+                (λ b. ap (λ m. Mem-perm m b) mem) (λ b _ _. ap (λ m. m.cells b) mem) in
             (epilogue, out, saved, _, procSteps_trans path native, returned, value, final_sp, intact,
              record { stack = next_stack; frame_pointer = fp ∙ parent.frame_pointer; },
              (λ field. ap (λ m. Mem-read64 m (second + 128 # 64 + block_field_offset field # 64)) mem ∙ words field),
@@ -2206,7 +2222,7 @@ pub first_page_returns_to_refill_after_retry :
             FirstConstructorReturned s out (second + 128 # 64) × TextIntact l out ×
             FirstRefillFields out (second + 128 # 64) (second + 4608 # 64) × FirstPayloadRights out second ×
             ((toNat second + mapped_bytes ≤ toNat (s.sp - 656 # 64)) ⊎ (toNat s.sp ≤ toNat second)) ×
-            ((b : Bits 64) → toNat s.sp ≤ toNat b → Mem-perm s.mem b ≡ some Perm-rw → Mem-perm out.mem b ≡ some Perm-rw)))
+            ((b : Bits 64) → toNat s.sp ≤ toNat b → Mem-perm s.mem b ≡ some Perm-rw → out.mem.cells b ≡ s.mem.cells b)))
 unfolding pages pageBytes BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub transfer_saved_medium_cells transfer_saved_medium
 first_page_returns_to_refill_after_retry l ok mask s text pc live a arg bin first_flag link frame arena apart unfilled id plain pool zero page empty_bin
     arena_low arena_high arena_below =
@@ -2272,7 +2288,11 @@ first_page_returns_to_refill_after_retry l ok mask s text pc live a arg bin firs
                 x27 = returned.x27; x29 = returned.x29;
             }, text_out, fields,
              (λ i small. same_permissions (second + (4608 + i) # 64) ∙ parent.stack.payload i small),
-             parent.stack.mapping_position, λ b above_slot write. same_permissions b ∙ parent.stack.caller_permission b above_slot write)))
+             parent.stack.mapping_position, λ b above_slot write.
+                 let away : Outside where_written 8 b =
+                     grind only (above_slot, ap toNat sp, frame.room, BitVec.toNat_lt s.sp, BitVec.toNat_lt b) in
+                 ap (λ m. m.cells b) returned.mem ∙ write64_away ready.mem where_written b node away ∙
+                     parent.stack.caller_cells b above_slot write)))
 
 pub first_page_supplies_first_allocator_block :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
@@ -2293,8 +2313,11 @@ pub first_page_supplies_first_allocator_block :
             toNat second + 640 ≤ toNat (s.sp - 368 # 64) →
             (caller out : LinuxState) × (events : List KernelEvent) ×
             ProcSteps (singleProcWith mask s) events (singleProcWith mask out) ×
-            FirstAllocatedBlock caller out (second + 128 # 64) (second + 4608 # 64) × TextIntact l out))
-unfolding pages pageBytes BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+            FirstAllocatedBlock caller out (second + 128 # 64) (second + 4608 # 64) × TextIntact l out ×
+            (out.sp ≡ s.sp) × (out.regs (29 # 5) ≡ s.regs (29 # 5)) ×
+            ((b : Bits 64) → toNat s.sp ≤ toNat b → Mem-perm s.mem b ≡ some Perm-rw → caller.mem.cells b ≡ s.mem.cells b) ×
+            FirstPayloadRights out second))
+unfolding pages pageBytes BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-perm cellPerm
 first_page_supplies_first_allocator_block l ok mask s text pc live a arg bin first_flag link frame caller_frame arena apart
     unfilled id plain pool zero page empty_bin arena_low arena_high arena_below =
     let (t, req, next) = first_page_returns_to_refill_after_retry
@@ -2303,7 +2326,7 @@ first_page_supplies_first_allocator_block l ok mask s text pc live a arg bin fir
     (t, req, λ first free positive unaligned.
         let (retry, tail) = next first free positive unaligned in
         (retry, λ second admitted above aligned_second below_stack.
-            let (ready, _, prior, returned, intact, fields, payload_rights, position, caller_permission) =
+            let (ready, _, prior, returned, intact, fields, payload_rights, position, caller_cells) =
                 tail second admitted above aligned_second below_stack in
             let node = second + 128 # 64 in
             let payload = second + 4608 # 64 in
@@ -2314,7 +2337,8 @@ first_page_supplies_first_allocator_block l ok mask s text pc live a arg bin fir
                 writable = λ i small.
                     let address = s.sp + i # 64 in
                     ap (Mem-perm ready.mem) (ap (λ b. b + i # 64) returned.stack) ∙
-                        caller_permission address (grind only (caller_frame.roof, small)) (caller_frame.writable i small);
+                        ap cellPerm (caller_cells address (grind only (caller_frame.roof, small)) (caller_frame.writable i small)) ∙
+                        caller_frame.writable i small;
             } in
             let extent : toNat second + 61952 < 2 ^ 48 = omega admitted.1 in
             let payload_below : toNat payload + 8 ≤ toNat ready.sp = elim position [
@@ -2326,4 +2350,93 @@ first_page_supplies_first_allocator_block l ok mask s text pc live a arg bin fir
                 (grind only (above, extent)) (grind only extent) (grind only extent)
                 payload_below ready_frame fields (λ i small. ap (Mem-perm ready.mem) (add_add second 4608 i) ∙ payload_rights i (omega small)) in
             let (_, native) = lift_pure_running mask pure allocated.running in
-            (ready, out, _, procSteps_trans prior native, allocated, text_out)))
+            (ready, out, _, procSteps_trans prior native, allocated, text_out,
+             allocated.stack ∙ returned.stack, allocated.fp ∙ returned.x29, caller_cells,
+             λ i small. allocated.permissions (second + (4608 + i) # 64) ∙ payload_rights i small)))
+
+
+pub record FirstAllocatorReturned (s q : LinuxState) (saved : SavedMediumRegs allocator s) (segment : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ 0x421eb4 # 64
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ s.sp + 304 # 64
+    pub value : q.regs (0 # 5) ≡ segment + 4608 # 64
+    pub capacity : Mem-read64 q.mem (segment + 168 # 64) ≡ 1 # 64
+    pub used : Mem-read64 q.mem (segment + 152 # 64) ≡ 1 # 64
+    pub payload : FirstPayloadRights q segment
+    pub x19 : q.regs (19 # 5) ≡ saved.x19
+    pub x20 : q.regs (20 # 5) ≡ saved.x20
+    pub x21 : q.regs (21 # 5) ≡ saved.x21
+    pub x22 : q.regs (22 # 5) ≡ saved.x22
+    pub x23 : q.regs (23 # 5) ≡ saved.x23
+    pub x24 : q.regs (24 # 5) ≡ saved.x24
+    pub x25 : q.regs (25 # 5) ≡ saved.x25
+    pub x26 : q.regs (26 # 5) ≡ saved.x26
+    pub x27 : q.regs (27 # 5) ≡ saved.x27
+    pub x29 : q.regs (29 # 5) ≡ saved.x29
+
+pub first_page_returns_allocated_block_to_fallback_caller :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x425c44 # 64 → s.status ≡ Running →
+    (a : Bits 64) → s.regs (0 # 5) ≡ a → s.regs (1 # 5) ≡ 87 # 64 → s.regs (2 # 5) ≡ 1 # 64 →
+    s.regs (30 # 5) ≡ 0x422588 # 64 → FirstMediumStack s → InitStack s 304 → (fallback_saves : SavedMediumRegs allocator s) → Mapped s a → ((i : ℕ) → i < 2104 → Outside (s.sp - 176 # 64) 176 (a + i # 64)) →
+    Mem-read64 s.mem (a + 1856 # 64) ≡ 0 # 64 → Mem-read64 s.mem (a + 1880 # 64) ≡ 1 # 64 →
+    Mem-read64 s.mem (a + 1896 # 64) ≡ 0 # 64 →
+    ((i : ℕ) → i < 8 → Mem-perm s.mem (medium_spare + i # 64) ≡ some Perm-rw) →
+    Mem-read64 s.mem medium_spare ≡ 0 # 64 → s.os.page ≡ k64 →
+    Mem-read64 s.mem (a + 728 # 64) ≡ 0 # 64 →
+    0x460000 ≤ toNat a → toNat a < 2 ^ 48 → toNat a + 2104 ≤ toNat (s.sp - 656 # 64) →
+    (t : LinuxState) × MediumMmap t ×
+    ((first : Bits 64) → Free t first mapped_bytes → 0 < toNat first → 0 < remainder first →
+        (retry : LinuxState) ×
+        ((second : Bits 64) → Free retry second (pages k64 (request_bytes + remainder first)) →
+            0x4383f0 ≤ toNat second → remainder second ≡ 0 →
+            toNat second + 640 ≤ toNat (s.sp - 368 # 64) →
+            (out : LinuxState) × (events : List KernelEvent) ×
+            ProcSteps (singleProcWith mask s) events (singleProcWith mask out) ×
+            FirstAllocatorReturned s out fallback_saves second × TextIntact l out))
+unfolding pages pageBytes BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-perm cellPerm
+    transfer_saved_medium_cells transfer_saved_medium
+first_page_returns_allocated_block_to_fallback_caller l ok mask s text pc live a arg bin first_flag link frame caller_frame initial_saved arena apart
+    unfilled id plain pool zero page empty_bin arena_low arena_high arena_below =
+    let field_frame = transfer_stack_size s s 304 208 omega caller_frame refl (λ _. refl) in
+    let (t, req, next) = first_page_supplies_first_allocator_block
+        l ok mask s text pc live a arg bin first_flag link frame field_frame arena apart unfilled id plain pool zero page empty_bin
+        arena_low arena_high arena_below in
+    (t, req, λ first free positive unaligned.
+        let (retry, tail) = next first free positive unaligned in
+        (retry, λ second admitted above aligned_second below_stack.
+            let (caller, ready, _, prior, allocated, intact, physical, fp, caller_cells, payload) =
+                tail second admitted above aligned_second below_stack in
+            let writable = λ (i : ℕ) (small : i < 304).
+                let b = s.sp + i # 64 in
+                let saved = caller_frame.writable i small in
+                ap (Mem-perm ready.mem) (ap (λ a. a + i # 64) physical) ∙
+                    allocated.permissions b ∙
+                    ap cellPerm (caller_cells b (grind only (caller_frame.roof, small)) saved) ∙ saved in
+            let ready_frame : InitStack ready 304 = record {
+                aligned = rw physical caller_frame.aligned; room = rw physical caller_frame.room;
+                roof = rw physical caller_frame.roof; writable = writable;
+            } in
+            let ready_saved = transfer_saved_medium_cells allocator s ready initial_saved physical fp (λ i lo hi.
+                let b = s.sp + i # 64 in
+                let above_sp : toNat s.sp ≤ toNat b = grind only (caller_frame.roof, hi) in
+                let above_spills : toNat caller.sp + 208 ≤ toNat b =
+                    grind only (ap toNat (sym allocated.stack ∙ physical), lo, hi, caller_frame.roof) in
+                ap ready.mem.cells (ap (λ a. a + i # 64) physical) ∙ allocated.caller_cells b above_spills ∙
+                    caller_cells b above_sp (caller_frame.writable i hi)) in
+            let (q, pure, returned) = returns_through_medium_epilogue {svc = NoSvc} l ok ready intact allocator
+                allocated.pc allocated.running ready_frame ready_saved in
+            let (_, native) = lift_pure_running mask pure returned.running in
+            let known_capacity = ap (λ m. Mem-read64 m (second + 168 # 64)) returned.mem ∙
+                ap (Mem-read64 ready.mem) (sym (add_add second 128 40)) ∙ allocated.capacity in
+            let known_used = ap (λ m. Mem-read64 m (second + 152 # 64)) returned.mem ∙
+                ap (Mem-read64 ready.mem) (sym (add_add second 128 24)) ∙ allocated.used in
+            (q, _, procSteps_trans prior native, record {
+                pc = returned.pc; running = returned.running; value = returned.value ∙ allocated.value;
+                stack = returned.stack ∙ ap (λ b. b + 304 # 64) physical;
+                capacity = known_capacity; used = known_used;
+                payload = λ i small. ap (λ m. Mem-perm m (second + (4608 + i) # 64)) returned.mem ∙ payload i small;
+                x19 = returned.x19; x20 = returned.x20; x21 = returned.x21; x22 = returned.x22;
+                x23 = returned.x23; x24 = returned.x24; x25 = returned.x25; x26 = returned.x26;
+                x27 = returned.x27; x29 = returned.x29;
+            }, λ b lo hi. ap (λ m. m.cells b) returned.mem ∙ intact b lo hi)))
