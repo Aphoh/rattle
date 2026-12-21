@@ -1,26 +1,28 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Continue a successful adjusted mmap through the linked aligned segment return.
 from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use Free, LinuxState, pages, ret, setOs, x
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, svcEvent
-from AArch64.Memory use Mem-perm, vmMetaUnit
-from AArch64.Proofs.Mem use Outside, add_zero
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-write64, Mem-write8, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_zero, perm_write8, perm_write64, read8_write8
 from AArch64.Semantics use wrapSvcState
 from AArch64.State use Running, setMem, setPC
 from GraceZipElf.Fresh use image
 from Prim.Native.Nat use ℕ, ◌^◌
 from X86.Base.Bits use Bits, toNat
-from X86.Init use addBits, addNat, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from X86.Proofs.Basics use by_cases
+from X86.Init use addBits, addNat, eqBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from X86.Proofs.Basics use beq_self, by_cases
 use X86.Std.BitVec
 from native.Bool use ltb, leb
 from std.Bool use true
 from std.List use List, ◌∷◌, ◌++◌
 from std.Logic use ◌⊎◌, inl, inr
+from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 from ZipGraceChecksumBlock.FixedMapReturnShared use range_excludes_writable, reply, reply_keeps_used, reply_writable
-from ZipGraceChecksumBlock.FixedMediumInstall use installed_memory, returns_aligned_medium_segment, transfer_saved
+from ZipGraceChecksumBlock.FixedMediumInstall use installed_memory, returns_aligned_medium_segment, transfer_saved, transfer_stack_size, write8_away
 from ZipGraceChecksumBlock.FixedMediumMmap use MapTrap, mapped_bytes, request_bytes
 from ZipGraceChecksumBlock.FixedMediumRetry use remainder
 from ZipGraceChecksumBlock.FixedMediumRetryCall use RetryCall
@@ -29,27 +31,119 @@ from ZipGraceChecksumBlock.FixedMediumReturn use SavedSegmentRegs, return_pc
 from ZipGraceChecksumBlock.TableArrayZero use InitStack
 from ZipGraceHeapMapAny.Placement use writable_was_used
 from ZipGraceMainEntry use TextIntact
+from ZipGraceMainLimit use write64_away
 from ZipGraceProcessStartup use NoSvc, lift_pure_running
 
 pub fresh_segment_disjoint_from_frame :
-    (s : LinuxState) → (a : Bits 64) → (n : ℕ) → 4233 ≤ n → Free s a n → InitStack s 256 →
-    (toNat a + 4233 ≤ toNat s.sp) ⊎ (toNat s.sp + 256 ≤ toNat a)
+    (s : LinuxState) → (a : Bits 64) → (n : ℕ) → 4233 ≤ n → Free s a n →
+    (upper : ℕ) → 0 < upper → InitStack s upper →
+    (toNat a + 4233 ≤ toNat s.sp) ⊎ (toNat s.sp + upper ≤ toNat a)
 unfolding BitVec.toNat BitVec.ofNat BitVec.add
-fresh_segment_disjoint_from_frame s a n size free frame =
+fresh_segment_disjoint_from_frame s a n size free upper positive frame =
     by_cases (ltb (toNat a) (toNat s.sp))
         (λ lower.
             let writable = ap (Mem-perm s.mem) (sym (add_zero s.sp)) ∙ frame.writable 0 omega in
             let away = range_excludes_writable s a s.sp n free writable in
             inl (grind only (lower, size, away, free.1, BitVec.toNat_lt s.sp)))
-        (λ higher. by_cases (leb (toNat s.sp + 256) (toNat a))
+        (λ higher. by_cases (leb (toNat s.sp + upper) (toNat a))
             (λ right. inr (grind only right))
             (λ overlap.
                 let off = toNat a - toNat s.sp in
-                let inside : off < 256 = grind only (higher, overlap) in
+                let inside : off < upper = grind only (higher, overlap) in
                 let address : s.sp + off # 64 ≡ a = BitVec.ext _ _ (grind only (higher, frame.roof, inside)) in
                 let writable = ap (Mem-perm s.mem) (sym address) ∙ frame.writable off inside in
                 let away = range_excludes_writable s a a n free writable in
                 absurd (grind only (size, away, free.1))))
+
+pub record ReadyMediumSegment (s q : LinuxState) (a : Bits 64) (upper : ℕ) : Type 0 where
+    pub cells : (i : ℕ) → 40 ≤ i → i < upper →
+        q.mem.cells (s.sp + i # 64) ≡ s.mem.cells (s.sp + i # 64)
+    pub permissions : (i : ℕ) → i < 4233 → Mem-perm q.mem (a + i # 64) ≡ some Perm-rw
+    pub flag : Mem-read8 q.mem (a + 4232 # 64) ≡ 1 # 8
+
+pub installs_aligned_retry_with_stack :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (p q t : LinuxState) → (base : Bits 64) → (extra : ℕ) → extra < mapped_bytes →
+    RetryCall p q extra → MapTrap q t ((request_bytes + extra) # 64) → TextIntact l t → t.os.page ≡ k64 →
+    Free t base (pages k64 (request_bytes + extra)) → 0x4383f0 ≤ toNat base → remainder base ≡ 0 →
+    (upper : ℕ) → 256 ≤ upper → InitStack t upper → (saved : SavedSegmentRegs t) →
+    (prepared installed out : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (singleProcWith mask t) (svcEvent 1 t (reply t base) ∷ events) (singleProcWith mask out) ×
+    (out.pc ≡ return_pc) × (out.status ≡ Running) × (out.regs (0 # 5) ≡ base) ×
+    (out.sp ≡ t.sp + 256 # 64) × (out.regs (22 # 5) ≡ saved.x22) × (out.regs (23 # 5) ≡ saved.x23) ×
+    (out.regs (29 # 5) ≡ saved.x29) ×
+    (installed.mem ≡ installed_memory prepared.mem base ((request_bytes + extra) # 64)) ×
+    ((b : Bits 64) → Outside t.sp 8 b → out.mem.cells b ≡ installed.mem.cells b) × ReadyMediumSegment t out base upper × TextIntact l out
+unfolding wrapSvcState ret setMem setOs setPC BitVec.toNat BitVec.ofNat BitVec.add pages AArch64.Linux.Abi.pageBytes
+    transfer_saved installed_memory AArch64.Memory.cellPerm Mem-perm
+installs_aligned_retry_with_stack l ok mask p q t base extra small call trap text page free above aligned upper bound frame saved =
+    let (r, events, sys_path, returned, text_r) = retry_map_returns l ok mask p q t base extra small call trap text page
+        free frame.aligned frame.room in
+    let length : toNat (x t 1) ≡ request_bytes + extra = ap toNat trap.length ∙ (grind only small) in
+    let n = pages k64 (request_bytes + extra) in
+    let extent : pages t.os.page (toNat (x t 1)) ≡ n = rw (length, page) refl in
+    let cells = λ (i : ℕ) (inside : i < upper).
+        let at = t.sp + i # 64 in
+        let used = writable_was_used t at (frame.writable i inside) in
+        ap (λ m. m.cells at) returned.mem ∙ reply_keeps_used t base at n extent free used in
+    let r_writable = λ (i : ℕ) (inside : i < upper).
+        ap (Mem-perm r.mem) (ap (λ b. b + i # 64) returned.stack) ∙
+        ap AArch64.Memory.cellPerm (cells i inside) ∙ frame.writable i inside in
+    let r_stack : InitStack r upper = record {
+        aligned = rw returned.stack frame.aligned; room = rw returned.stack frame.room;
+        roof = rw returned.stack frame.roof; writable = r_writable;
+    } in
+    let r_saved = transfer_saved t r saved returned.stack returned.fp (λ i _ hi. cells i (omega (hi, bound))) in
+    let disjoint = fresh_segment_disjoint_from_frame t base n omega free upper (omega bound) frame in
+    let r_disjoint = subst (λ b. (toNat base + 4233 ≤ toNat b) ⊎ (toNat b + upper ≤ toNat base))
+        (sym returned.stack) disjoint in
+    let narrowed : (toNat base + 4233 ≤ toNat r.sp) ⊎ (toNat r.sp + 256 ≤ toNat base) =
+        elim r_disjoint [ inl lower ↦ inl lower | inr higher ↦ inr (omega (higher, bound)) ] in
+    let rights = λ (i : ℕ) (inside : i < 4233).
+        ap (λ m. Mem-perm m (base + i # 64)) returned.mem ∙
+        reply_writable t base n extent free i (omega inside) in
+    let (prepared, installed, out, pure, pc, live, result, stack, x22, x23, x29, metadata, prepared_cells, keeps, text_out) =
+        returns_aligned_medium_segment {svc = NoSvc} l ok r text_r returned.pc returned.running
+            base ((request_bytes + extra) # 64) returned.pointer (returned.x23 ∙ trap.current ∙ call.current)
+            above (omega free.1) aligned narrowed (transfer_stack_size r r upper 256 bound r_stack refl (λ _. refl)) r_saved rights in
+    let actual_bytes = (request_bytes + extra) # 64 in
+    let old = Mem-write64 prepared.mem (base + 56 # 64) base in
+    let sized = Mem-write64 old (base + 4224 # 64) actual_bytes in
+    let flag_address = base + 4232 # 64 in
+    let preserved = λ (i : ℕ) (lo : 40 ≤ i) (hi : i < upper).
+        let b = t.sp + i # 64 in
+        let away : Outside base n b = range_excludes_writable t base b n free (frame.writable i hi) in
+        let field_away : (offset width : ℕ) → offset + width ≤ 4233 → Outside (base + offset # 64) width b =
+            λ offset width within. grind only (away, within, free.1, frame.roof, hi) in
+        let outside : Outside r.sp 40 b = grind only (ap toNat returned.stack, lo, hi, frame.roof) in
+        keeps b (grind only outside) ∙ ap (λ m. m.cells b) metadata ∙
+            write8_away sized flag_address b (1 # 8) (field_away 4232 1 omega) ∙
+            write64_away old (base + 4224 # 64) b actual_bytes (field_away 4224 8 omega) ∙
+            write64_away prepared.mem (base + 56 # 64) b base (field_away 56 8 omega) ∙
+            prepared_cells b outside ∙ cells i hi in
+    let outside_stack = λ (i : ℕ) (inside : i < 4233).
+        let safe : Outside r.sp 40 (base + i # 64) =
+            elim r_disjoint [
+                inl lower ↦ grind only (lower, inside, free.1, r_stack.roof, bound)
+              | inr higher ↦ grind only (higher, inside, free.1, r_stack.roof, bound)
+            ] in safe in
+    let permissions = λ (i : ℕ) (inside : i < 4233).
+        let b = base + i # 64 in
+        let off = outside_stack i inside in
+        ap AArch64.Memory.cellPerm (keeps b (grind only off)) ∙
+            ap (λ m. Mem-perm m b) metadata ∙ perm_write8 sized flag_address b (1 # 8) ∙
+            perm_write64 old (base + 4224 # 64) b actual_bytes ∙
+            perm_write64 prepared.mem (base + 56 # 64) b base ∙
+            ap AArch64.Memory.cellPerm (prepared_cells b off) ∙ rights i inside in
+    let flag = read8_agree out.mem installed.mem flag_address (keeps flag_address (grind only (outside_stack 4232 omega))) ∙
+        ap (λ m. Mem-read8 m flag_address) metadata ∙
+        read8_write8 sized flag_address flag_address (1 # 8) ∙
+        (rw (beq_self flag_address) refl) in
+    let (native_events, native) = lift_pure_running mask pure live in
+    (prepared, installed, out, events ++ native_events, procSteps_trans sys_path native, pc, live, result,
+     stack ∙ ap (λ b. b + 256 # 64) returned.stack, x22, x23, x29, metadata,
+     (λ b outside. keeps b (subst (λ sp. Outside sp 8 b) (sym returned.stack) outside)),
+     record { cells = preserved; permissions = permissions; flag = flag; }, text_out)
 
 pub installs_aligned_retry_reply :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
@@ -64,37 +158,7 @@ pub installs_aligned_retry_reply :
     (out.regs (29 # 5) ≡ saved.x29) ×
     (installed.mem ≡ installed_memory prepared.mem base ((request_bytes + extra) # 64)) ×
     ((b : Bits 64) → Outside t.sp 8 b → out.mem.cells b ≡ installed.mem.cells b) × TextIntact l out
-unfolding wrapSvcState ret setMem setOs setPC BitVec.toNat BitVec.ofNat BitVec.add pages AArch64.Linux.Abi.pageBytes
-    transfer_saved AArch64.Memory.cellPerm Mem-perm
 installs_aligned_retry_reply l ok mask p q t base extra small call trap text page free above aligned frame saved =
-    let (r, events, sys_path, returned, text_r) = retry_map_returns l ok mask p q t base extra small call trap text page
-        free frame.aligned frame.room in
-    let length : toNat (x t 1) ≡ request_bytes + extra = ap toNat trap.length ∙ (grind only small) in
-    let n = pages k64 (request_bytes + extra) in
-    let extent : pages t.os.page (toNat (x t 1)) ≡ n = rw (length, page) refl in
-    let cells = λ (i : ℕ) (inside : i < 256).
-        let at = t.sp + i # 64 in
-        let used = writable_was_used t at (frame.writable i inside) in
-        ap (λ m. m.cells at) returned.mem ∙ reply_keeps_used t base at n extent free used in
-    let r_writable = λ (i : ℕ) (inside : i < 256).
-        ap (Mem-perm r.mem) (ap (λ b. b + i # 64) returned.stack) ∙
-        ap AArch64.Memory.cellPerm (cells i inside) ∙ frame.writable i inside in
-    let r_stack : InitStack r 256 = record {
-        aligned = rw returned.stack frame.aligned; room = rw returned.stack frame.room;
-        roof = rw returned.stack frame.roof; writable = r_writable;
-    } in
-    let r_saved = transfer_saved t r saved returned.stack returned.fp (λ i _ hi. cells i hi) in
-    let disjoint = fresh_segment_disjoint_from_frame t base n (omega) free frame in
-    let r_disjoint = subst (λ b. (toNat base + 4233 ≤ toNat b) ⊎ (toNat b + 256 ≤ toNat base))
-        (sym returned.stack) disjoint in
-    let rights = λ (i : ℕ) (inside : i < 4233).
-        ap (λ m. Mem-perm m (base + i # 64)) returned.mem ∙
-        reply_writable t base n extent free i (omega inside) in
-    let (prepared, installed, out, pure, pc, live, result, stack, x22, x23, x29, metadata, keeps, text_out) =
-        returns_aligned_medium_segment {svc = NoSvc} l ok r text_r returned.pc returned.running
-            base ((request_bytes + extra) # 64) returned.pointer (returned.x23 ∙ trap.current ∙ call.current)
-            above (omega free.1) aligned r_disjoint r_stack r_saved rights in
-    let (native_events, native) = lift_pure_running mask pure live in
-    (prepared, installed, out, events ++ native_events, procSteps_trans sys_path native, pc, live, result,
-     stack ∙ ap (λ b. b + 256 # 64) returned.stack, x22, x23, x29, metadata,
-     (λ b outside. keeps b (subst (λ sp. Outside sp 8 b) (sym returned.stack) outside)), text_out)
+    let (prepared, installed, out, events, path, pc, live, pointer, sp, x22, x23, x29, metadata, keeps, _, intact) =
+        installs_aligned_retry_with_stack l ok mask p q t base extra small call trap text page free above aligned 256 omega frame saved in
+    (prepared, installed, out, events, path, pc, live, pointer, sp, x22, x23, x29, metadata, keeps, intact)

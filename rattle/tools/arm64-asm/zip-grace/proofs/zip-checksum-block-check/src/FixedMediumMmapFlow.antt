@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Follow the linked medium-segment request through the native mmap setup.
 from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use LinuxState, pages, x
 from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, vmMetaUnit
@@ -16,7 +17,7 @@ use X86.Std.BitVec
 from std.Bool use true
 from std.Option use some
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
-from ZipGraceChecksumBlock.FixedMediumInstall use transfer_saved, transfer_stack
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_saved, transfer_stack, transfer_stack_size
 from ZipGraceChecksumBlock.FixedMediumReturn use SavedSegmentRegs
 from ZipGraceChecksumBlock.FixedMediumMapCall use MediumFrame, calls_medium_segment_mapper, medium_spare
 from ZipGraceChecksumBlock.FixedMediumMmap use MediumMmap, medium_page_extent, reaches_medium_mmap
@@ -30,7 +31,15 @@ pub record MapStack (s : LinuxState) : Type 0 where
     pub guard : toNat (s.regs (28 # 5)) ≤ toNat (s.sp - 480 # 64)
     pub writable : (i : ℕ) → i < 480 → Mem-perm s.mem (s.sp - 480 # 64 + i # 64) ≡ some Perm-rw
 
-pub medium_mapping_request_with_frame :
+pub record MediumMapCaller (q : LinuxState) : Type 0 where
+    pub frame : InitStack q 480
+    pub saved : SavedSegmentRegs q
+    pub page : q.os.page ≡ k64
+    pub shift : Mem-read64 q.mem (q.sp + 256 # 64) ≡ 19 # 64
+    pub count : saved.x22 ≡ 4 # 64
+    pub stride : saved.x23 ≡ 0x80000 # 64
+
+pub medium_mapping_request_with_caller :
     {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
     (s : LinuxState) → TextIntact l s → s.pc ≡ 0x42c86c # 64 → s.status ≡ Running →
     s.regs (0 # 5) ≡ 19 # 64 → s.regs (1 # 5) ≡ 0x80000 # 64 →
@@ -38,9 +47,9 @@ pub medium_mapping_request_with_frame :
     ((i : ℕ) → i < 8 → Mem-perm s.mem (medium_spare + i # 64) ≡ some Perm-rw) →
     Mem-read64 s.mem medium_spare ≡ 0 # 64 → s.os.page ≡ k64 →
     (q : LinuxState) × Steps svc s q × MediumMmap q ×
-    (pages q.os.page (toNat (x q 1)) ≡ 0x200000) × (q.sp ≡ s.sp - 480 # 64) × InitStack q 256 × SavedSegmentRegs q × (q.os.page ≡ k64) × TextIntact l q
-unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
-medium_mapping_request_with_frame {svc} l ok s text pc live scale chunk count bytes stack pool zero page =
+    (pages q.os.page (toNat (x q 1)) ≡ 0x200000) × (q.sp ≡ s.sp - 480 # 64) × MediumMapCaller q × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub transfer_saved
+medium_mapping_request_with_caller {svc} l ok s text pc live scale chunk count bytes stack pool zero page =
     let room = stack.room in
     let roof = BitVec.toNat_lt s.sp in
     let base = s.sp - 480 # 64 in
@@ -67,7 +76,7 @@ medium_mapping_request_with_frame {svc} l ok s text pc live scale chunk count by
         called.pc called.running called.bytes called.x22 called.x23 called.link aligned in
     let page_q = ap (λ o. o.page) (os ∙ called.os ∙ dispatched.os) ∙ page in
     let stack_at = stack_q ∙ sp in
-    let mounted : InitStack q 256 = record {
+    let mounted : InitStack q 480 = record {
         aligned = rw stack_q aligned; room = grind only (ap toNat stack_at, room, roof);
         roof = grind only (ap toNat stack_at, room, roof);
         writable = λ i bound. ap (λ p. Mem-perm q.mem (p + i # 64)) stack_at ∙
@@ -76,8 +85,33 @@ medium_mapping_request_with_frame {svc} l ok s text pc live scale chunk count by
     } in
     let saved = transfer_saved b q (called.saved_regs dispatched.link) stack_q fp
         (λ i _ _. ap (λ m. m.cells (b.sp + i # 64)) mem) in
+    let parent_sp : q.sp + 256 # 64 ≡ a.sp =
+        BitVec.ext _ _ (grind only (ap toNat stack_at, position, room, roof)) in
+    let parent_word = read64_agree b.mem a.mem a.sp (λ i small.
+        called.outside (a.sp + i # 64) (grind only (small, position, room, roof, BitVec.toNat_lt a.sp))) in
+    let caller_shift = ap (Mem-read64 q.mem) parent_sp ∙ ap (λ m. Mem-read64 m a.sp) mem ∙
+        parent_word ∙ dispatched.saved_shift in
     (q, steps_app first (steps_app middle last), req, medium_page_extent q req page_q,
-     stack_at, mounted, saved, page_q, rw mem b_text)
+     stack_at, record {
+        frame = mounted; saved = saved; page = page_q; shift = caller_shift;
+        count = called.saved_x22 dispatched.link ∙ dispatched.page_count;
+        stride = called.saved_x23 dispatched.link ∙ dispatched.chunk_size;
+     }, rw mem b_text)
+
+pub medium_mapping_request_with_frame :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x42c86c # 64 → s.status ≡ Running →
+    s.regs (0 # 5) ≡ 19 # 64 → s.regs (1 # 5) ≡ 0x80000 # 64 →
+    s.regs (2 # 5) ≡ 4 # 64 → s.regs (3 # 5) ≡ 0x1ffff0 # 64 → MapStack s →
+    ((i : ℕ) → i < 8 → Mem-perm s.mem (medium_spare + i # 64) ≡ some Perm-rw) →
+    Mem-read64 s.mem medium_spare ≡ 0 # 64 → s.os.page ≡ k64 →
+    (q : LinuxState) × Steps svc s q × MediumMmap q ×
+    (pages q.os.page (toNat (x q 1)) ≡ 0x200000) × (q.sp ≡ s.sp - 480 # 64) × InitStack q 256 × SavedSegmentRegs q × (q.os.page ≡ k64) × TextIntact l q
+medium_mapping_request_with_frame {svc} l ok s text pc live scale chunk count bytes stack pool zero page =
+    let (q, path, req, extent, sp, caller, code) = medium_mapping_request_with_caller {svc = svc}
+        l ok s text pc live scale chunk count bytes stack pool zero page in
+    (q, path, req, extent, sp, transfer_stack_size q q 480 256 omega caller.frame refl (λ _. refl),
+     caller.saved, caller.page, code)
 
 pub medium_mapping_request :
     {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →

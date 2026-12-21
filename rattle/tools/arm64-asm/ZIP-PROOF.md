@@ -363,11 +363,13 @@ byte-specific proofs and rerun the native tests on the new file.
    `0xe041abc00000`. The linked `rt_f54` continuation separately
    checks the nonnull return, writes the page shift, stride, count,
    and two zero queue words, then reads the flag and enters the first
-   of four page header iterations at `0x42ce30`. It takes the saved
-   shift, page dimensions, readable flag, writable header, and
-   disjoint stack spill as premises. Connecting these premises to the
-   mapping result and finishing the allocation and Huffman paths
-   remain open.
+   of four page header iterations at `0x42ce30`. The process proof
+   now derives its saved shift, page dimensions, readable flag,
+   writable header, and disjoint spill from the constructor and
+   admitted placements. It covers the full caller frame across the
+   mappings and the unmap. It reaches the first iteration with
+   index zero, four pages, and flag one. The page header loop,
+   final allocation, and Huffman paths remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
