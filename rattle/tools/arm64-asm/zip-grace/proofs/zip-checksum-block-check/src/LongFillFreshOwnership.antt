@@ -1,0 +1,220 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Establish the pinned codec's Linked invariant after one native fresh allocation.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read16, Mem-read32, Mem-read64, Option-r, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_add, allPerm_of
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.common.specs.Codes use Canonical, lengths_of
+from Rattle.common.types use code-Code as Code
+from Rattle.lean_inflate.proofs.Lemmas.Table use linked as codec_linked
+from Rattle.lean_inflate.specs.Entries use empty, entry_at, root_at
+from Rattle.lean_inflate.types use table-Entry as Entry
+from Rattle.lemmas.specs.Base use get_or-replicate, get_or-set_other, get_or-set_same, length-replicate, length-set
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Init use addBits, addNat, mulNat, ◌#◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_or, length, replicate, set
+from native.Nat use mod-lt
+from std.Bool use true, false≢true
+from std.List use List, []
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.DecodedDistanceFillStart use keeps_decoded_fill_code
+from ZipGraceChecksumBlock.FixedFallbackTls use read32_cells_agree
+from ZipGraceChecksumBlock.FixedFillRootStore use root_slot
+from ZipGraceChecksumBlock.FixedFillSymbolStep use frame_word
+from ZipGraceChecksumBlock.FixedFillWiden use FixedRootBacking
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.LongFillAllocatePointer use stores_new_long_root_pointer
+from ZipGraceChecksumBlock.LongFillCodecOwnership use NativeCodecTable, encode_table_entry
+from ZipGraceChecksumBlock.LongFillReuse use ExistingLongSlot
+from ZipGraceChecksumBlock.LongFillSentinelBranch use takes_long_subtable_alloc_branch
+from ZipGraceChecksumBlock.LongFillSentinelCopy use initializes_and_commits_long_subtable
+from ZipGraceChecksumBlock.LongFillSubtableStore use long_slot, long_subtable
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceMainEntry use TextIntact
+
+abbrev pub codec_link_entry : ℕ → Entry
+codec_link_entry used = record { total = 0; before = 0; symbol = 512 + used }
+
+abbrev pub fresh_codec_root : List Entry → ℕ → ℕ → List Entry
+fresh_codec_root root wire used = set root (wire % 2048) (codec_link_entry used)
+
+abbrev pub fresh_codec_subtables : List (List Entry) → ℕ → List (List Entry)
+fresh_codec_subtables subs used = set subs used (replicate 16 empty)
+
+pub record NativeCodecFrame (s : LinuxState) (table : Bits 64) : Type 0 where
+    pub stack : InitStack s 640
+    pub high : 0x441d84 ≤ toNat table
+    pub below : toNat table + 28176 ≤ toNat s.sp
+    pub writable : (j : ℕ) → j < 28176 → Mem-perm s.mem (table + j # 64) ≡ some Perm-rw
+
+pub record FreshCodecNative (s q : LinuxState) (table : Bits 64) (c : Code) (first : ℕ) (extras : List ℕ)
+    (k used wire : ℕ) (root : List Entry) (subs : List (List Entry)) : Type 0 where
+    pub pc : q.pc ≡ 0x42004c # 64
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ s.sp
+    pub frame : NativeCodecFrame q table
+    pub table_reg : q.regs (21 # 5) ≡ table
+    pub width : q.regs (24 # 5) ≡ s.regs (24 # 5)
+    pub rank : q.regs (26 # 5) ≡ s.regs (26 # 5)
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub next_count : Mem-read64 q.mem (q.sp + 248 # 64) ≡ (used + 1) # 64
+    pub wire_slot : Mem-read64 q.mem (q.sp + 232 # 64) ≡ wire # 64
+    pub route : ExistingLongSlot q table wire used (used + 1)
+    pub ownership : NativeCodecTable q table c first extras k (used + 1)
+        (fresh_codec_root root wire used) (fresh_codec_subtables subs used)
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub outside : (a : Bits 64) → Outside (root_slot table (wire % 2048)) 4 a →
+        Outside (long_subtable table used) 64 a → Outside (s.sp + 248 # 64) 88 a → q.mem.cells a ≡ s.mem.cells a
+
+halfword_from_native_word :
+    (s : LinuxState) → (a : Bits 64) → (w : ℕ) →
+    Mem-read32 s.mem a ≡ w # 32 → Mem-read16 s.mem a ≡ w # 16
+unfolding Mem-read32 Mem-read16 zext BitVec.setWidth BitVec.append BitVec.toNat BitVec.ofNat
+halfword_from_native_word s a w raw =
+    let low = ap (zext 16) raw in
+    BitVec.ext _ _ (grind only (ap toNat low,
+        BitVec.toNat_lt (Mem-read8 s.mem (a + 0 # 64)), BitVec.toNat_lt (Mem-read8 s.mem (a + 1 # 64)),
+        BitVec.toNat_lt (Mem-read8 s.mem (a + 2 # 64)), BitVec.toNat_lt (Mem-read8 s.mem (a + 3 # 64))))
+
+pub allocates_fresh_codec_link :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x41ff48 # 64 → s.status ≡ Running →
+    (table : Bits 64) → NativeCodecFrame s table → (c : Code) → Canonical c →
+    (first : ℕ) → (extras : List ℕ) → (k used wire : ℕ) → (root : List Entry) → (subs : List (List Entry)) →
+    NativeCodecTable s table c first extras k used root subs →
+    used < 288 → (root_at root wire).symbol ≡ 511 →
+    s.regs (12 # 5) ≡ root_slot table (wire % 2048) → s.regs (21 # 5) ≡ table → s.regs (27 # 5) ≡ used # 64 →
+    Mem-read64 s.mem (s.sp + 232 # 64) ≡ wire # 64 →
+    Mem-read64 s.mem (s.sp + 240 # 64) ≡ (wire % 2048) # 64 →
+    (q : LinuxState) × Steps svc s q × FreshCodecNative s q table c first extras k used wire root subs × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add Option-r Perm-rw
+allocates_fresh_codec_link {svc} l ok s text pc running table frame c canonical first extras k used wire root subs
+    native spare empty_symbol loaded_addr table_reg current wire_word index_word =
+    let index = wire % 2048 in
+    let index_bound : index < 2048 = mod-lt wire omega in
+    let root_addr = root_slot table index in
+    let sub = long_subtable table used in
+    let was_empty : root_at root wire ≡ empty =
+        elim (native.linked.short wire (omega empty_symbol)) [
+            inl free ↦ free.0
+          | inr occupied ↦ absurd (omega (occupied.2, empty_symbol))
+        ] in
+    let sentinel = halfword_from_native_word s root_addr 511 (native.root_words index index_bound ∙ ap encode_table_entry was_empty) in
+    let readable = allPerm_of s.mem Option-r root_addr 2 (λ j small.
+        rw (ap (Mem-perm s.mem) (add_add table (4 * index) j) ∙ frame.writable (4 * index + j) (omega (index_bound, small))) refl) in
+    let (branch, edge, selected, b_text) = takes_long_subtable_alloc_branch {svc = svc} l ok s text pc running
+        frame.stack.aligned root_addr loaded_addr readable sentinel in
+    let branch_perms = λ (a : Bits 64). ap (λ m. Mem-perm m a) selected.mem in
+    let b_stack = transfer_stack_size s branch 640 640 omega frame.stack selected.stack branch_perms in
+    let b_root : FixedRootBacking branch table = record {
+        high = frame.high; below = omega (frame.below, ap toNat selected.stack);
+        writable = λ j small. branch_perms (table + j # 64) ∙ frame.writable j (omega small);
+    } in
+    let saved_index = ap (λ a. Mem-read64 branch.mem (a + 240 # 64)) selected.stack ∙
+        ap (λ m. Mem-read64 m (s.sp + 240 # 64)) selected.mem ∙ index_word in
+    let (pointer, write, installed, p_text) = stores_new_long_root_pointer {svc = svc} l ok branch b_text
+        selected.pc selected.running b_stack table b_root index used index_bound spare (selected.table ∙ table_reg)
+        (selected.alloc_count ∙ current) saved_index in
+    let p_eq = installed.stack ∙ selected.stack in
+    let p_perms = λ (a : Bits 64). installed.permissions a ∙ branch_perms a in
+    let p_stack = transfer_stack_size s pointer 640 640 omega frame.stack p_eq p_perms in
+    let (middle, q, setup, ready, committed, q_text) = initializes_and_commits_long_subtable {svc = svc} l ok
+        branch pointer p_text p_stack table index used index_bound spare installed frame.high (omega (frame.below, ap toNat p_eq))
+        (λ j small. p_perms (table + j # 64) ∙ frame.writable j small) in
+    let m_eq = ready.stack ∙ p_eq in
+    let stack = committed.stack ∙ m_eq in
+    let perms = λ (a : Bits 64). committed.permissions a ∙ ready.permissions a ∙ p_perms a in
+    let roof = frame.stack.roof in
+    let room = frame.stack.room in
+    let above = frame.below in
+    let sp_bound = BitVec.toNat_lt s.sp in
+    let extent : 8192 + 64 * used + 64 ≤ 28176 = omega spare in
+    let outside = λ (a : Bits 64) (root_clear : Outside root_addr 4 a) (sub_clear : Outside sub 64 a)
+            (stack_clear : Outside (s.sp + 248 # 64) 88 a).
+        committed.outside a (grind only (stack_clear, ap toNat m_eq, roof, BitVec.toNat_lt a)) ∙
+        ready.outside a sub_clear (grind only (stack_clear, ap toNat p_eq, roof, BitVec.toNat_lt a)) ∙
+        installed.outside a root_clear (grind only (stack_clear, ap toNat selected.stack, roof, BitVec.toNat_lt a)) ∙
+        ap (λ m. m.cells a) selected.mem in
+    let encoded : (512 + used) # 32 ≡ encode_table_entry (codec_link_entry used) = BitVec.ext _ _ (grind only spare) in
+    let root_logical_same = get_or-set_same root index (codec_link_entry used) empty (omega (native.root_size, index_bound)) in
+    let sub_logical_same = get_or-set_same subs used (replicate 16 empty) [] (omega (native.sub_count, spare)) in
+    let new_root = fresh_codec_root root wire used in
+    let new_subs = fresh_codec_subtables subs used in
+    let (measured, sorted_kept) = keeps_decoded_fill_code s q table (lengths_of c) canonical.few (omega (above, sp_bound))
+        (λ a lo hi. outside a
+            (grind only (lo, hi, index_bound, above, sp_bound, BitVec.toNat_lt a))
+            (grind only (lo, hi, extent, spare, above, sp_bound, BitVec.toNat_lt a))
+            (grind only (lo, hi, above, roof, BitVec.toNat_lt a))) native.measured native.sorted_code in
+    let owns : NativeCodecTable q table c first extras k (used + 1) new_root new_subs = record {
+        root_size = length-set root index (codec_link_entry used) ∙ native.root_size;
+        sub_count = length-set subs used (replicate 16 empty) ∙ native.sub_count;
+        sub_size = λ id small. by_cases (eqb id used)
+            (λ yes. let same = (eqb-eq-true_iff _ _).0 yes in
+                ap (λ i. length (get_or new_subs i [])) same ∙ ap length sub_logical_same ∙ length-replicate 16 empty)
+            (λ no. ap length (get_or-set_other subs used id (replicate 16 empty) []
+                (λ eq. false≢true (sym no ∙ (eqb-eq-true_iff _ _).1 eq))) ∙ native.sub_size id small);
+        capacity = omega spare;
+        linked = codec_linked index (omega (native.root_size, index_bound), omega (native.sub_count, spare), empty_symbol) native.linked;
+        measured = measured; sorted_code = sorted_kept;
+        root_words = λ j small. by_cases (eqb j index)
+            (λ yes. let same = (eqb-eq-true_iff _ _).0 yes in
+                ap (λ i. Mem-read32 q.mem (root_slot table i)) same ∙ committed.pointer_word ∙ encoded ∙
+                ap encode_table_entry (sym (ap (entry_at new_root) same ∙ root_logical_same)))
+            (λ no.
+                let apart : j ≢ index = λ eq. false≢true (sym no ∙ (eqb-eq-true_iff _ _).1 eq) in
+                let addr = root_slot table j in
+                read32_cells_agree q.mem s.mem addr (λ a byte. outside (addr + a # 64)
+                    (grind only (small, byte, apart, index_bound, above, sp_bound))
+                    (grind only (small, byte, extent, above, sp_bound))
+                    (grind only (small, byte, above, roof))) ∙ native.root_words j small ∙
+                ap encode_table_entry (sym (get_or-set_other root index j (codec_link_entry used) empty apart)));
+        sub_words = λ id j bound small. by_cases (eqb id used)
+            (λ yes. let same = (eqb-eq-true_iff _ _).0 yes in
+                ap (λ i. Mem-read32 q.mem (long_slot (long_subtable table i) j)) same ∙ committed.cells j small ∙
+                ap encode_table_entry (sym (ap (λ row. entry_at row j)
+                    (ap (λ i. get_or new_subs i []) same ∙ sub_logical_same) ∙
+                    get_or-replicate 16 j empty empty small)))
+            (λ no.
+                let apart : id ≢ used = λ eq. false≢true (sym no ∙ (eqb-eq-true_iff _ _).1 eq) in
+                let addr = long_slot (long_subtable table id) j in
+                read32_cells_agree q.mem s.mem addr (λ a byte. outside (addr + a # 64)
+                    (grind only (small, byte, bound, index_bound, above, sp_bound))
+                    (grind only (small, byte, bound, apart, extent, above, sp_bound))
+                    (grind only (small, byte, bound, above, roof))) ∙ native.sub_words id j bound small ∙
+                ap (λ row. encode_table_entry (entry_at row j))
+                    (sym (get_or-set_other subs used id (replicate 16 empty) [] apart)));
+    } in
+    let q_wire = frame_word s q 232 stack (λ j small. outside (s.sp + 232 # 64 + j # 64)
+        (grind only (small, index_bound, above, roof)) (grind only (small, extent, above, roof)) (grind only (small, roof))) ∙ wire_word in
+    let route : ExistingLongSlot q table wire used (used + 1) = record {
+        identifier = omega; capacity = omega spare;
+        root_half = halfword_from_native_word q root_addr (512 + used) committed.pointer_word;
+        readable = allPerm_of q.mem Option-r root_addr 2 (λ j small.
+            rw (perms (root_addr + j # 64) ∙ ap (Mem-perm s.mem) (add_add table (4 * index) j) ∙
+                frame.writable (4 * index + j) (omega (index_bound, small))) refl);
+    } in
+    (q, steps_app edge (steps_app write setup), record {
+        pc = committed.pc; running = committed.running; stack = stack; table_reg = committed.table_reg ∙ ready.table_reg;
+        frame = record {
+            stack = transfer_stack_size s q 640 640 omega frame.stack stack perms;
+            high = frame.high; below = omega (above, ap toNat stack); writable = λ j small. perms (table + j # 64) ∙ frame.writable j small;
+        };
+        width = committed.width ∙ ready.width ∙ installed.width ∙ selected.width;
+        rank = committed.cursor ∙ ready.cursor ∙ installed.cursor ∙ selected.cursor;
+        guard = committed.guard ∙ ready.guard ∙ installed.guard ∙ selected.guard;
+        fp = committed.fp ∙ ready.fp ∙ installed.fp ∙ selected.fp;
+        next_count = committed.next_count; wire_slot = q_wire; route = route; ownership = owns;
+        permissions = perms; outside = outside;
+    }, q_text)

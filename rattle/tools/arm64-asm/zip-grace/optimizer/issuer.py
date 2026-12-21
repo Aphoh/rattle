@@ -48,6 +48,8 @@ def operands(xs):
 def place(p):
     if p[0] == "deref":
         return f"(same_deref {operand(p[1])} refl)"
+    if p[0] == "unaligned":
+        return f"(same_unaligned {place(p[1])})"
     if p[0] == "field_of":
         return f"(same_field {place(p[1])})"
     raise ValueError(p)
@@ -65,9 +67,13 @@ def expr(e):
         return f"(same_unary refl {operand(e[3])})"
     if e[0] == "construct":
         return f"(same_construct refl {operands(e[3])})"
+    if e[0] == "static_pointer":
+        return "same_static_pointer"
     if e[0] == "intrinsic":
-        typed = ("atomic_store","atomic_load","wide","repeat")
+        typed = ("atomic_store","atomic_load","wide","repeat","swap","compare_exchange")
         name = f"(same_{e[1][0]} refl)" if e[1][0] in typed else "(untyped refl)"
+        if e[1][0] == "transmute":
+            name = "(same_transmute refl refl)"
         return f"(same_intrinsic {name} {operands(e[2])})"
     if e[0] in ["load","address_of","variant_at"]:
         return f"(same_{e[0]} {place(e[1])})"
@@ -82,6 +88,8 @@ def arms(a):
 
 
 def statement(s):
+    if s[0] == "abort":
+        return "copy_abort"
     if s[0] == "switch":
         return f"(copy_switch {operand(s[1])} {arms(s[2])})"
     if s[0] == "unreachable":
@@ -124,6 +132,8 @@ def uses(v):
     return map(int,re.findall(r'\b(?:copy|assign|call|bulk)" (\d+)',raw_body(v)))
 
 def listing(mapping):
+    if not mapping:
+        return "[]"
     return "[ " + ", ".join(f"some {mapping[x]}" if x in mapping else "none"
                            for x in range(max(mapping,default=-1)+1)) + " ]"
 

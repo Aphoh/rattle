@@ -43,6 +43,7 @@ python3 -B "$bundle/complete-mir/prepare.py" "$source"
 python3 -B "$bundle/optimizer/prepare.py" "$source"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-optimizer-mapping.patch"
 python3 -B "$bundle/optimizer/issuer.py" "$source"
+python3 -B "$bundle/optimizer/propagate.py" "$source"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-request.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-reply.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-rematch.patch"
@@ -61,6 +62,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-callee.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-postguard.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-frame-exit.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-catalog.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-sigpipe-at.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -993,6 +995,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FillLastReachedExit.native_reader_exit \
     --show ZipGraceChecksumBlock.LongFillCodecOwnership.inserted_long_row_owned \
     --show ZipGraceChecksumBlock.LongFillCodecOwnership.inserts_long_entry_into_linked_codec_table \
+    --show ZipGraceChecksumBlock.LongFillFreshOwnership.allocates_fresh_codec_link \
+    --show ZipGraceChecksumBlock.LongFillFreshDistanceInsert.allocates_then_inserts_fresh_long_distance \
     --show ZipGraceChecksumBlock.LongFillReplicaRun.finishes_after_first_long_replica \
     --show ZipGraceChecksumBlock.LongDistanceFullReplicas.fixture_neighbor_lanes_distinct \
     --show ZipGraceChecksumBlock.LongDistanceFullReplicas.fixture_writes_all_neighbor_replicas \
@@ -1523,6 +1527,29 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceOptimizer.WithOrigins.supplies_pending \
     --show ZipGraceOptimizer.WithOrigins.with_origins_preserves_at \
     --show ZipGraceOptimizer.WithOrigins.with_origins_preserves_64k \
+    --show ZipGraceOptimizer.CopyRows.certify_again \
+    --show ZipGraceOptimizer.Propagation.add_fact \
+    --show ZipGraceOptimizer.Propagation.step \
+    --show ZipGraceOptimizer.Propagation.propagated \
+    --show ZipGraceOptimizer.PropagatedRows.row_77 \
+    --show ZipGraceOptimizer.PropagatedRows.row_113 \
+    --show ZipGraceOptimizer.PropagatedRows.row_117 \
+    --show ZipGraceOptimizer.PropagatedRows.row_137 \
+    --show ZipGraceOptimizer.PropagatedRows.row_185 \
+    --show ZipGraceOptimizer.PropagatedRows.row_272 \
+    --show ZipGraceOptimizer.PropagatedRows.row_309 \
+    --show ZipGraceOptimizer.PropagatedRows.row_370 \
+    --show ZipGraceOptimizer.PropagatedRows.certificate \
+    --show ZipGraceOptimizer.WithOrigins.append_checked \
+    --show ZipGraceOptimizer.WithOrigins.subset_derived \
+    --show ZipGraceOptimizer.WithOrigins.subset_preserves_at \
+    --show ZipGraceOptimizer.WithPropagation.assembled \
+    --show ZipGraceOptimizer.WithPropagation.assembled_derived \
+    --show ZipGraceOptimizer.WithPropagation.assembled_preserves_at \
+    --show ZipGraceOptimizer.WithPropagation.counts \
+    --show ZipGraceOptimizer.WithPropagation.supplies_outstanding \
+    --show ZipGraceOptimizer.WithPropagation.propagation_preserves_at \
+    --show ZipGraceOptimizer.WithPropagation.propagation_preserves_64k \
     --show ZipGraceNativeAttempts.Numbers.thread_number_served \
     --show ZipGraceNativeAttempts.Admission.ready_svc_excludes_thread_number \
     --show ZipGraceNativeAttempts.Admission.matched_svc_excludes_thread_number \
@@ -1593,6 +1620,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.projects_probe_overflow \
     --show ZipGraceExit.LinkedLaunch.projects_probe_loop \
     --show ZipGraceExit.LinkedLaunch.projects_launch_probe_loop \
+    --show ZipGraceExit.LinkedLaunch.sigpipe_action_loaded \
+    --show ZipGraceExit.LinkedLaunch.sigpipe_matches \
+    --show ZipGraceExit.LinkedLaunch.projects_main_entry \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_to_main \
+    --show ZipGraceProcessMainTail.prepared_main_tail \
+    --show Arm64Refinement.A64Plain.setup_sim_at \
     --show ZipGraceExit.LinkedLaunch.projects_restored_startup \
     --show ZipGraceProcessMainTail.pure_restore_growth \
     --show ZipGraceProcessStartup.probe_growth_reply \

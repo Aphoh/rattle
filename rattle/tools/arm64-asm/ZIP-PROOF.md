@@ -2051,8 +2051,28 @@ the return word equalities from one projected 24-byte result. The full
 entry-to-return function composition remains open.
 [Shared catalog replay](zip-grace/fixture/grace-refill-catalog-replay.log)
 
-Both AnTT kernels accepted 145,013 items in the integrated replay.
-All 18 newly audited declarations reported no axioms. The mixed-input
-replay checked 112,263 items and 105 named declarations with no axioms.
-[Integrated replay](zip-grace/replay.log) ·
-[Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)
+The linked fresh-allocation branch now installs the root pointer,
+initializes all 16 cells of the new subtable, updates the allocation
+count, and applies the pinned codec's `linked` proof. For a long
+distance code with symbol 0 or 1, it also follows the exact native
+lookup and replica writes and applies `put_long`. The composed proof
+returns at the next rank, with the other subtables preserved. The
+allocation proof applies to any valid linked prefix, and the insertion
+proof uses the checked Numbers cases for those two symbols.
+[Fresh-link replay](zip-grace/fixture/grace-fresh-link-replay.log)
+
+The shared launch path reaches the real `decompress::main` entry at
+`0x410dd0` after an admitted stack growth. It checks the pinned
+`rt_sigaction` instruction and immutable SIGPIPE action bytes, then
+matches Linux's installed handler to the shared process setup rule.
+It follows the runtime return and linked branch to main. The same
+theorem carries the overflow result when the checked stack policy
+ends at the pinned trap.
+[Main-entry replay](zip-grace/fixture/grace-launch-to-main-replay.log)
+
+The optimizer extension checks 17 additional replacement rows using
+the existing propagation and copy rules. The earlier source IDs and
+specialized rows are unchanged. The ledger covers 110 of the 635
+changed or added rows, with 351 replacement and 174 fresh derivations
+still open.
+[Optimizer ledger](zip-grace/optimizer/ledger.tsv)
