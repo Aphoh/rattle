@@ -877,13 +877,21 @@ below it and above read-only data. The mathematical totals are 288 and 32 symbol
 and 32,768 occupied slots in both cases.
 
 The 64 KiB loader theorem checks the 256 bytes at `0x4401f1` against the
-existing codec bit-reversal specification. The linked measurement and sorting
-proof starts at the fixed histogram at `0x41f7b8` with that table intact and
-reaches the callee epilogue at `0x41faa8`. It establishes the first and used
-ranges and the sorted symbol and bit-reversed word for every one of the
-288 literal/length symbols or 32 distance symbols, under the recorded memory
-premises. The actual callee return, connection from launch to this call,
-decoder lookups, and whole-ELF decompression remain open.
+existing codec bit-reversal specification. For both fixed Huffman alphabets,
+the native Code constructor proof runs from `Code::set` at `0x41f4c8` to
+its epilogue at `0x41faa8`. It carries the exact length bytes, the stored
+symbol count, the first and used ranges, and every sorted symbol and wire word.
+The premises include backed and separated frame and Code memory, the exact
+input lengths, and the intact reversal table.
+
+The shared epilogue theorem checks both fixed return addresses when supplied
+with the live saved-register slots. The prologue and native length-copy
+proofs establish those slots at the start of construction. Their preservation
+through the rest of construction remains open, so the current theorem for
+returning a populated Code object takes the slots as a premise. The second
+`Tables::set` call is checked separately from its saved distance arguments.
+`Table::fill`, decoder execution from launch, and whole-program thread
+exclusion remain open.
 
 ## Proof artifacts
 
