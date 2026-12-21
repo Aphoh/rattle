@@ -72,6 +72,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-launch.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-cleanup.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-exit.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-syscall-requests.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1723,6 +1724,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.EmptyReleaseInputs.prepares_initial_input_release \
     --show ZipGraceChecksumBlock.EmptyExit.completes_reached_empty_rejection \
     --show ZipGraceChecksumBlock.EmptyExit.projects_launch_empty_exit \
+    --show ZipGraceProcessStartup.RawRequests.offered_syscall \
+    --show ZipGraceProcessStartup.RawRequests.modelled_trace_excludes_raw_thread_requests \
+    --show ZipGraceProcessStartup.RawRequests.exit_trace_excludes_raw_thread_requests \
+    --show ZipGraceHeapMapFrame.SharedPureResume.projects_pure_suffix_with_events \
+    --show ZipGraceExit.SharedExit.linked_exit_refines_with_events \
+    --show ZipGraceChecksumBlock.SharedMainRejection.projects_rejected_input_exit_with_events \
+    --show ZipGraceChecksumBlock.EmptyExit.completed_empty_cleanup_excludes_raw_thread_requests \
     --show ZipGraceHeapMapFrame.LaunchPath.prepare_reached_request \
     --show ZipGraceFirstHeapMap.pure_main_first_mmap \
     --show ZipGraceNullKeep.pure_main_first_map \

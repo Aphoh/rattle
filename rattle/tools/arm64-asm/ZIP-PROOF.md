@@ -1791,6 +1791,17 @@ The same frozen ELF passed another native Grace run on December 21,
 including 14 boundary and I/O cases, the mixed execution's input,
 and a 524,237-byte output. [Grace replay](zip-grace/fixture/grace-fixed-elf-20261221.log)
 
+The replay also tracks the actual syscall number at each native
+process step. On the selected mixed run, the existing proof of no
+spawn events and the reached exit or modeled startup trap together
+exclude native `clone` and `clone3` requests. An unmodelled syscall
+would enter a terminal fault that cannot lead to either outcome.
+On immediate EOF the same adapter checks the native cleanup
+suffix from decoder return through status 2. Coverage of raw
+thread-creation requests across every possible execution remains
+open.
+[Native syscall proof](zip-grace/NATIVE-ATTEMPTS.md) · [Mixed replay](zip-grace/fixture/mixed-linux-audit.txt)
+
 ## Reusable checks on real linked code
 
 Both kernels checked an ARM64 function adapter that assembles

@@ -10,6 +10,22 @@ The reusable admission proof is in `ZipGraceNativeAttempts.{Numbers,Admission,Tr
 
 The event list alone cannot exclude an unmodelled syscall. At each matched, running, ready SVC, a missing service would allow the shared machine to begin an ordinary instruction. Instruction safety rules that out for the fetched SVC. A service for either number would let the shared machine enter `starts_thread` immediately. The complete optimizer-unit proof excludes this before success or refusal. The resulting `Result.grace_excludes_thread_svc` rules out raw requests as well as unmodelled clone3. `Result.grace_no_clone_attempts` derives the finite event assertion.
 
+## Raw requests along a constructed trace
+
+`ZipGraceProcessStartup.RawRequests.offered_syscall` reads the actual
+syscall number for each process step that issues a request, including
+the unmodelled-syscall constructor. If the reached endpoint excludes
+the unmodelled-syscall fault, no earlier step on that trace can have
+taken that constructor. `modelled_trace_excludes_raw_thread_requests`
+then turns the existing no-spawn-events proof into a certificate for
+the raw numbers 220 and 435 along the same trace. Syscall replies are
+separate steps and do not issue a new syscall.
+
+The optional mixed fixture applies this rule to the actual checked
+trace and its alternate startup trap. The immediate-EOF proof applies
+it from the decoder's return to process exit. These proofs retain the
+respective fixture premises and cover the constructed traces.
+
 ## Open acceptance test
 
 For every accepted launch of the pinned ELF, derive a single shared initial state, host and convention, configuration, and mapping budget with both properties below, then instantiate the theorem on arbitrary `ProcSteps`. Check the resulting theorem with both kernels and no axiom whitelist. Its premises must no longer mention source safety, matching, thread numbers, return slots or trace purity.

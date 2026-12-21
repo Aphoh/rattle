@@ -661,7 +661,11 @@ rm "$project/src/Lib.antt.new"
 if [ "$thread" -eq 1 ]; then
     patch --batch --forward -F0 -p1 -d "$project/.." < "$checker/mixed-attempts.patch"
     printf '%s\n' 'from ZipGraceChecksumBlock.MixedReservedExit use launch_mixed_no_attempts' >> "$project/src/CheckerAudit.antt"
-    set -- "$@" --show ZipGraceChecksumBlock.MixedReservedExit.launch_mixed_no_attempts
+    cp "$checker/MixedRawRequests.antt" "$project/src/MixedRawRequests.antt"
+    printf '\npub mod MixedRawRequests\n' >> "$project/src/Lib.antt"
+    printf '%s\n' 'from ZipGraceChecksumBlock.MixedRawRequests use launch_mixed_excludes_raw_thread_requests' >> "$project/src/CheckerAudit.antt"
+    set -- "$@" --show ZipGraceChecksumBlock.MixedReservedExit.launch_mixed_no_attempts \
+        --show ZipGraceChecksumBlock.MixedRawRequests.launch_mixed_excludes_raw_thread_requests
 fi
 
 if [ -n "${ANTT_CACHE_DIR:-}" ]; then
