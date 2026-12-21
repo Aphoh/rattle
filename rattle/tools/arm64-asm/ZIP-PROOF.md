@@ -417,8 +417,12 @@ byte-specific proofs and rerun the native tests on the new file.
    proceeds through the `was_free` flag and second linked
    `STLR`, at `0x42d36c`. It derives the owner ID and writes
    that ID to the page owner word using the same checked
-   single-CPU release rule as the segment owner. The page-bin
-   insertion, connection to the attachment return, whole-process
+   single-CPU release rule as the segment owner. Given an initially
+   empty class-87 page bin, the process also installs the first
+   page in that bin, preserves the actual saved frame, and returns
+   the initialized page pointer in `x0` to `rt_f36` at
+   `0x426204`. The continuation that delivers the allocator's
+   block to the decompressor, other allocation outcomes, whole-process
    thread exclusion and Huffman composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
