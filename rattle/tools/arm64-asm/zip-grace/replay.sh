@@ -809,6 +809,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTableFillCodeReads.reads_fixed_fill_code_field \
     --show ZipGraceChecksumBlock.FixedTableFillCodeReads.buffers_fixed_sorted_symbol \
     --show ZipGraceChecksumBlock.FixedFillExtras.launch_has_fixed_extras \
+    --show ZipGraceChecksumBlock.FixedFillExtraExec.loads_fixed_extra_bits \
+    --show ZipGraceChecksumBlock.FixedTableFillPack.packs_fixed_fill_entry \
+    --show ZipGraceChecksumBlock.FixedFillRootStore.stores_fixed_root_entry \
+    --show ZipGraceChecksumBlock.FixedFillCodeLayout.fixed_fill_symbol \
+    --show ZipGraceChecksumBlock.FixedFillCodeLayout.keeps_fill_code \
+    --show ZipGraceChecksumBlock.FixedFillSymbolStep.writes_one_fixed_fill_symbol \
+    --show GraceZipReturnSlotSyscalls.TableGuard.table_guard \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

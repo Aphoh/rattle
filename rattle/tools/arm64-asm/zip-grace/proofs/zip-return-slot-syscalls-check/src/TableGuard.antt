@@ -1,0 +1,158 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Eval use execInstPure
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Process use LinuxState, Proc
+from AArch64.Linux.Threads use ProcessState, singleProcWith, threadCpu
+from AArch64.Memory use vmMetaUnit, Mem-read64
+from AArch64.Proofs.Mem use Outside
+from AArch64.Semantics use Step, Steps, exec, fetchMem, stay, step
+from AArch64.State use Running
+from AArch64.Syntax use b
+from GraceZipElf.Raw use raw_byte, packed_at
+from GraceZipLinkRegister.Frame use WordIntact
+from GraceZipLinkRegister.LinkFlow use Landing
+from GraceZipLinkRegister.Slots use Tracked
+from GraceZipLinkRegister.Stack use link_slot, restore_effect, restore_pair, save_effect, save_pair, return_instr
+from GraceZipReturnSlotSyscalls.ActiveFrame use Active, activate, transfer
+from GraceZipReturnSlotSyscalls.FixedRestores use linked, table_one
+from GraceZipReturnSlotSyscalls.RestoreSuffix use Covered, lift, move, moved, moved_sp, move_fetch, loaded, returned, Three, join, ret_fetch
+from GraceZipWholeSvc.Mapping use MappingIntact, fetch_at
+from GraceZipWholeSvc.Preserve use cpu_step
+from GraceZipWholeSvc.Scan use word
+from Prim.Native.Nat use ℕ
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌^◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+-- An endpoint write bound for a native segment. The frame need only be
+-- active at the two cuts. It need not be the innermost frame in between.
+abbrev pub Writes : LinuxState → LinuxState → Bits 64 → ℕ → Type 0
+Writes s q base size = (a : Bits 64) → Outside base size a → q.mem.cells a ≡ s.mem.cells a
+
+pub native_mapping : {svc : LinuxState → LinuxState → Type 0} {s q : LinuxState} →
+    Steps svc s q → MappingIntact s.mem → MappingIntact q.mem
+native_mapping (stay _) keep = keep
+native_mapping (step first rest) keep = native_mapping rest (cpu_step first keep)
+
+pub native_span : {svc : LinuxState → LinuxState → Type 0} {s q : LinuxState} →
+    (frame : Bits 64) → Steps svc s q → MappingIntact s.mem → Active frame s.mem →
+    WordIntact (link_slot frame) s.mem q.mem → MappingIntact q.mem × Active frame q.mem
+native_span {s} {q} frame steps intact active same =
+    (native_mapping steps intact, transfer frame s.mem q.mem active same)
+
+-- Match the outside and stack projections of CodeArrays, PackedCode,
+-- StepTables, AssembledTable and CopiedArray, in that order. The
+-- instructions from the first STP to the body do not change memory.
+pub record TableWrites (saved cut : LinuxState) (off : ℕ) : Type 0 where
+    pub start : LinuxState
+    pub arrays : LinuxState
+    pub packed : LinuxState
+    pub tables : LinuxState
+    pub assembled : LinuxState
+    pub prologue : start.mem ≡ saved.mem
+    pub frame : saved.sp ≡ start.sp + 57984 # 64
+    pub enough : 58000 ≤ off
+    pub roof : toNat start.sp + (off + 28176) < 2 ^ 64
+    pub sp1 : arrays.sp ≡ start.sp
+    pub sp2 : packed.sp ≡ arrays.sp
+    pub sp3 : tables.sp ≡ packed.sp
+    pub sp4 : assembled.sp ≡ tables.sp
+    pub sp5 : cut.sp ≡ assembled.sp
+    pub init : Writes start arrays start.sp 1552
+    pub pack : Writes arrays packed (arrays.sp + 1552 # 64) 1546
+    pub build : Writes packed tables (packed.sp + 3104 # 64) 26704
+    pub assemble : Writes tables assembled (tables.sp + 29808 # 64) 28176
+    pub copy : Writes assembled cut (assembled.sp + off # 64) 28176
+
+pub table_word : {saved cut : LinuxState} {off : ℕ} → TableWrites saved cut off →
+    WordIntact (link_slot saved.sp) saved.mem cut.mem
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+table_word {saved} {cut} {off} w j small =
+    let a = link_slot saved.sp + j # 64 in
+    let top = w.roof in let lo = w.enough in
+    let sp = w.frame in let bounded = BitVec.toNat_lt w.start.sp in
+    let first = w.init a (grind only (small, top, lo, sp, bounded)) in
+    let second = w.pack a (rw w.sp1 (grind only (small, top, lo, sp, bounded))) in
+    let third = w.build a (rw (w.sp2, w.sp1) (grind only (small, top, lo, sp, bounded))) in
+    let fourth = w.assemble a (rw (w.sp3, w.sp2, w.sp1) (grind only (small, top, lo, sp, bounded))) in
+    let fifth = w.copy a (rw (w.sp4, w.sp3, w.sp2, w.sp1) (grind only (small, top, lo, sp, bounded))) in
+    fifth ∙ fourth ∙ third ∙ second ∙ first ∙ ap (λ m. m.cells a) w.prologue
+
+abbrev pub push : Bits 64
+push = 0xfffffffffffffff0 # 64
+
+abbrev pub saved_cpu : (p : ProcessState) → Tracked p → LinuxState
+saved_cpu p v = execInstPure (save_pair push) (threadCpu p v.0)
+
+pub prologue : {svc : LinuxState → LinuxState → Type 0} (p : ProcessState) (v : Tracked p) →
+    MappingIntact p.mem → p.status ≡ Running → v.0.pc ≡ 0x4219b4 # 64 →
+    (saved_cpu p v).status ≡ Running →
+    Step svc (threadCpu p v.0) (saved_cpu p v) × Active (saved_cpu p v).sp (saved_cpu p v).mem
+unfolding threadCpu word raw_byte packed_at AArch64.Unfold.all X86User.Proofs.Unfold.all
+prologue {svc} p v keep live pc ok =
+    let fetch : fetchMem {OsExt = Proc} p.mem v.0.pc ≡ some (save_pair push) =
+        ap (fetchMem {OsExt = Proc} p.mem) pc ∙ fetch_at {Os = Proc} p.mem 18029 omega keep ∙ refl in
+    (exec {inst = save_pair push} live fetch refl, activate p v push live (rw pc omega) ok)
+
+abbrev pub jumped : LinuxState → LinuxState
+jumped cut = execInstPure (b (8 # 64)) cut
+
+-- Execute the branch over the literal, MOV SP,x29 and LDP. A faulting
+-- LDP still has a valid Slot. The RET is available only after success.
+pub to_restore : (mask : Bits 64) (cut : LinuxState) →
+    MappingIntact cut.mem → cut.status ≡ Running → cut.pc ≡ 0x421c30 # 64 →
+    Landing (Mem-read64 cut.mem (link_slot (cut.regs (29 # 5)))) →
+    Three mask cut (loaded (jumped cut)) ×
+    ((loaded (jumped cut)).status ≡ Running →
+        Covered mask (loaded (jumped cut)) (returned (jumped cut)) ×
+        ((returned (jumped cut)).pc ≡ Mem-read64 cut.mem (link_slot (cut.regs (29 # 5)))))
+unfolding word raw_byte packed_at AArch64.Unfold.all X86User.Proofs.Unfold.all
+to_restore mask cut keep live pc landing =
+    let a = jumped cut in let m = moved a in let r = loaded a in
+    let fetch : fetchMem {OsExt = Proc} cut.mem cut.pc ≡ some (b (8 # 64)) =
+        ap (fetchMem {OsExt = Proc} cut.mem) pc ∙ fetch_at {Os = Proc} cut.mem 18188 omega keep ∙ refl in
+    let x = lift mask cut (b (8 # 64)) live fetch refl refl (λ _ bad _. absurd (cc bad)) in
+    let at_move : a.pc ≡ 0x421c38 # 64 = ap (λ v. v + 8 # 64) pc ∙ refl in
+    let y = lift mask a move live
+        (ap (fetchMem {OsExt = Proc} cut.mem) at_move ∙ (move_fetch cut table_one keep).0)
+        refl refl (λ _ bad _. absurd (cc bad)) in
+    let at_ldp : m.pc ≡ 0x421c3c # 64 = ap (λ v. v + 4 # 64) at_move ∙ refl in
+    let eq = ap (λ sp. Mem-read64 cut.mem (link_slot sp)) (moved_sp a) in
+    let z = lift mask m (restore_pair (16 # 64)) live
+        (ap (fetchMem {OsExt = Proc} cut.mem) at_ldp ∙ linked (singleProcWith mask m) table_one keep)
+        refl refl (λ _ _ _. subst Landing (sym eq) landing) in
+    (join mask cut a m r x y z, λ ok.
+        let restored = restore_effect m (16 # 64) ok in
+        let at_ret = restored.pc ∙ ap (λ v. v + 4 # 64) at_ldp in
+        (lift mask r return_instr ok
+            (ap (λ mem. fetchMem {OsExt = Proc} mem r.pc) restored.memory ∙
+              ap (fetchMem {OsExt = Proc} cut.mem) at_ret ∙ ret_fetch cut table_one keep)
+            refl refl (λ _ bad _. absurd (cc bad)), restored.link ∙ eq))
+
+-- The only dynamic link premise comes from Tracked at entry. Both the
+-- activation and the exact return target follow from the actual STP.
+pub table_guard : {svc : LinuxState → LinuxState → Type 0} (mask : Bits 64)
+    (p : ProcessState) (v : Tracked p) (cut : LinuxState) (off : ℕ) →
+    MappingIntact p.mem → p.status ≡ Running → v.0.pc ≡ 0x4219b4 # 64 →
+    (saved_cpu p v).status ≡ Running →
+    Steps svc (saved_cpu p v) cut → TableWrites (saved_cpu p v) cut off →
+    cut.status ≡ Running → cut.pc ≡ 0x421c30 # 64 → cut.regs (29 # 5) ≡ cut.sp + 57984 # 64 →
+    Steps svc (threadCpu p v.0) cut × Three mask cut (loaded (jumped cut)) ×
+    ((loaded (jumped cut)).status ≡ Running →
+        Covered mask (loaded (jumped cut)) (returned (jumped cut)) ×
+        ((returned (jumped cut)).pc ≡ v.0.regs (30 # 5)))
+unfolding threadCpu
+table_guard {svc} mask p v cut off keep live pc saved body w running here fp =
+    let entry = prologue {svc = svc} p v keep live pc saved in
+    let u = saved_cpu p v in
+    let exact = table_word w in
+    let after = native_span u.sp body (cpu_step entry.0 keep) entry.1 exact in
+    let stack = w.sp5 ∙ w.sp4 ∙ w.sp3 ∙ w.sp2 ∙ w.sp1 in
+    let base = fp ∙ ap (λ x. x + 57984 # 64) stack ∙ sym w.frame in
+    let same = ap (λ x. Mem-read64 cut.mem (link_slot x)) base in
+    let tail = to_restore mask cut after.0 running here (subst Landing (sym same) after.1.1) in
+    let target = same ∙ read64_agree cut.mem u.mem (link_slot u.sp) exact ∙
+        (save_effect (threadCpu p v.0) push saved).link in
+    (step entry.0 body, tail.0, λ ok. ((tail.1 ok).0, (tail.1 ok).1 ∙ target))

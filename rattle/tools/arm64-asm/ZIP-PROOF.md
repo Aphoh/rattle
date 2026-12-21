@@ -908,7 +908,13 @@ copy routine and duplicates the initialized prefix. The subsequent limit read
 and cursor gate either enter symbol handling or advance to another root level.
 The bundle also checks the initial root seed, sorted symbol and reversed-code
 loads, and the two linked extra-bit arrays against the upstream specification.
-The symbol entry writes and full table fill are still open.
+A symbol visit from `0x41fcf4` to `0x41fca0` now reads the native sorted
+symbol, determines its extra-bit count, packs the entry, and writes the
+corresponding root slot at the bit-reversed canonical word. It establishes
+the existing codec's `At` relation for that code and preserves cells outside
+the root word and the frame scratch interval. The theorem assumes the checked
+Code fields, descriptor, linked extra bits, and writable stack and table.
+Composition across all levels and the rest of the decoder remains open.
 
 ## Saved return addresses and thread exclusion
 
@@ -919,6 +925,9 @@ excludes the two inner TLS continuations from stack restore targets, where the
 required x7 value need not be available. The active-frame lemmas derive membership when intervening steps preserve the
 saved slot. Three of the 76 restore sites have an exact three-instruction
 process suffix under the saved-word, mapping, and readable-stack premises.
+The `Table::new` path also has a frame proof deriving its return slot from the
+actual prologue store and carrying it across the recorded write ranges.
+It assumes the admitted body trace, matching frame and footprint facts.
 Establishing membership at every reachable paired restore remains open.
 
 ## Proof artifacts

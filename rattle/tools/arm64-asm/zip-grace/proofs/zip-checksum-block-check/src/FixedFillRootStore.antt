@@ -1,0 +1,159 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Commit one packed lookup entry at the reversed code and return to the symbol gate.
+from AArch64.Eval use AddrMode-baseReg, evalAddSub
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-allPerm, Mem-perm, Mem-read32, Mem-read64, Mem-readSized, Mem-write32,
+    Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
+from AArch64.Ops use M32, MemWidth-bytes, UBFM, W32, W64, X64, evalBitfield
+from AArch64.Proofs.Loop use pinR
+from AArch64.Proofs.Mem use Outside, add_add, add_zero, allPerm_of
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, Fits, Plan, adv, gam, lit, permV, rdv, run_ok,
+    step_sym, steps_app, store, symTo, rel
+from AArch64.Semantics use Steps, isSvc0, step
+from AArch64.State use Running
+from AArch64.Syntax use ADD, Offset, gpr, str
+from Arm64.Args use get
+from Arm64Refinement.Claim use pinV
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from GraceZipElf.Raw use packed_at, raw_byte
+from native.Bits use bit_and-two-pow-sub-one, zero-bit_or
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Init use addBits, addNat, eqBits, mulNat, ◌#◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use beq_self
+from std.Bool use false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedCodeSumMemory use read_written_word
+from ZipGraceChecksumBlock.FixedCodeSumUsed use word32_away
+from ZipGraceChecksumBlock.FixedFillWiden use FixedRootBacking
+from ZipGraceChecksumBlock.NativeLoopCert use checked_store_from_literal
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceChecksumBlock.TableStepRepeatCall use low_word
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceMainEntry use TextIntact, fresh_cpu, tiny, tiny_fits
+from ZipGraceMainLimit use loaded_code_in, sub_zero
+from ZipGraceStart use words_at
+
+abbrev pub root_slot : Bits 64 → ℕ → Bits 64
+root_slot table code = table + (4 * code) # 64
+
+abbrev moved : Bits 64 → Bits 64
+moved a = BitVec.◌|||◌ (0 # 64) (BitVec.◌<<<◌ a 0)
+
+abbrev truncated : ℕ → Bits 64
+truncated code =
+    let source = zext 64 (zext 32 (moved (code # 64))) in
+    zext 64 (zext 32 (evalBitfield W32 UBFM source source 0 15))
+
+abbrev target_reg : Bits 64 → ℕ → Bits 64
+target_reg table code =
+    (evalAddSub W64 ADD (moved table) (BitVec.◌<<<◌ (moved (truncated code)) 2) none).0
+
+abbrev destination : Bits 64 → ℕ → Bits 64
+destination table code = target_reg table code + 0 # 64
+
+destination_matches : (table : Bits 64) → (code : ℕ) → code < 2048 →
+    destination table code ≡ root_slot table code
+unfolding AArch64.Unfold.all BitVec.toNat BitVec.ofNat BitVec.add BitVec.◌|||◌ BitVec.◌<<<◌ BitVec.◌>>>◌ BitVec.◌&&&◌ zext BitVec.setWidth
+destination_matches table code small = BitVec.ext _ _ (grind only (small, bit_and-two-pow-sub-one 16, zero-bit_or, BitVec.toNat_lt table))
+
+unfoldable plan : Bits 64 → ℕ → Bits 64 → Plan
+plan table code raw = record (tiny 0x41fe4c 7) {
+    above = 232;
+    low = 0x490000;
+    rws = [(destination table code, 4)];
+    known = [(rel (224 # 64), X64, raw)];
+}
+
+allowed : (table : Bits 64) → (code : ℕ) → (raw : Bits 64) →
+    permV (plan table code raw) (lit (destination table code)) 4 ≡ true
+unfolding plan permV AArch64.Proofs.Sym.inRws
+allowed table code raw = rw (beq_self (destination table code)) refl
+
+pub record RootEntryWritten (s q : LinuxState) (table : Bits 64) (code i : ℕ) (packed : Bits 32) : Type 0 where
+    pub pc : q.pc ≡ 0x41fca0 # 64
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ s.sp
+    pub cursor : q.regs (25 # 5) ≡ suc i # 64
+    pub table_register : q.regs (21 # 5) ≡ table
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub updated : Mem-read32 q.mem (root_slot table code) ≡ packed
+    pub memory : q.mem ≡ Mem-write32 s.mem (root_slot table code) packed
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub outside : (a : Bits 64) → Outside (root_slot table code) 4 a → q.mem.cells a ≡ s.mem.cells a
+
+pub stores_fixed_root_entry : {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41fe4c # 64 → s.status ≡ Running → InitStack s 640 →
+    (table : Bits 64) → FixedRootBacking s table → (code i : ℕ) → code < 2048 → i < 288 →
+    s.regs (0 # 5) ≡ code # 64 → s.regs (21 # 5) ≡ table → s.regs (25 # 5) ≡ i # 64 →
+    (packed : Bits 32) → Mem-read32 s.mem (s.sp + 224 # 64) ≡ packed →
+    (q : LinuxState) × Steps svc s q × RootEntryWritten s q table code i packed × TextIntact l q
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run plan tiny words_at packed_at raw_byte freshAt get pinR
+    AllKnown AllRo AllRw AddrMode-baseReg Mem-readSized MemWidth-bytes isSvc0 BitVec.toNat BitVec.ofNat BitVec.add
+stores_fixed_root_entry {svc} l ok s text pc live frame table backing code i code_bound i_bound code_reg table_reg cursor packed bytes =
+    let raw = Mem-read64 s.mem (s.sp + 224 # 64) in
+    let p = plan table code raw in
+    let slot = root_slot table code in
+    let target = destination_matches table code code_bound in
+    let access = λ (j : ℕ) (fit : j < 4).
+        ap (λ a. Mem-perm s.mem (a + j # 64)) target ∙
+        ap (Mem-perm s.mem) (add_add table (4 * code) j) ∙ backing.writable (4 * code + j) (omega (fit, code_bound)) in
+    let f : Fits p s = record {
+        aligned = frame.aligned; base = omega; low_lt = omega; room = inr frame.room; roof = omega frame.roof;
+        frame = λ j small. subst (λ a. Mem-perm s.mem (a + j # 64) ≡ some Perm-rw)
+            (sym (sub_zero s.sp)) (frame.writable j (omega small));
+        code = loaded_code_in l ok s text 0x41fe4c 7 omega omega;
+        rws = (allPerm_of s.mem (λ perm. Option-w perm && not (Option-x perm)) (destination table code) 4
+                    (λ j fit. rw (access j fit) refl),
+               allPerm_of s.mem Option-r (destination table code) 4 (λ j fit. rw (access j fit) refl), tt);
+        ros = tt; known = (refl, tt);
+        tls_roof = omega (BitVec.toNat_lt s.tpidrEl0);
+        tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h); tls_low = λ h. absurd (omega h);
+        tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+    } in
+    let seed = freshAt (0x41fe4c # 64) in
+    let with_code = pinR seed (0 # 5) (lit (code # 64)) in
+    let start = pinR with_code (21 # 5) (lit table) in
+    let warm = sym (pinV s with_code (21 # 5) (lit table) table_reg) ∙
+        sym (pinV s seed (0 # 5) (lit (code # 64)) code_reg) ∙
+        ap (λ a. gam s (freshAt a)) (sym pc) ∙ fresh_cpu s live in
+    let before = get (symTo p 6 (0x41fe64 # 64) start) in
+    let r9 = gpr (9 # 5) in
+    let written = adv (store before M32 (lit (destination table code)) (rdv before r9)) in
+    let t = gam s written in
+    let head = run_ok f svc 6 (0x41fe64 # 64) start before refl in
+    let write = step_sym f svc before written (str M32 r9 (Offset (gpr (12 # 5)) (0 # 64))) refl refl
+        (checked_store_from_literal p M32 before r9 (12 # 5) (target_reg table code) refl (allowed table code raw)) in
+    let low = low_word s.mem (s.sp + 224 # 64) ∙ bytes in
+    let store_mem : t.mem ≡ Mem-write32 s.mem slot packed =
+        ap (λ v. Mem-write32 s.mem (destination table code) v) low ∙
+        ap (λ a. Mem-write32 s.mem a packed) target in
+    let away = λ (a : Bits 64) (outside : Outside slot 4 a).
+        ap (λ m. m.cells a) store_mem ∙ word32_away s.mem slot a packed outside in
+    let t_text : TextIntact l t = λ a lo hi.
+        away a (grind only (hi, backing.high, backing.below, code_bound, BitVec.toNat_lt s.sp)) ∙ text a lo hi in
+    let after_seed = freshAt (0x41fe68 # 64) in
+    let next = pinR after_seed (25 # 5) (lit (i # 64)) in
+    let after_plan = tiny 0x41fe68 2 in
+    let aligned = subst (λ a. toNat a % 16 ≡ 0) (sym (add_zero s.sp)) frame.aligned in
+    let after_fit = tiny_fits t 0x41fe68 2 aligned (loaded_code_in l ok t t_text 0x41fe68 2 omega omega) in
+    let end = get (symTo after_plan 2 (0x41fca0 # 64) next) in
+    let q = gam t end in
+    let warm_tail = sym (pinV t after_seed (25 # 5) (lit (i # 64)) cursor) ∙ fresh_cpu t refl in
+    let tail = subst (λ initial. Steps svc initial q) warm_tail (run_ok after_fit svc 2 (0x41fca0 # 64) next end refl) in
+    let path = steps_app head (step write tail) in
+    (q, subst (λ initial. Steps svc initial q) warm path, record {
+        pc = refl; running = refl; stack = add_zero t.sp ∙ add_zero s.sp;
+        cursor = BitVec.ext _ _ (grind only i_bound); table_register = refl; guard = refl; fp = refl;
+        updated = ap (λ m. Mem-read32 m slot) store_mem ∙ read_written_word s.mem slot packed;
+        memory = store_mem; permissions = permission_log s written.ws; outside = away;
+    }, t_text)
