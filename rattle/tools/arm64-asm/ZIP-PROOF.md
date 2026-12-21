@@ -393,9 +393,11 @@ byte-specific proofs and rerun the native tests on the new file.
    reloads the initialized shift of 19, and derives and spills the
    512 KiB page stride by `0x42d054`. The arithmetic model proves
    that the initialized first-page offset and size class give nine
-   blocks. The linked payload-span calculation and subsequent
-   capacity store, queue insertion, allocation return, and Huffman
-   composition remain open.
+   blocks. The linked process reads the initialized start pointer,
+   subtracts the segment base, and computes the usable span of
+   519,680 bytes in `x0` at `0x42d0b8`. The later native
+   capacity store, queue insertion, allocation return, and
+   Huffman composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
