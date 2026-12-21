@@ -1911,9 +1911,20 @@ through the native Numbers branch and the general table invariants
 for allocation ownership, replica coverage, and rank progress
 remain open. [Reuse and replica replay](zip-grace/fixture/dynamic-long-reuse-and-replica-replay.log)
 
-The integrated checkpoint replayed 143,352 items in both AnTT kernels.
-All 41 audited changed declarations reported no axioms. The separate
-mixed-input replay checked 112,066 items and reported no axioms for 105
-named declarations. Both used the fixed ELF above.
+The launch simulation now continues through the modeled argument and
+environment scan loops in `__rt_find_top`. The proof reuses the
+native loop lemmas instantiated with a pure syscall relation.
+[Argument and environment replay](zip-grace/fixture/grace-shared-args-env-replay.log)
+
+For the concrete pair of long distances, the second code now has a
+linked trace from subtable reuse through the actual Numbers lookup
+and the first write to odd lane 1. The trace checks one of the eight
+replicas for this code under its pre-state premises.
+[Second-distance replay](zip-grace/fixture/grace-long-distance-fixture-chain-replay.log)
+
+Both AnTT kernels accepted 143,439 items in the integrated replay and
+reported no axioms for all seven changed declarations audited here. The
+separate mixed-input replay checked 112,084 items and reported no axioms
+for 105 named declarations. Both used the fixed ELF above.
 [Integrated replay](zip-grace/replay.log) ·
 [Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)

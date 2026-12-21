@@ -970,6 +970,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LongDistancePairFixture.fixture_shared_root_and_neighbor_lanes \
     --show ZipGraceChecksumBlock.LongDistancePairFixture.fixture_packs_and_writes_neighbor_lane \
     --show ZipGraceChecksumBlock.LongDistancePairFixture.fixture_second_reuses_first_subtable \
+    --show ZipGraceChecksumBlock.LongDistanceFixtureExtras.loads_fixture_long_distance_extra \
+    --show ZipGraceChecksumBlock.LongDistanceFixtureChain.fixture_reuses_then_writes_second_distance \
     --show ZipGraceChecksumBlock.FixedTableFillFrame.enters_fixed_fill_frame \
     --show ZipGraceChecksumBlock.FixedTableFillEntry.prepares_fixed_table_fill \
     --show ZipGraceChecksumBlock.FixedFillWidenCall.calls_fixed_fill_widen_copy \
@@ -1503,6 +1505,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.projects_first_limit_return \
     --show ZipGraceArgs.calls_find_top_after_limit \
     --show ZipGraceArgs.calls_find_top \
+    --show ZipGraceFindTop.starts_argv_loop_from_entry \
+    --show ZipGraceFindTop.scans_argv_from_head \
+    --show ZipGraceFindTop.scans_arguments_and_env_from_head \
+    --show ZipGraceFindTop.scans_arguments_and_env \
+    --show ZipGraceExit.LinkedLaunch.projects_arg_env_scans \
     --show ZipGraceExit.LinkedLaunch.projects_find_top_call \
     --show ZipGraceExit.LinkedLaunch.projects_first_limit_reply \
     --show ZipGraceExit.LinkedLaunch.projects_first_limit_query \
