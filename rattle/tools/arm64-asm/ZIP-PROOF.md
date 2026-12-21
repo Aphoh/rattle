@@ -2200,11 +2200,19 @@ return at `0x41e330`. The proof decodes the checked short-root words into
 codec entries, establishes the initial long-loop invariant, and carries
 the frame pointer, guard, permissions and saved words through the
 existing epilogue. The returned state retains the checked table backed
-by the codec `Filled` contract. The proof takes the measured and sorted
-code, a canonical code witness, the initial empty subtables and the
-stated caller frame as premises. The outer caller must establish these
-premises and carry the returned table into decoding.
+by the codec `Filled` contract. The canonical code witness comes from
+the measured and sorted fields at the decoded-code boundary. The
+initial ownership models the actual bytes in unused subtable slots,
+so a later dynamic block may reuse the storage. A new link initializes
+its row before it becomes visible to the codec. The outer caller
+still needs to establish the code and frame premises and carry the
+returned table into decoding.
 [Dynamic distance-table return replay](zip-grace/replay.log)
+
+The short-root comparator now has one symbolic proof for ranks and
+cutoffs through 288. This covers both distance and literal alphabets
+and replaces the finite distance-pair enumeration.
+[Short-root gate replay](zip-grace/replay.log)
 
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
