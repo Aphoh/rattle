@@ -2243,6 +2243,19 @@ header must still establish those premises, and the symbol loop
 must consume the returned tables for arbitrary admitted input.
 [Dynamic symbol entry replay](zip-grace/replay.log)
 
+From the linked distance `Code::set` return, the native code tests the
+literal and distance shapes and the end-of-block length. The guard
+theorem proves that the reached continuation agrees with
+`literals_do` and `distances_do` for all slices under the stated size
+and width bounds. It distinguishes the literal rejection and distance
+rejection continuations. On acceptance, it derives both valid code
+spaces and the sorted distance fields, then proves the native execution
+through the table fills to the symbol decoder. The returned literal
+metadata, end-of-block byte, backed frames, and decoder input slots
+remain premises. The rejection continuations still need to be traced
+to their decoder result.
+[Native format guard replay](zip-grace/replay.log)
+
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
 `rt_sigaction` instruction and immutable SIGPIPE action bytes, then

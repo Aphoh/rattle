@@ -83,6 +83,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-distance-fill-reused-table
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-literal-fill-and-long-numbers.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-literal-table-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-tables-to-symbols.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-decoded-table-guards-match-codec.patch"
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongRankGate\npub mod LongRankWord\npub mod LongWidthAdvance\npub mod LongRankControl\npub mod LongRootChoice\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceRankStep\npub mod LongDistanceWidthLoop\npub mod LongDistanceAllWidths\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -91,6 +92,7 @@ printf 'pub mod DecodedCanonicalCode\n' >> rattle/tools/arm64-asm/proofs/zip-che
 printf 'pub mod DecodedLiteralShortFill\npub mod LongNumbersCheck\npub mod LongNumbersRun\npub mod FixedFillEntryContract\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedCodecFillReturn\npub mod DecodedLiteralComplete\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedFillPair\npub mod DecodedPairToSymbols\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DecodedTableGuardContract\npub mod DecodedTablesFromReturn\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1037,6 +1039,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecodedCodecFillReturn.returns_after_decoded_short_root \
     --show ZipGraceChecksumBlock.DecodedFillPair.fills_decoded_pair_and_returns \
     --show ZipGraceChecksumBlock.DecodedPairToSymbols.fills_and_passes_decoded_pair_to_symbols \
+    --show ZipGraceChecksumBlock.DecodedTableGuardContract.decoded_literal_guard_agrees \
+    --show ZipGraceChecksumBlock.DecodedTableGuardContract.decoded_distance_guard_agrees \
+    --show ZipGraceChecksumBlock.DecodedTableGuardContract.literal_code_from_guard \
+    --show ZipGraceChecksumBlock.DecodedTableGuardContract.distance_code_from_guard \
+    --show ZipGraceChecksumBlock.DecodedTablesFromReturn.tests_formats_after_code_returns \
+    --show ZipGraceChecksumBlock.DecodedTablesFromReturn.prepares_fills_after_decoded_code_returns \
+    --show ZipGraceChecksumBlock.DecodedTablesFromReturn.enters_symbols_after_decoded_code_returns \
     --show ZipGraceChecksumBlock.DecodedCodecFillReturn.joins_decoded_fill_setup \
     --show ZipGraceChecksumBlock.LongDistanceReuseEntry.keeps_codec_table_cells \
     --show ZipGraceChecksumBlock.InitialDistanceCodecTable.obtains_initial_native_codec_ownership \
