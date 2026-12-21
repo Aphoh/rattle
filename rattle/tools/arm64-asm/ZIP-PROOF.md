@@ -1278,20 +1278,25 @@ return frame, host stdout replies and releases of the input and output
 buffers. Fresh allocator metadata proofs check the original owner, page
 and empty-list writes and the preservation needed at the first pop.
 
-`checker/replay.sh --fill-last-mixed-footer` now checks a continuous
-process path from `0x41e490`, the first fixed-symbol state, through both
-blocks, quiet table release, checksum validation, stdout and exit.
-The original input bytes discharge the Adler-32 comparison at the footer.
-The exit theorem takes explicit source symbol, memory and cache-slot premises,
-and a proof of the remaining allocator and caller resources at the footer.
-Its result records the stdout bytes or prefix and the corresponding native
-exit branch for the modeled host replies. It preserves the original quoted
-MIR reader certificate on the path into the stored block. The receipt for
-this mode records 104,314 items checked in both kernels.
+The stored-tail proof now establishes preservation of x28, x29, TPIDR_EL0,
+and Linux process state through the linked length checks, copy and backedge.
+With explicit source read exclusions, it carries the TLS cache,
+release-ownership state, allocator metadata, decoder and main caller frames
+to the quiet release. The resulting stored-to-exit theorem takes those
+premises at stored dispatch and derives the cleanup state. Its success case
+accounts for all five output bytes even when stdout writes in chunks. The
+failure case accounts for the emitted prefix and exit status 1.
 
-The native first allocation proof now carries the exact live count of one,
-canonical segment and page geometry, and the stored TLS arena pointer
-through the fallback constructor and return into the initial symbol loop.
-The shared dynamic constructor has also reached the native histogram exit
-at `0x41f7b8`, with all 16 halfword buckets checked against the upstream
-code-length histogram. Dynamic canonical sorting and decode remain open.
+`checker/replay.sh --fill-last-mixed-thread` checks the instructions between
+the first fixed symbol and the stored footer and records an ordinary-instruction
+trace for that portion. It proves singleton registered thread identity at
+every split of the composed path and excludes successful spawn. For claims
+about inter-thread ordering, proposed actors must belong to the registered
+threads at their respective trace splits. The launch-level form takes a
+prefix that reaches the first-symbol state. It proves a property of that
+whole supplied trace while leaving existence of the launch prefix open.
+Both kernels checked 104,598 items with 49 axiom-free audits in this mode.
+
+The dynamic code-length constructor now reaches `0x41f8a8` and checks all
+15 cumulative bins against the pinned reference first-code and occupancy
+calculations. The next checks are the code-space decision and canonical sort.

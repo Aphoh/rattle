@@ -1,0 +1,144 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Stored copying preserves the quiet allocator's metadata outside the decoder frame and destination.
+from AArch64.Linux.Facts use read8_agree, read64_agree
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read64, Option-r, vmMetaUnit
+from AArch64.Proofs.Area use allPerm_same, canWrite_same
+from AArch64.Proofs.Mem use Apart, Outside, add_zero, outside_shift
+from Prim.Native.Nat use ℕ, ◌%◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.Bool use not, ◌&&◌
+from std.Path use ap, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedQuietReleaseJoin use FixedQuietReleaseHeap, FixedQuietWord, FixedReleaseDisjoint
+from ZipGraceChecksumBlock.FixedRetireFrame use FixedRetireStack, retire_base
+from ZipGraceChecksumBlock.FixedTableReleaseBin use fixed_bin_owner_slot
+from ZipGraceChecksumBlock.FixedTableReleaseCache use FixedReleaseTLS
+from ZipGraceChecksumBlock.FixedTableReleaseLocal use FixedLocalRead, FixedLocalReleaseAccess
+from ZipGraceChecksumBlock.FixedTableReleaseStores use FixedReleaseStoreAccess
+from ZipGraceChecksumBlock.SmallBinAddress use bin_address, shift_address
+from ZipGraceChecksumBlock.SmallReleaseCount use count_address
+from ZipGraceChecksumBlock.SmallReleaseGate use flag_address, owner_address
+from ZipGraceChecksumBlock.SmallReleaseList use head_address
+from ZipGraceChecksumBlock.StoredPayloadComplete use StoredPayloadEffects
+from ZipGraceDecoderStoredSetup use frame_bytes
+
+abbrev pub StoredReleaseRead :
+    LinuxState → Bits 64 → ℕ → Bits 64 → ℕ → Type 0
+StoredReleaseRead s dst len addr n = (i : ℕ) → i < n →
+    Outside s.sp frame_bytes (addr + i # 64) × Outside dst len (addr + i # 64)
+
+pub release_read_outside_stored_writes :
+    (s : LinuxState) → (dst addr : Bits 64) → (len n : ℕ) →
+    Apart addr n s.sp frame_bytes → Apart addr n dst len → StoredReleaseRead s dst len addr n
+release_read_outside_stored_writes s dst addr len n stack output i small =
+    (outside_shift s.sp addr frame_bytes n i (stack.1, stack.0) small,
+     outside_shift dst addr len n i (output.1, output.0) small)
+
+pub record StoredAllocatorReads (s : LinuxState) (dst : Bits 64) (len : ℕ) (table cache shift : Bits 64) : Type 0 where
+    pub tls : StoredReleaseRead s dst len (s.tpidrEl0 + 24 # 64) 8
+    pub shift_slot : StoredReleaseRead s dst len (shift_address table) 8
+    pub page_owner : StoredReleaseRead s dst len (fixed_bin_owner_slot (bin_address table shift)) 8
+    pub cache_owner : StoredReleaseRead s dst len (owner_address cache) 8
+    pub flag : StoredReleaseRead s dst len (flag_address (bin_address table shift)) 1
+    pub head : StoredReleaseRead s dst len (head_address (bin_address table shift)) 8
+    pub count : StoredReleaseRead s dst len (count_address (bin_address table shift)) 8
+    pub remote : StoredReleaseRead s dst len (bin_address table shift + 72 # 64) 8
+    pub next : StoredReleaseRead s dst len (bin_address table shift + 0 # 64) 8
+    pub prev : StoredReleaseRead s dst len (bin_address table shift + 8 # 64) 8
+
+keeps_word :
+    (s q : LinuxState) → (dst : Bits 64) → (len : ℕ) → StoredPayloadEffects s q dst len →
+    (addr : Bits 64) → StoredReleaseRead s dst len addr 8 → Mem-read64 q.mem addr ≡ Mem-read64 s.mem addr
+keeps_word s q dst len effects addr away =
+    read64_agree q.mem s.mem addr (λ i small.
+        let separate = away i small in effects.cells (addr + i # 64) separate.0 separate.1)
+
+keeps_store_access :
+    (s q : LinuxState) → (dst : Bits 64) → (len : ℕ) → StoredPayloadEffects s q dst len →
+    (addr : Bits 64) → FixedReleaseStoreAccess s addr → FixedReleaseStoreAccess q addr
+keeps_store_access s q dst len effects addr old = record {
+    valid = old.valid;
+    read = allPerm_same q.mem s.mem Option-r addr 8 (λ i _. ap Option-r (effects.permissions (addr + i # 64))) ∙ old.read;
+    write = canWrite_same q.mem s.mem addr 8 (λ i _. ap (λ p. AArch64.Memory.Option-w p && not (AArch64.Memory.Option-x p))
+        (effects.permissions (addr + i # 64))) ∙ old.write;
+}
+
+pub stored_tail_keeps_fixed_release_metadata :
+    (s q : LinuxState) → (dst : Bits 64) → (len : ℕ) → StoredPayloadEffects s q dst len →
+
+    (table cache shift owner old_head : Bits 64) → StoredAllocatorReads s dst len table cache shift →
+    FixedReleaseTLS s cache → FixedLocalReleaseAccess s table cache shift owner →
+    FixedQuietReleaseHeap s table (bin_address table shift) old_head →
+    FixedReleaseTLS q cache × FixedLocalReleaseAccess q table cache shift owner ×
+    FixedQuietReleaseHeap q table (bin_address table shift) old_head
+stored_tail_keeps_fixed_release_metadata s q dst len effects table cache shift owner old_head reads tls own heap =
+    let tls_eq = effects.controls.tp in
+    let page = bin_address table shift in
+    let word = keeps_word s q dst len effects in
+    let slot_away = λ (a : Bits 64) (away : Outside (s.sp + 2472 # 64) 64 a).
+        subst (λ sp. Outside (sp + 2472 # 64) 64 a) (sym effects.sp) away in
+    let retire = λ (a : Bits 64) (away : Outside (retire_base s) 272 a).
+        subst (λ base. Outside base 272 a) (sym (ap (λ sp. sp - 272 # 64) effects.sp)) away in
+    let disjoint : (a : Bits 64) → FixedReleaseDisjoint s table page a → FixedReleaseDisjoint q table page a = λ a old.
+        record { scratch = slot_away a old.scratch; node = old.node; head = old.head;
+            count = old.count; retire = retire a old.retire; } in
+    let readable = λ (addr : Bits 64) (n : ℕ).
+        allPerm_same q.mem s.mem Option-r addr n (λ i _. ap Option-r (effects.permissions (addr + i # 64))) in
+    let local : (addr value : Bits 64) → StoredReleaseRead s dst len addr 8 → FixedLocalRead s addr value → FixedLocalRead q addr value = λ addr value away old.
+        record { allowed = readable addr 8 ∙ old.allowed; value = word addr away ∙ old.value;
+            apart = λ i small. slot_away (addr + i # 64) (old.apart i small); } in
+    let quiet : (addr : Bits 64) → StoredReleaseRead s dst len addr 8 → FixedQuietWord s table page addr → FixedQuietWord q table page addr = λ addr away old.
+        record { readable = readable addr 8 ∙ old.readable; zero = word addr away ∙ old.zero;
+            untouched = λ i small. disjoint (addr + i # 64) (old.untouched i small); } in
+    let flag = flag_address page in
+    let flag_cell = reads.flag 0 omega in
+    let flag_at = read8_agree q.mem s.mem flag
+        (ap q.mem.cells (sym (add_zero flag)) ∙ effects.cells (flag + 0 # 64) flag_cell.0 flag_cell.1 ∙
+            ap s.mem.cells (add_zero flag)) ∙ own.flag_value in
+    let access = keeps_store_access s q dst len effects in
+    (record {
+        below = subst (λ sp. toNat q.tpidrEl0 + 32 ≤ toNat sp) (sym effects.sp)
+            (subst (λ tp. toNat tp + 32 ≤ toNat s.sp) (sym tls_eq) tls.below);
+        lower_area = subst (λ tp. toNat tp + 32 ≤ 0x490000) (sym tls_eq) tls.lower_area;
+        backed = λ i small. ap (λ tp. Mem-perm q.mem (tp + i # 64)) tls_eq ∙
+            effects.permissions (s.tpidrEl0 + i # 64) ∙ tls.backed i small;
+        nonnull = tls.nonnull;
+        pointer = ap (λ tp. Mem-read64 q.mem (tp + 24 # 64)) tls_eq ∙ word (s.tpidrEl0 + 24 # 64) reads.tls ∙ tls.pointer;
+    }, record {
+        shift_slot = local (shift_address table) shift reads.shift_slot own.shift_slot;
+        page_owner = local (fixed_bin_owner_slot page) owner reads.page_owner own.page_owner;
+        cache_owner = local (owner_address cache) owner reads.cache_owner own.cache_owner;
+        owner_aligned = own.owner_aligned;
+        flag_read = readable flag 1 ∙ own.flag_read; flag_value = flag_at;
+        flag_apart = λ i small. slot_away (flag + i # 64) (own.flag_apart i small);
+    }, record {
+        node_access = access table heap.node_access;
+        head_access = access (head_address page) heap.head_access;
+        count_access = access (count_address page) heap.count_access;
+        node_frame = subst (λ sp. Apart table 8 sp 3136) (sym effects.sp) heap.node_frame;
+        head_frame = subst (λ sp. Apart (head_address page) 8 sp 3136) (sym effects.sp) heap.head_frame;
+        count_frame = subst (λ sp. Apart (count_address page) 8 sp 3136) (sym effects.sp) heap.count_frame;
+        node_distinct = heap.node_distinct; count_distinct = heap.count_distinct; count_head_apart = heap.count_head_apart;
+        head_at = word (head_address page) reads.head ∙ heap.head_at;
+        count_at = word (count_address page) reads.count ∙ heap.count_at;
+        head_outside_retire = λ i small. retire (head_address page + i # 64) (heap.head_outside_retire i small);
+        count_outside_retire = λ i small. retire (count_address page + i # 64) (heap.count_outside_retire i small);
+        flag_outside_retire = λ i small. disjoint (page + 112 # 64 + i # 64) (heap.flag_outside_retire i small);
+        remote = quiet (page + 72 # 64) reads.remote heap.remote; remote_aligned = heap.remote_aligned;
+        next = quiet (page + 0 # 64) reads.next heap.next; prev = quiet (page + 8 # 64) reads.prev heap.prev;
+    })
+
+pub stored_tail_keeps_retire_stack :
+    (s q : LinuxState) → (dst : Bits 64) → (len : ℕ) → StoredPayloadEffects s q dst len →
+    FixedRetireStack s → FixedRetireStack q
+stored_tail_keeps_retire_stack s q dst len effects saved =
+    let base = ap (λ sp. sp - 272 # 64) effects.sp in
+    record {
+        aligned = ap (λ sp. toNat sp % 16) effects.sp ∙ saved.aligned;
+        room = subst (λ sp. 0x490000 + 272 ≤ toNat sp) (sym effects.sp) saved.room;
+        guard = subst (λ limit. toNat limit ≤ toNat (retire_base q)) (sym effects.controls.guard)
+            (subst (λ stack. toNat (s.regs (28 # 5)) ≤ toNat stack) (sym base) saved.guard);
+        writable = λ i small. ap (λ stack. Mem-perm q.mem (stack + i # 64)) base ∙
+            effects.permissions (retire_base s + i # 64) ∙ saved.writable i small;
+    }

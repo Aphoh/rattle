@@ -783,6 +783,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHistogramCounts.dynamic_bins_match_bl_count \
     --show ZipGraceChecksumBlock.DynamicHistogramCounts.dynamic_unlisted_are_zero_lengths \
     --show ZipGraceChecksumBlock.DynamicHistogramCounts.dynamic_code_set_finishes_histogram \
+    --show ZipGraceChecksumBlock.FixedCodeSumInit.enters_code_sum \
+    --show ZipGraceChecksumBlock.DynamicCanonicalSeed.seeds_dynamic_canonical_counts \
+    --show ZipGraceChecksumBlock.FixedCodeSumRead.loads_histogram_bin_for_sum \
+    --show ZipGraceChecksumBlock.DynamicCodeSumArithmetic.updates_cumulative_locals \
+    --show ZipGraceChecksumBlock.DynamicCodeSumIteration.accumulates_one_code_length \
+    --show ZipGraceChecksumBlock.DynamicCumulativePrefix.extends_dynamic_cumulative_prefix \
+    --show ZipGraceChecksumBlock.DynamicCumulativePrefix.counts_dynamic_cumulative_prefix \
+    --show ZipGraceChecksumBlock.DynamicCumulativeRun.finishes_dynamic_cumulative_scan \
     --show ZipGraceChecksumBlock.FixedCodedScratch.code_set_prepares_fixed_symbol_listing \
     --show ZipGraceChecksumBlock.FixedCodeListIteration.lists_one_fixed_symbol \
     --show ZipGraceChecksumBlock.FixedCodeListing.extends_fixed_symbol_list \
@@ -1073,6 +1081,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredCallerFrames.transports_stored_caller_frames \
     --show ZipGraceChecksumBlock.MixedStoredExit.exits_from_mixed_footer \
     --show ZipGraceChecksumBlock.MixedStoredExit.exits_after_mixed_stored_fixture \
+    --show ZipGraceChecksumBlock.MixedStoredAllocatorTransport.stored_tail_keeps_fixed_release_metadata \
+    --show ZipGraceChecksumBlock.MixedStoredAllocatorTransport.stored_tail_keeps_retire_stack \
+    --show ZipGraceChecksumBlock.MixedExitFrameTransport.transports_mixed_exit_frame \
+    --show ZipGraceChecksumBlock.MixedExitFromStored.exits_from_mixed_stored_source \
+    --show ZipGraceChecksumBlock.MixedExitFromStored.mixed_exit_result \
     --show ZipGraceChecksumBlock.FixedFallbackFlow.first_fallback_returns_allocated_block \
     --show ZipGraceChecksumBlock.FixedFirstLiveTable.returned_heap_table_is_live \
     --show ZipGraceChecksumBlock.FixedFirstLiveTable.symbols_entry_keeps_live_table \

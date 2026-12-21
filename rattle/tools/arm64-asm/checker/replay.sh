@@ -9,6 +9,7 @@ caller=0
 header=0
 mixed=0
 footer=0
+thread=0
 symbols=0
 hit=0
 consume=0
@@ -18,6 +19,11 @@ iteration=0
 terminal=0
 short_run=0
 dynamic=0
+if [ "${1:-}" = --fill-last-mixed-thread ]; then
+    thread=1
+    shift
+    set -- --fill-last-mixed-footer "$@"
+fi
 if [ "${1:-}" = --fill-last-mixed-footer ]; then
     footer=1
     shift
@@ -72,7 +78,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-header | --fill-last-mixed-header | --fill-last-mixed-footer | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-symbols-run | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-header | --fill-last-mixed-header | --fill-last-mixed-footer | --fill-last-mixed-thread | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-symbols-run | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -302,6 +308,32 @@ ANTT
                 --show ZipGraceChecksumBlock.MixedStoredJoin.mixed_release_decided \
                 --show ZipGraceChecksumBlock.MixedStoredJoin.reaches_mixed_footer
         fi
+        if [ "$thread" -eq 1 ]; then
+            mkdir "$work/thread"
+            for module in FixedDecoderBlockDecision FixedSymbolsWideFastStep FixedSymbolsShortRun \
+                FixedSymbolsFastShortExample MixedStoredFixture MixedStoredJoin; do
+                cp "$project/src/$module.antt" "$work/thread/"
+            done
+            patch --batch --forward -F0 -p0 -d "$work/thread" < "$checker/mixed-thread.patch"
+            for proof in "$work/thread"/*.antt; do
+                mv "$proof" "$project/src/$(basename "$proof")"
+            done
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedStoredJoin use reaches_mixed_footer_steps' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedStoredJoin.reaches_mixed_footer_steps
+            printf '\npub mod MixedThreadHistory\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedThreadHistory use serial_trace, quiet_trace, same_actor, no_interthread_order' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadHistory.serial_trace
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadHistory.quiet_trace
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadHistory.same_actor
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadHistory.no_interthread_order
+            printf '\npub mod MixedThreadNative\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedThreadNative use ordinary_trace' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadNative.ordinary_trace
+            printf '\npub mod MixedThreadJoin\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedThreadJoin use serial_launch, serial_mixed_exit' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadJoin.serial_launch
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadJoin.serial_mixed_exit
+        fi
         ;;
     table:0:0)
         python3 -B "$checker/frame-profile.py" "$work/input.elf" 0x4219b4 > "$project/src/TableFrameData.antt.new"
@@ -394,6 +426,7 @@ if [ -n "${ANTT_CACHE_DIR:-}" ]; then
     if [ "$header" -eq 1 ]; then fixture=fill-last-header; fi
     if [ "$mixed" -eq 1 ]; then fixture=fill-last-mixed-header; fi
     if [ "$footer" -eq 1 ]; then fixture=fill-last-mixed-footer; fi
+    if [ "$thread" -eq 1 ]; then fixture=fill-last-mixed-thread; fi
     ANTT_CACHE_DIR="$ANTT_CACHE_DIR/$fixture/$hash"
     mkdir -p "$ANTT_CACHE_DIR"
     ANTT_CACHE_DIR=$(realpath "$ANTT_CACHE_DIR")
