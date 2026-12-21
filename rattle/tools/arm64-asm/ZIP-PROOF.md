@@ -1101,3 +1101,35 @@ work directory `rattle/build/zip-proof/`.
 
 See [the backend status issue](https://github.com/Aphoh/rattle/issues/91)
 for the merge order of the upstream work on the fork.
+
+### Decoder result commit and corrected dynamic initialization
+
+The fixed-table miss now reaches the real first symbols loop at
+`0x41e490` from `0x41972c` through the successful allocator retry
+and fixed-table construction. This process theorem retains both
+captured Table::new MIR encodings and the caller state that the loop
+reads. It assumes the successful mapping choices, the input and
+window backing, linked read-only data and guarded stack geometry.
+
+The decoder now consumes the actual symbols result at `0x419b8c`.
+The success path commits the reader and output end and then branches
+on the saved final bit to cleanup or to the next block header. The
+success composition keeps the exact emitted bytes and prior output
+prefix when the window is below the decoder stack. The error consumer
+carries the exact returned Invalid or TooSmall discriminant and reason
+to its cleanup entry. These paths assume the caller frame and, for
+the final-bit branch, the saved header word at the symbols return.
+
+The dynamic HCLEN array proofs now use the address established by the
+linked initializer, SP + 3583. The earlier checkpoints admitted
+SP + 3599 as an input premise. At the actual address, the first ORDER
+entry (16) writes to SP + 3599. The initializer at `0x41a388`
+runs the linked repeat and four copies and reaches `0x41a3d8` with
+all 19 bytes zero and the post-header reader intact. The indexed,
+wide refill and optional short refill proofs use this same layout.
+The array-to-tree construction remains open.
+
+The fast no-work composition also starts at the normal More tag path,
+enters the actual fast call when eligible, and restores the slow loop
+head. It assumes the extra guarded fast frame and the native input or
+output inequality that excludes work.

@@ -954,6 +954,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicTriplesLoopGuard.tests_hclen_loop_head \
     --show ZipGraceChecksumBlock.DynamicTriplesIndexedIteration.advances_hclen_iteration \
     --show ZipGraceChecksumBlock.DynamicTriplesInduction.finishes_hclen_loop \
+    --show ZipGraceChecksumBlock.DynamicTriplesInitialize.initializes_hclen_loop \
+    --show ZipGraceChecksumBlock.DynamicTriplesInitialize.initializes_and_finishes_hclen_loop \
     --show ZipGraceChecksumBlock.FixedSymbolsFastInterface.calls_fast_when_eligible \
     --show ZipGraceChecksumBlock.FixedSymbolsFastInterface.dispatches_fast_reply \
     --show ZipGraceChecksumBlock.FixedSymbolsFastMore.reloops_fast_more \
@@ -978,6 +980,15 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicTripleWideRefill.advances_wide_hclen_iteration \
     --show ZipGraceChecksumBlock.FixedSymbolsFastNoWork.returns_fast_no_work \
     --show ZipGraceChecksumBlock.FixedSymbolsFastNoWork.reloops_after_fast_no_work \
+    --show ZipGraceChecksumBlock.FixedTableMissFlow.fixed_branch_returns_mir_heap_tables_with_frame \
+    --show ZipGraceChecksumBlock.FixedDecoderHandoff.decoder_after_first_heap_retry \
+    --show ZipGraceChecksumBlock.FixedDecoderHandoff.fixed_branch_enters_first_symbol_loop \
+    --show ZipGraceChecksumBlock.FixedDecoderSymbolsConsume.consumes_returned_symbols_end \
+    --show ZipGraceChecksumBlock.FixedDecoderSymbolsConsume.consumes_returned_symbols_error \
+    --show ZipGraceChecksumBlock.DecoderFinalBlockGate.dispatches_decoder_final_bit \
+    --show ZipGraceChecksumBlock.FixedDecoderBlockDecision.decides_after_committing_symbols \
+    --show ZipGraceChecksumBlock.FixedDecoderBlockDecision.commits_returned_literal_block \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastSkip.reloops_symbols_more_after_fast_skip \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

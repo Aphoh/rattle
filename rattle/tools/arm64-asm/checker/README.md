@@ -256,3 +256,12 @@ The memory result is local to this function and its modeled input block.
 Lifting it into the decoder's full caller memory, composing whole-program
 decompression, and proving thread exclusion are tracked with the
 [fixed ELF proof](../ZIP-PROOF.md).
+
+### Dynamic HCLEN short refill
+
+Run `sh checker/replay.sh --fill-last-dynamic-triples PREPARED_PR30_SOURCE ELF`
+against the source prepared by the fixed Grace replay. This mode specializes
+the shared short refill helper to the dynamic HCLEN caller at `0x41a590`.
+It checks a resumed indexed iteration and the exact exhaustion marker on
+the insufficient-input route. The array address comes from the shared
+dynamic layout (SP + 3583).

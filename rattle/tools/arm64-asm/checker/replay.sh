@@ -13,6 +13,7 @@ stream=0
 end=0
 iteration=0
 terminal=0
+dynamic=0
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
         fixture=fill-last
@@ -43,6 +44,11 @@ case "${1:-}" in
         hit=1
         shift
         ;;
+    --fill-last-dynamic-triples)
+        fixture=fill-last
+        dynamic=1
+        shift
+        ;;
     --fill-last-caller)
         fixture=fill-last
         caller=1
@@ -50,7 +56,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -95,8 +101,25 @@ mv "$source_tree/elf-raw/src/Raw.antt.new" "$source_tree/elf-raw/src/Raw.antt"
 
 cp "$project/src/Lib.antt" "$project/src/Lib.antt.new"
 printf '\nmod ResultSpans\n' >> "$project/src/Lib.antt.new"
-case "$fixture:$symbols" in
-    fill-last:1)
+case "$fixture:$symbols:$dynamic" in
+    fill-last:0:1)
+        python3 -B "$checker/fill-last-dynamic-layout.py" "$checker/fill-last-layout.py" "$project/src"
+        for module in FillLastBranch FillLastPrefix FillLastSetup LinkedPrefixCopy \
+            FillLastInit FillLastTaken FillLastWord FillLastUpdate FillLastReturn FillLastFull FillLastPacked \
+            DynamicTripleShortRefillRepeat DynamicTripleFillLastSetup DynamicTripleFillLastInit \
+            DynamicTripleFillLastReturn DynamicTripleFillLastFull \
+            DynamicTripleShortEntry DynamicTripleShortCall DynamicTripleShortNative \
+            DynamicTripleShortMath DynamicTripleShortRefill DynamicTripleShortDisposition; do
+            printf '\npub mod %s\n' "$module" >> "$project/src/Lib.antt.new"
+        done
+        cat > "$project/src/CheckerAudit.antt" <<'ANTT'
+from ZipGraceChecksumBlock.DynamicTripleShortRefill use short_triple_refill
+from ZipGraceChecksumBlock.DynamicTripleShortDisposition use runs_short_hclen_iteration
+ANTT
+        set -- --show ZipGraceChecksumBlock.DynamicTripleShortRefill.short_triple_refill \
+            --show ZipGraceChecksumBlock.DynamicTripleShortDisposition.runs_short_hclen_iteration
+        ;;
+    fill-last:1:0)
         if [ "$end" -eq 1 ]; then
             # Strengthen the preserved-register and caller-slot facts before
             # layout specialization. Patch private files only. The prepared
@@ -182,7 +205,7 @@ ANTT
                 --show ZipGraceChecksumBlock.FixedSymbolsShortTerminal.resolves_short_iteration
         fi
         ;;
-    table:0)
+    table:0:0)
         python3 -B "$checker/frame-profile.py" "$work/input.elf" 0x4219b4 > "$project/src/TableFrameData.antt.new"
         mv "$project/src/TableFrameData.antt.new" "$project/src/TableFrameData.antt"
         for module in TableFrameData TableReturnSpans; do
@@ -198,7 +221,7 @@ ANTT
             --show ZipGraceChecksumBlock.TableNewMirResult.mir_returns_table \
             --show ZipGraceChecksumBlock.TableReturnEncoding.return_ranges_refine_mir
         ;;
-    fill-last:0)
+    fill-last:0:0)
         python3 -B "$checker/quote-fill-last.py" "$checker/../zip-grace/decoder/fixture/decompress.mir.gz" \
             --check "$checker/fill-last/FillLastMir.antt"
         for module in FillLastBranch FillLastPrefix FillLastSetup LinkedPrefixCopy \
