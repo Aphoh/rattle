@@ -175,6 +175,17 @@ byte-specific proofs and rerun the native tests on the new file.
    to establish the release's metadata and cache premises and connect
    this last segment to the reached state.
    [Empty decoder and rejection replay](zip-grace/fixture/grace-empty-return-replay.log)
+
+   With the 7,328-byte stack allowance and an admitted first mapping,
+   the fixed ELF now reaches the returned `None` in main from the
+   loader on an immediate EOF. The proof also projects this path into
+   the shared process model and derives the two frame permissions from
+   the original stack. The allocator lemma independently checks that
+   this buffer's recorded extent selects cache slot 16 and that a zero
+   in that slot suffices for insertion without displacing a mapping.
+   Release still needs the reached control words, cache permissions,
+   and original input metadata.
+   [Immediate-EOF launch replay](zip-grace/fixture/grace-empty-launch-replay.log)
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.

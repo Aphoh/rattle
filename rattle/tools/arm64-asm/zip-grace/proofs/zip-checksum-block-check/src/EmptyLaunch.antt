@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Run the linked, immediate-EOF path from the fixed image's entry.
+from AArch64.Linux.Abi use k64, pageBytes, sysinfo_size
+from AArch64.Linux.Load use Launch, launchOk, spAt, start
+from AArch64.Linux.Process use Free, LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, mainThread, procSteps_trans, singleProcWith, startProcess
+from AArch64.Memory use Mem-perm, Perm-rw
+from Arm64Refinement.A64Bridge use regs_of, steps_append_at
+from Arm64Refinement.A64Explain use ExplainsAt, app_assoc_k
+from Arm64Refinement.A64Start use a64_first, launch_ram
+from Arm64Refinement.Processor use Abi, aarch64
+from GraceZipElf.Fresh use image
+from GraceZipWholeSvc.Mapping use at_launch
+from GraceZipWholeSvc.Preserve use process_launch
+from RattleBehavior.Budget use MappingBudget
+from RattleLanguage.Bytes use end_of
+from RattleLinux.SystemCalls use linux_calls
+from RattleThreads.Machine use Host, Label, Process
+from RattleThreads.Runs use ProcessStepsAt
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subNat, ◌#◌, ◌+◌, ◌-◌, ◌≤◌
+from std.Bool use true
+from std.List use List, ◌++◌
+from native.List use length
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.EmptyDecodeReturn use ReturnedNone
+from ZipGraceChecksumBlock.EmptyReturnPath use caller_words, projects_empty_decode_return
+from ZipGraceChecksumBlock.EmptyStackBacking use allocator_stack_backing, main_stack_backing
+from ZipGraceDecoderNativeAlloc.Entry use all_frames
+from ZipGraceExit.LinkedLaunch use host as grace_host, projects_decoder_allocation_call,
+    projects_launch_mmap_from_entry, projects_owned_read_from_request, projects_pending_eof
+from ZipGraceFirstHeapMap use MapHeadroom, frame_size, request_bytes
+from ZipGraceHeapMapFrame.DecoderBudget use ReservedCaller, decoder_from_reserve, from_main_reserving, transfer_decoder_stack
+from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap
+from ZipGraceHeapMapFrame.RepeatPath use begins_prefix
+from ZipGraceHeapMapFrame.ShortInputLaunch use modeled_stdin_eof
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use launch_mask
+
+mod _ {abi : Abi} (base : Host (aarch64 abi)) (mapping : MappingBudget) (l : Launch) where
+
+  abbrev host : Host (aarch64 abi)
+  host = grace_host base mapping l
+
+  abbrev first : Process (aarch64 abi)
+  first = a64_first abi (regs_of (mainThread (start k64 image l))) (launch_ram (startProcess k64 image l).mem)
+
+  pub projects_launch_empty_returns_none : (ok : launchOk k64 image l ≡ true) →
+      mapping.page_bytes ≡ pageBytes k64 → end_of host.stack_room ≤ l.top - l.size →
+      host.system_calls "read" ≡ linux_calls "read" →
+      (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size →
+      ((probe main : LinuxState) → LaunchMainReady l probe main →
+          toNat (main.regs (28 # 5)) + (6368 + all_frames) ≤ spAt k64 image l) →
+      ((s : LinuxState) → PreparedRequest l s → (a : Bits 64) × Free s a request_bytes) →
+      (out : LinuxState) ×
+      (((decoder returned : LinuxState) × ReturnedNone l returned out (caller_words decoder)) ⊎ StartupTrap out) ×
+      (events : List KernelEvent) × (labels : List Label) × (last : Process (aarch64 abi)) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+      ProcessStepsAt host mapping first labels last ×
+      ExplainsAt host k64 mapping (singleProcWith (launch_mask l) out) events last
+  projects_launch_empty_returns_none ok geom room_top read_calls bytes bytes_len allowance place =
+      let mask = launch_mask l in
+      let headroom : (probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe =
+          λ probe main ready. omega (allowance probe main ready, ap toNat ready.stack_register) in
+      let (s, entry, startup_events, startup_labels, m, startup, startup_shared, explained) =
+          projects_launch_mmap_from_entry base mapping l ok geom room_top bytes bytes_len headroom in
+      elim entry [
+        inr trapped ↦ (s, inr trapped, startup_events, startup_labels, m, startup, startup_shared, explained)
+      | inl route ↦
+          let top = s.sp + frame_size # 64 in
+          let reserved : ReservedCaller all_frames s top =
+              subst (λ q. ReservedCaller all_frames q (q.sp + frame_size # 64)) (sym route.placed)
+              (from_main_reserving all_frames omega l ok route.probe route.main route.entry
+                  route.main_ready route.context route.stack (allowance route.probe route.main route.main_ready)) in
+          let (a, free) = place s route.prepared in
+          let pointer = a + 64 # 64 in
+          let (trap, waiting, before, labels, ready, request, request_shared, awaiting, owned, sp, guard, perms) =
+              projects_owned_read_from_request base mapping l ok geom s a route.prepared free startup_events m explained in
+          let (reply, answer, eof) = modeled_stdin_eof waiting.call trap pointer (524288 # 64) waiting.read in
+          let (call, decoder, inputs, _, delta, suffix, at_decoder, read, read_shared, decoded, read_sp, read_guard, read_perms) =
+              projects_pending_eof base mapping l ok waiting.call trap reply pointer 0
+                  (begins_prefix l trap pointer waiting waiting.width) answer eof read_calls
+                  (startup_events ++ before) ready awaiting owned in
+          let perm = λ (addr : Bits 64) (rw_here : Mem-perm s.mem addr ≡ some Perm-rw).
+              read_perms addr ∙ perms addr rw_here in
+          let backed = transfer_decoder_stack s decoder top (decoder_from_reserve all_frames s top reserved)
+              (read_sp ∙ sp) (read_guard ∙ guard) perm in
+          let main_backing = main_stack_backing s decoder top reserved (read_sp ∙ sp) perm in
+          let events = (startup_events ++ before) ++ delta in
+          let native = procSteps_trans (procSteps_trans startup request) read in
+          let projected = steps_append_at host mapping (steps_append_at host mapping startup_shared request_shared) read_shared in
+          let intact = process_launch l ok native in
+          let text : TextIntact l decoder = λ addr lo hi. intact addr lo (omega hi) ∙ sym (at_launch l ok addr lo (omega hi)) in
+          let (alloc, called, prefix, at_call, m_alloc, sized, sized_shared, alloc_matched) =
+              projects_decoder_allocation_call base mapping l ok call decoder pointer 0 omega inputs text backed events at_decoder decoded in
+          let through_alloc = procSteps_trans native sized in
+          let intact_alloc = process_launch l ok through_alloc in
+          let text_alloc : TextIntact l alloc = λ addr lo hi.
+              intact_alloc addr lo (omega hi) ∙ sym (at_launch l ok addr lo (omega hi)) in
+          let alloc_backing = allocator_stack_backing base mapping l s decoder alloc top reserved
+              (read_sp ∙ sp) (read_guard ∙ guard) perm 0 called in
+          let (returned, out, outcome, rest, last_labels, last, tail, tail_shared, final) =
+              projects_empty_decode_return base mapping l ok call decoder alloc pointer inputs backed main_backing
+                  called text_alloc alloc_backing (events ++ prefix) m_alloc alloc_matched in
+          (out, inl (decoder, returned, outcome), (events ++ prefix) ++ rest,
+              ((((startup_labels ++ labels) ++ suffix) ++ at_call) ++ last_labels), last,
+              procSteps_trans through_alloc tail,
+              steps_append_at host mapping (steps_append_at host mapping projected sized_shared) tail_shared, final)
+      ]
