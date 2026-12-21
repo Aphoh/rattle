@@ -764,6 +764,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedHistogramIteration.counts_one_fixed_symbol \
     --show ZipGraceChecksumBlock.FixedCodeHistogram.fixed_histogram_bin \
     --show ZipGraceChecksumBlock.FixedCodeHistogram.finishes_fixed_length_histogram \
+    --show ZipGraceChecksumBlock.FixedCodeCumulative.all_fixed_symbols \
+    --show ZipGraceChecksumBlock.FixedCodeCumulative.fixed_code_space_filled \
+    --show ZipGraceChecksumBlock.FixedCodeSumInit.starts_cumulative_code_counts \
+    --show ZipGraceChecksumBlock.FixedCodeSumLocal.updates_fixed_sum_locals \
+    --show ZipGraceChecksumBlock.FixedCodeSumIteration.accumulates_one_fixed_code_length \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \

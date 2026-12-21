@@ -865,6 +865,19 @@ environment. Both traces matched the linked `argv` and `envp` stores to
 the launch vector and checked stack growth, six TLS words, the restored SP,
 and the successful SIGPIPE syscall.
 
+## Linked fixed-code cumulative counts
+
+The cumulative-count entry and one-iteration theorem cover the fixed literal/length
+and distance cases of `Code::set`. The entry at `0x41f7b8` initializes the used
+count to zero and preserves the exact histogram. For each length from 1 through
+15, the theorem checks the path from `0x41f7e0` back to that address. It covers
+the loaded bin, the two cumulative range fields, their scratch copies and the
+incremented loop index. The premises specify the frame, a readable and writable
+code object below the frame, and the incoming counts for that length. The
+mathematical totals are 288 and 32 symbols and 32,768 occupied slots in both cases.
+Loop induction, the sorting pass, and the connected ELF decompression proof
+remain open.
+
 ## Proof artifacts
 
 The [fixed ELF track](https://github.com/Aphoh/rattle/issues/94) records
