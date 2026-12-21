@@ -481,9 +481,17 @@ byte-specific proofs and rerun the native tests on the new file.
    mapping range and checks the allocator's intervening writes. A
    launch proof derives the initial zero TLS fields from loaded BSS
    and the actual TLS initializer. The allocator-to-return handoff
-   preserves the returned block's write permissions. Connecting the
-   launch-established TLS state to the allocation and proving the
-   thread pointer stays at that address across the allocation are open.
+   preserves the returned block's write permissions. The composed
+   theorem starts at `rt_f29` entry `0x421c44` and returns to
+   `rt_f18` at `0x41dc90`. It derives the saved frame from the
+   original registers, carries the fixed `TPIDR_EL0` through the
+   calls and mapping replies, installs the first destructor, and
+   returns the writable 57,344-byte block in `x0`. It assumes the
+   guarded writable 5,632-byte stack range, initialized TLS and
+   allocator globals, the exact arguments, 64 KiB page mode, and the
+   admitted fresh arena and misaligned-then-aligned mapping replies.
+   Bringing the launch-established TLS state to the fallback entry
+   and composing the subsequent table copies and decoder remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

@@ -21,6 +21,7 @@ from std.List use List
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 from X86.Proofs.Basics use by_cases
+from ZipGraceChecksumBlock.FixedArenaEntry use ArenaFrame, fallback_calls_arena
 from ZipGraceChecksumBlock.FixedArenaFirstProcess use process_creates_first_local_arena
 from ZipGraceChecksumBlock.FixedArenaId use id_slot
 from ZipGraceChecksumBlock.FixedArenaLocalOpen use LocalArenaFrame, spare_slot
@@ -47,6 +48,7 @@ from ZipGraceProcessStartup use NoSvc, lift_pure_running
 
 pub record DispatchedFreshArena (s q : LinuxState) (a : Bits 64) : Type 0 where
     pub high : toNat a + 2104 < 2 ^ 48
+    pub tp : q.tpidrEl0 ≡ s.tpidrEl0
     pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
     pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
     pub page : q.os.page ≡ s.os.page
@@ -135,6 +137,7 @@ process_first_arena_dispatches_page l ok mask s text pc live frame page lr id_pe
     let segments = ap (λ m. Mem-read64 m (a + 8 # 64)) args.mem ∙ second_empty in
     (v, q, _, procSteps_trans prefix post.1, args, original_stack, segments, rw args.mem text_v, record {
         high = returned.high; aligned = returned.base_align; stack = original_stack;
+        tp = args.tp ∙ sized.tp ∙ returned.tp;
         fp = args.fp ∙ sized.fp ∙ returned.fp;
         guard = args.guard ∙ sized.guard ∙ returned.guard;
         page = ap (λ o. o.page) (args.os ∙ sized.os) ∙ returned.page;
@@ -171,8 +174,10 @@ pub record FallbackBlockSaved (s q : LinuxState) (arena segment : Bits 64) : Typ
     pub running : q.status ≡ Running
     pub stack : q.sp ≡ s.sp
     pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub tp : q.tpidrEl0 ≡ s.tpidrEl0
     pub caller_frame : InitStack s 208 → InitStack q 208
-    pub saved_registers : InitStack s 208 → SavedMediumRegs fallback s → SavedMediumRegs fallback q
+    pub saved_cells : InitStack s 208 → (i : ℕ) → 112 ≤ i → i < 208 →
+        q.mem.cells (q.sp + i # 64) ≡ s.mem.cells (s.sp + i # 64)
     pub startup_tls_cells : (i : ℕ) → i < 70 → Mem-perm s.mem (0x47eff0 # 64 + i # 64) ≡ some Perm-rw →
         q.mem.cells (0x47eff0 # 64 + i # 64) ≡ s.mem.cells (0x47eff0 # 64 + i # 64)
     pub arena_arg : q.regs (26 # 5) ≡ arena
@@ -273,6 +278,7 @@ first_arena_and_retry_supply_fallback_block l ok mask s text pc live frame page 
 
             (out, _, procSteps_trans prefix (procSteps_trans path native), record {
                 pc = saved.pc; running = saved.running; stack = position_out; fp = fp_out;
+                tp = saved.tp ∙ returned.tp ∙ dispatch.tp;
                 caller_frame = λ f. record {
                     aligned = rw position_out f.aligned; room = rw position_out f.room; roof = rw position_out f.roof;
                     writable = λ i high.
@@ -282,11 +288,10 @@ first_arena_and_retry_supply_fallback_block l ok mask s text pc live frame page 
                         saved.permissions b ∙ ap cellPerm (returned.caller_cells b
                             (grind only (ap toNat sp, f.roof, high)) yes) ∙ yes;
                 };
-                saved_registers = λ f r. transfer_saved_medium_cells fallback s out r position_out fp_out
-                    (λ i low high.
+                saved_cells = λ f i low high.
                         ap out.mem.cells (ap (λ base. base + i # 64) position_out) ∙
                         saved.outside (s.sp + i # 64) (grind only (ap toNat position, low, high, f.roof)) ∙
-                        original_caller f i high (grind only (low, high, f.roof)));
+                        original_caller f i high (grind only (low, high, f.roof));
                 startup_tls_cells = λ i small write.
                     let b = 0x47eff0 # 64 + i # 64 in
                     let outside : Outside (s.sp - 5424 # 64) 5424 b =
@@ -306,6 +311,12 @@ first_arena_and_retry_supply_fallback_block l ok mask s text pc live frame page 
                 writable_block = λ i small. saved.permissions (second + (4608 + i) # 64) ∙ returned.writable_block i small;
             }, text_out)))
 
+unfoldable pub fallback_saved_registers :
+    (s ready : LinuxState) → (arena segment : Bits 64) → FallbackBlockSaved s ready arena segment →
+    InitStack s 208 → SavedMediumRegs fallback s → SavedMediumRegs fallback ready
+fallback_saved_registers s ready arena segment prior frame saved =
+    transfer_saved_medium_cells fallback s ready saved prior.stack prior.fp (prior.saved_cells frame)
+
 pub record FirstFallbackTlsReady (s : LinuxState) : Type 0 where
     pub writable : WritableTls s 70
     pub old_head : Mem-read64 s.mem (s.tpidrEl0 + 16 # 64) ≡ 0 # 64
@@ -319,13 +330,13 @@ pub continues_fallback_after_saved_block :
     (frame : InitStack s 208) → (saved : SavedMediumRegs fallback s) → FirstFallbackTlsReady ready →
     (out : LinuxState) × (events : List KernelEvent) ×
     ProcSteps (singleProcWith mask ready) events (singleProcWith mask out) ×
-    FirstDestructorReturn ready out (prior.saved_registers frame saved) (segment + 4608 # 64) ×
+    FirstDestructorReturn ready out (fallback_saved_registers s ready arena segment prior frame saved) (segment + 4608 # 64) ×
     ((i : ℕ) → i < 57344 → Mem-perm out.mem (segment + (4608 + i) # 64) ≡ some Perm-rw)
 continues_fallback_after_saved_block l ok mask s ready text arena segment prior frame saved tls_ready =
     let (q, steps, returned) = first_fallback_result_registers_destructor_and_returns {svc = NoSvc}
         l ok ready text prior.pc prior.running (prior.caller_frame frame) tls_ready.writable
         tls_ready.old_head tls_ready.registration tls_ready.flags arena (segment + 4608 # 64)
-        prior.arena_arg prior.saved (prior.saved_registers frame saved) in
+        prior.arena_arg prior.saved (fallback_saved_registers s ready arena segment prior frame saved) in
     let (_, native) = lift_pure_running mask steps returned.running in
     (q, _, native, returned, λ i small.
         returned.permissions (segment + (4608 + i) # 64) ∙ prior.writable_block i small)
@@ -338,9 +349,10 @@ pub record InitialStartupTls (s : LinuxState) : Type 0 where
 
 pub preserves_initial_startup_tls :
     (s ready : LinuxState) → (arena segment : Bits 64) → FallbackBlockSaved s ready arena segment →
-    InitialStartupTls s → ready.tpidrEl0 ≡ 0x47eff0 # 64 → FirstFallbackTlsReady ready
+    InitialStartupTls s → s.tpidrEl0 ≡ 0x47eff0 # 64 → FirstFallbackTlsReady ready
 unfolding BitVec.toNat BitVec.ofNat cellPerm Mem-perm BitVec.add
-preserves_initial_startup_tls s ready arena segment prior initial tp =
+preserves_initial_startup_tls s ready arena segment prior initial source_tp =
+    let tp = prior.tp ∙ source_tp in
     let same = λ (i : ℕ) (small : i < 70). prior.startup_tls_cells i small (initial.writable i small) in
     let at_offset = λ (off : ℕ) (i : ℕ) (small : off + i < 70).
         ap ready.mem.cells (add_add (0x47eff0 # 64) off i) ∙ same (off + i) small ∙
@@ -358,3 +370,201 @@ preserves_initial_startup_tls s ready arena segment prior initial tp =
         flags = ap (λ base. Mem-read16 ready.mem (base + 68 # 64)) tp ∙
             read16_cells_agree ready.mem s.mem (0x47f034 # 64) (λ i small. at_offset 68 i (omega small)) ∙ initial.flags_zero;
     }
+
+pub record FirstFallbackCompleted (s q : LinuxState) (saved : SavedMediumRegs fallback s) (segment : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ 0x41dc90 # 64
+    pub running : q.status ≡ Running
+    pub value : q.regs (0 # 5) ≡ segment + 4608 # 64
+    pub stack : q.sp ≡ s.sp + 208 # 64
+    pub x19 : q.regs (19 # 5) ≡ saved.x19
+    pub x20 : q.regs (20 # 5) ≡ saved.x20
+    pub x21 : q.regs (21 # 5) ≡ saved.x21
+    pub x22 : q.regs (22 # 5) ≡ saved.x22
+    pub x23 : q.regs (23 # 5) ≡ saved.x23
+    pub x24 : q.regs (24 # 5) ≡ saved.x24
+    pub x25 : q.regs (25 # 5) ≡ saved.x25
+    pub x26 : q.regs (26 # 5) ≡ saved.x26
+    pub x27 : q.regs (27 # 5) ≡ saved.x27
+    pub x29 : q.regs (29 # 5) ≡ saved.x29
+    pub writable_block : (i : ℕ) → i < 57344 → Mem-perm q.mem (segment + (4608 + i) # 64) ≡ some Perm-rw
+    pub destructor_head : Mem-read64 q.mem (0x47f000 # 64) ≡ 0x47f010 # 64
+    pub destructor_entry : Mem-read64 q.mem (0x47f018 # 64) ≡ 0x43355c # 64
+    pub destructor_arg : Mem-read64 q.mem (0x47f020 # 64) ≡ 0x47f010 # 64
+
+pub first_arena_and_retry_return_through_fallback :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x432e64 # 64 → s.status ≡ Running →
+    (frame : LocalArenaFrame s (0 # 64)) → s.os.page ≡ k64 → s.regs (30 # 5) ≡ return_pc →
+    ((i : ℕ) → i < 8 → Mem-perm s.mem (id_slot + i # 64) ≡ some Perm-rw) →
+    Mem-read64 s.mem id_slot ≡ 1 # 64 → s.regs (23 # 5) ≡ 56352 # 64 →
+    InitStack s 208 → Mem-read64 s.mem s.sp ≡ 8 # 64 →
+    (saved : SavedMediumRegs fallback s) → InitialStartupTls s → s.tpidrEl0 ≡ 0x47eff0 # 64 →
+    ((i : ℕ) → i < 8 → Mem-perm s.mem (spare_page + i # 64) ≡ some Perm-rw) →
+    Mem-read64 s.mem spare_page ≡ 0 # 64 →
+    ((i : ℕ) → i < 8 → Mem-perm s.mem (medium_spare + i # 64) ≡ some Perm-rw) →
+    Mem-read64 s.mem medium_spare ≡ 0 # 64 →
+    (a : Bits 64) → 0x460000 ≤ toNat a → toNat a + 2104 ≤ toNat (s.sp - 5424 # 64) →
+    ((t : LinuxState) → LocalMmap t → Free t a arena_bytes) →
+    (t : LinuxState) × MediumMmap t ×
+    ((first : Bits 64) → Free t first segment_bytes → 0 < toNat first → 0 < remainder first →
+        (retry : LinuxState) ×
+        ((second : Bits 64) → Free retry second (pages k64 (request_bytes + remainder first)) →
+            0x4383f0 ≤ toNat second → remainder second ≡ 0 →
+            toNat second + 640 ≤ toNat (s.sp - 672 # 64) →
+            (out : LinuxState) × (events : List KernelEvent) ×
+            ProcSteps (singleProcWith mask s) events (singleProcWith mask out) × FirstFallbackCompleted s out saved second))
+unfolding fallback_saved_registers transfer_saved_medium_cells ZipGraceChecksumBlock.FixedMediumEpilogue.transfer_saved_medium
+    BitVec.toNat BitVec.ofNat BitVec.add
+first_arena_and_retry_return_through_fallback l ok mask s text pc live frame page lr id_access id count caller align
+    saved initial_tls tp spare_access spare_empty medium_access medium_empty a above below admits =
+    let spill = transfer_stack_size s s 208 40 omega caller refl (λ _. refl) in
+    let (t, req, next) = first_arena_and_retry_supply_fallback_block l ok mask s text pc live frame page lr id_access id count
+        spill align spare_access spare_empty medium_access medium_empty a above below admits in
+    (t, req, λ first free positive unaligned.
+        let (retry, tail) = next first free positive unaligned in
+        (retry, λ second admitted above_image aligned below_stack.
+            let (ready, _, prefix, prior, code) = tail second admitted above_image aligned below_stack in
+            let tls = preserves_initial_startup_tls s ready a second prior initial_tls tp in
+            let (out, _, finish, returned, writable) = continues_fallback_after_saved_block l ok mask s ready code
+                a second prior caller saved tls in
+            let actual_tp = prior.tp ∙ tp in
+            (out, _, procSteps_trans prefix finish, record {
+                pc = returned.pc; running = returned.running; value = returned.value;
+                stack = returned.stack ∙ ap (λ b. b + 208 # 64) prior.stack;
+                x19 = returned.x19; x20 = returned.x20; x21 = returned.x21; x22 = returned.x22; x23 = returned.x23;
+                x24 = returned.x24; x25 = returned.x25; x26 = returned.x26; x27 = returned.x27; x29 = returned.x29;
+                writable_block = writable;
+                destructor_head = ap (λ b. Mem-read64 out.mem (b + 16 # 64)) (sym actual_tp) ∙
+                    returned.destructor_head ∙ ap (λ b. b + 32 # 64) actual_tp;
+                destructor_entry = ap (λ b. Mem-read64 out.mem (b + 40 # 64)) (sym actual_tp) ∙ returned.destructor_entry;
+                destructor_arg = ap (λ b. Mem-read64 out.mem (b + 48 # 64)) (sym actual_tp) ∙
+                    returned.destructor_arg ∙ ap (λ b. b + 32 # 64) actual_tp;
+            })))
+
+pub record FirstFallbackStack (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 + 5632 ≤ toNat s.sp
+    pub guard : toNat (s.regs (28 # 5)) ≤ toNat (s.sp - 5632 # 64)
+    pub writable : (i : ℕ) → i < 5632 → Mem-perm s.mem (s.sp - 5632 # 64 + i # 64) ≡ some Perm-rw
+
+pub record AllocatorWord (s : LinuxState) (address value : Bits 64) : Type 0 where
+    pub writable : (i : ℕ) → i < 8 → Mem-perm s.mem (address + i # 64) ≡ some Perm-rw
+    pub word : Mem-read64 s.mem address ≡ value
+
+pub record FallbackCallerRestored (s q : LinuxState) (segment : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ 0x41dc90 # 64
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ s.sp
+    pub value : q.regs (0 # 5) ≡ segment + 4608 # 64
+    pub x19 : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub x20 : q.regs (20 # 5) ≡ s.regs (20 # 5)
+    pub x21 : q.regs (21 # 5) ≡ s.regs (21 # 5)
+    pub x22 : q.regs (22 # 5) ≡ s.regs (22 # 5)
+    pub x23 : q.regs (23 # 5) ≡ s.regs (23 # 5)
+    pub x24 : q.regs (24 # 5) ≡ s.regs (24 # 5)
+    pub x25 : q.regs (25 # 5) ≡ s.regs (25 # 5)
+    pub x26 : q.regs (26 # 5) ≡ s.regs (26 # 5)
+    pub x27 : q.regs (27 # 5) ≡ s.regs (27 # 5)
+    pub x29 : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub writable_block : (i : ℕ) → i < 57344 → Mem-perm q.mem (segment + (4608 + i) # 64) ≡ some Perm-rw
+    pub destructor_head : Mem-read64 q.mem (0x47f000 # 64) ≡ 0x47f010 # 64
+    pub destructor_entry : Mem-read64 q.mem (0x47f018 # 64) ≡ 0x43355c # 64
+    pub destructor_arg : Mem-read64 q.mem (0x47f020 # 64) ≡ 0x47f010 # 64
+
+pub first_fallback_returns_allocated_block :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x421c44 # 64 → s.status ≡ Running → s.os.page ≡ k64 →
+    s.regs (30 # 5) ≡ 0x41dc90 # 64 → s.regs (0 # 5) ≡ 56352 # 64 → s.regs (1 # 5) ≡ 8 # 64 →
+    FirstFallbackStack s → InitialStartupTls s → s.tpidrEl0 ≡ 0x47eff0 # 64 →
+    AllocatorWord s spare_slot (0 # 64) → AllocatorWord s id_slot (1 # 64) →
+    AllocatorWord s spare_page (0 # 64) → AllocatorWord s medium_spare (0 # 64) →
+    (a : Bits 64) → 0x460000 ≤ toNat a → toNat a + 2104 ≤ toNat (s.sp - 5632 # 64) →
+    ((t : LinuxState) → LocalMmap t → Free t a arena_bytes) →
+    (t : LinuxState) × MediumMmap t ×
+    ((first : Bits 64) → Free t first segment_bytes → 0 < toNat first → 0 < remainder first →
+        (retry : LinuxState) ×
+        ((second : Bits 64) → Free retry second (pages k64 (request_bytes + remainder first)) →
+            0x4383f0 ≤ toNat second → remainder second ≡ 0 →
+            toNat second + 640 ≤ toNat (s.sp - 880 # 64) →
+            (out : LinuxState) × (events : List KernelEvent) ×
+            ProcSteps (singleProcWith mask s) events (singleProcWith mask out) × FallbackCallerRestored s out second))
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-perm cellPerm
+first_fallback_returns_allocated_block l ok mask s text pc live page link size alignment frame initial_tls tp
+    local_spare id_slot_value page_spare retry_spare a above below admits =
+    let limit = BitVec.toNat_lt s.sp in
+    let bottom = s.sp - 5632 # 64 in
+    let upper : s.sp - 208 # 64 ≡ bottom + 5424 # 64 =
+        BitVec.ext _ _ (grind only (frame.room, limit)) in
+    let entry_frame : ArenaFrame s = record {
+        aligned = frame.aligned; room = omega frame.room; guard = grind only (frame.room, frame.guard, limit);
+        writable = λ i small. ap (λ b. Mem-perm s.mem (b + i # 64)) upper ∙
+            ap (Mem-perm s.mem) (add_add bottom 5424 i) ∙ frame.writable (5424 + i) (omega small);
+    } in
+    let (entry, native, called) = fallback_calls_arena {svc = NoSvc} l ok s text pc live size alignment entry_frame in
+    let sp = called.stack in
+    let start = ap toNat sp in
+    let constructor_bottom : entry.sp - 5424 # 64 ≡ bottom =
+        BitVec.ext _ _ (grind only (start, frame.room, limit)) in
+    let code : TextIntact l entry = λ b lo hi. called.outside b
+        (grind only (hi, frame.room, limit, BitVec.toNat_lt b)) ∙ text b lo hi in
+    let lower_stack : LocalArenaFrame entry (0 # 64) = record {
+        aligned = grind only (start, frame.room, limit, frame.aligned);
+        room = grind only (start, frame.room, limit);
+        guard = grind only (ap toNat constructor_bottom, ap toNat called.stack_limit, frame.guard);
+        writable = λ i small. called.permissions (entry.sp - 5424 # 64 + i # 64) ∙
+            ap (λ b. Mem-perm s.mem (b + i # 64)) constructor_bottom ∙ frame.writable i (omega small);
+        spare_access = λ i small. called.permissions (spare_slot + i # 64) ∙ local_spare.writable i small;
+        spare_word = read64_agree entry.mem s.mem spare_slot (λ i small.
+            called.outside (spare_slot + i # 64) (grind only (small, frame.room, limit))) ∙ local_spare.word;
+    } in
+    let caller : InitStack entry 208 = record {
+        aligned = lower_stack.aligned; room = omega lower_stack.room;
+        roof = grind only (start, frame.room, limit);
+        writable = λ i small. called.permissions (entry.sp + i # 64) ∙
+            ap (λ b. Mem-perm s.mem (b + i # 64)) sp ∙ entry_frame.writable i small;
+    } in
+    let stable_word = λ (address value : Bits 64) (bound : toNat address + 8 ≤ 0x490000) (input : AllocatorWord s address value).
+        let preserved = λ (i : ℕ) (small : i < 8). called.outside (address + i # 64)
+            (grind only (small, bound, frame.room, limit)) in
+        let remaining : AllocatorWord entry address value = record {
+            writable = λ i small. ap cellPerm (preserved i small) ∙ input.writable i small;
+            word = read64_agree entry.mem s.mem address preserved ∙ input.word;
+        } in remaining in
+    let next_id = stable_word id_slot (1 # 64) omega id_slot_value in
+    let next_page = stable_word spare_page (0 # 64) omega page_spare in
+    let next_retry = stable_word medium_spare (0 # 64) omega retry_spare in
+    let stable_tls = λ (i : ℕ) (small : i < 70). called.outside (0x47eff0 # 64 + i # 64)
+        (grind only (small, frame.room, limit)) in
+    let tls_cells = λ (off : ℕ) (i : ℕ) (small : off + i < 70).
+        ap entry.mem.cells (add_add (0x47eff0 # 64) off i) ∙ stable_tls (off + i) small ∙
+        ap s.mem.cells (sym (add_add (0x47eff0 # 64) off i)) in
+    let tls_ready : InitialStartupTls entry = record {
+        writable = λ i small. ap cellPerm (stable_tls i small) ∙ initial_tls.writable i small;
+        head_empty = read64_agree entry.mem s.mem (0x47f000 # 64) (λ i small. tls_cells 16 i (omega small)) ∙ initial_tls.head_empty;
+        state_zero = read32_cells_agree entry.mem s.mem (0x47f030 # 64) (λ i small. tls_cells 64 i (omega small)) ∙ initial_tls.state_zero;
+        flags_zero = read16_cells_agree entry.mem s.mem (0x47f034 # 64) (λ i small. tls_cells 68 i (omega small)) ∙ initial_tls.flags_zero;
+    } in
+    let (t, req, next) = first_arena_and_retry_return_through_fallback l ok mask entry code called.pc called.running lower_stack
+        (ap (λ o. o.page) called.os ∙ page) called.link next_id.writable next_id.word called.count caller called.requested_align
+        (called.saved_regs link) tls_ready (called.tp ∙ tp)
+        next_page.writable next_page.word next_retry.writable next_retry.word a above
+        (subst (λ b. toNat a + 2104 ≤ toNat b) (sym constructor_bottom) below) admits in
+    let head = (lift_pure_running mask native called.running).1 in
+    let arena_bound : entry.sp - 672 # 64 ≡ s.sp - 880 # 64 =
+        BitVec.ext _ _ (grind only (start, frame.room, limit)) in
+    let original = called.original link in
+    (t, req, λ first free positive unaligned.
+        let (retry, tail) = next first free positive unaligned in
+        (retry, λ second admitted above_image aligned under_stack.
+            let (q, _, finish, returned) = tail second admitted above_image aligned
+                (subst (λ b. toNat second + 640 ≤ toNat b) (sym arena_bound) under_stack) in
+            (q, _, procSteps_trans head finish, record {
+                pc = returned.pc; running = returned.running; value = returned.value;
+                stack = returned.stack ∙ ap (λ b. b + 208 # 64) sp ∙ BitVec.ext _ _ (grind only (frame.room, limit));
+                x19 = returned.x19 ∙ original.x19; x20 = returned.x20 ∙ original.x20; x21 = returned.x21 ∙ original.x21;
+                x22 = returned.x22 ∙ original.x22; x23 = returned.x23 ∙ original.x23; x24 = returned.x24 ∙ original.x24;
+                x25 = returned.x25 ∙ original.x25; x26 = returned.x26 ∙ original.x26; x27 = returned.x27 ∙ original.x27;
+                x29 = returned.x29 ∙ original.x29; writable_block = returned.writable_block;
+                destructor_head = returned.destructor_head; destructor_entry = returned.destructor_entry;
+                destructor_arg = returned.destructor_arg;
+            })))

@@ -728,6 +728,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedStartupTls.load_and_install_main_tls \
     --show ZipGraceChecksumBlock.FixedFallbackFlow.preserves_initial_startup_tls \
     --show ZipGraceChecksumBlock.FixedFallbackFlow.continues_fallback_after_saved_block \
+    --show ZipGraceChecksumBlock.FixedFallbackFlow.first_arena_and_retry_return_through_fallback \
+    --show ZipGraceChecksumBlock.FixedFallbackFlow.first_fallback_returns_allocated_block \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \
