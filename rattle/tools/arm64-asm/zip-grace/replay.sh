@@ -429,4 +429,12 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredBlockGeometry.low_header_from_first_byte \
     --show ZipGraceChecksumBlock.StoredBlockGeometry.stored_kind_from_first_byte \
     --show ZipGraceChecksumBlock.StoredBlockRefinement.completed_stored_block_refines_codec \
+    --show ZipGraceChecksumBlock.FixedTablesEntry.calls_fixed_table_constructor \
+    --show ZipGraceChecksumBlock.FixedTableConstructor.enters_table_constructor \
+    --show ZipGraceChecksumBlock.FixedTableConstructor.fixed_table_path_calls_empty_builder \
+    --show ZipGraceChecksumBlock.EmptyTableBuilderEntry.enters_empty_table_builder \
+    --show ZipGraceChecksumBlock.EmptyTableWeights.calls_zero_tail \
+    --show ZipGraceChecksumBlock.EmptyTableWeights.zeroes_weights \
+    --show ZipGraceChecksumBlock.EmptyTableWeights.builder_zeroes_weights \
+    --show ZipGraceChecksumBlock.FixedTableInitialization.fixed_table_path_zeroes_weights \
     "$ANTT_CACHE_DIR"

@@ -240,7 +240,14 @@ byte-specific proofs and rerun the native tests on the new file.
    refill state and preserves the input byte list. These results
    retain the incoming buffer, placement, bounds and phase premises.
    Discharging those premises for arbitrary sequences of blocks and
-   checking the Huffman bodies remain open. The linked `checksum::block` routine now has an entry-to-return proof for
+   checking Huffman decoding remain open. The fixed-Huffman branch,
+   when its tables are absent, now has a linked proof through the first
+   table constructor and nested empty-table builder. It checks the two
+   stack guards and proves that the first 288-byte scratch array is
+   zeroed by the linked repeat routine. It takes writable stack space
+   for both frames and their stack-limit bounds as premises. The later
+   initialization and population of the tables remain open.
+   The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
    stack pointer. The proof assumes a writable stack and an input slice
