@@ -23,7 +23,7 @@ separate steps and do not issue a new syscall.
 
 The optional mixed fixture applies this rule to the actual checked
 trace and its alternate startup trap. The immediate-EOF proof applies
-it from the decoder's return to process exit. These proofs retain the
+it from the reached anonymous input mmap request to process exit. These proofs retain the
 respective fixture premises and cover the constructed traces.
 
 ## Open acceptance test

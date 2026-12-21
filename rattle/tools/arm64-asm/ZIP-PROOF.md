@@ -1796,8 +1796,9 @@ process step. On the selected mixed run, the existing proof of no
 spawn events and the reached exit or modeled startup trap together
 exclude native `clone` and `clone3` requests. An unmodelled syscall
 would enter a terminal fault that cannot lead to either outcome.
-On immediate EOF the same adapter checks the native cleanup
-suffix from decoder return through status 2. Coverage of raw
+On immediate EOF the same adapter now covers the native execution
+from the input mmap request through the blocking EOF exchange,
+decoder rejection, release, and status 2. Coverage of raw
 thread-creation requests across every possible execution remains
 open.
 [Native syscall proof](zip-grace/NATIVE-ATTEMPTS.md) · [Mixed replay](zip-grace/fixture/mixed-linux-audit.txt)
