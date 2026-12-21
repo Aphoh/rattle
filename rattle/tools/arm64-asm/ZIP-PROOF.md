@@ -458,8 +458,15 @@ byte-specific proofs and rerun the native tests on the new file.
    57,344-byte block recorded in the fallback result slot. This trace
    assumes the initial protected globals and guarded stack, an admitted
    first arena below the stack, and the existing two medium mapping
-   placement premises. The fallback's TLS registration and return
-   still need to be composed.
+   placement premises. A separate TLS trace starts at that result slot
+   and reaches the first destructor-registration branch at `0x421f94`.
+   It checks the store of the arena pointer through TPIDR_EL0, the
+   registration flag and destructor address, and the initial-status
+   branch. It preserves the fallback result word and memory permissions.
+   The trace assumes its writable TLS range below the guarded stack
+   and a zero initial registration state. Deriving those TLS premises
+   across the allocator, installing the destructor, and composing the
+   fallback return remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
