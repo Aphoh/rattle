@@ -253,9 +253,11 @@ byte-specific proofs and rerun the native tests on the new file.
    stores into the 1,552-byte stack `Code`. It checks the five packed
    arrays against the same MIR locals and the zero symbols field.
    The proofs take writable stack space and stack-limit bounds as
-   premises. The remaining `Table::new` work includes the step arrays,
-   aggregate return, and relation to their MIR values. Populating and
-   using the decoding tables are still open.
+   premises. A separate native theorem checks the first `Step`
+   seed and all 2,048 repeated entries, including preservation of
+   the stack `Code` object. The next `Table::new` steps include the
+   second array, aggregate return, and the link from those bytes to
+   their MIR values. Populating and using the decoding tables are open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

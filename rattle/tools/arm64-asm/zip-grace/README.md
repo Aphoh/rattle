@@ -266,8 +266,9 @@ theorems and assumes mapped writable stack space below both new frames.
 The replay re-quotes the optimized `Table::new` MIR and checks each native
 scratch byte against the denoted value of the corresponding MIR array.
 It also checks the five packed arrays and zero symbols field in the stack
-`Code` object. The outer `Table` result and decoding table population
-remain open.
+`Code` object and independently follows the first native `Step` array
+from its seed to all 2,048 entries. The outer `Table` result and decoding
+table population remain open.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer

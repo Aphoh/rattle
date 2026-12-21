@@ -463,4 +463,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.TablePackCode.packs_code \
     --show ZipGraceChecksumBlock.TablePackedRefinement.packed_arrays_match_mir \
     --show ZipGraceChecksumBlock.TablePackedRefinement.assembled_code_arrays_refine_mir \
+    --show ZipGraceChecksumBlock.TableStepSeed.builds_step_seed \
+    --show ZipGraceChecksumBlock.TableStepRepeatCall.calls_step_repeat \
+    --show ZipGraceChecksumBlock.TableStepRepeatRun.initializes_steps \
+    --show ZipGraceChecksumBlock.TableStepRepeatRun.first_step_array \
     "$ANTT_CACHE_DIR"
