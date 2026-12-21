@@ -439,6 +439,10 @@ ANTT
             printf '%s\n' 'pub mod MixedReservedLayout' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedReservedLayout use cold_mappings_give_warm_layout' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedReservedLayout.cold_mappings_give_warm_layout
+            cp "$checker/fill-last/MixedReservedExit.antt" "$project/src/"
+            printf '%s\n' 'pub mod MixedReservedExit' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReservedExit use launch_runs_mixed_fixture_serially' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReservedExit.launch_runs_mixed_fixture_serially
             cp "$checker/fill-last/MixedLaunchSerial.antt" "$project/src/"
             printf '\npub mod MixedLaunchSerial\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedLaunchSerial use serial_mixed_launch_through_input' >> "$project/src/CheckerAudit.antt"
@@ -584,8 +588,42 @@ jobs=${ANTT_JOBS:-4}
 # AnTT does not store the single target file in the cache. Import the checked
 # modules from a separate target so that the kernel replay can find them.
 antt check -j "$jobs" src/CheckerAudit.antt
-if ! antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string "$@" \
-    "$ANTT_CACHE_DIR" > "$work/audit"; then
+# The incremental cache can also contain objects for earlier proof sources.
+# Follow the current frontend report so the kernel checks only this closure.
+antt report --no-advice src/CheckerAudit.antt > "$work/dependencies.json"
+python3 -B - "$work/dependencies.json" "$ANTT_CACHE_DIR" "$work/kernel" <<'PYKERNEL'
+import errno
+import json
+from pathlib import Path
+import os
+import sys
+
+report_path, cache, target = map(Path, sys.argv[1:])
+report = json.loads(report_path.read_text())
+if report["verdict"] != "accepted":
+    raise SystemExit(f'AnTT rejected the audit target: {report["verdict"]}')
+target.mkdir()
+for module in report["modules"]:
+    name = module["name"] + ".oantt"
+    source = cache / name
+    if not source.is_file():
+        raise SystemExit(f"Missing current AnTT object: {source}")
+    try:
+        os.link(source, target / name)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        (target / name).symlink_to(source)
+PYKERNEL
+
+# Keep the kernel status while discarding printed dependency term bodies.
+(
+    result=0
+    antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string "$@" \
+        "$work/kernel" 2>&1 || result=$?
+    printf '%s\n' "$result" > "$work/kernel.exit"
+) | awk '/^(kernel:|checked:|native extensions enabled:|-- it rests on |passed$|missing:|error:|cannot|unknown)/' > "$work/audit"
+if [ "$(cat "$work/kernel.exit")" != 0 ]; then
     tail -30 "$work/audit"
     exit 1
 fi

@@ -1600,3 +1600,33 @@ Both kernels accepted 124,923 items and 1,251 named axiom-free audits
 in the main replay. The optional mixed and thread replay accepted
 110,922 items and 87 named axiom-free audits. Both used the fixed ELF
 from the native Grace receipt.
+
+## Conditional launch-to-exit proof for mixed input
+
+The mixed fixture theorem links the original ELF launch through the
+native mixed fixed and stored blocks, trailer check, stdout handling,
+input and output destructors, and the process exit. Its runtime
+conclusion agrees with the existing codec on the fixture's five zero
+bytes. The theorem proves that every step of the constructed execution
+belongs to one registered actor. Its premises still select launch
+stack and guard bounds, allocation placements, and stdout behavior,
+and require evidence for the saved caller and allocator resources at
+the reached cleanup states.
+
+The required fixed-code data now follows from the exact ELF's mapped
+read-only segment and preservation across every modeled process step.
+The dynamic HCLEN proof handles the admission or rejection decision for
+both the wide and short readers. Its guarded stack and original split
+count words now flow from the length-loop entry all the way to the
+linked literal code-set handoff. The short-read backing at each
+reachable call remains explicit.
+
+The optional checker can reuse the elaboration cache. It selects the
+current import closure from the frontend report and checks those exact
+objects in both kernels. The replay streams the named axiom receipts.
+
+The main replay accepted 124,996 items and 1,260 named axiom-free
+audits. The optional replay accepted 110,961 items and 88 named
+axiom-free audits. Both checked the same fixed ELF used for the native
+Grace fixtures. Whole-program thread exclusion and the full
+decompression contract remain open.

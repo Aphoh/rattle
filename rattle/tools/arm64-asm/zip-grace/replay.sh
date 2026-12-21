@@ -935,9 +935,16 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenShortLengthLoop.advances_short_hclen_length_iteration \
     --show ZipGraceChecksumBlock.DynamicHclenMixedLengthLoop.runs_mixed_hclen_length_loop_with_fuel \
     --show ZipGraceChecksumBlock.DynamicHclenMixedLengthLoop.runs_mixed_hclen_length_loop \
+    --show ZipGraceChecksumBlock.DynamicHclenWideLengthDecision.decides_wide_hclen_length_iteration \
+    --show ZipGraceChecksumBlock.DynamicLengthShortInvalid.rejects_invalid_resolved_hclen_run \
     --show ZipGraceChecksumBlock.DynamicHclenLengthsCall.calls_tables_set_after_hclen_lengths \
     --show ZipGraceChecksumBlock.DynamicHclenMixedExit.completed_dynamic_lengths_call_literal_code \
     --show ZipGraceChecksumBlock.DynamicHclenMixedExit.mixed_dynamic_lengths_call_literal_code_or_reject \
+    --show ZipGraceChecksumBlock.DynamicHclenLoopFrame.kept_hclen_caller_word \
+    --show ZipGraceChecksumBlock.DynamicHclenLoopFrame.kept_hclen_code_call_stack \
+    --show ZipGraceChecksumBlock.DynamicHclenLoopFrame.short_stack_covers_hclen_code_call \
+    --show ZipGraceChecksumBlock.DynamicHclenMixedLengthLoop.runs_mixed_hclen_length_loop_with_frame \
+    --show ZipGraceChecksumBlock.DynamicHclenMixedExit.mixed_dynamic_lengths_call_literal_code_with_initial_backing \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.successful_codec_admits_hclen_symbol \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.hands_off_short_hclen_length_iteration \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.finishes_hclen_length_loop \
@@ -1290,6 +1297,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedColdFullRights.cold_heap_below_reserve \
     --show ZipGraceChecksumBlock.MixedColdLaunch.launch_calls_cold_medium_reserving \
     --show ZipGraceChecksumBlock.MixedColdOrigin.medium_entry_reaches_cold_output_with \
+    --show GraceZipWholeSvc.Preserve.process_trace_keeps_frozen \
+    --show ZipGraceChecksumBlock.FixedDataFromLaunch.linked_fixed_data_from_launch \
     --show ZipGraceChecksumBlock.MixedReservedLaunch.launch_reaches_reserved_cold_output \
     --show ZipGraceChecksumBlock.MixedColdSeparation.cold_output_mapping_order \
     --show ZipGraceChecksumBlock.MixedReservedLaunch.launch_reaches_reserved_warm_entry \
