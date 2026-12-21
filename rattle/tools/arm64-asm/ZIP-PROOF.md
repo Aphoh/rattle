@@ -1867,6 +1867,53 @@ the trap with matching process state. The launch theorem joins this
 reply directly to the checked entry path.
 [First limit reply replay](zip-grace/fixture/grace-first-limit-reply-replay.log)
 
-The integrated replay checked 143,002 items in both kernels and audited
-21 changed roots with no axioms. The optional mixed-process replay
-checked 112,046 items and audited 105 roots with no axioms.
+The startup simulation follows the first size reply through the
+runtime's stack-default update and return to `_start`. It then
+uses the same pure-step adapter for argument setup at the linked
+`__rt_find_top` entry. The continuation still needs the argument
+and environment loops, TLS initialization, and the remaining
+runtime services composed through main entry.
+[Return replay](zip-grace/fixture/grace-shared-return-from-limit-replay.log)
+
+The optimizer behavior theorem now takes the mapping budget explicitly.
+The 4 KiB entry point still passes the existing optimizer regression
+suite. Grace uses the same theorem at 64 KiB with the maximum mapping
+request supplied as a model parameter. The concrete single replacement
+still checks directly. The full pre- and post-optimization relation
+still requires the other row proofs and an instance map.
+[64 KiB optimizer replay](zip-grace/fixture/grace-optimizer-mapping-replay.log) ·
+[4 KiB optimizer regression](zip-grace/fixture/optimizer-4k-regression-replay.log)
+
+The refill callee's entry check uses the shared `IsCall` and ABI
+argument witnesses to derive writable private stack space. It checks
+the six actual instructions at the linked entry through the guard and
+exposes the caller's saved x19, x20, x29, and return address. The
+`Implements` composition still requires the body and return
+certificates after the guard. The result applies at any admitted
+caller of this compiled function.
+[Refill callee replay](zip-grace/fixture/grace-refill-callee-replay.log)
+
+The native registration theorem derives a second single-thread fact
+from absence of clone attempts. For any finite trace from the frozen
+launch with no such attempts, the thread table has one entry,
+the next thread ID remains 2, and only scheduling slot zero can be
+selected. The proof checks each of the 23 native step constructors.
+The universal launch proof still needs to supply absence of thread
+attempts and the linked source simulation.
+[Single-registration replay](zip-grace/fixture/grace-single-registration-replay.log)
+
+The same-prefix branch now checks reuse of an already allocated
+long subtable through the descriptor and sorted-code reads. The
+linked packing loop has a separate proof through its first physical
+replica write. The two concrete fixture codes share root index 2047
+and select neighboring entries. The fixture-specific connection
+through the native Numbers branch and the general table invariants
+for allocation ownership, replica coverage, and rank progress
+remain open. [Reuse and replica replay](zip-grace/fixture/dynamic-long-reuse-and-replica-replay.log)
+
+The integrated checkpoint replayed 143,352 items in both AnTT kernels.
+All 41 audited changed declarations reported no axioms. The separate
+mixed-input replay checked 112,066 items and reported no axioms for 105
+named declarations. Both used the fixed ELF above.
+[Integrated replay](zip-grace/replay.log) ·
+[Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)
