@@ -413,10 +413,13 @@ byte-specific proofs and rerun the native tests on the new file.
    empty queue head from the arena, then checks the two segment
    links and the queue head store through `0x42d334`. The
    attachment epilogue is checked separately with its explicit
-   saved-register and stack premises. Page-owner assignment,
-   page-bin insertion, the connection to the attachment return,
-   whole-process thread exclusion and Huffman composition remain
-   open.
+   saved-register and stack premises. The composed process
+   proceeds through the `was_free` flag and second linked
+   `STLR`, at `0x42d36c`. It derives the owner ID and writes
+   that ID to the page owner word using the same checked
+   single-CPU release rule as the segment owner. The page-bin
+   insertion, connection to the attachment return, whole-process
+   thread exclusion and Huffman composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
