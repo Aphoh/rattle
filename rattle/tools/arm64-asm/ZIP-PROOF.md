@@ -2185,10 +2185,18 @@ the native table backed by the canonical codec invariant. For widths
 address or advance the exhausted width. The word preparation preserves
 table ownership and writes the wire word and root index in the two
 expected stack slots. The codec proof classifies the root entry as
-empty or an already allocated subtable link. Repeating insertion over
-all ranks and connecting the returned tables to the decoder are
-still open.
-[Long-width control replay](zip-grace/replay.log)
+empty or an already allocated subtable link.
+
+Starting at the native width-12 rank test with a canonical distance
+alphabet of at most 30 symbols and a matching prefix already built,
+the checked loop processes every remaining rank through width 15.
+Both insertion branches preserve the frame permissions and distance
+descriptor needed by the next iteration. At the actual epilogue
+entry, the native table agrees with a table satisfying the existing
+codec `Filled` contract. The short-root completion still needs to
+supply the initial prefix invariant, and the caller must carry the
+returned table into decoding.
+[Long-distance width-loop replay](zip-grace/replay.log)
 
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
