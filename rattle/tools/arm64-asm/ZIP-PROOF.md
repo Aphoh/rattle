@@ -374,8 +374,14 @@ byte-specific proofs and rerun the native tests on the new file.
    offsets at 512 KiB intervals, advances the index to four, and
    reaches the loop exit at `0x42cef8`. The composed process proof
    supplies the loop's memory permissions and live-register values
-   from the checked runtime prefix. Returning the allocation and
-   composing Huffman decoding remain open.
+   from the checked runtime prefix. It now derives the outer saved
+   registers from the linked prologue, preserves their stack words
+   through the mappings and page writes, and restores them at the
+   linked return to `rt_f36` at `0x4261a8` with the initialized
+   segment pointer in `x0`. The two medium runtime functions share
+   one checked epilogue proof. Attaching the segment to the arena,
+   returning the allocation, and composing Huffman decoding remain
+   open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
