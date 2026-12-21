@@ -2252,9 +2252,17 @@ rejection continuations. On acceptance, it derives both valid code
 spaces and the sorted distance fields, then proves the native execution
 through the table fills to the symbol decoder. The returned literal
 metadata, end-of-block byte, backed frames, and decoder input slots
-remain premises. The rejection continuations still need to be traced
-to their decoder result.
+remain premises.
 [Native format guard replay](zip-grace/replay.log)
+
+For rejected table shapes, both native continuations set the return
+flag to zero and use the same stack-restoration proof as the successful
+fill. The decoder reads that flag and reaches its invalid-block
+result at `0x41b778`, with failure tag 1 and invalid reason 0.
+This proves the decoder's error state from the distance-code return
+under the same guard-read and frame premises. The external error return
+and cleanup still need to be joined.
+[Dynamic table rejection replay](zip-grace/replay.log)
 
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned

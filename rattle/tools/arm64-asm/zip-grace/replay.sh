@@ -84,6 +84,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-literal-fill-and-lo
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-literal-table-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-tables-to-symbols.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-decoded-table-guards-match-codec.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-table-rejection.patch"
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongRankGate\npub mod LongRankWord\npub mod LongWidthAdvance\npub mod LongRankControl\npub mod LongRootChoice\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceRankStep\npub mod LongDistanceWidthLoop\npub mod LongDistanceAllWidths\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -93,6 +94,7 @@ printf 'pub mod DecodedLiteralShortFill\npub mod LongNumbersCheck\npub mod LongN
 printf 'pub mod DecodedCodecFillReturn\npub mod DecodedLiteralComplete\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedFillPair\npub mod DecodedPairToSymbols\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedTableGuardContract\npub mod DecodedTablesFromReturn\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicTablesRejected\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1182,6 +1184,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedDistanceCodeCall.tables_set_calls_distance_slice_code_set \
     --show ZipGraceChecksumBlock.FixedTablesSetReturn.returns_true_after_table_fills \
     --show ZipGraceChecksumBlock.DynamicSymbolsCall.calls_dynamic_symbols_after_tables_success \
+    --show ZipGraceChecksumBlock.FixedTablesSetReturn.returns_after_tables_result \
+    --show ZipGraceChecksumBlock.DynamicSymbolsCall.loads_table_tag32 \
+    --show ZipGraceChecksumBlock.DynamicTablesRejected.reports_dynamic_table_error \
+    --show ZipGraceChecksumBlock.DynamicTablesRejected.rejects_tables_after_decoded_code_returns \
     --show ZipGraceChecksumBlock.DynamicTablesToSymbols.returns_dynamic_tables_to_symbols \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.successful_codec_admits_hclen_symbol \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.hands_off_short_hclen_length_iteration \
