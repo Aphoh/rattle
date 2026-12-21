@@ -877,15 +877,13 @@ below it and above read-only data. The mathematical totals are 288 and 32 symbol
 and 32,768 occupied slots in both cases.
 
 The 64 KiB loader theorem checks the 256 bytes at `0x4401f1` against the
-existing codec bit-reversal specification. For each of 288 literal/length
-symbols and 32 distance symbols, the one-iteration proof follows the linked
-loop from `0x41f8ec` back to that address. It uses the current canonical
-position, the measured first and used ranges, and the intact reversal table.
-It checks the sorted-symbol store, the bit-reversed canonical word store,
-and the incremented next position and index. A checked arithmetic lemma shows
-that distinct symbols use distinct positions. Loop induction, the connection
-from launch to this sorting state, populated decoder lookups, and the
-whole-ELF decompression theorem remain open.
+existing codec bit-reversal specification. The linked measurement and sorting
+proof starts at the fixed histogram at `0x41f7b8` with that table intact and
+reaches the callee epilogue at `0x41faa8`. It establishes the first and used
+ranges and the sorted symbol and bit-reversed word for every one of the
+288 literal/length symbols or 32 distance symbols, under the recorded memory
+premises. The actual callee return, connection from launch to this call,
+decoder lookups, and whole-ELF decompression remain open.
 
 ## Proof artifacts
 

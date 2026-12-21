@@ -778,6 +778,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodeSortPrefix.writes_fixed_sort_symbol \
     --show ZipGraceChecksumBlock.FixedCodeSortWire.computes_fixed_wire_word \
     --show ZipGraceChecksumBlock.FixedCodeSortIteration.sorts_one_fixed_symbol \
+    --show ZipGraceChecksumBlock.FixedCodeReverseTable.launch_has_reverse_table \
+    --show ZipGraceChecksumBlock.FixedCodeSortLoop.fixed_sorting_up_to \
+    --show ZipGraceChecksumBlock.FixedCodeSortExit.finishes_fixed_sorting \
+    --show ZipGraceChecksumBlock.FixedCodeMeasuredSorted.measures_and_sorts_fixed_code \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \
