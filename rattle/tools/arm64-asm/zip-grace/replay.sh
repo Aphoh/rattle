@@ -385,4 +385,10 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.ShortRefillRepeat.short_helper_zeroes_scratch \
     --show ZipGraceChecksumBlock.RefillProcess.process_fast_refill \
     --show ZipGraceChecksumBlock.RefillProcess.process_zeroes_short_scratch \
+    --show ZipGraceChecksumBlock.RefillJoin.enters_block_header \
+    --show ZipGraceChecksumBlock.DecodeBlockHeader.decodes_block_header \
+    --show ZipGraceChecksumBlock.HeaderDispatch.dispatches_block_type \
+    --show ZipGraceChecksumBlock.HeaderDispatch.marks_reserved_error \
+    --show ZipGraceChecksumBlock.JoinedBlockHeader.fast_refill_decodes_header \
+    --show ZipGraceChecksumBlock.JoinedBlockHeader.fast_refill_dispatches \
     "$ANTT_CACHE_DIR"

@@ -208,7 +208,11 @@ byte-specific proofs and rerun the native tests on the new file.
    call and return that zeroes all eight scratch bytes. Both the fast
    path and the helper's entry through scratch zeroing have Linux
    process traces with a single thread and no possible syscall.
-   Copying the remaining input and returning the new reader are open. The
+   Copying the remaining input and returning the new reader are open.
+   The fast refill continues through the three-bit block header and
+   the exact native dispatch to stored, fixed Huffman, dynamic Huffman,
+   or reserved-block handling. The reserved branch checks the error
+   flag and zero result length at the decoder error join. The
    linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
