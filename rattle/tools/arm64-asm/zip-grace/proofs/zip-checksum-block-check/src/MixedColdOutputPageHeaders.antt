@@ -5,7 +5,7 @@ from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use LinuxState
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
-from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, cellPerm, vmMetaUnit
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Perm-rw, cellPerm, vmMetaUnit
 from AArch64.Proofs.Mem use Outside, add_add
 from AArch64.State use Running
 from GraceZipElf.Fresh use image
@@ -16,6 +16,8 @@ use X86.Std.BitVec
 from std.Bool use true
 from std.List use List
 from std.Logic use ◌⊎◌, inl, inr
+from std.Option use some
+from ZipGraceChecksumBlock.FixedMediumMapCall use medium_spare
 from std.Path use ap, sym, ◌≡◌, ◌∙◌
 from ZipGraceChecksumBlock.FixedMediumFreePage use FreePageStack
 from ZipGraceChecksumBlock.FixedMediumMmap use mapped_bytes
@@ -36,6 +38,12 @@ pub record ColdPageHeaders (s q : LinuxState) (base arena : Bits 64) : Type 0 wh
     pub pc : q.pc ≡ 0x4261a8 # 64
     pub running : q.status ≡ Running
     pub base_arg : q.regs (0 # 5) ≡ base
+    pub entered : LinuxState
+    pub called : MixedOutputMediumCalled s entered arena
+    pub frame_pointer : q.regs (29 # 5) ≡ entered.regs (29 # 5)
+    pub constructor_frame : InitStack q 176
+    pub constructor_cells : (i : ℕ) → 80 ≤ i → i < 176 →
+        q.mem.cells (q.sp + i # 64) ≡ entered.mem.cells (entered.sp + i # 64)
     pub arena_reg : q.regs (20 # 5) ≡ arena
     pub bin : q.regs (24 # 5) ≡ 81 # 64
     pub bytes : q.regs (25 # 5) ≡ 20480 # 64
@@ -51,9 +59,13 @@ pub record ColdPageHeaders (s q : LinuxState) (base arena : Bits 64) : Type 0 wh
     pub payload_rights : (i : ℕ) → i < mapped_bytes → Mem-perm q.mem (base + i # 64) ≡ std.Option.some AArch64.Memory.Perm-rw
     pub frame : InitStack q 64
     pub child : FreePageStack q
+    pub segment_position : (toNat base + mapped_bytes + 224 ≤ toNat q.sp) ⊎ (toNat q.sp + 176 ≤ toNat base)
     pub position : (toNat base + 640 ≤ toNat (q.sp - 192 # 64)) ⊎ (toNat q.sp + 176 ≤ toNat base)
     pub roof : toNat base < 2 ^ 48
     pub above : 0x4383f0 ≤ toNat base
+    pub preserved : (b : Bits 64) → Mem-perm s.mem b ≡ some Perm-rw →
+        Outside (s.sp - 656 # 64) 656 b → Outside medium_spare 8 b →
+        (q.mem.cells b ≡ s.mem.cells b) × Outside base mapped_bytes b
 
 pub initializes_cold_bin81_page_headers :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
@@ -103,7 +115,7 @@ initializes_cold_bin81_page_headers l ok mask s entry t out base arena text call
             prepared.outside a (grind only safe) (grind only (lo, hi, loc, backing.backing.roof)) ∙
             ap out.mem.cells (to_old ∙ to_trap) ∙ mapped.cells (256 + i) omega (omega hi) ∙
             ap t.mem.cells to_outer ∙ caller.outer_cells i hi) in
-    let (_, q, _, epilogue, returned, pointer, q_stack, mem, arena_reg, bin_reg, bytes_reg, guard, _, intact, tp) =
+    let (_, q, _, epilogue, returned, pointer, q_stack, mem, arena_reg, bin_reg, bytes_reg, guard, fp_reg, intact, tp) =
         returns_from_medium_page {svc = NoSvc} l ok loop code_loop done.pc done.running base done.base frame saved in
     let final_mem = mem ∙ done.mem in
     let perm = λ (b : Bits 64). ap (λ m. Mem-perm m b) mem ∙ writable b in
@@ -126,6 +138,32 @@ initializes_cold_bin81_page_headers l ok mask s entry t out base arena text call
     let (_, tail) = lift_pure_running mask epilogue returned.running in
     (q, _, procSteps_trans setup (procSteps_trans run_loop tail), record {
         pc = returned.pc; running = returned.running; base_arg = pointer;
+        entered = entry; called = called; frame_pointer = fp_reg ∙ caller.outer_frame_pointer link;
+        constructor_frame = record {
+            aligned = grind only (ap toNat top, backing.backing.aligned, backing.backing.roof);
+            room = grind only (ap toNat top, backing.backing.room, backing.backing.roof);
+            roof = grind only (ap toNat top, backing.backing.roof);
+            writable = λ i small. ap (Mem-perm q.mem) (ap (λ a. a + i # 64) top ∙ add_add t.sp 480 i) ∙
+                word_rights (480 + i) omega (omega small);
+        };
+        constructor_cells = λ i lo hi.
+            let a = q.sp + i # 64 in
+            let position = ap toNat top in
+            let room = backing.backing.room in
+            let roof = backing.backing.roof in
+            let outer = ap toNat (called.stack ∙ sym (BitVec.ext q.sp (s.sp - 176 # 64)
+                (grind only (position, roof, room, ap toNat backing.stack, BitVec.toNat_lt s.sp)))) in
+            let safe : Outside base 640 a =
+                elim mapped.position [
+                    inl below ↦ grind only (below, hi, position, ap toNat mapped.upper, mapped.roof, roof)
+                  | inr above ↦ grind only (above, hi, position, ap toNat mapped.upper, mapped.roof, roof)
+                ] in
+            let addr = ap (λ b. b + i # 64) top ∙ add_add t.sp 480 i in
+            ap (λ m. m.cells a) final_mem ∙ headers_keep_cells start.mem base a mapped.roof safe ∙
+                prepared.outside a (grind only safe) (grind only (lo, hi, position, ap toNat mapped.upper, roof)) ∙
+                ap out.mem.cells addr ∙ mapped.cells (480 + i) omega (omega hi) ∙ ap t.mem.cells (sym addr) ∙
+                caller.outside a (grind only (outer, hi, position, room, roof)) (grind only (hi, position, room, roof)) ∙
+                ap entry.mem.cells (BitVec.ext a (entry.sp + i # 64) (grind only outer));
         arena_reg = arena_reg ∙ caller.outer_arena link ∙ called.arena;
         bin = bin_reg ∙ caller.outer_bin link ∙ called.bin;
         bytes = bytes_reg ∙ caller.outer_size link ∙ called.size;
@@ -162,5 +200,19 @@ initializes_cold_bin81_page_headers l ok mask s entry t out base arena text call
             inl before ↦ inl (grind only (ap toNat mapped.upper, ap toNat child, backing.backing.roof, before))
           | inr after ↦ inr (grind only (ap toNat mapped.upper, ap toNat top, backing.backing.roof, after))
         ];
+        segment_position = elim mapped.position [
+            inl before ↦ inl (grind only (ap toNat mapped.upper, ap toNat top, backing.backing.roof, before))
+          | inr after ↦ inr (grind only (ap toNat mapped.upper, ap toNat top, backing.backing.roof, after))
+        ];
         roof = mapped.roof; above = mapped.room;
+        preserved = λ b original outside spare.
+            let old = backing.outside b outside spare in
+            let prior : Mem-perm t.mem b ≡ some Perm-rw = ap cellPerm old ∙ original in
+            let keep = mapped.preserved b prior
+                (grind only (outside, ap toNat backing.stack, backing.backing.roof, BitVec.toNat_lt b)) in
+            let outside_headers : Outside base 640 b = grind only (keep.1, mapped.roof, BitVec.toNat_lt b) in
+            let spill : Outside (out.sp + 112 # 64) 8 b = grind only
+                (outside, ap toNat backing.stack, ap toNat mapped.upper, backing.backing.roof, BitVec.toNat_lt b) in
+            (ap (λ m. m.cells b) final_mem ∙ headers_keep_cells start.mem base b mapped.roof outside_headers ∙
+                prepared.outside b (grind only (outside_headers, mapped.roof, BitVec.toNat_lt b)) spill ∙ keep.0 ∙ old, keep.1);
     }, intact)

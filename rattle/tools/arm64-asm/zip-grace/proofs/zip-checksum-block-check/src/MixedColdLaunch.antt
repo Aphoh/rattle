@@ -1,0 +1,265 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The actual reached input and arena requests suffice. Carry the live
+-- input and its eventual empty release slot through the cold allocator.
+from AArch64.Linux.Abi use k64, sysinfo_size
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Free, LinuxState, readBytes, pages, x
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, startProcess
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Mem-readSized, Perm-rw, cellPerm, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_add
+from AArch64.Semantics use Steps
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from native.List use length
+from std.Bool use true
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedArenaId use id_slot
+from ZipGraceChecksumBlock.FixedArenaLocalOpen use spare_slot
+from ZipGraceChecksumBlock.FixedArenaMap use LocalMmap, mapped_bytes
+from ZipGraceChecksumBlock.FixedFallbackFlow use AllocatorWord
+from ZipGraceChecksumBlock.FixedFirstAllocatorFlow use FirstConstructorPreparedAt
+from ZipGraceChecksumBlock.FixedMediumMapCall use medium_spare
+from ZipGraceChecksumBlock.FixedMediumMmap use MediumMmap
+from ZipGraceChecksumBlock.FixedMediumMmapFlow use MediumMapCaller
+from ZipGraceChecksumBlock.FixedMediumRoute use MediumFrame
+from ZipGraceChecksumBlock.MixedColdOutputMmap use ColdOutputTrapFrame, cold_output_reaches_medium_mmap
+from ZipGraceChecksumBlock.MixedOutputMediumMapCall use MixedOutputMediumCalled
+from ZipGraceChecksumBlock.KeepSwap use slot_address
+from ZipGraceChecksumBlock.MixedColdArenaJoin use FirstColdArena
+from ZipGraceChecksumBlock.MixedColdBudget use ColdBudget, ColdCallerStack, Reaches, ShortBudget, classify_launch
+from ZipGraceChecksumBlock.MixedColdInitial use ColdWords, InitialPlacement, Positioned, launch_positions_cold_allocator
+from ZipGraceChecksumBlock.MixedColdPrefix use ColdPrefixResources
+from ZipGraceChecksumBlock.MixedColdSweepsArena use cold_decoder_calls_medium_constructor_at_request
+from ZipGraceChecksumBlock.MixedInputBacking use MappedInputHeader, WirePermissions, mapped_input_header
+from ZipGraceChecksumBlock.MixedInputLaunch use mixed_wire
+from ZipGraceChecksumBlock.TableInlineCopies use zero_word
+from ZipGraceHeapMapAny.Success use input_end, move_header
+from ZipGraceHeapMapFrame.LaunchPath use StartupTrap
+from ZipGraceHeapMapFrame.Platform use launch_platform
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use NoSvc, launch_mask, lift_pure_running
+from ZipGraceReadArgs.Process use read_span_agrees
+
+pub cold_resources :
+    (s : LinuxState) → ColdCallerStack s → ColdWords s → ColdPrefixResources s
+unfolding Mem-perm cellPerm Mem-read8 Mem-readSized BitVec.toNat BitVec.ofNat BitVec.add
+cold_resources s stack words =
+    let byte : (i : ℕ) → i < 70 → Mem-read8 s.mem (0x47eff0 # 64 + i # 64) ≡ 0 # 8 =
+        λ i small. rw (words.tls i small) refl in
+    record {
+        aligned = stack.aligned; room = stack.room; guard = stack.guard; writable = stack.writable;
+        tls_below = rw words.tp omega;
+        tls_cache = record {
+            aligned = stack.aligned; base = rw words.tp (omega stack.room);
+            stack = λ i small. rw words.tp (ap cellPerm (words.tls i (omega small)));
+            word = rw words.tp (zero_word s (0x47f008 # 64) (λ i small.
+                ap (Mem-read8 s.mem) (add_add (0x47eff0 # 64) 24 i) ∙ byte (24 + i) (omega small)));
+        };
+        spare_access = words.arena.writable; spare_empty = words.arena.word;
+    }
+
+pub record KeptInput (s : LinuxState) (base : Bits 64) : Type 0 where
+    pub header : MappedInputHeader s base
+    pub permissions : WirePermissions s base
+    pub bytes : readBytes s.mem base 17 ≡ mixed_wire
+    pub kept : AllocatorWord s (slot_address 16) (0 # 64)
+    pub offset : toNat base % 65536 ≡ 64
+
+pub record InputSpan (base : Bits 64) (P : Bits 64 → Type 0) : Type 0 where
+    pub header : (i : ℕ) → i < 8 → P (input_end base + i # 64)
+    pub wire : (i : ℕ) → i < 17 → P (base + i # 64)
+    pub kept : (i : ℕ) → i < 8 → P (slot_address 16 + i # 64)
+
+pub move_kept_input :
+    (s t : LinuxState) → (base : Bits 64) → KeptInput s base →
+    InputSpan base (λ a. t.mem.cells a ≡ s.mem.cells a) → KeptInput t base
+unfolding cellPerm Mem-perm
+move_kept_input s t base live cells = record {
+    header = mapped_input_header t base (move_header s t base live.header.mapped cells.header);
+    permissions = λ i small. ap cellPerm (cells.wire i small) ∙ live.permissions i small;
+    bytes = read_span_agrees t.mem s.mem base 17 cells.wire ∙ live.bytes;
+    kept = record {
+        writable = λ i small. ap cellPerm (cells.kept i small) ∙ live.kept.writable i small;
+        word = read64_agree t.mem s.mem (slot_address 16) cells.kept ∙ live.kept.word;
+    };
+    offset = live.offset;
+}
+
+pub record ProtectedInput (root q : LinuxState) (base arena : Bits 64) : Type 0 where
+    pub live : KeptInput q base
+    pub away : InputSpan base (λ b. Outside (root.sp - 6128 # 64) 6128 b × Outside arena 2104 b × Outside medium_spare 8 b)
+
+pub cold_constructor_preserves_input :
+    (l : Launch) → (root entry q : LinuxState) → (at : Positioned l root) → (arena : Bits 64) →
+    FirstColdArena l root entry arena → FirstConstructorPreparedAt entry q arena 81 →
+    ProtectedInput root q at.0.0.3 arena
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+cold_constructor_preserves_input l root entry q at arena first prepared =
+    let base = at.0.0.3 in
+    let cold = at.0.0.4 in
+    let words = at.0.1 in
+    let live : KeptInput root base = record {
+        header = cold.mapped.header; permissions = cold.mapped.permissions; bytes = cold.mapped.bytes;
+        kept = words.kept; offset = at.1;
+    } in
+    let bound = BitVec.toNat_lt root.sp in
+    let room = cold.stack.room in
+    let esp = first.miss.stack ∙ first.class.stack ∙ first.initial.stack ∙ first.prefix.sp in
+    let keep = λ (b : Bits 64) (clear : Outside (root.sp - 6128 # 64) 6128 b)
+        (spare : Outside spare_slot 8 b) (id : Outside id_slot 8 b) (rw_ : Mem-perm root.mem b ≡ some Perm-rw).
+        let kept = first.preserved b clear spare id rw_ in
+        let other : Outside (entry.sp - 960 # 64) 960 b =
+            grind only (clear, bound, room, ap toNat esp, BitVec.toNat_lt b) in
+        let result : (q.mem.cells b ≡ root.mem.cells b) × Outside arena 2104 b =
+            (prepared.protected b other kept.1 ∙ kept.0, kept.1) in result in
+    let h = live.header.mapped in
+    let head = λ (i : ℕ) (small : i < 8). keep (input_end base + i # 64) (cold.header i small)
+        (grind only (small, h.room, h.roof, live.offset)) (grind only (small, h.room, h.roof, live.offset))
+        (h.writable i small) in
+    let wire = λ (i : ℕ) (small : i < 17). keep (base + i # 64) (cold.separate i small)
+        (grind only (small, h.roof, live.offset)) (grind only (small, h.roof, live.offset))
+        (live.permissions i small) in
+    let slot = λ (i : ℕ) (small : i < 8). keep (slot_address 16 + i # 64)
+        (grind only (small, room, bound)) (grind only small) (grind only small)
+        (live.kept.writable i small) in
+    record {
+        live = move_kept_input root q base live (record {
+            header = λ i small. (head i small).0;
+            wire = λ i small. (wire i small).0;
+            kept = λ i small. (slot i small).0;
+        });
+        away = record {
+            header = λ i small. (cold.header i small, (head i small).1, grind only (small, h.room, h.roof, live.offset));
+            wire = λ i small. (cold.separate i small, (wire i small).1, grind only (small, h.roof, live.offset));
+            kept = λ i small. (grind only (small, room, bound), (slot i small).1, grind only small);
+        };
+    }
+
+abbrev pub ArenaPlacement : Launch → Type 0
+ArenaPlacement l =
+    (s : LinuxState) → Positioned l s → (events : List KernelEvent) →
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) s) →
+    (arena : Bits 64) × (0x460000 ≤ toNat arena) × (toNat arena + 2104 ≤ toNat (s.sp - 6128 # 64)) ×
+    ((req : LinuxState) → LocalMmap req → Steps NoSvc s req → Free req arena mapped_bytes)
+
+pub record MediumEntry (l : Launch) (q : LinuxState) : Type 0 where
+    pub root : LinuxState
+    pub entry : LinuxState
+    pub at : Positioned l root
+    pub arena : Bits 64
+    pub above : 0x460000 ≤ toNat arena
+    pub first : FirstColdArena l root entry arena
+    pub prepared : FirstConstructorPreparedAt entry q arena 81
+    pub text : TextIntact l q
+    pub input : ProtectedInput root q at.0.0.3 arena
+    pub tp : q.tpidrEl0 ≡ 0x47eff0 # 64
+
+pub launch_calls_cold_medium :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
+    ColdBudget l ok sysinfo size → InitialPlacement l → ArenaPlacement l →
+    Reaches l (λ q. MediumEntry l q ⊎ StartupTrap q)
+unfolding BitVec.toNat BitVec.ofNat
+launch_calls_cold_medium l ok sysinfo size budget place arena_at =
+    let mask = launch_mask l in
+    let (s, events, prefix, reached) = launch_positions_cold_allocator l ok sysinfo size budget place in
+    elim reached [
+      inr trapped ↦ (s, events, prefix, inr trapped)
+    | inl at ↦
+        let (arena, above, below, admits) = arena_at s at events prefix in
+        let cold = at.0.0.4 in
+        let words = at.0.1 in
+        let args = cold.mapped.args in
+        let resources = cold_resources s cold.stack words in
+        let platform = launch_platform l ok mask s events prefix in
+        let (entry, q, more, path, first, prepared, text) =
+            cold_decoder_calls_medium_constructor_at_request l ok mask s cold.mapped.text args.pc args.running
+                (args.args refl).0 (args.args refl).1 resources platform.0 words.identifier.writable words.identifier.word
+                arena above below admits words.page.writable words.page.word words.medium.writable words.medium.word in
+        (q, events ++ more, procSteps_trans prefix path, inl (record {
+            root = s; entry = entry; at = at; arena = arena; above = above; first = first; prepared = prepared; text = text;
+            input = cold_constructor_preserves_input l s entry q at arena first prepared;
+            tp = prepared.tp ∙ first.miss.tp ∙ first.class.tp ∙ first.initial.tp ∙ first.prefix.tp ∙ words.tp;
+        }))
+    ]
+
+pub record OutputMmap (l : Launch) (q : LinuxState) : Type 0 where
+    pub start : LinuxState
+    pub mapper : LinuxState
+    pub entry : MediumEntry l start
+    pub called : MixedOutputMediumCalled start mapper entry.arena
+    pub request : MediumMmap q
+    pub bytes : pages q.os.page (toNat (x q 1)) ≡ 0x200000
+    pub header : MediumMapCaller mapper q
+    pub frame : ColdOutputTrapFrame start q
+    pub text : TextIntact l q
+    pub input : ProtectedInput entry.root q entry.at.0.0.3 entry.arena
+    pub tp : q.tpidrEl0 ≡ 0x47eff0 # 64
+
+pub reached_medium_requests_output :
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → MediumEntry l s → s.os.page ≡ k64 →
+    (q : LinuxState) × Steps NoSvc s q × OutputMmap l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+reached_medium_requests_output l ok s entry page =
+    let prepared = entry.prepared in
+    let stack = prepared.lower in
+    let call = prepared.call in
+    let room = stack.room in
+    let roof = BitVec.toNat_lt s.sp in
+    let base = s.sp - 656 # 64 in
+    let higher : s.sp - 176 # 64 ≡ base + 480 # 64 = BitVec.ext _ _ (grind only (room, roof)) in
+    let outer : MediumFrame s = record {
+        aligned = stack.aligned; room = omega room; guard = grind only (stack.guard, room, roof);
+        writable = λ i small. ap (λ p. Mem-perm s.mem (p + i # 64)) higher ∙
+            ap (Mem-perm s.mem) (add_add base 480 i) ∙ stack.writable (480 + i) (omega small);
+    } in
+    let (m, q, path, called, request, bytes, header, frame, text) =
+        cold_output_reaches_medium_mmap {svc = NoSvc} l ok s entry.text call.pc call.running
+            entry.arena call.pointer call.bin call.first_page outer prepared.mapped prepared.separate
+            prepared.unfilled prepared.id prepared.plain room stack.guard stack.writable
+            prepared.medium_rws prepared.medium_empty page in
+    let root = entry.root in
+    let first = entry.first in
+    let esp = first.miss.stack ∙ first.class.stack ∙ first.initial.stack ∙ first.prefix.sp in
+    let kept = λ (a : Bits 64) (away : Outside (root.sp - 6128 # 64) 6128 a × Outside entry.arena 2104 a × Outside medium_spare 8 a).
+        frame.outside a (grind only (away.0, first.prefix.root_room, BitVec.toNat_lt root.sp, ap toNat esp, ap toNat prepared.stack,
+            BitVec.toNat_lt a)) away.2 in
+    let live = entry.input in
+    let next = move_kept_input s q entry.at.0.0.3 live.live (record {
+        header = λ i small. kept _ (live.away.header i small);
+        wire = λ i small. kept _ (live.away.wire i small);
+        kept = λ i small. kept _ (live.away.kept i small);
+    }) in
+    (q, path, record {
+        start = s; mapper = m; entry = entry; called = called; request = request; bytes = bytes; header = header;
+        frame = frame; text = text; input = record { live = next; away = live.away; }; tp = frame.tp ∙ entry.tp;
+    })
+
+pub launch_requests_cold_output :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
+    ColdBudget l ok sysinfo size → InitialPlacement l → ArenaPlacement l →
+    Reaches l (λ q. OutputMmap l q ⊎ StartupTrap q)
+launch_requests_cold_output l ok sysinfo size budget place arena_at =
+    let (s, events, prefix, reached) = launch_calls_cold_medium l ok sysinfo size budget place arena_at in
+    elim reached [
+      inr trapped ↦ (s, events, prefix, inr trapped)
+    | inl entry ↦
+        let platform = launch_platform l ok (launch_mask l) s events prefix in
+        let (q, path, request) = reached_medium_requests_output l ok s entry platform.0 in
+        let (more, next) = lift_pure_running (launch_mask l) path request.request.running in
+        (q, events ++ more, procSteps_trans prefix next, inl request)
+    ]
+
+pub launch_classifies_cold_output :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
+    InitialPlacement l → ArenaPlacement l →
+    Reaches l (λ q. (OutputMmap l q ⊎ StartupTrap q) ⊎ ShortBudget 6128 l q)
+launch_classifies_cold_output l ok sysinfo size place arena_at =
+    classify_launch 6128 l ok sysinfo size (OutputMmap l)
+        (λ budget. launch_requests_cold_output l ok sysinfo size budget place arena_at)

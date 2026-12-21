@@ -907,6 +907,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenReaderInit.initializes_hclen_reader_scratch \
     --show ZipGraceChecksumBlock.DynamicHclenFirstReaderEntry.enters_first_dynamic_hclen_iteration \
     --show ZipGraceChecksumBlock.DynamicHclenFirstWide.fills_and_reads_first_dynamic_hclen_wide \
+    --show ZipGraceChecksumBlock.DynamicHclenRunFields.computes_hclen_run \
+    --show ZipGraceChecksumBlock.DynamicHclenRunGuard.checks_first_hclen_run \
+    --show ZipGraceChecksumBlock.DynamicHclenRunResolve.launch_has_hclen_bases \
+    --show ZipGraceChecksumBlock.DynamicHclenRunResolve.resolves_first_dynamic_hclen_run \
+    --show ZipGraceChecksumBlock.DynamicHclenRunResolve.hclen_run_matches_input \
+    --show ZipGraceChecksumBlock.DynamicHclenFirstWide.fills_and_reads_first_dynamic_hclen_wide_with_frame \
+    --show ZipGraceChecksumBlock.DynamicHclenFirstWide.fills_and_checks_first_dynamic_hclen_wide_run \
     --show ZipGraceChecksumBlock.DynamicHclenRows.widening_preserves_hclen_rows \
     --show ZipGraceChecksumBlock.DynamicHclenRows.writing_hclen_symbol_extends_rows \
     --show ZipGraceChecksumBlock.DynamicHclenRows.hclen_ranges_empty_after_seven \
@@ -1237,8 +1244,17 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceReadArgs.DecodeStart.decoder_first_allocation \
     --show ZipGraceReadArgs.DecodeAlloc.decoder_calls_first_allocator \
     --show ZipGraceChecksumBlock.MixedWarmTableCopyReturn.warm_table_copy_and_return \
+    --show ZipGraceChecksumBlock.MixedColdOwnerQueue.cold_first_page_joins_arena_queue \
+    --show ZipGraceChecksumBlock.MixedColdPageOwner.activates_cold_queue_page \
+    --show ZipGraceChecksumBlock.FixedMediumQueueChoice.inserts_into_empty_medium_page_bin_at \
+    --show ZipGraceChecksumBlock.MixedColdBinReturn.returns_cold_bin81_page \
     --show ZipGraceChecksumBlock.MixedColdOwnerAttach.cold_first_page_publishes_mapped_owner \
     --show ZipGraceTls.tls_bss_cells \
+    --show ZipGraceChecksumBlock.MixedColdPageLaunch.reached_output_takes_page \
+    --show ZipGraceChecksumBlock.MixedColdPageLaunch.launch_queues_cold_output \
+    --show ZipGraceChecksumBlock.MixedColdConstructorLaunch.launch_reaches_cold_refill \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.allocates_first_block_from_constructed_page_for \
+    --show ZipGraceChecksumBlock.MixedColdLaunch.launch_classifies_cold_output \
     --show ZipGraceChecksumBlock.MixedColdInitial.launch_initializes_cold_allocator \
     --show ZipGraceChecksumBlock.MixedWarmUnlinkToTable.warm_unlink_returns_owned_table \
     --show ZipGraceChecksumBlock.MixedWarmTableOwnership.keeps_warm_table_owner_and_use \

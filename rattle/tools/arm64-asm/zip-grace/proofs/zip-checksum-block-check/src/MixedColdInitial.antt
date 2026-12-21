@@ -4,12 +4,12 @@
 from AArch64.Linux.Abi use k64, pageBytes, sysinfo_size
 from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Load use Launch, cell, launchOk, pageDown, segCell, start
-from AArch64.Linux.Process use LinuxState, pages
-from AArch64.Linux.Threads use procSteps_trans
+from AArch64.Linux.Process use Free, LinuxState, pages
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, startProcess, singleProcWith, procSteps_trans
 from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, cellPerm, vmMetaUnit
 from GraceZipElf.Fresh use image, image_of, launch, launch_ok, parsed, segment_of
 from GraceZipElf.Raw use file, packed_at, raw_byte
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌%◌
 from X86.Base.Bits use Bits, toNat
 from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use X86.Std.BitVec
@@ -29,12 +29,17 @@ from ZipGraceChecksumBlock.KeepSwap use slot_address
 from ZipGraceChecksumBlock.MixedColdBudget use ColdBudget, ColdReached, Placement, Reaches, ShortBudget, classify_launch, cold_stack_at_allocator
 from ZipGraceChecksumBlock.MixedDecoderBudget use backed_request_enters_mixed_decoder_stack_low
 from ZipGraceChecksumBlock.MixedInputBacking use mapped_allocator_from_input
-from ZipGraceFirstHeapMap use frame_size, initial_gate_byte
+from ZipGraceProcessStartup use launch_mask
+from ZipGraceHeapMapAny.Placement use admitted_alignment
+from ZipGraceFirstHeapMap use request_bytes, frame_size, initial_gate_byte
 from ZipGraceHeapMapFrame.DecoderBudget use InitialHeap, decoder_from_reserve, launch_prepares_initial_request, move_initial_heap
-from ZipGraceHeapMapFrame.LaunchPath use StartupTrap
+from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap
 from ZipGraceStart use launch_cpu
+from ZipGraceTls use tls_bss_cells
 
 pub record ColdWords (s : LinuxState) : Type 0 where
+    pub tp : s.tpidrEl0 ≡ 0x47eff0 # 64
+    pub tls : (i : ℕ) → i < 70 → s.mem.cells (0x47eff0 # 64 + i # 64) ≡ some (some (Perm-rw, tt), 0 # 8)
     pub identifier : AllocatorWord s id_slot (1 # 64)
     pub arena : AllocatorWord s spare_slot (0 # 64)
     pub medium : AllocatorWord s medium_spare (0 # 64)
@@ -50,7 +55,7 @@ initial_spares = (refl, refl)
 
 pub cold_words_at_call :
     (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → InitialHeap l s → ColdWords s
-unfolding Mem-perm cellPerm BitVec.toNat BitVec.ofNat BitVec.add
+unfolding start Mem-perm cellPerm BitVec.toNat BitVec.ofNat BitVec.add
 cold_words_at_call l ok s initial =
     let globals = initial_arena_globals l ok in
     let lower = λ (j : ℕ) (small : j < 24).
@@ -66,6 +71,11 @@ cold_words_at_call l ok s initial =
     let page = λ (i : ℕ) (small : i < 8).
         initial.gate (spare_page + i # 64) (grind only small) (grind only small) in
     record {
+        tp = initial.tp;
+        tls = λ i small.
+            let addr = 0x47eff0 # 64 + i # 64 in
+            let at = tls_bss_cells l (toNat addr) ok (grind only small) (grind only small) in
+            initial.tls_cells i small (ap cellPerm at) ∙ at;
         identifier = record {
             word = read64_agree s.mem (launch_cpu launch).mem id_slot (λ i small. lower i (omega small)) ∙ initial_.0;
             writable = λ i small. ap cellPerm (lower i (omega small)) ∙ initial_.2 i (omega small);
@@ -73,12 +83,12 @@ cold_words_at_call l ok s initial =
         arena = record {
             word = read64_agree s.mem (launch_cpu launch).mem spare_slot arena ∙ initial_.1;
             writable = λ i small. ap cellPerm (arena i small) ∙ ap (Mem-perm (launch_cpu launch).mem)
-                (BitVec.ext _ (id_slot + (16 + i) # 64) (grind only small)) ∙ initial_.2 (16 + i) (omega small);
+                (BitVec.ext (spare_slot + i # 64) (id_slot + (16 + i) # 64) (grind only small)) ∙ initial_.2 (16 + i) (omega small);
         };
         medium = record {
             word = read64_agree s.mem (launch_cpu launch).mem medium_spare medium ∙ initial_spares.0;
             writable = λ i small. ap cellPerm (medium i small) ∙ ap (Mem-perm (launch_cpu launch).mem)
-                (BitVec.ext _ (id_slot + (8 + i) # 64) (grind only small)) ∙ initial_.2 (8 + i) (omega small);
+                (BitVec.ext (medium_spare + i # 64) (id_slot + (8 + i) # 64) (grind only small)) ∙ initial_.2 (8 + i) (omega small);
         };
         page = record {
             word = read64_agree s.mem (launch_cpu launch).mem spare_page (λ i small. page i small ∙
@@ -91,32 +101,52 @@ cold_words_at_call l ok s initial =
 abbrev pub Initialized : Launch → LinuxState → Type 0
 Initialized l out = ColdReached l out × ColdWords out
 
-pub launch_initializes_cold_allocator :
+abbrev pub InitialPlacement : Launch → Type 0
+InitialPlacement l = (s : LinuxState) → PreparedRequest l s → (events : List KernelEvent) →
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) s) →
+    (a : Bits 64) × Free s a request_bytes
+
+abbrev pub Positioned : Launch → LinuxState → Type 0
+Positioned l out = (at : Initialized l out) × (toNat at.0.3 % 65536 ≡ 64)
+
+pub launch_positions_cold_allocator :
     (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
-    ColdBudget l ok sysinfo size → Placement l →
-    Reaches l (λ out. Initialized l out ⊎ StartupTrap out)
+    ColdBudget l ok sysinfo size → InitialPlacement l →
+    Reaches l (λ out. Positioned l out ⊎ StartupTrap out)
 unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
-launch_initializes_cold_allocator l ok sysinfo size budget place =
+launch_positions_cold_allocator l ok sysinfo size budget place =
     let (s, events, prefix, expected) = launch_prepares_initial_request 6128 omega l ok sysinfo size budget in
     elim expected [
       inr trapped ↦ (s, events, prefix, inr trapped)
     | inl ready ↦
-        let (a, free) = place s ready.0 in
+        let (a, free) = place s ready.0 events prefix in
         let top = s.sp + frame_size # 64 in
         let decoder = decoder_from_reserve 6128 s top ready.1 in
-        let (entry, input, middle, path, backed, sp, limit, kept, low) =
+        let (entry, input, middle, path, backed, sp, limit, kept, low, next_tp) =
             backed_request_enters_mixed_decoder_stack_low l ok s a ready.0 decoder free in
         let base = a + 64 # 64 in
         let (before, out, suffix, tail, call) =
             mapped_allocator_from_input l ok entry input base backed.at backed.bytes backed.text backed.header
                 backed.permissions backed.stack backed.placement in
         let cold = cold_stack_at_allocator l s entry input before out top a ready.1 free backed call sp limit kept in
-        let heap = move_initial_heap l s input ready.2 low in
-        let initial = move_initial_heap l input out heap (λ b hi _. call.saved.outside_cells b
+        let heap = move_initial_heap l s input ready.2 next_tp low in
+        let initial = move_initial_heap l input out heap call.saved.tp (λ b hi _. call.saved.outside_cells b
             (grind only (hi, ap toNat call.saved.stack, cold.stack.room, BitVec.toNat_lt input.sp))) in
         (out, events ++ (middle ++ suffix), procSteps_trans prefix (procSteps_trans path tail),
-            inl ((entry, input, before, base, cold), cold_words_at_call l ok out initial))
+            inl (((entry, input, before, base, cold), cold_words_at_call l ok out initial),
+                grind only (free.1, admitted_alignment s a ready.0.frame.page free)))
     ]
+
+pub launch_initializes_cold_allocator :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
+    ColdBudget l ok sysinfo size → Placement l →
+    Reaches l (λ out. Initialized l out ⊎ StartupTrap out)
+launch_initializes_cold_allocator l ok sysinfo size budget place =
+    let (out, events, path, result) = launch_positions_cold_allocator l ok sysinfo size budget (λ s ready _ _. place s ready) in
+    (out, events, path, elim result [
+        inl reached ↦ inl reached.0
+      | inr trapped ↦ inr trapped
+    ])
 
 pub launch_classifies_cold_initialization :
     (l : Launch) → (ok : launchOk k64 image l ≡ true) →

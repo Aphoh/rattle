@@ -3,13 +3,15 @@
 from AArch64.Linux.Abi use k64, pageBytes
 from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Load use Launch, launchOk
-from AArch64.Linux.Process use Free, LinuxState, pages, ret, setOs
+from AArch64.Linux.Process use Free, LinuxState, inRange, pages, ret, setOs
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
 from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Perm-rw, cellPerm, vmMetaUnit
 from AArch64.Proofs.Mem use Outside, add_add
 from AArch64.Semantics use wrapSvcState
 from AArch64.State use Running, setMem, setPC
 from GraceZipElf.Fresh use image
+from GraceZipReturnSlotSyscalls.Memory use free_avoids_mapped
+from ZipGraceHeapMapAny.Placement use writable_was_used
 from Prim.Native.Nat use ℕ, ◌^◌
 from X86.Base.Bits use Bits, toNat
 from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
@@ -22,7 +24,7 @@ from std.Path use ap, sym, ◌≡◌, ◌∙◌
 from ZipGraceChecksumBlock.FixedFirstMediumRetryFlow use first_medium_mapping_reaches_retry_with_stack
 from ZipGraceChecksumBlock.FixedMapReturnShared use Returned, reply
 from ZipGraceChecksumBlock.FixedMediumMapReturn use successful_medium_map_returns
-from ZipGraceChecksumBlock.FixedMediumMmap use MediumMmap, caller as map_return, mapped_bytes, medium_page_extent, request_bytes
+from ZipGraceChecksumBlock.FixedMediumMmap use MapTrap, MediumMmap, caller as map_return, mapped_bytes, medium_page_extent, request_bytes
 from ZipGraceChecksumBlock.FixedMediumMmapFlow use MediumMapCaller
 from ZipGraceChecksumBlock.FixedMediumRetry use remainder
 from ZipGraceChecksumBlock.FixedMediumRetryInstall use ReadyMediumSegment, fresh_segment_disjoint_from_frame, installs_aligned_retry_with_stack, installs_returned_medium_with_stack
@@ -51,24 +53,35 @@ pub record ColdOutputSegment (s t out : LinuxState) (address : Bits 64) : Type 0
     pub position : (toNat address + mapped_bytes ≤ toNat out.sp) ⊎ (toNat out.sp + 400 ≤ toNat address)
     pub flag : Mem-read8 out.mem (address + 4232 # 64) ≡ 1 # 8
     pub permissions : (i : ℕ) → i < mapped_bytes → Mem-perm out.mem (address + i # 64) ≡ some Perm-rw
+    pub preserved : (b : Bits 64) → Mem-perm t.mem b ≡ some Perm-rw → Outside t.sp 40 b →
+        (out.mem.cells b ≡ t.mem.cells b) × Outside address mapped_bytes b
 
-pub cold_output_segment_after_retry :
+segment_away : (s : LinuxState) → (address : Bits 64) → (n : ℕ) → mapped_bytes ≤ n →
+    Free s address n → (b : Bits 64) → Mem-perm s.mem b ≡ some Perm-rw → Outside address mapped_bytes b
+unfolding inRange BitVec.toNat BitVec.ofNat
+segment_away s address n extent free b writable =
+    let clear = free_avoids_mapped s.mem address b n (omega free.1) free.2 (writable_was_used s b writable) in
+    grind only (extent, free.1, clear, BitVec.toNat_lt b)
+
+pub cold_output_segment_after_retry_at_request :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
     (s entry t : LinuxState) → (req : MediumMmap t) → TextIntact l t →
     MediumMapCaller entry t → ColdOutputTrapFrame s t →
     (first : Bits 64) → Free t first mapped_bytes → 0 < toNat first → 0 < remainder first →
-    (retry : LinuxState) ×
+    (retry : LinuxState) × (request : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (singleProcWith mask t) events (singleProcWith mask retry) ×
+    MapTrap request retry ((request_bytes + remainder first) # 64) ×
     ((second : Bits 64) → Free retry second (pages k64 (request_bytes + remainder first)) →
         0x4383f0 ≤ toNat second → remainder second ≡ 0 →
         (out : LinuxState) × (events : List KernelEvent) ×
         ProcSteps (singleProcWith mask t) events (singleProcWith mask out) ×
         ColdOutputSegment s t out second × ReadyMediumSegment retry out second 656 × TextIntact l out)
-unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub pages pageBytes
-cold_output_segment_after_retry l ok mask s entry t req text caller frame first free positive misplaced =
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub pages pageBytes Mem-perm cellPerm
+cold_output_segment_after_retry_at_request l ok mask s entry t req text caller frame first free positive misplaced =
     let (p, q, retry, _, retries, call, trap, prepared, retry_text) =
         first_medium_mapping_reaches_retry_with_stack l ok mask t text req caller.page 656 omega frame.backing
             caller.saved first free positive misplaced in
-    (retry, λ second admitted above aligned.
+    (retry, q, _, retries, trap, λ second admitted above aligned.
         let (_, _, out, _, installed, pc, running, pointer, sp, page_count, stride, restored_fp, _, _, ready, intact) =
             installs_aligned_retry_with_stack l ok mask p q retry second (remainder first)
                 (grind) call trap retry_text prepared.page admitted above aligned 656 omega prepared.frame prepared.saved in
@@ -86,6 +99,11 @@ cold_output_segment_after_retry l ok mask s entry t req text caller frame first 
             stride = stride ∙ prepared.x23 ∙ caller.stride;
             tp = ready.tp ∙ prepared.tp ∙ frame.tp;
             guard = ready.guard ∙ prepared.guard ∙ frame.guard; fp = restored_fp ∙ prepared.x29 ∙ caller.fp;
+            preserved = λ b writable outside.
+                let first = prepared.outside b writable (grind only (outside, BitVec.toNat_lt b, frame.backing.roof)) in
+                let through : Mem-perm retry.mem b ≡ some Perm-rw = ap cellPerm first ∙ writable in
+                (ready.outside b through (rw prepared.stack outside) ∙ first,
+                    segment_away retry second n extent admitted b through);
             upper = upper; room = above; roof = omega admitted.1;
             cells = λ i lo hi.
                 let locate = ap (λ a. a + i # 64) prepared.stack in
@@ -98,6 +116,22 @@ cold_output_segment_after_retry l ok mask s entry t req text caller frame first 
             flag = ready.flag; permissions = ready.permissions;
         } in
         (out, _, procSteps_trans retries installed, state, ready, intact))
+
+pub cold_output_segment_after_retry :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s entry t : LinuxState) → (req : MediumMmap t) → TextIntact l t →
+    MediumMapCaller entry t → ColdOutputTrapFrame s t →
+    (first : Bits 64) → Free t first mapped_bytes → 0 < toNat first → 0 < remainder first →
+    (retry : LinuxState) ×
+    ((second : Bits 64) → Free retry second (pages k64 (request_bytes + remainder first)) →
+        0x4383f0 ≤ toNat second → remainder second ≡ 0 →
+        (out : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith mask t) events (singleProcWith mask out) ×
+        ColdOutputSegment s t out second × ReadyMediumSegment retry out second 656 × TextIntact l out)
+cold_output_segment_after_retry l ok mask s entry t req text caller frame first free positive misplaced =
+    let (retry, _, _, _, _, continue) = cold_output_segment_after_retry_at_request
+        l ok mask s entry t req text caller frame first free positive misplaced in
+    (retry, continue)
 
 pub cold_output_segment_from_aligned_map :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
@@ -128,6 +162,8 @@ cold_output_segment_from_aligned_map l ok mask s entry t req text caller frame b
         pages = page_count ∙ caller.count;
         stride = stride ∙ caller.stride;
         tp = ready.tp ∙ frame.tp; guard = ready.guard ∙ frame.guard; fp = restored_fp ∙ caller.fp;
+        preserved = λ b writable away.
+            (ready.outside b writable away, segment_away t base mapped_bytes omega free b writable);
         upper = sp; room = above; roof = omega free.1;
         cells = λ i lo hi. ready.cells i (omega lo) hi;
         position = elim separated [

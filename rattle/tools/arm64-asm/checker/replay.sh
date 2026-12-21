@@ -368,6 +368,20 @@ ANTT
             printf '\npub mod MixedStateExit\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedStateExit use serial_mixed_state_exit' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedStateExit.serial_mixed_state_exit
+            cp "$checker/fill-last/MixedStoredRouteGeometry.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedStoredRouteGeometry" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedStoredRouteGeometry use mixed_stored_caller_footprint, mixed_stored_allocator_reads, keeps_input_release_through_stored_copy' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedStoredRouteGeometry.mixed_stored_caller_footprint
+            set -- "$@" --show ZipGraceChecksumBlock.MixedStoredRouteGeometry.mixed_stored_allocator_reads
+            set -- "$@" --show ZipGraceChecksumBlock.MixedStoredRouteGeometry.keeps_input_release_through_stored_copy
+            cp "$checker/fill-last/MixedOutputReleaseRoute.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedOutputReleaseRoute" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedOutputReleaseRoute use mixed_quiet_output_releases' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedOutputReleaseRoute.mixed_quiet_output_releases
+            cp "$checker/fill-last/MixedWarmToExit.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedWarmToExit" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmToExit use warm_saved_table_exits_mixed_fixture' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedWarmToExit.warm_saved_table_exits_mixed_fixture
             cp "$checker/fill-last/MixedLaunchSerial.antt" "$project/src/"
             printf '\npub mod MixedLaunchSerial\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedLaunchSerial use serial_mixed_launch_through_input' >> "$project/src/CheckerAudit.antt"
@@ -383,6 +397,11 @@ ANTT
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmUnlinkFirstLiteral use warm_unlink_through_first_literal' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedWarmCallerTransport.carries_warm_decoder_caller
             set -- "$@" --show ZipGraceChecksumBlock.MixedWarmUnlinkFirstLiteral.warm_unlink_through_first_literal
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedQuietCloseEffects use mixed_output_bin, separates_mixed_quiet_closes, carries_mixed_close_facts, mixed_quiet_closes_keep_input_words' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedQuietCloseEffects.mixed_output_bin
+            set -- "$@" --show ZipGraceChecksumBlock.MixedQuietCloseEffects.separates_mixed_quiet_closes
+            set -- "$@" --show ZipGraceChecksumBlock.MixedQuietCloseEffects.carries_mixed_close_facts
+            set -- "$@" --show ZipGraceChecksumBlock.MixedQuietCloseEffects.mixed_quiet_closes_keep_input_words
         fi
         ;;
     table:0:0)

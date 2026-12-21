@@ -1504,3 +1504,32 @@ the integrated replay. Both kernels checked 122,359 items with 1,186
 named axiom-free audits. The optional replay checked 106,876 items with
 65 named axiom-free audits. These are checks of the fixed ELF identified
 above, with the existing Grace fixture receipt as the native run.
+
+For the exact mixed stream, the checked launch now reaches the native
+first-block refill at 0x422588. The trace checks the initial TLS and arena
+state, the arena sweep, and both the aligned medium mapping and a
+misaligned mapping followed by an admissible adjusted retry. It retains
+the input header, bytes, and kept slot through the linked segment
+owner, queue, page owner, empty bin-81 insert, and two constructor
+returns. The theorem takes an actual launch guard budget and valid
+placement responses at reached kernel requests. It carries the saved
+304-byte allocator frame, native refill words and writable payload.
+
+The linked first-block refill proof now takes the block width and
+reserved count as parameters. It checks the native division for widths
+greater than 4095 and one-block allocation with positive reserve. The
+old 57,344-byte, nine-reservation callers use the same proof.
+
+The optional replay carries x28 through the warm allocator and proves
+the mixed path from its saved table pointer through first literal,
+stored block, trailer check, stdout and quiet heap release. Its remaining
+resource premises concern the reached decoder ABI and heap metadata,
+output close, and the host stdout responses. The dynamic HCLEN proof
+links the first wide lookup to the run-base table and input stream. It
+checks the remaining-capacity guard and the invalid first repeat-16
+branch.
+
+Both pinned kernels checked 122,933 items with 1,202 named axiom-free
+audits in the integrated replay. The optional replay checked 107,603
+items with 74 named axiom-free audits. Both replays used the fixed ELF
+from the Grace acceptance receipt.
