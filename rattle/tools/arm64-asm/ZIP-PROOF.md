@@ -1749,6 +1749,58 @@ sentinel 511. There are 2,048 root slots and this cut has populated
 zero canonical symbols. The next steps are symbol writes, complete
 widening, long-code storage, and return. [Distance replay](zip-grace/fixture/dynamic-distance-fill-seed-replay.log)
 
-The integrated replay checked 129,451 items in both kernels and audited
-seven changed roots with no axioms. The optional mixed-process replay
-checked 111,977 items and audited 105 roots with no axioms.
+## Shared ordinary calls
+
+The function refinement now uses the same entry and return lemmas for
+an ordinary MIR call on either target. The Arm adapter checks the linked
+branch, frame, and argument encoding before using the shared rule. For
+the fixed ELF it proves that the word at `0x418e30` calls
+`Bits::fill_last` at `0x41c554`. A typed callee result returns to
+`0x418e34` with SP and the callee-saved registers restored.
+
+Both kernels accepted the shared and linked call rules. The fixed call
+instance still requires the caller's MIR invocation and a match of the
+actual operands and frame to that invocation. The callee's rights-aware
+body implementation is also open. [Ordinary call replay](zip-grace/fixture/grace-ordinary-call-replay.log)
+
+## Native thread-creation attempts
+
+The complete-table theorem now composes with the Arm service classifier
+at a ready SVC. For a matched process, the proof excludes the raw
+`clone` and `clone3` call numbers, including any attempt that would
+have received a refusal. It covers all constructors of the modeled
+native process step. The launch theorem needs the shared source
+refinement and a match at each reached ready SVC that carries one
+of those numbers. A whole-run step simulation can supply these
+matches. [Native thread-number replay](zip-grace/fixture/native-thread-number-replay.log)
+
+On Grace with 64 KiB pages the frozen ELF decoded a dynamic block with
+two 12-bit distance codes sharing one 11-bit root slot. Python zlib
+independently decoded the same eight bytes. The fixed ELF returned
+status 2 with empty output when the second distance code was truncated
+or the trailer was corrupted.
+[Fixture generator](zip-grace/fixture/dynamic-long-distance-grace.py) ·
+[Grace replay](zip-grace/fixture/dynamic-long-distance-grace.log)
+
+The dynamic distance-table proof now fills all 2,048 root slots
+through width 11. It checks the physical entries against the modeled
+root and checks that every accepted short `At` prefix selects its
+packed symbol and extra-bit count. It reaches the linked long-code
+loop with width 12 and no subtables allocated. The proof starts from
+the admitted decoder guard and assumes the stated decoded `Code`,
+distance extras, and frame backing. Long entries and the linked
+return remain open. [Width-11 replay](zip-grace/fixture/dynamic-distance-short-root-replay.log)
+
+## Shared process exit
+
+The linked continuation at `0x410034` masks the result, sets the
+native exit syscall number, and reaches the SVC at `0x41003c`. The
+page-aware exit adapter uses the existing shared `ends_process`
+service and proves the same exit status. It composes native steps,
+shared steps and the final process observation at 64 KiB. The proof
+starts from an incoming process match, a matching host code map, and
+the reached main result. [Exit replay](zip-grace/fixture/grace-shared-exit-replay.log)
+
+The integrated replay checked 129,696 items in both kernels and audited
+36 changed roots with no axioms. The optional mixed-process replay
+checked 112,034 items and audited 105 roots with no axioms.

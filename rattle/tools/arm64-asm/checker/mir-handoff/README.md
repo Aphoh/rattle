@@ -5,8 +5,7 @@ main item and compilation limits. It serializes optimizer hints
 separately. This experiment makes the Arm emitter consume those units.
 The emitter decodes the file and checks item identifiers before lowering
 the bodies. The existing writer and serialization remain the handoff's
-trust boundary. Using this file as input does not certify the generated
-machine code.
+trust boundary. The generated machine code needs its own certificate.
 
 The fixture contains one function with a checked postcondition that its
 return value is 42. The AMD64 compiler and experimental Arm emitter used

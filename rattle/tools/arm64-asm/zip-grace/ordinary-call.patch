@@ -1,0 +1,227 @@
+--- a/rattle/compiler/backend/refinement/function/src/Proofs.antt
++++ b/rattle/compiler/backend/refinement/function/src/Proofs.antt
+@@ -8,3 +8,4 @@
+ pub mod Frame
+ pub mod Moves
+ pub mod Instances
++pub mod OrdinaryCall
+--- /dev/null
++++ b/rattle/compiler/backend/refinement/function/src/Proofs/OrdinaryCall.antt
+@@ -0,0 +1,71 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- A linked ABI witness and one MIR call yield a typed call boundary.
++from Prim.Native.Nat use ◌<◌
++from RattleDenotation.Operations use call
++from RattleFunction.Function use BothMoved, CallSite, CallsThen, IsEntry, IsExit, routine_of
++from RattleFunction.Operations use resumed
++from RattleFunction.Processor use Processor, Setting, program_in
++from RattleFunction.Simulation use IsCall, Reaches, State, after_step, arrives, by_step
++from RattleInstances.Program use enter
++from RattleInstances.Thread use ThreadStep, calls, returns
++from RattleMachine.Thread use Caller, at_node
++from RattleTrees.Node use op, ret
++from std.List use List, ◌∷◌
++from std.Logic use inr
++from std.Path use ap, refl, subst⁻¹, ◌≡◌, ◌∙◌
++
++mod _ (processor : Processor) (setting : Setting) where
++  abbrev pub invocation : (site : CallSite) → RattleDenotation.Operations.Invocation
++  invocation site = call site.callee site.arguments site.result_type
++
++  -- This is the machine call state after the MIR enters the same callee.
++  abbrev pub called : (site : CallSite) → State processor → State processor
++  called site at = after_step processor setting at
++      (resumed (enter (program_in setting) (invocation site)) site.callers) at.memory
++
++  -- The physical call may precede the source call in the checker schedule.
++  -- Neither the ABI witness nor the concrete memory needs to be rebuilt.
++  pub enters_call :
++      (Goal At : State processor → Type 0) → (origin now : State processor) →
++      (site : CallSite) → (caller : Caller) → (callers : List Caller) →
++      site.callers ≡ caller ∷ callers →
++      now.thread ≡ at_node (op (inr (invocation site)) caller) callers →
++      IsCall processor setting (routine_of site) site.arguments now →
++      origin.steps < (called site now).steps → origin.instructions < now.instructions →
++      ((after : State processor) → IsExit processor setting site (called site now) after → At after) →
++      ((reached : State processor) → BothMoved processor setting origin reached →
++        CallsThen processor setting At reached → Goal reached) →
++      Reaches processor setting Goal now
++  enters_call Goal At origin now site caller callers is_caller at abi stepped executed next aim =
++      let entered = resumed (enter (program_in setting) (invocation site)) in
++      let move : ThreadStep (program_in setting) now.thread (entered site.callers) =
++          subst⁻¹ (λ cs. ThreadStep (program_in setting) now.thread (entered cs)) is_caller
++            (subst⁻¹ (λ t. ThreadStep (program_in setting) t (entered (caller ∷ callers))) at
++              (calls (invocation site) caller callers)) in
++      let entry : IsEntry processor setting site (called site now) = record {
++        has_entered = refl;
++        is_call = record {
++          is_at = abi.is_at; in_sync = abi.in_sync; passes = abi.passes; stack_is_free = abi.stack_is_free;
++        };
++        has_frame = rw at refl;
++      } in
++      by_step move (arrives (aim (called site now) (stepped, executed) (site, entry, next)))
++
++  -- `CallsThen` supplies a typed result while the callee is still at MIR ret.
++  -- Resume the caller's computation with that value and pop its call frame.
++  pub resumes_caller :
++      {site : CallSite} {before after : State processor} →
++      (caller : Caller) → (callers : List Caller) → site.callers ≡ caller ∷ callers →
++      (outcome : IsExit processor setting site before after) →
++      (Goal : State processor → Type 0) →
++      Reaches processor setting Goal
++        (after_step processor setting after
++          (resumed (caller outcome.result) callers) after.memory) →
++      Reaches processor setting Goal after
++  resumes_caller {site} {after} caller callers same outcome Goal next =
++      let returning = outcome.is_returning ∙ ap (at_node (ret outcome.result)) same in
++      by_step
++        (subst⁻¹
++          (λ t. ThreadStep (program_in setting) t (resumed (caller outcome.result) callers))
++          returning (returns outcome.result caller callers))
++        next
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/Lib.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/Lib.antt
+@@ -42,6 +42,8 @@
+ pub mod HelloGrounded
+ pub mod AddFunction
+ pub mod CheckedBody
++pub mod DirectCall
++pub mod LinkedOrdinaryCall
+ pub mod Atomic
+ pub mod AtomicRun
+ pub mod AtomicLoad
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/DirectCall.antt
+@@ -0,0 +1,74 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- A decoded ARM64 BL preserves the checker memory and changes only PC and LR.
++from AArch64.Eval use execInstPure
++from AArch64.Semantics use isSvc0
++from AArch64.Memory use Mem-read8, vmMetaUnit
++from AArch64.State use Running, setPC, writeReg64, writeRegs, writeSp
++from AArch64.Syntax use Reg-lr, bl
++from Arm64Refinement.Processor use
++    Abi, Registers, aarch64, byte, fetched, grants_write, lift, lower
++from Arm64Refinement.Run use by_model, moves_none, shape_of, Stands
++from Prim.Native.Nat use ℕ, ◌%◌
++from RattleFunction.Agreement use IsWellFormed
++from RattleFunction.Processor use Cpu, Setting
++from RattleFunction.Proofs.Blocks use by_test
++from RattleFunction.Simulation use Reaches, State, after_instruction, plain_rights
++from RattleLanguage.Bytes use in_range
++from RattleMemory.Memory use Memory
++from X86.Base.Bits use Bits, toNat
++from X86.Init use addBits, ◌#◌, ◌+◌, ◌^◌
++from native.Bool use ltb
++from std.Bool use Bool, ◌&&◌
++from std.List use List, []
++from std.Option use Option, none, some
++from std.Path use ap, fun_ext, refl, subst, sym, ◌≡◌, ◌∙◌
++use X86.Std.BitVec
++
++abbrev pub branch_cpu : Bits 64 → Cpu Registers → Cpu Registers
++branch_cpu offset cpu = record cpu {
++    registers = record cpu.registers {
++        pc = cpu.registers.pc + offset;
++        regs = writeRegs cpu.registers.regs Reg-lr (cpu.registers.pc + 4 # 64);
++    };
++}
++
++image_byte : (setting : Setting) (m : Memory) (cpu : Cpu Registers) →
++    IsWellFormed setting m cpu.bytes → (n : ℕ) → byte setting.image cpu n ≡ cpu.bytes n
++unfolding byte
++image_byte setting m cpu wf n =
++    by_test (in_range setting.image.code n)
++      (λ inside. rw inside (elim (setting.image.bytes n) as
++        (λ found. setting.image.bytes n ≡ found →
++            elim found [ | none ↦ cpu.bytes n | some b ↦ b ] ≡ cpu.bytes n) [
++          | none ↦ λ _. refl
++          | some b ↦ λ equality. sym (wf.has_image n b equality)
++        ] refl))
++      (λ outside. rw outside refl)
++
++mod _ (abi : Abi) (setting : Setting) where
++  pub direct_bl : {Goal : State (aarch64 abi) → Type 0} → (now : State (aarch64 abi)) → (offset : Bits 64) →
++      IsWellFormed setting now.memory now.cpu.bytes →
++      fetched setting.image (plain_rights (aarch64 abi) setting now) now.cpu ≡ some (bl offset) →
++      Reaches (aarch64 abi) setting Goal (after_instruction (aarch64 abi) setting now (branch_cpu offset now.cpu)) →
++      Reaches (aarch64 abi) setting Goal now
++  unfolding fetched lift lower execInstPure isSvc0 Reg-lr setPC writeReg64 writeSp Mem-read8 BitVec.toNat BitVec.ofNat
++  direct_bl {Goal} now offset wf fetch next =
++      let right = plain_rights (aarch64 abi) setting now in
++      let s = lift setting.image right now.cpu [] in
++      let t = execInstPure (bl offset) s in
++      let st : Stands setting.image right now.cpu s = λ _. refl in
++      let unchanged : (n : ℕ) → (lower right now.cpu t).bytes n ≡ now.cpu.bytes n =
++          λ n. by_test (grants_write right n && ltb n (2 ^ 64))
++            (λ yes.
++                let address : n % (2 ^ 64) ≡ n = grind only yes in
++                rw (yes, address, image_byte setting now.memory now.cpu wf n)
++                  (grind only (wf.has_bytes n)))
++            (λ no. rw no refl) in
++      let result : lower right now.cpu t ≡ branch_cpu offset now.cpu =
++          ap (λ bytes. record (branch_cpu offset now.cpu) { bytes = bytes }) (fun_ext unchanged) in
++      by_model abi setting s t (bl offset) st fetch refl (λ _. refl) refl
++          (shape_of setting.image right {s = s} st)
++          (moves_none {image = setting.image} {rights = right} s.mem)
++          (λ cpu equal _. subst
++            (λ c. Reaches (aarch64 abi) setting Goal (after_instruction (aarch64 abi) setting now c))
++            (sym (equal ∙ result)) next)
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/LinkedOrdinaryCall.antt
+@@ -0,0 +1,55 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- Compose a direct branch-and-link with the shared MIR call rule.
++from AArch64.Syntax use bl
++from Arm64Refinement.CheckedBody use BodyStep
++from Arm64Refinement.DirectCall use branch_cpu, direct_bl
++from RattleFunction.Proofs.OrdinaryCall use called, enters_call, invocation
++from Arm64Refinement.Processor use Abi, aarch64, fetched
++from Prim.Native.Nat use ◌≤◌, ◌-◌
++from RattleFunction.Agreement use IsWellFormed, own_part, lies_on, is_private
++from RattleFunction.Function use CallSite, IsExit, routine_of
++from RattleFunction.Processor use Setting
++from RattleFunction.Simulation use IsCall, Reaches, State, after_instruction, encoding, plain_rights
++from RattleFunction.Simulation use InSync
++from RattleLanguage.Bytes use end_of, range
++from RattleLanguage.Value use BlockId
++from RattleMachine.Thread use Caller, at_node
++from RattleMemory.Memory use Block
++from RattleTrees.Node use op
++from X86.Base.Bits use Bits
++from std.Bool use true
++from std.List use List, ◌∷◌
++from std.Logic use inr
++from std.Option use some
++from std.Path use ◌≡◌
++
++mod _ (abi : Abi) (setting : Setting) where
++  abbrev pub branched : State (aarch64 abi) → Bits 64 → State (aarch64 abi)
++  branched now off = after_instruction (aarch64 abi) setting now (branch_cpu off now.cpu)
++
++  pub linked_ordinary_call :
++      (Done At : State (aarch64 abi) → Type 0) → (origin now : State (aarch64 abi)) →
++      origin.steps ≤ now.steps → origin.instructions ≤ now.instructions →
++      (site : CallSite) → (caller : Caller) → (callers : List Caller) →
++      site.callers ≡ caller ∷ callers →
++      now.thread ≡ at_node (op (inr (invocation (aarch64 abi) setting site)) caller) callers →
++      (off : Bits 64) → IsWellFormed setting now.memory now.cpu.bytes →
++      fetched setting.image (plain_rights (aarch64 abi) setting now) now.cpu ≡ some (bl off) →
++      setting.image.entry (routine_of site) ≡ some ((aarch64 abi).program_counter (branch_cpu off now.cpu).registers) →
++      InSync (aarch64 abi) setting now →
++      abi.Passes setting now.tables (encoding (aarch64 abi) setting now) (is_private setting now.memory)
++        (routine_of site) site.arguments (branch_cpu off now.cpu) →
++      ((id : BlockId) (block : Block) → own_part setting now.memory id ≡ some block →
++        let top = abi.frame_top setting (routine_of site) site.arguments (branch_cpu off now.cpu) in
++        lies_on (range top (end_of setting.stack - top)) block.addresses ≡ true) →
++      ((after : State (aarch64 abi)) →
++        IsExit (aarch64 abi) setting site (called (aarch64 abi) setting site (branched now off)) after → At after) →
++      Reaches (aarch64 abi) setting (BodyStep (aarch64 abi) setting Done At origin) now
++  linked_ordinary_call Done At origin now source machine site caller callers same at off wf fetch target sync pass frame resume =
++      let callee = branched now off in
++      let call_abi : IsCall (aarch64 abi) setting (routine_of site) site.arguments callee = record {
++        is_at = target; in_sync = sync; passes = pass; stack_is_free = frame;
++      } in
++      direct_bl abi setting now off wf fetch
++        (enters_call (aarch64 abi) setting (BodyStep (aarch64 abi) setting Done At origin) At origin callee site caller callers same at call_abi
++          (omega source) (omega machine) resume (λ _ moved boundary. inr (moved, inr boundary)))

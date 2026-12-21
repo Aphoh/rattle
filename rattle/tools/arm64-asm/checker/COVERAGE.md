@@ -116,3 +116,8 @@ This denominator is the combined size of the two optimizer units and
 includes bodies outside the 83 linked ranges. The native boundary still
 needs a whole-process match covering every attempted thread syscall.
 ELF-09 remains partial. [Complete MIR capture](../zip-grace/complete-mir/README.md)
+
+The native classifier proof checks both thread-creation syscall numbers
+and all 24 native process-step constructors. The conditional theorem still
+needs a process match at reachable thread-number SVC sites to close
+ELF-09. [Native attempt replay](../zip-grace/fixture/native-thread-number-replay.log)

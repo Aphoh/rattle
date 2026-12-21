@@ -46,6 +46,9 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-rematch.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-anonymous-map-service.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-pure-resume.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/checked-function-body.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-exit-at.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/ordinary-call.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-refill-call.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -132,7 +135,7 @@ fi
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
 jobs=${ANTT_JOBS:-4}
-for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
+for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-native-attempt-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
     zip-process-main-tail-check zip-launch-main-check zip-deterministic-startup-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
@@ -929,6 +932,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_rows_on_widen \
     --show ZipGraceChecksumBlock.DecodedDistanceFillStart.starts_decoded_distance_fill \
     --show ZipGraceChecksumBlock.DecodedDistanceFillStart.widens_decoded_distance_seed \
+    --show ZipGraceChecksumBlock.FixedFillSymbolStep.writes_fill_symbol_halfwords \
+    --show ZipGraceChecksumBlock.FixedFillSymbolGate.tests_decoded_distance_fill_symbol_gate \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillWrite.decoded_fill_symbol_at_cursor \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillWrite.writes_decoded_distance_root_symbol \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillWrite.fills_decoded_distance_symbol_range \
+    --show ZipGraceChecksumBlock.DecodedDistanceShortFill.fills_decoded_distance_short_levels \
+    --show ZipGraceChecksumBlock.DecodedDistanceShortFill.fills_accepted_decoded_distance_root \
     --show ZipGraceChecksumBlock.FixedTableFillFrame.enters_fixed_fill_frame \
     --show ZipGraceChecksumBlock.FixedTableFillEntry.prepares_fixed_table_fill \
     --show ZipGraceChecksumBlock.FixedFillWidenCall.calls_fixed_fill_widen_copy \
@@ -1400,7 +1410,34 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceCompleteMir.Result.complete_units_checked \
     --show ZipGraceCompleteMir.Result.optimized_mir_cannot_spawn \
     --show ZipGraceCompleteMir.Result.optimized_mir_excludes_thread_service \
+    --show ZipGraceNativeAttempts.Numbers.thread_number_served \
+    --show ZipGraceNativeAttempts.Admission.ready_svc_excludes_thread_number \
+    --show ZipGraceNativeAttempts.Admission.matched_svc_excludes_thread_number \
+    --show ZipGraceNativeAttempts.Trace.step_no_attempt \
+    --show ZipGraceNativeAttempts.Trace.simulated_syscalls \
+    --show ZipGraceNativeAttempts.Trace.excludes_reached_thread_svc \
+    --show ZipGraceNativeAttempts.Result.optimized_admission \
+    --show ZipGraceNativeAttempts.Result.grace_excludes_thread_svc \
+    --show ZipGraceNativeAttempts.Result.grace_no_clone_attempts \
+    --show ZipGraceNativeAttempts.Result.simulated_grace_no_clone_attempts \
+    --show ZipGraceNativeAttempts.Safety.safety_projections \
+    --show ZipGraceNativeAttempts.Safety.admission_from_safety \
+    --show ZipGraceNativeAttempts.Safety.grace_safety_no_clone_attempts \
+    --show Arm64Refinement.A64Bridge.exit_group_steps_at \
+    --show Arm64Refinement.A64Bridge.exit_sim_at \
+    --show Arm64Refinement.A64Steps.exit_step_at \
+    --show ZipGraceExit.reaches_exit_trap \
+    --show ZipGraceExit.finishes_exit_trap \
+    --show ZipGraceExit.SharedExit.admits_shared_exit \
+    --show ZipGraceExit.SharedExit.linked_exit_refines \
     --show Arm64Refinement.A64ExecStep.running_exec_step_at \
+    --show RattleFunction.Proofs.OrdinaryCall.enters_call \
+    --show RattleFunction.Proofs.OrdinaryCall.resumes_caller \
+    --show Arm64Refinement.DirectCall.direct_bl \
+    --show Arm64Refinement.LinkedOrdinaryCall.linked_ordinary_call \
+    --show ZipGraceChecksumBlock.GraceRefillCall.linked_refill_word \
+    --show ZipGraceChecksumBlock.GraceRefillCall.refill_call \
+    --show ZipGraceChecksumBlock.GraceRefillCall.refill_return_abi \
     --show Arm64Refinement.CheckedBody.checked_body \
     --show Arm64Refinement.Straight.checked_function \
     --show ZipGraceHeapMapFrame.SharedPureResume.projects_running_pure_suffix_at \

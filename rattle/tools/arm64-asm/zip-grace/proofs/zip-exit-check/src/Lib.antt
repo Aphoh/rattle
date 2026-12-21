@@ -8,7 +8,7 @@ from AArch64.Linux.Threads use KernelEvent, ProcStep, ProcSteps, ev_exit_group, 
 from AArch64.Memory use vmMetaUnit
 from AArch64.Proofs.Sym use Sym, applyW, fetchV, fetch_ok, flagsOf, gam,
     run_ok, steps_app, symTo, val
-from AArch64.Semantics use Steps, exec_svc, stay, step
+from AArch64.Semantics use Steps, fetchMem, exec_svc, stay, step
 from AArch64.State use Exited, Running, setStatus
 from AArch64.Syntax use system
 from Arm64.Args use get
@@ -29,7 +29,9 @@ from ZipGraceLimitMain use loaded_code_in
 from ZipGraceProcessStartup use NoSvc, lift_pure_running
 from ZipGraceStart use words_at
 
-abbrev exit_pc : Bits 64
+pub mod SharedExit
+
+abbrev pub exit_pc : Bits 64
 exit_pc = 0x41003c # 64
 
 abbrev exit_plan : AArch64.Proofs.Sym.Plan
@@ -72,6 +74,57 @@ exits_from_main l ok s text aligned pc running code result low =
     let final_code = ap (λ c. Exited (BitVec.◌&&&◌ c (0xff # 64))) code_at_q ∙ ap Exited low in
     (raw, steps_app trace last, final_code, refl, refl)
 
+pub record ExitTrap (s q : LinuxState) (code : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ exit_pc
+    pub running : q.status ≡ Running
+    pub found : fetchMem {OsExt = Unit {0}} q.mem q.pc ≡ some (system false (0 # 16))
+    pub number : x q 8 ≡ sys_exit_group
+    pub result : x q 0 ≡ code
+    pub mem : q.mem ≡ s.mem
+    pub os : q.os ≡ s.os
+
+pub reaches_exit_trap :
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → toNat s.sp % 16 ≡ 0 →
+    s.pc ≡ 0x410034 # 64 → s.status ≡ Running →
+    (code : Bits 64) → x s 0 ≡ code → BitVec.◌&&&◌ code (0xff # 64) ≡ code →
+    (q : LinuxState) × Steps NoSvc s q × ExitTrap s q code
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run tiny words_at raw_byte packed_at atPc get
+    applyW flagsOf gam val x sys_exit_group
+reaches_exit_trap l ok s text aligned pc running code result low =
+    let fit = tiny_fits s 0x410034 3 aligned (loaded_code_in l ok s text 0x410034 3 omega omega) in
+    let q = gam s (exit_sym s) in
+    let entry = atPc (0x410034 # 64) s.regs s.sp in
+    let initial : gam s entry ≡ s = rw (pc, running) refl in
+    let trace = subst (λ start. Steps NoSvc start q) initial
+        (run_ok fit NoSvc 2 exit_pc entry (exit_sym s) (exit_eval s)) in
+    let fetch = fetch_ok fit [] exit_pc (system false (0 # 16)) exit_instr in
+    let final : x q 0 ≡ code =
+        ap (λ c. BitVec.◌&&&◌ c (0xff # 64)) result ∙ low in
+    (q, trace, record {
+        pc = refl;
+        running = refl;
+        found = fetch;
+        number = refl;
+        result = final;
+        mem = refl;
+        os = refl;
+    })
+
+pub finishes_exit_trap :
+    (mask : Bits 64) → {s q : LinuxState} → (code : Bits 64) →
+    ExitTrap s q code → BitVec.◌&&&◌ code (0xff # 64) ≡ code →
+    ProcStep (singleProcWith mask q) (ev_exit_group 1 code)
+        (record (singleProcWith mask q) { status = Exited code })
+unfolding AArch64.Unfold.all x threadAt AArch64.Linux.Threads.nthThread tx
+finishes_exit_trap mask {q = q} code reached low =
+    let thread = mainThreadWith mask q in
+    let final : BitVec.◌&&&◌ (tx thread 0) (0xff # 64) ≡ code =
+        ap (λ c. BitVec.◌&&&◌ c (0xff # 64)) reached.result ∙ low in
+    let path_exit = p_exit_group {p = singleProcWith mask q} 0 {t = thread} reached.running refl refl reached.found reached.number in
+    subst (λ status. ProcStep (singleProcWith mask q) (ev_exit_group 1 status)
+        (record (singleProcWith mask q) { status = Exited status })) final path_exit
+
 pub process_exits_from_main :
     (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
     TextIntact l s → toNat s.sp % 16 ≡ 0 →
@@ -84,19 +137,7 @@ pub process_exits_from_main :
 unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run tiny words_at packed_at raw_byte atPc get
     applyW flagsOf gam val x sys_exit_group threadAt AArch64.Linux.Threads.nthThread tx
 process_exits_from_main mask l ok s text aligned pc running code result low =
-    let fit = tiny_fits s 0x410034 3 aligned (loaded_code_in l ok s text 0x410034 3 omega omega) in
-    let q = gam s (exit_sym s) in
-    let entry = atPc (0x410034 # 64) s.regs s.sp in
-    let initial : gam s entry ≡ s = rw (pc, running) refl in
-    let trace = subst (λ start. Steps NoSvc start q) initial
-        (run_ok fit NoSvc 2 exit_pc entry (exit_sym s) (exit_eval s)) in
-    let (events, before) = lift_pure_running mask trace refl in
-    let fetch = fetch_ok fit [] exit_pc (system false (0 # 16)) exit_instr in
-    let thread = mainThreadWith mask q in
-    let final : BitVec.◌&&&◌ (tx thread 0) (0xff # 64) ≡ code =
-        ap (λ c. BitVec.◌&&&◌ (BitVec.◌&&&◌ c (0xff # 64)) (0xff # 64)) result ∙
-        ap (λ c. BitVec.◌&&&◌ c (0xff # 64)) low ∙ low in
-    let path_exit = p_exit_group {p = singleProcWith mask q} 0 {t = thread} refl refl refl fetch refl in
-    let last = subst (λ status. ProcStep (singleProcWith mask q) (ev_exit_group 1 status)
-        (record (singleProcWith mask q) { status = Exited status })) final path_exit in
-    (q, events, procSteps_trans before (p_step last (p_stay _)), refl, refl)
+    let (q, pure, reached) = reaches_exit_trap l ok s text aligned pc running code result low in
+    let (events, before) = lift_pure_running mask pure reached.running in
+    let last = finishes_exit_trap mask code reached low in
+    (q, events, procSteps_trans before (p_step last (p_stay _)), reached.mem, reached.os)
