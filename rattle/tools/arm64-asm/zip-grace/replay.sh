@@ -80,11 +80,13 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-long-rank-control.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-distance-width-loop.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-distance-fill-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-distance-fill-reused-table-and-native-code.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-literal-fill-and-long-numbers.patch"
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongRankGate\npub mod LongRankWord\npub mod LongWidthAdvance\npub mod LongRankControl\npub mod LongRootChoice\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceRankStep\npub mod LongDistanceWidthLoop\npub mod LongDistanceAllWidths\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod ShortDistanceSlotBridge\npub mod InitialDistanceCodecTable\npub mod LongDistanceEnter\npub mod DecodedDistanceComplete\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedCanonicalCode\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DecodedLiteralShortFill\npub mod LongNumbersCheck\npub mod LongNumbersRun\npub mod FixedFillEntryContract\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1021,6 +1023,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecodedCanonicalCode.native_decoded_code_lengths \
     --show ZipGraceChecksumBlock.DecodedDistanceComplete.fills_decoded_distance_table_from_native_code \
     --show ZipGraceChecksumBlock.FixedFillSymbolGate.tests_canonical_fill_symbol_gate \
+    --show ZipGraceChecksumBlock.DecodedLiteralShortFill.fills_decoded_literal_short_root \
+    --show ZipGraceChecksumBlock.DecodedDistanceShortFill.fills_decoded_short_levels \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillStart.starts_decoded_short_fill_after_call \
+    --show ZipGraceChecksumBlock.LongNumbersCheck.checked_long_numbers_symbol \
+    --show ZipGraceChecksumBlock.LongNumbersRun.loads_long_numbers \
+    --show ZipGraceChecksumBlock.FixedFillEntryContract.fixed_codec_entry_totals \
     --show ZipGraceChecksumBlock.LongDistanceFixtureExtras.loads_fixture_long_distance_extra \
     --show ZipGraceChecksumBlock.LongDistanceFixtureChain.fixture_reuses_then_writes_second_distance \
     --show ZipGraceChecksumBlock.LongFillReplicaGate.exits_empty_long_replica_loop \

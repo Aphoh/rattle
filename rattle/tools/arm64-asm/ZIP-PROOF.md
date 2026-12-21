@@ -2214,6 +2214,16 @@ cutoffs through 288. This covers both distance and literal alphabets
 and replaces the finite distance-pair enumeration.
 [Short-root gate replay](zip-grace/replay.log)
 
+The second dynamic table call at `0x41e330` now runs through all
+eleven literal short widths. It shares root initialization and
+rank iteration with the distance table. The long-code Numbers
+proof also shares its control-flow and memory contract across the
+two descriptors. It checks the zero-extra branches and the
+bounded table read. The existing distance-table return replays
+through that lookup. The literal long-width insertion, table
+return, and decoder join remain open.
+[Shared literal and distance proof replay](zip-grace/replay.log)
+
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
 `rt_sigaction` instruction and immutable SIGPIPE action bytes, then
