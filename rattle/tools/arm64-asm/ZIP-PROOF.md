@@ -278,8 +278,18 @@ byte-specific proofs and rerun the native tests on the new file.
    cache pointer through TLS. It preserves the staged tables on both
    branches. The empty-cache branch checks the stack guard and reaches
    the call that initializes a thread-local arena, with the requested
-   56,352-byte size and 8-byte alignment accounted for. The remainder
-   of allocation, table population and decoding remain open.
+   56,352-byte size and 8-byte alignment accounted for. The local arena
+   entry checks its stack guard and swaps zero into the global spare
+   arena slot, reading its previous pointer. The dispatch reuses a
+   nonzero pointer or enters the linked mapping helper with a 2,104-byte
+   request. The Linux model rounds that request to one 64 KiB page
+   and checks both a successful fresh mapping and an ENOMEM reply in
+   the singleton process. For the populated TLS cache route, the linked
+   sizing loop computes an exponent of 5 and a size class of 87 for the
+   table pair. These local theorems take writable frames and the required
+   readable or writable allocator slots as premises. Connecting the
+   allocator stages through the returned heap pointer, populating the
+   tables and decoding Huffman blocks remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

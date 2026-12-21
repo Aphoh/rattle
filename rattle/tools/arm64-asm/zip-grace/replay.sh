@@ -25,6 +25,7 @@ cp -R "$bundle/elf-raw" elf-raw
 cp -R "$bundle/proofs/." rattle/tools/arm64-asm/proofs/
 patch --batch --forward --fuzz=0 -p1 < "$bundle/spanning-probe.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/extended-register-symbolic-proof.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/allocator-symbolic-arithmetic.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -507,4 +508,11 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedArenaEntry.fallback_calls_arena \
     --show ZipGraceChecksumBlock.FixedPairAllocationEntry.stages_tables_and_routes_allocation \
     --show ZipGraceChecksumBlock.FixedPairAllocationEntry.table_miss_calls_arena \
+    --show ZipGraceChecksumBlock.FixedArenaLocalOpen.opens_local_arena \
+    --show ZipGraceChecksumBlock.FixedArenaSpareRoute.chooses_arena \
+    --show ZipGraceChecksumBlock.FixedAllocationClass.computes_table_class \
+    --show ZipGraceChecksumBlock.FixedArenaMap.reaches_arena_mmap \
+    --show ZipGraceChecksumBlock.FixedArenaMap.arena_page_extent \
+    --show ZipGraceChecksumBlock.FixedArenaMap.process_arena_map_success \
+    --show ZipGraceChecksumBlock.FixedArenaMap.process_arena_map_refused \
     "$ANTT_CACHE_DIR"
