@@ -194,14 +194,16 @@ byte-specific proofs and rerun the native tests on the new file.
    For an arbitrary input cursor with at least eight bytes left, the
    native refill proof checks the fast branch for eight available bytes,
    reads all eight bytes from the supplied input buffer, and assembles
-   them in little-endian order. With an empty reservoir, the same proof
-   reaches refill completion with the packed word, 56 available bits,
-   and a cursor advanced by seven bytes. The proof assumes the input
-   permissions and a separate stack frame. For zero to seven
-   remaining bytes, the linked branch builds the three-word reader on
-   the stack and calls `rt_f14` with the captured source, input limit,
-   and return buffer. The helper execution and return still need to be
-   connected. The
+   them in little-endian order. For any initial count below 64, the
+   linked stores preserve the absolute bit position and satisfy the
+   codec's existing `Buffered` invariant with at least 56 counted bits.
+   The proof reuses the upstream `num-loaded` and `buffer-load` lemmas.
+   It assumes the correspondence between those eight memory bytes and
+   the input list, the incoming bit-reader invariant, and the stack and
+   permission premises. For zero to seven remaining bytes, the linked
+   branch builds the three-word reader on the stack and calls `rt_f14`
+   with the captured source, input limit, and return buffer. The helper
+   execution and return still need to be connected. The
    linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
