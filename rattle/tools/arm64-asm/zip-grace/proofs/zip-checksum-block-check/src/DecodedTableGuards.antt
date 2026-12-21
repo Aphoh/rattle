@@ -1,0 +1,171 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Decide the linked Tables::set shape guards from the returned code metadata.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-allPerm, Mem-read8, Mem-read32, Mem-read64, Option-r, vmMetaUnit
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from native.Bool use eqb
+from Prim.Native.Nat use ℕ, ◌%◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, ◌#◌, ◌+◌
+from X86.Proofs.Basics use by_cases
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.DecodedTableEndGuard use end_guard_target, tests_decoded_end_length
+from ZipGraceChecksumBlock.DecodedTableWordGuard use CodeGuardTest, TableGuardState, guard_offset, guard_start, guard_target,
+    passed_flag, tests_code_guard_word
+from ZipGraceChecksumBlock.DecodedTableWordGuard.CodeGuardTest use literal_whole, literal_half, literal_one_bit,
+    distance_whole, distance_half, distance_one_bit, distance_empty
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceMainEntry use TextIntact
+
+pub record TableGuardWord (s : LinuxState) (address : Bits 64) (value : Bits 32) : Type 0 where
+    pub data_word : Mem-read32 s.mem address ≡ value
+    pub readable : Mem-allPerm s.mem Option-r address 4 ≡ true
+
+pub record DecodedTableGuardInputs (s : LinuxState) (table : Bits 64) : Type 0 where
+    pub pair : s.regs (19 # 5) ≡ table
+    pub literal_source : Bits 64
+    pub saved_source : Mem-read64 s.mem s.sp ≡ literal_source
+    pub literal_total : Bits 32
+    pub literal_first : Bits 32
+    pub distance_total : Bits 32
+    pub distance_first : Bits 32
+    pub end_length : Bits 8
+    pub main_final : TableGuardWord s (table + 0x683c # 64) literal_total
+    pub main_initial : TableGuardWord s (table + 0x6804 # 64) literal_first
+    pub back_final : TableGuardWord s (table + 0xd64c # 64) distance_total
+    pub back_initial : TableGuardWord s (table + 0xd614 # 64) distance_first
+    pub end_byte : Mem-read8 s.mem (literal_source + 256 # 64) ≡ end_length
+    pub end_read : Mem-allPerm s.mem Option-r (literal_source + 256 # 64) 1 ≡ true
+
+abbrev pub literal_shape_ok : Bits 32 → Bits 32 → Bool
+literal_shape_ok final initial = passed_flag literal_whole final ||
+    (passed_flag literal_half final && passed_flag literal_one_bit initial)
+
+abbrev pub distance_shape_ok : Bits 32 → Bits 32 → Bool
+distance_shape_ok final initial = (passed_flag distance_whole final ||
+    (passed_flag distance_half final && passed_flag distance_one_bit initial)) || passed_flag distance_empty final
+
+abbrev pub decoded_table_guard_target : {s : LinuxState} → {table : Bits 64} → DecodedTableGuardInputs s table → ℕ
+decoded_table_guard_target args =
+    cond (literal_shape_ok args.literal_total args.literal_first && not (eqb (toNat args.end_length) 0))
+        (cond (distance_shape_ok args.distance_total args.distance_first) 0x41e29c 0x41e294) 0x41e3c4
+
+state_at : (s : LinuxState) → (table : Bits 64) → (pc : ℕ) →
+    s.pc ≡ pc # 64 → s.status ≡ Running → s.regs (19 # 5) ≡ table → TableGuardState s s table pc
+state_at s table pc at live pair = record {
+    pc_at = at; running = live; pair = pair; stack = refl; guard = refl; x22 = refl;
+    fp = refl; lr = refl; tp = refl; mem = refl; os = refl;
+}
+
+continues_table_guard :
+    (s t q : LinuxState) → (table : Bits 64) → (first_pc last_pc : ℕ) →
+    TableGuardState s t table first_pc → TableGuardState t q table last_pc → TableGuardState s q table last_pc
+continues_table_guard s t q table first_pc last_pc first tail = record {
+    pc_at = tail.pc_at; running = tail.running; pair = tail.pair; stack = tail.stack ∙ first.stack;
+    guard = tail.guard ∙ first.guard; x22 = tail.x22 ∙ first.x22; fp = tail.fp ∙ first.fp;
+    lr = tail.lr ∙ first.lr; tp = tail.tp ∙ first.tp; mem = tail.mem ∙ first.mem; os = tail.os ∙ first.os;
+}
+
+checks_next_word :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s t : LinuxState) → TextIntact l t → toNat s.sp % 16 ≡ 0 →
+    (table : Bits 64) → (test : CodeGuardTest) → TableGuardState s t table (guard_start test) →
+    (value : Bits 32) → TableGuardWord s (table + guard_offset test # 64) value →
+    (q : LinuxState) × Steps svc t q × TableGuardState s q table (guard_target test (passed_flag test value)) × TextIntact l q
+checks_next_word {svc} l ok s t text aligned table test state value field =
+    let (q, path, tested, q_text) = tests_code_guard_word {svc = svc} l ok t text test state.pc_at
+        state.running (rw state.stack aligned) table state.pair value
+        (rw state.mem field.data_word) (rw state.mem field.readable) in
+    (q, path, continues_table_guard s t q table (guard_start test) (guard_target test (passed_flag test value)) state tested, q_text)
+
+pub tests_decoded_literal_shape :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s → InitStack s 8 →
+    s.pc ≡ 0x41e0a0 # 64 → s.status ≡ Running → (table : Bits 64) → (args : DecodedTableGuardInputs s table) →
+    (q : LinuxState) × Steps svc s q ×
+    TableGuardState s q table (cond (literal_shape_ok args.literal_total args.literal_first) 0x41e15c 0x41e3c4) × TextIntact l q
+tests_decoded_literal_shape {svc} l ok s text frame pc live table args =
+    let initial = state_at s table 0x41e0a0 pc live args.pair in
+    let (a, head, whole, a_text) = checks_next_word {svc = svc} l ok s s text frame.aligned table literal_whole initial
+        args.literal_total args.main_final in
+    by_cases (passed_flag literal_whole args.literal_total)
+        (λ yes. rw yes (a, head, rw yes at whole, a_text))
+        (λ no.
+            let (b, second, half, b_text) = checks_next_word {svc = svc} l ok s a a_text frame.aligned table literal_half
+                (rw no at whole) args.literal_total args.main_final in
+            let prefix = steps_app head second in
+            by_cases (passed_flag literal_half args.literal_total)
+                (λ half_yes.
+                    let (q, tail, one_bit, q_text) = checks_next_word {svc = svc} l ok s b b_text frame.aligned table
+                        literal_one_bit (rw half_yes at half) args.literal_first args.main_initial in
+                    rw (no, half_yes) (q, steps_app prefix tail, one_bit, q_text))
+                (λ half_no. rw (no, half_no) (b, prefix, rw half_no at half, b_text)))
+
+pub tests_decoded_distance_shape :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s t : LinuxState) → TextIntact l t → toNat s.sp % 16 ≡ 0 →
+    (table : Bits 64) → TableGuardState s t table 0x41e19c → (args : DecodedTableGuardInputs s table) →
+    (q : LinuxState) × Steps svc t q ×
+    TableGuardState s q table (cond (distance_shape_ok args.distance_total args.distance_first) 0x41e29c 0x41e294) × TextIntact l q
+tests_decoded_distance_shape {svc} l ok s t text aligned table initial args =
+    let (a, head, whole, a_text) = checks_next_word {svc = svc} l ok s t text aligned table distance_whole initial
+        args.distance_total args.back_final in
+    by_cases (passed_flag distance_whole args.distance_total)
+        (λ yes. rw yes (a, head, rw yes at whole, a_text))
+        (λ no.
+            let (b, second, half, b_text) = checks_next_word {svc = svc} l ok s a a_text aligned table distance_half
+                (rw no at whole) args.distance_total args.back_final in
+            let prefix = steps_app head second in
+            let empty : (before : LinuxState) → Steps svc t before → TableGuardState s before table 0x41e258 →
+                TextIntact l before → (q : LinuxState) × Steps svc t q ×
+                TableGuardState s q table (guard_target distance_empty (passed_flag distance_empty args.distance_total)) × TextIntact l q =
+                λ before trace ready before_text.
+                    let (q, finish, result, q_text) = checks_next_word {svc = svc} l ok s before before_text aligned table
+                        distance_empty ready args.distance_total args.back_final in
+                    (q, steps_app trace finish, result, q_text) in
+            by_cases (passed_flag distance_half args.distance_total)
+                (λ half_yes.
+                    let (c, third, one, c_text) = checks_next_word {svc = svc} l ok s b b_text aligned table distance_one_bit
+                        (rw half_yes at half) args.distance_first args.back_initial in
+                    let trace = steps_app prefix third in
+                    by_cases (passed_flag distance_one_bit args.distance_first)
+                        (λ one_yes. rw (no, half_yes, one_yes) (c, trace, rw one_yes at one, c_text))
+                        (λ one_no.
+                            let (q, path, tested, q_text) = empty c trace (rw one_no at one) c_text in
+                            rw (no, half_yes, one_no) (q, path, tested, q_text)))
+                (λ half_no.
+                    let (q, path, tested, q_text) = empty b prefix (rw half_no at half) b_text in
+                    rw (no, half_no) (q, path, tested, q_text)))
+
+pub tests_decoded_table_guards :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41e0a0 # 64 → s.status ≡ Running → InitStack s 8 →
+    (table : Bits 64) → (args : DecodedTableGuardInputs s table) →
+    (q : LinuxState) × Steps svc s q × TableGuardState s q table (decoded_table_guard_target args) × TextIntact l q
+tests_decoded_table_guards {svc} l ok s text pc live frame table args =
+    let (a, prefix, shape, a_text) = tests_decoded_literal_shape {svc = svc} l ok s text frame pc live table args in
+    by_cases (literal_shape_ok args.literal_total args.literal_first)
+        (λ valid.
+            let a_frame = transfer_stack_size s a 8 8 omega frame shape.stack (λ p. ap (λ m. AArch64.Memory.Mem-perm m p) shape.mem) in
+            let (b, end_path, present, b_text) = tests_decoded_end_length {svc = svc} l ok a a_text
+                (rw valid at shape.pc_at) shape.running a_frame table args.literal_source shape.pair
+                (rw (shape.stack, shape.mem) args.saved_source) args.end_length
+                (rw shape.mem args.end_byte) (rw shape.mem args.end_read) in
+            let end_state = continues_table_guard s a b table (cond (literal_shape_ok args.literal_total args.literal_first) 0x41e15c 0x41e3c4)
+                (end_guard_target (eqb (toNat args.end_length) 0)) shape present in
+            let prefix_end = steps_app prefix end_path in
+            by_cases (eqb (toNat args.end_length) 0)
+                (λ missing. rw (valid, missing) (b, prefix_end, rw missing at end_state, b_text))
+                (λ found.
+                    let (q, dist, tested, q_text) = tests_decoded_distance_shape {svc = svc} l ok s b b_text frame.aligned
+                        table (rw found at end_state) args in
+                    rw (valid, found) (q, steps_app prefix_end dist, tested, q_text)))
+        (λ invalid. rw invalid (a, prefix, rw invalid at shape, a_text))

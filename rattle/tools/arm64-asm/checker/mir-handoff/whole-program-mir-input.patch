@@ -1,0 +1,117 @@
+--- a/rattle/compiler/backend/codegen/src/lib.rt
++++ b/rattle/compiler/backend/codegen/src/lib.rt
+@@ -62,3 +62,6 @@
+ pub use unit::{Named, Part, Unit, without_body};
+ pub use unlinked::Unlinked;
+ pub use x64_backend::Refusal;
++
++/// A whole program's verified-interface MIR handoff, with separate optimizer hints.
++pub type MirFile = ((limits::CompilationConfig, base::ItemId), (base::IdVec<(), Unit>, object::Rope));
+--- a/rattle/compiler/cli/src/mir_file.rt
++++ b/rattle/compiler/cli/src/mir_file.rt
+@@ -9,8 +9,7 @@
+ use mir_library::Bodies;
+ use object::Rope;
+ 
+-/// The limits and `main`, then the crates and their hints for the optimizers.
+-pub type MirFile = ((CompilationConfig, ItemId), (IdVec<(), Unit>, Rope));
++pub use codegen::MirFile;
+ 
+ pub fn to_bytes(
+     crates: Vec<Unit>,
+--- a/rattle/tools/arm64-asm/src/main.rt
++++ b/rattle/tools/arm64-asm/src/main.rt
+@@ -23,11 +23,14 @@
+     let args: Vec<String> = std::env::args().skip(1).collect();
+     let result = if args.len() >= 3 && args[0] == "--whole" {
+         whole::compile(&args[2..], &args[1])
++    } else if args.len() == 3 && args[0] == "--mir" {
++        whole::compile_mir(&args[1], &args[2])
+     } else if args.len() == 2 {
+         compile(&args[0], &args[1])
+     } else {
+         eprintln!("usage: arm64_asm INPUT.rtb OUTPUT.s");
+         eprintln!("       arm64_asm --whole OUTPUT.s PROGRAM.rtb [DEPENDENCY.rtb ...]");
++        eprintln!("       arm64_asm --mir INPUT.mir OUTPUT.s");
+         return 2;
+     };
+     match result {
+--- a/rattle/tools/arm64-asm/src/whole.rt
++++ b/rattle/tools/arm64-asm/src/whole.rt
+@@ -23,7 +23,7 @@
+ use limits::CompilationConfig;
+ use mir::{Body, BulkOp, Entry, Function, FunctionRef, GenericArg, Statement, Ty};
+ use mir_library::{Bodies, Library};
+-use codegen::{Named, Unit};
++use codegen::{MirFile, Named, Unit};
+ use mir_optimizer::Budget;
+ use pool::Pool;
+ use std::collections::{HashMap, HashSet};
+@@ -83,14 +83,56 @@
+         items.insert(decl.id, &decl.declaration.get());
+     }
+     let units = optimize(b)?;
++    emit_units(&units, &items, entry, borders, &exported, thread_end, output)
++}
++
++/// Lower the units in Rattle's whole-program MIR interchange file. This does not
++/// consume the optimizer's separate hints as replacement bodies.
++#[unconfined]
++pub fn compile_mir(input: &str, output: &str) -> Result<(), String> {
++    let bytes = fs::read(input).map_err(|error| format!("{input}: {error}"))?;
++    let Ok(((limits, entry), (units, _))) = encoding::from_bytes::<MirFile>(&bytes) else {
++        return Err(format!("{input}: expected a whole-program MIR file"));
++    };
++    let mut items = ItemMap::new(limits);
++    let mut ids = HashSet::new();
++    for unit in units.as_slice() {
++        for def in unit.functions() {
++            if !ids.insert(def.id()) {
++                return Err(format!("multiple definitions of {}", def.name().as_str()));
++            }
++        }
++        for declaration in unit.declarations() {
++            if !ids.insert(declaration.id()) {
++                return Err(format!("multiple definitions of {}", declaration.name().as_str()));
++            }
++            items.insert(declaration.id(), &declaration.item().get());
++        }
++    }
++    if !units.as_slice().iter().any(|unit| unit.functions().iter().any(|def| def.id() == entry)) {
++        return Err(String::from("the MIR file is missing its main function"));
++    }
++    emit_units(units.as_slice(), &items, entry, HashMap::new(), &[], None, output)
++}
++
++#[unconfined]
++fn emit_units(
++    units: &[Unit],
++    items: &ItemMap,
++    entry: ItemId,
++    borders: HashMap<ItemId, foreign::Border>,
++    exported: &[(u64, ItemId)],
++    thread_end: Option<ItemId>,
++    output: &str,
++) -> Result<(), String> {
+     let mut functions = HashMap::new();
+-    for unit in &units {
++    for unit in units {
+         for def in unit.functions() {
+             functions.insert(def.id(), def);
+         }
+     }
+     let mut cx = Context {
+-        types: Types::new(&items),
++        types: Types::new(items),
+         instances: HashMap::new(),
+         queue: Vec::new(),
+         declared: HashSet::new(),
+@@ -117,7 +159,7 @@
+         adapters: String::new(),
+     };
+     cx.intern(entry, Vec::new());
+-    for (_, id) in &exported {
++    for (_, id) in exported {
+         cx.c_entry(*id)?;
+     }
+     if let Some(id) = thread_end {

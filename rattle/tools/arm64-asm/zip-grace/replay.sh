@@ -35,10 +35,16 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/allocator-symbolic-arithmetic.pa
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-transfer-page-geometry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-transfer-host-only.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-thread-service.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-no-spawn.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/linked-spawn.patch"
+python3 -B "$bundle/quote-mir-spawn.py" "$bundle/decoder/fixture" \
+    --check "$bundle/proofs/zip-mir-spawn-check/src/Captured.antt"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-request.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-reply.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-rematch.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-anonymous-map-service.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-pure-resume.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/checked-function-body.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -125,7 +131,7 @@ fi
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
 jobs=${ANTT_JOBS:-4}
-for project in refinement zip-argv-memory-check zip-tls-check zip-startup-return-check \
+for project in refinement zip-mir-spawn-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
     zip-process-main-tail-check zip-launch-main-check zip-deterministic-startup-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
@@ -850,10 +856,26 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicSortLoop.sorts_dynamic_prefix \
     --show ZipGraceChecksumBlock.DynamicSortLoop.finishes_dynamic_sort \
     --show ZipGraceChecksumBlock.DynamicSortLoop.canonical_sort_from_dynamic_boundary \
+    --show ZipGraceChecksumBlock.DecodedSortGuard.tests_decoded_sort_guard \
+    --show ZipGraceChecksumBlock.DecodedSortRead.reads_decoded_sort_symbol \
+    --show ZipGraceChecksumBlock.DynamicSortPrefix.writes_decoded_sort_symbol \
+    --show ZipGraceChecksumBlock.DynamicSortScaled.computes_decoded_scaled_code \
+    --show ZipGraceChecksumBlock.DynamicSortMath.decoded_sort_values \
+    --show ZipGraceChecksumBlock.DecodedSortReverse.reverses_decoded_scaled_word \
+    --show ZipGraceChecksumBlock.DecodedSortIteration.sorts_one_decoded_symbol \
+    --show ZipGraceChecksumBlock.DecodedSortLoop.sorts_decoded_prefix \
+    --show ZipGraceChecksumBlock.DecodedSortLoop.canonical_sort_from_decoded_boundary \
     --show ZipGraceChecksumBlock.DynamicCodeReturn.jumps_to_code_epilogue \
     --show ZipGraceChecksumBlock.DynamicCodeReturn.dynamic_boundary_reaches_code_epilogue \
     --show ZipGraceChecksumBlock.DynamicCodeReturn.returns_dynamic_code_from_boundary \
     --show ZipGraceChecksumBlock.DynamicCodeReturn.returns_dynamic_code_after_cumulative_scan \
+    --show ZipGraceChecksumBlock.DecodedCodeReturn.decoded_boundary_reaches_code_epilogue \
+    --show ZipGraceChecksumBlock.DecodedCodeReturn.returns_decoded_code_from_boundary \
+    --show ZipGraceChecksumBlock.DecodedTableWordGuard.tests_code_guard_word \
+    --show ZipGraceChecksumBlock.DecodedTableEndGuard.tests_decoded_end_length \
+    --show ZipGraceChecksumBlock.DecodedTableGuards.tests_decoded_table_guards \
+    --show ZipGraceChecksumBlock.DecodedTablesAfterCodes.calls_distance_after_decoded_literal_return \
+    --show ZipGraceChecksumBlock.DecodedTablesAfterCodes.tests_tables_after_decoded_distance_return \
     --show ZipGraceChecksumBlock.DynamicWholeField.loads_dynamic_hclen_used \
     --show ZipGraceChecksumBlock.DynamicWholeBranch.checks_dynamic_hclen_whole \
     --show ZipGraceChecksumBlock.DynamicRunFillCall.calls_dynamic_run_table_fill \
@@ -1359,6 +1381,22 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show Arm64Refinement.A64Bridge.ask_steps_at \
     --show Arm64Refinement.A64Bridge.thread_put_at \
     --show RattleThreads.Runs.admitted_thread_service_requires_spawn \
+    --show RattleThreads.NoSpawn.checked_mir_cannot_spawn \
+    --show RattleThreads.NoSpawn.checked_mir_excludes_thread_service \
+    --show RattleMirSpawn.Linked.linked_cannot_spawn \
+    --show RattleMirSpawn.Linked.linked_excludes_thread_service \
+    --show RattleMirSpawn.Projection.same_check \
+    --show RattleMirSpawn.Examples.rejects_nested_spawn \
+    --show RattleMirSpawn.Examples.old_check_permits_spawn \
+    --show ZipGraceMirSpawn.Captured.before_checked \
+    --show ZipGraceMirSpawn.Captured.after_checked \
+    --show ZipGraceMirSpawn.Captured.before_if_covered \
+    --show ZipGraceMirSpawn.Captured.after_if_covered \
+    --show Arm64Refinement.A64ExecStep.running_exec_step_at \
+    --show Arm64Refinement.CheckedBody.checked_body \
+    --show Arm64Refinement.Straight.checked_function \
+    --show ZipGraceHeapMapFrame.SharedPureResume.projects_running_pure_suffix_at \
+    --show ZipGraceHeapMapFrame.SharedPureResume.grace_first_read_projects_continuation \
     --show ZipGraceHeapMapFrame.SharedFirstRead.grace_first_read_shared_request \
     --show ZipGraceHeapMapFrame.SharedFirstReadReply.grace_first_read_shared_exchange \
     --show Arm64Refinement.A64Plain.read_return_at \

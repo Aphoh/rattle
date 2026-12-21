@@ -1694,12 +1694,27 @@ The same frozen ELF passed another native Grace run on December 21,
 including 14 boundary and I/O cases, the mixed execution's input,
 and a 524,237-byte output. [Grace replay](zip-grace/fixture/grace-fixed-elf-20261221.log)
 
-The fixed ELF's first anonymous mapping now enters the shared Linux mmap
-service at 64 KiB. The adapter checks successful and refused replies
-against the same mapping contract used by the process proof. It starts
-from an incoming process match and assumes the host code map binds the
-linked SVC site. [First mmap replay](zip-grace/fixture/grace-first-mmap-shared-replay.log)
+## Reusable checks on real linked code
 
-The integrated replay checked 126,000 items in both kernels and audited
-16 changed proof roots with no axioms. The optional mixed-process
-replay checked 111,857 items and audited 105 roots with no axioms.
+Both kernels checked an ARM64 function adapter that assembles
+rights-aware execution fragments, an entry frame, and a typed call
+continuation into `RattleFunction.Implements`. The proof exercises
+a linked `hello` body that calls the shared `write` service, and a
+scalar add body. The fixed ELF's first native stdin exit also resumes
+through the same shared process continuation. Its incoming process
+match and linked service binding remain explicit premises.
+
+The MIR step now checks that a complete, spawn-free function table
+cannot admit a thread-creation service. Applying that fact to the
+fixed ELF requires the full compiler-produced table and the native
+process refinement, including classification of every native attempt.
+
+A small [MIR handoff experiment](checker/mir-handoff/README.md) used the
+same frontend theorem to run a fixture on x86-64 and on Grace. The
+Arm emitter consumes the units exported by `rattle verdict --mir`.
+The fixture returned 42 on both targets. This checks the build handoff
+and native execution. The linked machine code still needs a certificate.
+
+The integrated replay checked 126,611 items in both kernels and audited
+32 changed roots with no axioms. The optional mixed-process replay
+checked 111,977 items and audited 105 roots with no axioms.

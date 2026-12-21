@@ -1,0 +1,194 @@
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/Lib.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/Lib.antt
+@@ -41,6 +41,7 @@
+ pub mod MirRun
+ pub mod HelloGrounded
+ pub mod AddFunction
++pub mod CheckedBody
+ pub mod Atomic
+ pub mod AtomicRun
+ pub mod AtomicLoad
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/CheckedBody.antt
+@@ -0,0 +1,39 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- Assemble checked function fragments at entry, loop and call continuations.
++from RattleFunction.Function use BothMoved, CallsThen, Simulation
++from RattleFunction.Processor use Processor, Setting
++from RattleFunction.Proofs.Compose use reaches_then
++from RattleFunction.Simulation use Reaches, State, arrives
++from std.Logic use inl, inr, ◌⊎◌
++from std.Path use refl, subst⁻¹, ◌≡◌
++
++mod _ (processor : Processor) (setting : Setting) where
++  abbrev pub BodyStep : (Done At : State processor → Type 0) → (before after : State processor) → Type 0
++  BodyStep Done At before after =
++      Done after
++        ⊎ (BothMoved processor setting before after × (At after ⊎ CallsThen processor setting At after))
++
++  -- The first checked fragment may use the entry ABI. Later fragments use the
++  -- checker state at a loop header or after a returned call.
++  pub checked_body : (start : State processor) (Done At : State processor → Type 0)
++      → Reaches processor setting (BodyStep Done At start) start
++      → ((now : State processor) → At now → Reaches processor setting (BodyStep Done At now) now)
++      → Simulation processor setting start Done
++  checked_body start Done At first next = record {
++    Invariant = λ now. (now ≡ start) ⊎ At now;
++    at_start = inl refl;
++    is_kept = λ now here.
++      let run : Reaches processor setting (BodyStep Done At now) now = elim here [
++        | inl entry ↦
++          subst⁻¹ (λ s. Reaches processor setting (BodyStep Done At s) s) entry first
++        | inr at ↦ next now at
++      ] in
++      reaches_then 0 0
++        (λ _ _ _. elim [
++          | inl done ↦ arrives (inl done)
++          | inr (moved, inl at) ↦ arrives (inr (moved, inl (inr at)))
++          | inr (moved, inr (site, enter, resume)) ↦
++              arrives (inr (moved, inr (site, enter, λ after exit. inr (resume after exit))))
++        ])
++        run omega omega
++  }
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/Straight.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/Straight.antt
+@@ -1,7 +1,7 @@
+ -- SPDX-License-Identifier: Apache-2.0
+--- A function with no loop or call implements its tree, on any processor, if its run from the entry
+--- reaches the exit. The tree may depend on the arguments and on the type of the result.
++-- Bind a checked body to the MIR frame reservation and linked function entry.
+ 
++from Arm64Refinement.CheckedBody use BodyStep, checked_body
+ from Prim.Native.Nat use suc, ℕ, ◌<◌
+ from RattleDenotation.Operations use Call, Invocation, Op, for_frame, reserve
+ from RattleFunction.Function use CallSite, Implements, IsEntry, IsExit
+@@ -43,15 +43,28 @@
+         cpu.registers = registers;
+       })
+ 
+-  pub straight_line :
++  abbrev body_entered : CallSite → State processor → State processor
++  body_entered site start = record start {
++    thread = at_node (body site.arguments site.result_type) site.callers;
++    steps = suc start.steps;
++  }
++
++  pub record Checked (site : CallSite) (start : State processor) : Type 1 where
++    pub At : State processor → Type 0
++    pub first : Reaches processor setting (BodyStep processor setting (IsExit processor setting site start) At start)
++        (body_entered site start)
++    pub next : (now : State processor) → At now
++        → Reaches processor setting (BodyStep processor setting (IsExit processor setting site start) At now) now
++
++  pub checked_function :
+       IsPlacedAt setting id address
+       → HasCall setting id body
+       → ((site : CallSite) (start : State processor)
+           → IsEntry processor setting site start
+           → address ≡ processor.program_counter start.cpu.registers
+-          → RunsToExit site start start.cpu.registers)
++          → Checked site start)
+       → Implements processor setting id
+-  straight_line is_placed has_call proof site start same_id is_entry =
++  checked_function is_placed has_call proof site start same_id is_entry =
+       let top = body site.arguments site.result_type in
+       let with_id : FunctionId → Callee = λ id. record site.callee { id = id } in
+       let first : Node (Op ⊕ Call) Value Computation = op (inl (reserve for_frame)) λ _. node top in
+@@ -71,21 +84,30 @@
+           ap (λ id. setting.image.entry (function (with_id id) site.result_type site.way)) same_id
+           ∙ is_placed site.callee.generic_args site.result_type site.way)
+         ∙ is_entry.is_call.is_at) in
+-      record {
+-        Invariant = Reaches processor setting (IsExit processor setting site start);
+-        at_start =
+-            subst⁻¹
+-              (λ thread.
+-                Reaches processor setting (IsExit processor setting site start)
+-                  (record start { thread = thread }))
+-              same_thread
+-              (by_step
+-                (subst
+-                  (λ own.
+-                    ThreadStep (program_in setting) (at_node first site.callers)
+-                      (at_node own site.callers))
+-                  (root-node top) (reserves for_frame (λ _. node top) site.callers))
+-                (proof site start is_entry same_pc));
+-        is_kept =
+-            λ _ reaches. reaches_then 0 0 (λ _ _ _ exits. arrives (inl exits)) reaches omega omega;
++      let chunks = proof site start is_entry same_pc in
++      let goal = BodyStep processor setting (IsExit processor setting site start) chunks.At start in
++      let prefix =
++          subst⁻¹ (λ thread. Reaches processor setting goal (record start { thread = thread })) same_thread
++            (by_step
++              (subst
++                (λ own. ThreadStep (program_in setting) (at_node first site.callers) (at_node own site.callers))
++                (root-node top) (reserves for_frame (λ _. node top) site.callers))
++              chunks.first) in
++      checked_body processor setting start (IsExit processor setting site start) chunks.At prefix chunks.next
++
++  pub straight_line :
++      IsPlacedAt setting id address
++      → HasCall setting id body
++      → ((site : CallSite) (start : State processor)
++          → IsEntry processor setting site start
++          → address ≡ processor.program_counter start.cpu.registers
++          → RunsToExit site start start.cpu.registers)
++      → Implements processor setting id
++  straight_line is_placed has_call proof =
++      checked_function is_placed has_call λ site start entry pc. record {
++        At = λ _. ⊥;
++        first = reaches_then 0 0
++            (λ _ _ _ exits. arrives (inl exits))
++            (proof site start entry pc) omega omega;
++        next = λ _ no. absurd no;
+       }
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/ArithAfterTrylock.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/ArithAfterTrylock.antt
+@@ -5,6 +5,7 @@
+ -- 3. `f0_main_sim`: a whole-function `Simulation` from any head invariant that reaches `F0FlushLoop`;
+ --    `rt_f0_sim_complete` instantiates it with arith's `i < 4` loop.
+ use X86.Init.{addNat, mulNat, subNat, ◌+◌, ◌-◌, ◌*◌, ◌≤◌}
++from Arm64Refinement.CheckedBody use BodyStep, checked_body
+ from Arm64Refinement.ArithExit use f0_at_exit
+ from Arm64Refinement.ArithExitMir use ExitMir, arith_exit_mir
+ from Arm64Refinement.ArithFlushF5 use f0_at_f5
+@@ -164,11 +165,13 @@
+                 ⊎ (BothMoved (arm64 room) setting now next × (H next ⊎ CallsThen (arm64 room) setting H next)))
+               now)
+       → Simulation (arm64 room) setting start (IsExit (arm64 room) setting site start)
+-  f0_main_sim {H} h0 kept_h = record {
+-    Invariant = λ s. H s ⊎ F0Tail s;
+-    at_start = inl h0;
+-    is_kept = λ now. elim [
+-      | inl h ↦
++  f0_main_sim {H} h0 kept_h =
++    let active : State (arm64 room) → Type 0 = λ s. H s ⊎ F0Tail s in
++    let advances : (now : State (arm64 room)) → active now → Reaches (arm64 room) setting
++        (BodyStep (arm64 room) setting (IsExit (arm64 room) setting site start) active now) now =
++      λ now part.
++      elim part [
++        | inl h ↦
+           reaches_then 0 0
+             (λ _ _ _. elim [
+               | inl (fl, bm) ↦ Reaches.arrives (inr (bm, inl (inr (inl fl))))
+@@ -178,7 +181,7 @@
+             ])
+             (kept_h now h)
+             omega omega
+-      | inr t ↦
++        | inr t ↦
+           reaches_then 0 0
+             (λ _ _ _. elim [
+               | inl done ↦ Reaches.arrives (inl done)
+@@ -186,8 +189,9 @@
+             ])
+             (f0_kept_tail now t)
+             omega omega
+-    ];
+-  }
++      ] in
++    checked_body (arm64 room) setting start (IsExit (arm64 room) setting site start) active
++      (advances start (inl h0)) advances
+ 
+ mod _ (room : Routine → ℕ) (setting : Setting)
+     (prog_eq : setting.program ≡ arith_program)
