@@ -312,7 +312,17 @@ byte-specific proofs and rerun the native tests on the new file.
    pointer load. It proves the exact pointer and native call to rt_f15
    when the TLS slot is zero, or the entry to the nonzero cache branch.
    The proof assumes a readable TLS slot separated from the stack.
-   The release and return after this dispatch remain open.
+   Within the nonzero-cache path, separate native checks establish
+   the empty-bin and remote release calls, including the loaded mode
+   byte and the exact arguments and links. A shared return proof checks
+   each continuation after those calls, after the direct release, and
+   after the local fast path. It uses the saved rt_f7 frame. A linked
+   local fast-path proof reads and decrements the live count, writes
+   exactly the counter word at bin + 24, and branches on the updated
+   count. It assumes the bin is already selected, its counter is mapped
+   for reading and writing, and the counter is outside the executable.
+   Computing the bin from metadata, linking the block into the free
+   list, and completing the three callee bodies remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes

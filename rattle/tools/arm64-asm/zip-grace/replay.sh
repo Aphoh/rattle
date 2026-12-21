@@ -325,4 +325,10 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LargeGiveBack.small_give_back_reaches_tls \
     --show ZipGraceChecksumBlock.SmallCache.dispatches_small_cache \
     --show ZipGraceChecksumBlock.SmallCache.routes_small_release \
+    --show ZipGraceChecksumBlock.SmallReleaseCalls.calls_empty_bin \
+    --show ZipGraceChecksumBlock.SmallReleaseCalls.calls_remote_bin \
+    --show ZipGraceChecksumBlock.SmallReleaseExit.returns_after_small_release \
+    --show ZipGraceChecksumBlock.SmallReleaseCount.updates_local_count \
+    --show ZipGraceChecksumBlock.SmallReleaseCount.tests_local_count \
+    --show ZipGraceChecksumBlock.SmallReleaseCount.decrements_and_dispatches \
     "$ANTT_CACHE_DIR"
