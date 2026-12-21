@@ -302,9 +302,16 @@ byte-specific proofs and rerun the native tests on the new file.
    stores, copies all 2,104 bytes from the assembled stack object to
    the selected arena, and restores the caller's stack and saved
    registers through the native return to `rt_f29`. It assumes the
-   caller's saved frame and a writable, disjoint target. Joining that
-   body to the mapping and ID proof, allocating the table pair from the
-   arena, populating the tables and decoding Huffman blocks remain open.
+   caller's saved frame and a writable, disjoint target. The composed
+   singleton proof now discharges those body premises from the real
+   prologue and the modeled fresh mapping. It covers successful local
+   arena creation from its call entry to its return in `rt_f29`, with
+   the table bin at offset 728 initially empty. It assumes an empty
+   spare slot, the initial ID word, an admitted fresh nonzero mapping,
+   and stack room. A further native theorem checks the fallback sizing
+   path and its choice of bin 87 for the 56,352-byte table pair.
+   Obtaining a block for that bin, populating the Huffman tables and
+   decoding Huffman blocks remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

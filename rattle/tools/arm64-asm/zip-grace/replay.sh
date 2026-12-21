@@ -537,4 +537,9 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedArenaHeapCopy.installs_native_arena \
     --show ZipGraceChecksumBlock.FixedArenaReturn.returns_from_local_arena \
     --show ZipGraceChecksumBlock.FixedArenaBody.builds_and_returns_native_arena \
+    --show ZipGraceChecksumBlock.FixedArenaFirstProcess.process_creates_first_local_arena \
+    --show ZipGraceChecksumBlock.FixedArenaPlacement.page_is_writable \
+    --show ZipGraceChecksumBlock.FixedArenaPlacement.fresh_mapping_avoids_text \
+    --show ZipGraceChecksumBlock.FixedArenaPlacement.fresh_mapping_avoids_stack \
+    --show ZipGraceChecksumBlock.FixedFallbackClass.chooses_fallback_bin \
     "$ANTT_CACHE_DIR"
