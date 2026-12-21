@@ -11,6 +11,7 @@ hit=0
 consume=0
 stream=0
 end=0
+iteration=0
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
         fixture=fill-last
@@ -27,10 +28,11 @@ case "${1:-}" in
         caller=1
         shift
         ;;
-    --fill-last-symbols-hit|--fill-last-symbols-consume|--fill-last-symbols-stream|--fill-last-symbols-end)
+    --fill-last-symbols-hit|--fill-last-symbols-consume|--fill-last-symbols-stream|--fill-last-symbols-end|--fill-last-symbols-iteration)
         if [ "$1" != --fill-last-symbols-hit ]; then consume=1; fi
         if [ "$1" = --fill-last-symbols-stream ]; then stream=1; fi
         if [ "$1" = --fill-last-symbols-end ]; then stream=1; end=1; fi
+        if [ "$1" = --fill-last-symbols-iteration ]; then stream=1; end=1; iteration=1; fi
         fixture=fill-last
         symbols=1
         caller=1
@@ -44,7 +46,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -144,6 +146,19 @@ ANTT
             printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFirstShortEnd use returns_short_end, process_returns_first_short_fixed_end' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.SymbolsFirstShortEnd.returns_short_end \
                 --show ZipGraceChecksumBlock.SymbolsFirstShortEnd.process_returns_first_short_fixed_end
+        fi
+        if [ "$iteration" -eq 1 ]; then
+            # Stage 132 predates the shared loop input. When the prepared
+            # project supplies the record, use that declaration directly.
+            if ! grep -Eq '^(pub )?mod FixedSymbolsLoopInput$' "$project/src/Lib.antt.new"; then
+                cp "$checker/iteration/FixedSymbolsLoopInput.antt" "$project/src/FixedSymbolsLoopInput.antt.new"
+                mv "$project/src/FixedSymbolsLoopInput.antt.new" "$project/src/FixedSymbolsLoopInput.antt"
+                printf '\npub mod FixedSymbolsLoopInput\n' >> "$project/src/Lib.antt.new"
+            fi
+            printf '\npub mod FixedSymbolsShortIteration\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.FixedSymbolsShortIteration use runs_short_symbols_iteration, consumes_short_symbols_iteration' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.FixedSymbolsShortIteration.runs_short_symbols_iteration \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortIteration.consumes_short_symbols_iteration
         fi
         ;;
     table:0)

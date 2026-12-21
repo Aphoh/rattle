@@ -187,6 +187,29 @@ lookup and consumption. Both end theorems are in `SymbolsFirstShortEnd`.
   frame, and the codec's `decode_one` result for any output and continuation.
   The proof ends before the caller handles the result.
 
+Run `sh replay.sh --fill-last-symbols-iteration "$PR30_SOURCE" "$OUT/baseline.elf"`
+to start at the slow symbols loop head, `0x41e490`. The mode checks
+the earlier first-symbol and end theorems alongside two new theorems in
+`FixedSymbolsShortIteration`. A stage 132 replay uses the bundled
+`iteration/FixedSymbolsLoopInput.antt`. A prepared project that already
+declares this record uses its own module.
+
+* `runs_short_symbols_iteration` takes an arbitrary loop state satisfying
+  the shared caller context, slots, registers, reader, table contents,
+  permissions and separation. It requires the 304-byte helper frame,
+  fewer than 64 buffered bits and a readable, separate suffix of zero
+  to seven bytes. It derives the short refill, lookup and both count
+  outcomes. It retains the caller context and both roots.
+* `consumes_short_symbols_iteration` adds length agreement, initial
+  position and `Buffered`, and the exact unread suffix. The original
+  refilled buffer at SP+120 is preserved on both paths. Success at
+  `0x41e7cc` gives the consumed stream. Failure at `0x41ef38` gives an
+  exhausted byte cursor and fewer bits than the selected entry requires.
+
+Both results are generic over the service relation. They stop before
+dispatch or error handling. The loop may be entered after an arbitrary
+verified prefix. The proofs do not assume a first constructor call.
+
 For a branch register change, run the rebuild with `--fill-last` before
 its three arguments and pass its new `variant.elf` to the same replay.
 This build uses x10 in place of x9 for the two conditional branch tests.

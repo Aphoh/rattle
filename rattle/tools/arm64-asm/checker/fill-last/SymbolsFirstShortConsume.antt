@@ -29,7 +29,8 @@ from ZipGraceChecksumBlock.FixedSymbolsFrame use symbols_base
 from ZipGraceChecksumBlock.TableArrayZero use InitStack
 from ZipGraceMainEntry use TextIntact
 from ZipGraceProcessStartup use NoSvc, lift_pure_running
-from AArch64.Proofs.Mem use add_add
+from AArch64.Proofs.Mem use Outside, add_add
+from ZipGraceChecksumBlock.FixedDecoderFirstLookup use FixedLookupResult
 from std.Logic use inl, inr, ◌⊎◌
 from ZipGraceChecksumBlock.FixedSymbolsCountGuard use fixed_total, SymbolsCountChecked, tests_fixed_root_count
 from ZipGraceChecksumBlock.FillLastTaken use take_count
@@ -42,6 +43,49 @@ abbrev pub Outcome : LinuxState → LinuxState → ℕ → Bits 64 → Bits 64 �
 Outcome t q total word available =
     ((total ≤ toNat available) × SymbolsBitsConsumed t q total word available) ⊎
     ((toNat available < total) × SymbolsCountChecked t q true)
+
+-- The count guard only needs the selected entry, input word and available count.
+pub record Checked (t q : LinuxState) (total : ℕ) (word available : Bits 64) : Type 0 where
+    pub result : Outcome t q total word available
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ t.sp
+    pub window : q.regs (19 # 5) ≡ t.regs (19 # 5)
+    pub end : q.regs (24 # 5) ≡ t.regs (24 # 5)
+    pub guard : q.regs (28 # 5) ≡ t.regs (28 # 5)
+    pub fp : q.regs (29 # 5) ≡ t.regs (29 # 5)
+    pub permissions : (p : Bits 64) → Mem-perm q.mem p ≡ Mem-perm t.mem p
+    pub outside : (p : Bits 64) → Outside (t.sp + 232 # 64) 16 p → q.mem.cells p ≡ t.mem.cells p
+
+pub count_after_hit :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (h t : LinuxState) → TextIntact l t →
+    (word available : Bits 64) → (hit : FixedLookupResult h t literal word) → InitStack t 1648 →
+    Mem-read64 t.mem (t.sp + 120 # 64) ≡ word → Mem-read64 t.mem (t.sp + 128 # 64) ≡ available →
+    (q : LinuxState) × Steps svc t q × Checked t q (fixed_total literal hit.symbol) word available × TextIntact l q
+count_after_hit {svc} l ok h t text word available hit backing word_slot count_slot =
+    let total = fixed_total literal hit.symbol in
+    let choice : (total ≤ toNat available) ⊎ (toNat available < total) = omega in
+    elim choice [
+    inl enough ↦
+        let frame = transfer_stack_size t t 1648 248 omega backing refl (λ _. refl) in
+        let (q, tail, consumed, q_text) = consumes_fixed_root_bits {svc = svc} l ok h t text frame literal
+            word available hit enough word_slot count_slot in
+        (q, tail, record {
+            result = inl (enough, consumed); running = consumed.running; stack = consumed.sp;
+            window = consumed.window; end = consumed.end; guard = consumed.guard; fp = consumed.fp;
+            permissions = consumed.permissions; outside = consumed.outside;
+        }, q_text)
+    | inr short ↦
+        let frame = transfer_stack_size t t 1648 232 omega backing refl (λ _. refl) in
+        let (q, tail, denied, q_text) = tests_fixed_root_count {svc = svc}
+            l ok h t text frame literal word hit true available short count_slot in
+        (q, tail, record {
+            result = inr (short, denied); running = denied.running; stack = denied.sp;
+            window = denied.window; end = denied.end; guard = denied.guard; fp = denied.fp;
+            permissions = λ p. ap (λ m. Mem-perm m p) denied.mem;
+            outside = λ p _. ap (λ m. m.cells p) denied.mem;
+        }, q_text)
+    ]
 
 pub record Decided (s h t q : LinuxState) (bits count cursor capacity : Bits 64) (bytes : ℕ → Bits 8) : Type 0 where
     pub loaded : ShortHit s h t bits count cursor capacity bytes
@@ -66,47 +110,23 @@ decide l ok s h t text bits count cursor capacity bytes loaded =
     let limit = s.regs (22 # 5) in
     let word = reservoir bits count cursor limit bytes in
     let available = amount count cursor limit in
-    let total = fixed_total literal loaded.hit.symbol in
     let count_slot = ap (Mem-read64 t.mem) (sym (add_add t.sp 120 8)) ∙ loaded.current.bit_count in
     let next_slot = ap (Mem-read64 t.mem) (sym (add_add t.sp 120 16)) ∙ loaded.current.next_byte in
-    let choice : (total ≤ toNat available) ⊎ (toNat available < total) = omega in
-    elim choice [
-    inl enough ↦
-        let frame = transfer_stack_size t t 1648 248 omega loaded.frame refl (λ _. refl) in
-        let (q, tail, consumed, q_text) =
-            consumes_fixed_root_bits {svc = NoSvc} l ok h t text frame literal word available
-                loaded.hit enough loaded.current.reservoir count_slot in
-        let kept = λ (off : ℕ) (before : off + 8 ≤ 232).
-            frame_word t q off consumed.sp (λ j small. consumed.outside (t.sp + off # 64 + j # 64)
-                (grind only (before, small, loaded.frame.roof, BitVec.toNat_lt t.sp))) in
-        (q, tail, record {
-            loaded = loaded; result = inl (enough, consumed); running = consumed.running;
-            stack = consumed.sp ∙ loaded.stack;
-            frame = transfer_stack_size t q 1648 1648 omega loaded.frame consumed.sp consumed.permissions;
-            packed = kept 224 omega ∙ loaded.hit.entry;
-            next = kept 136 omega ∙ next_slot;
-            capacity_slot = kept 112 omega ∙ loaded.capacity_slot;
-            permissions = λ p. consumed.permissions p ∙ loaded.permissions p;
-            guard = consumed.guard ∙ loaded.guard;
-        }, q_text)
-    | inr short ↦
-        let frame = transfer_stack_size t t 1648 232 omega loaded.frame refl (λ _. refl) in
-        let (q, tail, denied, q_text) = tests_fixed_root_count {svc = NoSvc}
-            l ok h t text frame literal word loaded.hit true available short count_slot in
-        let permissions = λ (p : Bits 64). ap (λ m. Mem-perm m p) denied.mem in
-        let kept = λ (off : ℕ). ap (λ a. Mem-read64 q.mem (a + off # 64)) denied.sp ∙
-            ap (λ m. Mem-read64 m (t.sp + off # 64)) denied.mem in
-        (q, tail, record {
-            loaded = loaded; result = inr (short, denied); running = denied.running;
-            stack = denied.sp ∙ loaded.stack;
-            frame = transfer_stack_size t q 1648 1648 omega loaded.frame denied.sp permissions;
-            packed = kept 224 ∙ loaded.hit.entry;
-            next = kept 136 ∙ next_slot;
-            capacity_slot = kept 112 ∙ loaded.capacity_slot;
-            permissions = λ p. permissions p ∙ loaded.permissions p;
-            guard = denied.guard ∙ loaded.guard;
-        }, q_text)
-    ]
+    let (q, tail, checked, q_text) = count_after_hit {svc = NoSvc} l ok h t text word available loaded.hit loaded.frame
+        loaded.current.reservoir count_slot in
+    let kept = λ (off : ℕ) (before : off + 8 ≤ 232).
+        frame_word t q off checked.stack (λ j small. checked.outside (t.sp + off # 64 + j # 64)
+            (grind only (before, small, loaded.frame.roof, BitVec.toNat_lt t.sp))) in
+    (q, tail, record {
+        loaded = loaded; result = checked.result; running = checked.running;
+        stack = checked.stack ∙ loaded.stack;
+        frame = transfer_stack_size t q 1648 1648 omega loaded.frame checked.stack checked.permissions;
+        packed = kept 224 omega ∙ loaded.hit.entry;
+        next = kept 136 omega ∙ next_slot;
+        capacity_slot = kept 112 omega ∙ loaded.capacity_slot;
+        permissions = λ p. checked.permissions p ∙ loaded.permissions p;
+        guard = checked.guard ∙ loaded.guard;
+    }, q_text)
 
 pub first_short_consume :
     (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true →

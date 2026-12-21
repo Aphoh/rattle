@@ -937,6 +937,37 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHeaderAccepted.accepted_dynamic_header \
     --show ZipGraceChecksumBlock.DynamicHeaderBuffered.buffered_dynamic_counts \
     --show ZipGraceChecksumBlock.DynamicHeaderBuffered.native_reads_dynamic_fields \
+    --show ZipGraceChecksumBlock.FixedDecoderWideStream.wide_consumption_matches_stream \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideIteration.consumes_wide_symbols_iteration \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideDispatch.dispatches_wide_symbols_iteration \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideDispatch.returns_wide_symbols_end \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideLiteral.reloops_wide_symbols_literal \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideStep.process_reloops_wide_literal \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideStep.process_returns_wide_iteration_end \
+    --show ZipGraceChecksumBlock.FixedSymbolsLoopMemory.fixed_read_window_matches \
+    --show ZipGraceChecksumBlock.FixedSymbolsLoopMemory.keeps_fixed_loop_memory \
+    --show ZipGraceChecksumBlock.FixedSymbolsLiteralRun.returns_wide_literal_run \
+    --show ZipGraceChecksumBlock.DynamicTripleIndexedStore.writes_indexed_code_length \
+    --show ZipGraceChecksumBlock.DynamicTripleBackedge.consumes_indexed_code_length \
+    --show ZipGraceChecksumBlock.DynamicTripleJoin.checks_triple_count \
+    --show ZipGraceChecksumBlock.DynamicTriplesFromJoin.first_hclen_iteration_after_refill \
+    --show ZipGraceChecksumBlock.DynamicTriplesLoopGuard.tests_hclen_loop_head \
+    --show ZipGraceChecksumBlock.DynamicTriplesIndexedIteration.advances_hclen_iteration \
+    --show ZipGraceChecksumBlock.DynamicTriplesInduction.finishes_hclen_loop \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastInterface.calls_fast_when_eligible \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastInterface.dispatches_fast_reply \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastMore.reloops_fast_more \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastTerminal.stashes_fast_end \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastTerminal.stashes_fast_error \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastLoopGate.tests_fast_loop_gate \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorPack.packs_symbols_error \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorDispatch.selects_symbols_error_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorDispatch.dispatches_symbols_error_payload \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorResult.builds_symbols_error_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorResult.error_header_exact \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorCopy.copies_symbols_error_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_symbols_packed_error_to_caller \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_symbols_error_to_caller \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

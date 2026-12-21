@@ -1018,6 +1018,32 @@ The guard proofs also cover the short-input and invalid-count branches.
 Entry from the dynamic block tag, its code-length loop and later decoding
 remain open.
 
+The fixed literal proof now composes any finite sequence of admitted wide
+literal iterations and a final end marker, starting at `0x41e490` and
+returning to `0x419b8c`. It proves the unchanged prefix, each appended byte,
+the final output end and reader, and the existing coded-block result.
+It requires the source Huffman witnesses, at least 128 source bits ahead at
+each loop position, adequate writable output space, and the slow-reloop
+condition. Input, table and output geometry and the caller's frame remain
+premises at loop entry. The proof gives one-thread process traces for this
+case. It leaves general matched and fast iterations open.
+
+The [short iteration replay](zip-grace/fill-last-caller/symbols-iteration-replay.log)
+uses the same loop-entry record. It checks the short reader update, both
+count outcomes and root preservation. Separate fast-call and return
+proofs check the linked arguments, typed result tags and their caller
+continuations, including the next slow iteration for a returned More.
+The [six error sites](zip-grace/fixture/fixed-symbols-error-replay.log) each
+return through the saved frame with the mapped error code. Their proof
+accounts for the two result bytes and all 38 copied padding bytes.
+
+The [dynamic HCLEN replay](zip-grace/fixture/dynamic-hclen-replay.log)
+checks the ORDER reads, writes and three-bit updates at all 19 possible
+indices. The loop proof reaches `0x41a6b8` with exactly HCLEN entries,
+using the upstream code-length and reader invariants. It assumes the
+checked refill join can be reached at each iteration. The initialization,
+refill connection and final code-length array copy remain open here.
+
 ## Saved return addresses and thread exclusion
 
 The single-thread trace proof derives the live return-address and TLS invariants

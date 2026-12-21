@@ -1,0 +1,238 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The slow caller's dispatch on the linked fast routine's return value.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read32, Mem-read64, Mem-readSized, Perm-rw, vmMetaUnit
+from AArch64.Ops use B8, M32, X64
+from AArch64.Proofs.Mem use Outside, add_zero
+from AArch64.Proofs.Sym use AllKnown, AllOut, AllRo, AllRw, Fits, Plan, Sym, gam, lit, look_ok, rel, run_ok, symTo
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from Arm64.Args use get
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from GraceZipElf.Raw use packed_at, raw_byte
+from Prim.Native.Nat use ℕ
+from X86.Base.Bits use Bits, slice, zext
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌
+use X86.Std.BitVec
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Logic use inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedFallbackTls use read32_low_word
+from ZipGraceChecksumBlock.FixedSymbolsFastCall use FastPlace
+from ZipGraceChecksumBlock.FrameWrites use above_slots, in_range, saves_outside_slots
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceMainEntry use TextIntact, fresh_cpu, tiny
+from ZipGraceMainLimit use loaded_code_in, sub_zero
+from ZipGraceStart use words_at
+
+pub data FastReply : Type 0 where
+    more : FastReply
+    ended : FastReply
+    failed : FastReply
+
+abbrev pub reply_tag : FastReply → ℕ
+reply_tag more = 0
+reply_tag ended = 1
+reply_tag failed = 2
+
+abbrev pub reply_target : FastReply → Bits 64
+reply_target more = 0x41f21c # 64
+reply_target ended = 0x41f294 # 64
+reply_target failed = 0x41f2f0 # 64
+
+pub record FastMoreAt (s : LinuxState) (word count cursor end : Bits 64) (packed : Bits 32) : Type 0 where
+    pub tag : Mem-read8 s.mem (s.sp + 848 # 64) ≡ 0 # 8
+    pub place : FastPlace s (s.sp + 856 # 64) word count cursor end packed
+
+pub record FastEndAt (s : LinuxState) (word count cursor end : Bits 64) : Type 0 where
+    pub tag : Mem-read8 s.mem (s.sp + 848 # 64) ≡ 1 # 8
+    pub reservoir : Mem-read64 s.mem (s.sp + 856 # 64) ≡ word
+    pub bit_count : Mem-read64 s.mem (s.sp + 864 # 64) ≡ count
+    pub next_byte : Mem-read64 s.mem (s.sp + 872 # 64) ≡ cursor
+    pub output_end : Mem-read64 s.mem (s.sp + 880 # 64) ≡ end
+
+pub record FastErrorAt (s : LinuxState) (error : Bits 8) : Type 0 where
+    pub tag : Mem-read8 s.mem (s.sp + 848 # 64) ≡ 2 # 8
+    pub reason : Mem-read8 s.mem (s.sp + 849 # 64) ≡ error
+
+unfoldable classify_plan : FastReply → Plan
+classify_plan reply = record (tiny 0x41f19c 16) {
+    above = 904; low = 0x490000; known = [(rel (848 # 64), B8, reply_tag reply # 64)];
+}
+
+abbrev classify_seed : Sym
+classify_seed = freshAt (0x41f19c # 64)
+
+abbrev classified : FastReply → Sym
+classified reply = get (symTo (classify_plan reply) 16 (0x41f1dc # 64) classify_seed)
+
+classify_run : (reply : FastReply) →
+    symTo (classify_plan reply) 16 (0x41f1dc # 64) classify_seed ≡ some (classified reply)
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run classify_plan tiny words_at packed_at raw_byte freshAt get
+classify_run more = refl
+classify_run ended = refl
+classify_run failed = refl
+
+pub record FastReturnTagged (s q : LinuxState) (reply : FastReply) : Type 0 where
+    pub pc : q.pc ≡ 0x41f1dc # 64
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub tag : Mem-read32 q.mem (q.sp + 896 # 64) ≡ reply_tag reply # 32
+    pub window : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub end : q.regs (24 # 5) ≡ s.regs (24 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub tp : q.tpidrEl0 ≡ s.tpidrEl0
+    pub os : q.os ≡ s.os
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub outside : (a : Bits 64) → Outside (s.sp + 896 # 64) 8 a → q.mem.cells a ≡ s.mem.cells a
+
+tagged_effects : (s : LinuxState) → (reply : FastReply) → Fits (classify_plan reply) s → InitStack s 904 →
+    FastReturnTagged s (gam s (classified reply)) reply
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run classify_plan tiny words_at packed_at raw_byte freshAt get
+    above_slots in_range
+tagged_effects s more fit frame =
+    let f = classified more in
+    let q = gam s f in
+    let stack = add_zero s.sp in
+    let value = ap (λ a. Mem-read64 q.mem (a + 896 # 64)) stack ∙ look_ok fit f.ws X64 (rel (896 # 64)) (lit (0 # 64)) refl in
+    record {
+        pc = refl; running = refl; sp = stack;
+        tag = sym (read32_low_word q.mem (q.sp + 896 # 64)) ∙ ap (λ x. slice x 0 32) value;
+        window = refl; end = refl; fp = refl; guard = refl; tp = refl; os = refl;
+        permissions = permission_log s f.ws; outside = saves_outside_slots s 896 904 frame.roof f.ws refl;
+    }
+tagged_effects s ended fit frame =
+    let f = classified ended in
+    let q = gam s f in
+    let stack = add_zero s.sp in
+    let value = ap (λ a. Mem-read64 q.mem (a + 896 # 64)) stack ∙ look_ok fit f.ws X64 (rel (896 # 64)) (lit (1 # 64)) refl in
+    record {
+        pc = refl; running = refl; sp = stack;
+        tag = sym (read32_low_word q.mem (q.sp + 896 # 64)) ∙ ap (λ x. slice x 0 32) value;
+        window = refl; end = refl; fp = refl; guard = refl; tp = refl; os = refl;
+        permissions = permission_log s f.ws; outside = saves_outside_slots s 896 904 frame.roof f.ws refl;
+    }
+tagged_effects s failed fit frame =
+    let f = classified failed in
+    let q = gam s f in
+    let stack = add_zero s.sp in
+    let value = ap (λ a. Mem-read64 q.mem (a + 896 # 64)) stack ∙ look_ok fit f.ws X64 (rel (896 # 64)) (lit (2 # 64)) refl in
+    record {
+        pc = refl; running = refl; sp = stack;
+        tag = sym (read32_low_word q.mem (q.sp + 896 # 64)) ∙ ap (λ x. slice x 0 32) value;
+        window = refl; end = refl; fp = refl; guard = refl; tp = refl; os = refl;
+        permissions = permission_log s f.ws; outside = saves_outside_slots s 896 904 frame.roof f.ws refl;
+    }
+
+tag_zero_extended : (reply : FastReply) → zext 64 (reply_tag reply # 8) ≡ reply_tag reply # 64
+unfolding AArch64.Unfold.all
+tag_zero_extended more = refl
+tag_zero_extended ended = refl
+tag_zero_extended failed = refl
+
+pub classifies_symbols_fast_return :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41f19c # 64 → s.status ≡ Running → InitStack s 904 →
+    (reply : FastReply) → Mem-read8 s.mem (s.sp + 848 # 64) ≡ reply_tag reply # 8 →
+    (q : LinuxState) × Steps svc s q × FastReturnTagged s q reply × TextIntact l q
+unfolding classify_plan tiny freshAt AArch64.Proofs.Sym.val BitVec.toNat BitVec.ofNat BitVec.add AllKnown AllOut AllRo AllRw Mem-readSized
+classifies_symbols_fast_return {svc} l ok s text pc live frame reply tag =
+    let p = classify_plan reply in
+    let fit : Fits p s = record {
+        aligned = frame.aligned; base = omega; low_lt = omega; room = inr frame.room; roof = frame.roof;
+        frame = λ i small. subst (λ a. Mem-perm s.mem (a + i # 64) ≡ some Perm-rw)
+            (sym (sub_zero s.sp)) (frame.writable i small);
+        code = loaded_code_in l ok s text 0x41f19c 16 omega omega;
+        rws = tt; ros = tt; known = (ap (zext 64) tag ∙ tag_zero_extended reply, tt);
+        tls_roof = omega (BitVec.toNat_lt s.tpidrEl0);
+        tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+        tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ _. tt;
+    } in
+    let out = classified reply in
+    let q = gam s out in
+    let warm = ap (λ a. gam s (freshAt a)) (sym pc) ∙ fresh_cpu s live in
+    let path = run_ok fit svc 16 (0x41f1dc # 64) classify_seed out (classify_run reply) in
+    let effects = tagged_effects s reply fit frame in
+    (q, subst (λ a. Steps svc a q) warm path, effects,
+        λ a lo hi. effects.outside a (grind only (hi, frame.room, frame.roof, BitVec.toNat_lt a)) ∙ text a lo hi)
+
+unfoldable switch_plan : FastReply → Plan
+switch_plan reply = record (tiny 0x41f1dc 14) {
+    above = 900; low = 0x490000; known = [(rel (896 # 64), M32, reply_tag reply # 64)];
+}
+
+abbrev switch_seed : Sym
+switch_seed = freshAt (0x41f1dc # 64)
+
+abbrev switched : FastReply → Sym
+switched reply = get (symTo (switch_plan reply) 12 (reply_target reply) switch_seed)
+
+switch_run : (reply : FastReply) →
+    symTo (switch_plan reply) 12 (reply_target reply) switch_seed ≡ some (switched reply)
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run switch_plan tiny words_at packed_at raw_byte freshAt get
+switch_run more = refl
+switch_run ended = refl
+switch_run failed = refl
+
+pub record FastReturnSwitched (s q : LinuxState) (reply : FastReply) : Type 0 where
+    pub pc : q.pc ≡ reply_target reply
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub window : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub end : q.regs (24 # 5) ≡ s.regs (24 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub tp : q.tpidrEl0 ≡ s.tpidrEl0
+    pub os : q.os ≡ s.os
+    pub mem : q.mem ≡ s.mem
+
+switched_effects : (s : LinuxState) → (reply : FastReply) → FastReturnSwitched s (gam s (switched reply)) reply
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run switch_plan tiny words_at packed_at raw_byte freshAt get
+switched_effects s more = record {
+    pc = refl; running = refl; sp = add_zero s.sp; window = refl; end = refl; fp = refl; guard = refl; tp = refl; os = refl; mem = refl;
+}
+switched_effects s ended = record {
+    pc = refl; running = refl; sp = add_zero s.sp; window = refl; end = refl; fp = refl; guard = refl; tp = refl; os = refl; mem = refl;
+}
+switched_effects s failed = record {
+    pc = refl; running = refl; sp = add_zero s.sp; window = refl; end = refl; fp = refl; guard = refl; tp = refl; os = refl; mem = refl;
+}
+
+tag32_extended : (reply : FastReply) → zext 64 (reply_tag reply # 32) ≡ reply_tag reply # 64
+unfolding AArch64.Unfold.all
+tag32_extended more = refl
+tag32_extended ended = refl
+tag32_extended failed = refl
+
+pub switches_symbols_fast_return :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41f1dc # 64 → s.status ≡ Running → InitStack s 900 →
+    (reply : FastReply) → Mem-read32 s.mem (s.sp + 896 # 64) ≡ reply_tag reply # 32 →
+    (q : LinuxState) × Steps svc s q × FastReturnSwitched s q reply × TextIntact l q
+unfolding switch_plan tiny freshAt AArch64.Proofs.Sym.val AllKnown AllOut AllRo AllRw Mem-readSized
+switches_symbols_fast_return {svc} l ok s text pc live frame reply tag =
+    let p = switch_plan reply in
+    let fit : Fits p s = record {
+        aligned = frame.aligned; base = omega; low_lt = omega; room = inr frame.room; roof = frame.roof;
+        frame = λ i small. subst (λ a. Mem-perm s.mem (a + i # 64) ≡ some Perm-rw)
+            (sym (sub_zero s.sp)) (frame.writable i small);
+        code = loaded_code_in l ok s text 0x41f1dc 14 omega omega;
+        rws = tt; ros = tt; known = (ap (zext 64) tag ∙ tag32_extended reply, tt);
+        tls_roof = omega (BitVec.toNat_lt s.tpidrEl0);
+        tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+        tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ _. tt;
+    } in
+    let q = gam s (switched reply) in
+    let warm = ap (λ a. gam s (freshAt a)) (sym pc) ∙ fresh_cpu s live in
+    let path = run_ok fit svc 12 (reply_target reply) switch_seed (switched reply) (switch_run reply) in
+    let effects = switched_effects s reply in
+    (q, subst (λ a. Steps svc a q) warm path, effects, λ a lo hi. ap (λ m. m.cells a) effects.mem ∙ text a lo hi)
