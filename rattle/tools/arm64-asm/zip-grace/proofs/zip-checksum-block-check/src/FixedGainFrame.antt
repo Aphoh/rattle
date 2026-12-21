@@ -1,0 +1,104 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Stack and arena separation for rt_f35 and the nested sweep.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Memory use Perm-rx, cellPerm
+from GraceZipElf.Fresh use image
+from ZipGraceChecksumBlock.FixedGainEntry use Mapped
+from ZipGraceMainEntry use TextIntact
+from ZipGraceStart use loaded_cell
+from std.Bool use true
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_add
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedGainEntry use GainFrame, bottom
+from ZipGraceChecksumBlock.FixedSweepEntry use SweepFrame
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+
+abbrev pub low : LinuxState → Bits 64
+low s = s.sp - 448 # 64
+
+pub record GainStack (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 + 448 ≤ toNat s.sp
+    pub guard : toNat (s.regs (28 # 5)) ≤ toNat (low s)
+    pub writable : (i : ℕ) → i < 448 → Mem-perm s.mem (low s + i # 64) ≡ some Perm-rw
+
+abbrev pub Separate : LinuxState → Bits 64 → Type 0
+Separate s a = (toNat a + 2104 ≤ toNat (low s)) ⊎ (toNat s.sp ≤ toNat a)
+
+pub record Geometry (s : LinuxState) (a : Bits 64) : Type 0 where
+    pub frame : GainFrame s
+    pub init : (t : LinuxState) → t.sp ≡ bottom s → ((b : Bits 64) → Mem-perm t.mem b ≡ Mem-perm s.mem b) →
+        (n : ℕ) → n ≤ 64 → InitStack t n
+    pub child : (t : LinuxState) → t.sp ≡ bottom s → ((b : Bits 64) → Mem-perm t.mem b ≡ Mem-perm s.mem b) →
+        t.regs (28 # 5) ≡ s.regs (28 # 5) → SweepFrame t
+    pub heap : (i : ℕ) → i < 2104 → Outside (bottom s) 64 (a + i # 64)
+    pub reverse : (i : ℕ) → i < 64 → (off : ℕ) → off + 8 ≤ 2104 → Outside (a + off # 64) 8 (bottom s + i # 64)
+    pub separate : (i : ℕ) → i < 2104 → Outside (low s) 384 (a + i # 64)
+
+pub geometry : (s : LinuxState) → (a : Bits 64) → GainStack s → toNat a + 2104 < 2 ^ 64 →
+    Separate s a → Geometry s a
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+geometry s a stack extent separate =
+    let top = BitVec.toNat_lt s.sp in
+    let room = stack.room in
+    let eq : bottom s ≡ low s + 384 # 64 = BitVec.ext _ _ (grind only (room, top)) in
+    let write : (i : ℕ) → i < 64 → Mem-perm s.mem (bottom s + i # 64) ≡ some Perm-rw =
+        λ i h. ap (λ b. Mem-perm s.mem (b + i # 64)) eq ∙ ap (Mem-perm s.mem) (add_add (low s) 384 i) ∙
+            stack.writable (384 + i) (omega h) in
+    record {
+        frame = record {
+            aligned = stack.aligned; room = omega room; guard = grind only (stack.guard, room, top);
+            writable = write;
+        };
+        init = λ t sp perms n bound. record {
+            aligned = rw sp (grind only (stack.aligned, room, top));
+            room = rw sp (grind only (room, top));
+            roof = rw sp (grind only (room, top, bound));
+            writable = λ i h. perms _ ∙ ap (λ b. Mem-perm s.mem (b + i # 64)) sp ∙ write i (omega (h, bound));
+        };
+        child = λ t sp perms guard. record {
+            aligned = rw sp (grind only (stack.aligned, room, top));
+            room = rw sp (grind only (room, top));
+            guard = grind only (ap toNat guard, ap toNat sp, room, top, stack.guard);
+            writable = λ i h. let addr : t.sp - 384 # 64 ≡ low s =
+                BitVec.ext _ _ (grind only (room, top, ap toNat sp)) in
+                perms _ ∙ ap (λ b. Mem-perm s.mem (b + i # 64)) addr ∙ stack.writable i (omega h);
+        };
+        heap = λ i h. elim separate [
+            inl left ↦ grind only (left, room, top, h, extent)
+          | inr right ↦ grind only (right, room, top, h, extent)
+        ];
+        reverse = λ i h off bound. elim separate [
+            inl left ↦ grind only (left, room, top, h, extent, bound)
+          | inr right ↦ grind only (right, room, top, h, extent, bound)
+        ];
+        separate = λ i h. elim separate [
+            inl left ↦ grind only (left, room, top, h, extent)
+          | inr right ↦ grind only (right, room, top, h, extent)
+        ];
+    }
+
+pub code_away : (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (a : Bits 64) → Mapped s a → toNat a + 2104 < 2 ^ 64 →
+    (b : Bits 64) → 0x410000 ≤ toNat b → toNat b < 0x4383f0 → (off : ℕ) → off + 8 ≤ 2104 →
+    Outside (a + off # 64) 8 b
+unfolding Mem-perm cellPerm Perm-rx Perm-rw BitVec.toNat BitVec.ofNat BitVec.add
+code_away l ok s text a mapped extent b lo hi off bound =
+    let same : b ≡ toNat b # 64 = BitVec.ext _ _ (grind only hi) in
+    let exe : Mem-perm s.mem b ≡ some Perm-rx = ap (Mem-perm s.mem) same ∙
+        ap cellPerm (text (toNat b # 64) (grind only (lo, hi)) (grind only hi) ∙ loaded_cell l (toNat b) ok lo hi) in
+    let distinct : (i : ℕ) → i < 2104 → a + i # 64 ≡ b → ⊥ =
+        λ i h eq. let impossible = sym (mapped i h) ∙ ap (Mem-perm s.mem) eq ∙ exe in cc in
+    let outside : Outside a 2104 b = elim (native.Decide.dec_lt ((toNat b + 2 ^ 64 - toNat a) % 2 ^ 64) 2104) [
+        yes h ↦ absurd (distinct ((toNat b + 2 ^ 64 - toNat a) % 2 ^ 64) h (BitVec.ext _ _ (grind only (hi, extent, h))))
+      | no h ↦ omega h ] in
+    grind only (outside, extent, hi, bound)

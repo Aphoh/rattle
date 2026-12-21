@@ -319,9 +319,12 @@ byte-specific proofs and rerun the native tests on the new file.
    search with a null page at `0x4223f8`. It assumes a writable, guarded
    768-byte stack, a disjoint writable arena, and the three empty words
    used by this path. It preserves the arena pointer, bin, stack limit,
-   and the pending-page flag on the way to the sweep. Obtaining a block
-   for that bin, populating the Huffman tables and decoding Huffman
-   blocks remain open.
+   and the pending-page flag on the way to the sweep. The next proof
+   follows the linked sweep call and checks all 97 empty-bin iterations.
+   Under the fresh arena counter and empty spare-page premises it
+   increments the gain and sweep counters, resets the interval to eight,
+   and returns to the allocator at `0x422534`. The next allocation call
+   for the bin, table population, and Huffman decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
@@ -575,7 +578,12 @@ byte-specific proofs and rerun the native tests on the new file.
    every execution, including returns that reload a saved link register.
    The replay covers all 95 linked return forms and proves that a frame
    restores its original continuation when ordinary stores and kernel
-   updates avoid the saved word.
+   updates avoid the saved word. The check now connects the actual
+   paired restore at `0x410640` to the return at `0x410644` and
+   proves a trace rule for deriving return guards from a frame invariant.
+   The rule requires a matching frame and preserved saved continuation.
+   Establishing the invariant at launch and preserving it at every step
+   remains open.
    A separate trace theorem checks that every intermediate state between
    two single-thread process states has one table entry and next TID 2.
    The model never removes entries, and a successful clone increments
@@ -636,6 +644,10 @@ and the successful SIGPIPE syscall.
 The [fixed ELF track](https://github.com/Aphoh/rattle/issues/94) records
 process composition and thread exclusion. The [MIR-to-ELF checker](checker/)
 reuses this bundle for individual functions and tracks coverage separately.
+The [short-refill caller proof](zip-grace/fill-last-caller/) uses the checker
+in the decoder's first linked `Bits::fill_last` call. It supplies the
+decoder's existing refill continuation and covers one of the five direct
+calls on this ELF, under the stated caller and memory premises.
 
 The [replay bundle](zip-grace/) contains the ELF packer, loader and startup
 proofs, the combined stdin and mapping patches, and native test scripts.

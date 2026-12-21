@@ -5,14 +5,20 @@ set -eu
 ulimit -s "$(ulimit -Hs)"
 
 fixture=table
+caller=0
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
         fixture=fill-last
         shift
         ;;
+    --fill-last-caller)
+        fixture=fill-last
+        caller=1
+        shift
+        ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -103,6 +109,23 @@ ANTT
             --show ZipGraceChecksumBlock.FillLastCertificate.fill_last_certificate \
             --show ZipGraceChecksumBlock.FillLastChecked.checked_fill_last \
             --show ZipGraceChecksumBlock.FillLastFunction.fill_last_function
+        if [ "$caller" -eq 1 ]; then
+            fixed="$checker/../zip-grace"
+            for module in FillLastProcess FillLastCallsite; do
+                cp "$fixed/fill-last-caller/$module.antt" "$project/src/$module.antt.new"
+                mv "$project/src/$module.antt.new" "$project/src/$module.antt"
+                printf '\npub mod %s\n' "$module" >> "$project/src/Lib.antt.new"
+            done
+            cp "$fixed/proofs/zip-checksum-block-check/src/StoredRefillShort.antt" "$project/src/StoredRefillShort.antt.new"
+            mv "$project/src/StoredRefillShort.antt.new" "$project/src/StoredRefillShort.antt"
+            cat >> "$project/src/CheckerAudit.antt" <<'ANTT'
+from ZipGraceChecksumBlock.FillLastProcess use copy_refill_result, process_short_refill_result
+from ZipGraceChecksumBlock.FillLastCallsite use process_short_refill_callsite
+ANTT
+            set -- "$@" --show ZipGraceChecksumBlock.FillLastProcess.copy_refill_result \
+                --show ZipGraceChecksumBlock.FillLastProcess.process_short_refill_result \
+                --show ZipGraceChecksumBlock.FillLastCallsite.process_short_refill_callsite
+        fi
         ;;
 esac
 printf '\nmod CheckerAudit\n' >> "$project/src/Lib.antt.new"

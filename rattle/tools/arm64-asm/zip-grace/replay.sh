@@ -103,10 +103,16 @@ if [ "$prepare_only" -eq 1 ]; then
     exit 0
 fi
 
-cache=$(mktemp -d)
-trap 'rm -rf "$cache"' EXIT
+if [ -n "${ANTT_CACHE_DIR:-}" ]; then
+    mkdir -p "$ANTT_CACHE_DIR"
+    cache=$(realpath "$ANTT_CACHE_DIR")
+else
+    cache=$(mktemp -d)
+    trap 'rm -rf "$cache"' EXIT
+fi
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
+jobs=${ANTT_JOBS:-4}
 for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
@@ -120,10 +126,10 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-decoder-stored-backedge-check zip-checksum-block-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
-        antt check -j 4 src
+        antt check -j "$jobs" src
     )
 done
-antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
+antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceMainMirPrefix.Process.process_with_source \
     --show ZipGraceAllocatorMir.Pair.process_launch_paired_allocator_return \
     --show ZipGraceKeepBridge.process_launch_paired_keep_return_or_traps \
@@ -561,4 +567,14 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedEmptyPageSearch.searches_empty_page_bin \
     --show ZipGraceChecksumBlock.FixedPageBinMiss.returns_page_miss \
     --show ZipGraceChecksumBlock.FixedPageEntryMiss.allocator_enters_and_misses \
+    --show ZipGraceChecksumBlock.FixedPageSweepCall.calls_sweep_after_page_miss \
+    --show ZipGraceChecksumBlock.FixedPageToSweep.allocator_calls_sweep \
+    --show ZipGraceChecksumBlock.FixedSweepLoop.scans_empty_bins \
+    --show ZipGraceChecksumBlock.FixedSweep.sweeps_empty_arena \
+    --show ZipGraceChecksumBlock.FixedGain.first_gain \
+    --show ZipGraceChecksumBlock.FixedPageSweepFlow.allocator_sweeps_first_arena \
+    --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
+    --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
+    --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \
+    --show GraceZipReturnSlotSyscalls.Guard.single_trace_with_invariant \
     "$ANTT_CACHE_DIR"

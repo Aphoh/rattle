@@ -21,6 +21,9 @@ sh replay.sh /path/to/disposable-pr30-source /path/to/decompress
 
 Use `--prepare-only` before the two arguments to stop after preparing
 the source and its proof mounts for the [function checker](../checker/).
+The default replay uses a fresh cache. Set `ANTT_CACHE_DIR` to an absolute
+path to reuse proof elaboration across edits. Set `ANTT_JOBS` to change
+the number of AnTT workers. Both kernels check the resulting cache.
 
 The Linux x86-64 replay tools came from `rattle-3237c1496`.
 
