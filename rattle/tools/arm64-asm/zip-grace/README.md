@@ -278,8 +278,10 @@ complete captured MIR and checks the recorded compiler layouts.
 The assembly reproduction hash and commands are in
 [`decoder/fixture/table-layout.txt`](decoder/fixture/table-layout.txt) and
 [`decoder/fixture/reproduce-table-layout.sh`](decoder/fixture/reproduce-table-layout.sh).
-Byte agreement for the complete returned value and decoding table
-population remain open.
+The encoding theorem relates every defined byte of the returned
+`Table` to the captured MIR result. The first fixed-Huffman call is
+also checked as a single-threaded process path without syscalls.
+The second call and decoding table population remain open.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer

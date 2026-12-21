@@ -264,11 +264,14 @@ byte-specific proofs and rerun the native tests on the new file.
    initialized arrays. The composed native proof starts at the
    actual function entry and accounts for the saved words and result
    pointer through the return. It takes the caller's argument and
-   mapped writable stack as premises. A separate MIR proof executes
-   the complete captured function and checks the concrete layout
-   against the compiler report from an assembly-identical build.
-   The byte agreement for the complete result and the caller's table
-   population and decoding remain open.
+   mapped writable stack as premises. The MIR proof executes the
+   complete captured function and checks the concrete layout against
+   the compiler report from an assembly-identical build. An encoding
+   theorem relates every defined byte of the 28,176-byte native result
+   to the complete MIR result and allows arbitrary bytes in padding.
+   The first fixed-Huffman call follows from the parent constructor's
+   stack frames and lifts to a single-threaded process path with no
+   syscalls. The second call, table population and decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

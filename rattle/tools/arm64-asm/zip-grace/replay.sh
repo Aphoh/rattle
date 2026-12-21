@@ -489,4 +489,14 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.TableBuilder.table_builder_returns \
     --show ZipGraceChecksumBlock.TableNewMirResult.checks_compiler_layouts \
     --show ZipGraceChecksumBlock.TableNewMirResult.mir_returns_table \
+    --show ZipGraceChecksumBlock.TableArrayEncoding.repeated_encoding \
+    --show ZipGraceChecksumBlock.TableArrayEncoding.repeated_array_layout \
+    --show ZipGraceChecksumBlock.TableEntryEncoding.entry_array_encoding \
+    --show ZipGraceChecksumBlock.TableEntryEncoding.inner_encoding \
+    --show ZipGraceChecksumBlock.TableCodeEncoding.code_encoding \
+    --show ZipGraceChecksumBlock.TableValueEncoding.table_encoding \
+    --show ZipGraceChecksumBlock.TableFunctionRefinement.linked_table_builder_refines_mir \
+    --show ZipGraceChecksumBlock.FixedTableFirstReturn.prepares_first_table_builder \
+    --show ZipGraceChecksumBlock.FixedTableFirstReturn.fixed_branch_returns_first_table \
+    --show ZipGraceChecksumBlock.FixedTableFirstReturn.process_fixed_first_table_refines_mir \
     "$ANTT_CACHE_DIR"
