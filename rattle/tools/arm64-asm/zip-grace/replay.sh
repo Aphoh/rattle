@@ -745,6 +745,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTablePair.fixed_branch_builds_tables_with_frame \
     --show ZipGraceChecksumBlock.FixedStartupTls.load_and_install_main_tls_with_empty_arena_cache \
     --show ZipGraceChecksumBlock.FixedTableMissFlow.fixed_branch_returns_mir_heap_tables \
+    --show ZipGraceChecksumBlock.FixedTableSetEntry.fixed_decoder_calls_table_set \
+    --show ZipGraceChecksumBlock.FixedCodeLengths.loaded_fixed_literal_length \
+    --show ZipGraceChecksumBlock.FixedCodeLengths.loaded_fixed_distance_length \
+    --show ZipGraceChecksumBlock.FixedCodeSetCall.tables_set_calls_literal_code_set \
+    --show ZipGraceChecksumBlock.FixedCodeSetInput.fixed_decoder_enters_code_set \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \

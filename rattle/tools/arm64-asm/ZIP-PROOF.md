@@ -516,9 +516,16 @@ byte-specific proofs and rerun the native tests on the new file.
    Its premises include the backed guarded stack, initial allocator words
    and empty TLS cache at branch entry, and the same specific mapping
    replies. Startup now also establishes the zero-valued cache word
-   at the limit setup. Carrying startup state through input handling
-   to decoder entry, building the Huffman entries from code lengths
-   in `Tables::set`, other allocation outcomes, and the full decoder
+   at the limit setup. A separate native continuation at `0x419798`
+   passes the heap object to `Tables::set`, checks the guarded prologue,
+   and reaches the first `Code::set` call at `0x41f4c8`. The loader
+   checks all 288 literal/length bytes and 32 distance bytes against
+   the fixed code-length sequences. This continuation preserves the
+   returned heap pair and reads the same lengths when the read-only
+   cells are intact. It assumes the backed caller and callee frame
+   and a heap below both. Carrying startup state through input
+   handling, linking the return proof to this continuation, computing
+   the populated tables, other allocator paths, and the full decoder
    contract remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
