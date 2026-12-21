@@ -63,6 +63,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-postguard.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-frame-exit.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-catalog.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-sigpipe-at.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-read.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1630,6 +1631,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.has_first_mmap_svc \
     --show ZipGraceExit.LinkedLaunch.projects_mmap_reply \
     --show ZipGraceExit.LinkedLaunch.projects_launch_mmap_reply \
+    --show ZipGraceReadArgs.Process.pure_loop_reaches_read_trap \
+    --show ZipGraceReadArgs.InputStart.pure_initial_vector_reaches_read_trap \
+    --show ZipGraceHeapMapAny.Success.pure_builds_input_vector_after_mmap \
+    --show ZipGraceHeapMapFrame.ReadPath.after_mmap_reaches_read_trap \
+    --show ZipGraceExit.LinkedLaunch.has_first_read_svc \
+    --show ZipGraceExit.LinkedLaunch.projects_mapped_read_request \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_first_read \
     --show ZipGraceHeapMapFrame.LaunchPath.prepare_reached_request \
     --show ZipGraceFirstHeapMap.pure_main_first_mmap \
     --show ZipGraceNullKeep.pure_main_first_map \

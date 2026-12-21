@@ -6,7 +6,7 @@ from AArch64.Linux.Facts use ofNat_add, room, sp_nat
 from AArch64.Decode use decode
 from Arm64Refinement.ClaimProbe use spAt_bounds
 from AArch64.Linux.Process use Free, LinuxState, LinuxSvc, Proc, handled, le64, setOs, neg, pages, prlimit, ret, sysinfo, writeBytes, x
-from AArch64.Linux.Threads use isClaimProbe64, tx, KernelEvent, ProcessState, ProcStep, ProcSteps, applyCpu, ev_none, ev_sigaction, fromCpu, mainThread, mainThreadWith,
+from AArch64.Linux.Threads use isClaimProbe64, tx, KernelEvent, ProcessState, ProcStep, ProcSteps, applyCpu, ev_none, ev_read_call, ev_sigaction, fromCpu, mainThread, mainThreadWith,
     Ready, nthThread, setThread, singleProc, singleProcWith, startProcess, p_stay, p_step, procSteps_trans, svcEvent, threadAt, threadCpu
 from AArch64.Memory use Mem-canRead, Mem-canWrite, Mem-perm, Mem-read8, Option-r, Option-w, Option-x, cellPerm, Perm-ro, Perm-rw, Perm-rx, vmMetaUnit
 from AArch64.Proofs.Area use canWrite_at
@@ -64,6 +64,9 @@ from ZipGraceArgJoin use EnvWalkReady, reaches_env_walk_after_stores
 from ZipGraceArgs use calls_find_top_after_limit, find_top_state
 from ZipGraceLimit use after_store, returns_after_limit_reply
 from ZipGraceFindTop use finds_stack_top_args_from_entry, scans_arguments_and_env_from_head, starts_argv_loop_from_entry
+from ZipGraceHeapMapFrame.ReadPath use WaitingInput, after_mmap_reaches_read_trap
+from ZipGraceHeapMapFrame.SharedFirstRead use grace_first_read_shared_request
+from ZipGraceReadArgs.Process use reading
 from ZipGraceHeapMapFrame.SharedPureResume use projects_running_pure_suffix_at
 from ZipGraceProcessStartup use NoSvc, launch_mask, lift_startup_plain, plain_prlimit, plain_sysinfo, start_process_agrees
 from Arm64.Written use wb_cells, wrap_same
@@ -1265,4 +1268,83 @@ mod _ {abi : Abi} (base : Host (aarch64 abi)) (mapping : MappingBudget) (l : Lau
               procSteps_trans native (p_step next_native (p_stay _)),
               steps_append_at host mapping shared next_shared.2, next_shared.3)
       | inr trapped ↦ (s, inr trapped, events, labels, m, native, shared, matched)
+      ]
+
+  pub has_first_read_svc : launchOk k64 image l ≡ true →
+      has_code host.image 0x4383b4 [ 1, 0, 0, 0xd4 ] ≡ true
+  unfolding startProcess singleProc start cell segCell image image_of parsed segment_of
+      Mem-perm Mem-read8 cellPerm Option-r Option-w Perm-ro Perm-rx Perm-rw
+      pages pageDown pageBytes BitVec.toNat BitVec.ofNat
+      X86User.Proofs.Unfold.all file packed_at raw_byte
+  has_first_read_svc ok =
+      let above = stack_above_image l ok in
+      let b0 : leb (l.top - l.size) 0x4383b4 ≡ false = grind_qf only above in
+      let b1 : leb (l.top - l.size) 0x4383b5 ≡ false = grind_qf only above in
+      let b2 : leb (l.top - l.size) 0x4383b6 ≡ false = grind_qf only above in
+      let b3 : leb (l.top - l.size) 0x4383b7 ≡ false = grind_qf only above in
+      rw (b0, b1, b2, b3) refl
+
+  pub projects_mapped_read_request : (ok : launchOk k64 image l ≡ true) →
+      (s : LinuxState) → (a : Bits 64) → PreparedRequest l s → Free s a request_bytes →
+      (evs : List KernelEvent) → (m : Process (aarch64 abi)) →
+      let mapped = singleProcWith (launch_mask l) (wrapSvcState s (allocated s a)) in
+      ExplainsAt host k64 mapping mapped evs m →
+      (trap : LinuxState) × WaitingInput l trap (BitVec.add a (64 # 64)) ×
+      (events : List KernelEvent) × (labels : List Label) × (last : Process (aarch64 abi)) ×
+      ProcSteps mapped events (reading (launch_mask l) trap) ×
+      ProcessStepsAt host mapping m labels last ×
+      ExplainsAt host k64 mapping (reading (launch_mask l) trap) (evs ++ events) last
+  projects_mapped_read_request ok s a ready free evs m explained =
+      let reached = (after_mmap_reaches_read_trap l ok s a ready free).0 in
+      let trap = reached.0 in let pure = reached.1 in let waiting = reached.2 in
+      let mask = launch_mask l in
+      let (prefix_events, prefix_labels, mid, prefix_native, prefix_shared, at_read) =
+          projects_running_pure_suffix_at host k64 mapping (λ _. refl) mask pure waiting.read.running m evs explained in
+      let (ask, shared_read) = grace_first_read_shared_request host mapping l mask trap (BitVec.add a (64 # 64)) waiting
+          mid (evs ++ prefix_events) (has_first_read_svc ok) refl at_read in
+      let read_event = ev_read_call 1 (0 # 64) (524288 # 64) in
+      let final = subst (λ history. ExplainsAt host k64 mapping (reading mask trap) history shared_read.1)
+          (app_assoc_k evs prefix_events [ read_event ]) shared_read.3 in
+      (trap, waiting, prefix_events ++ [ read_event ], prefix_labels ++ shared_read.0, shared_read.1,
+          procSteps_trans prefix_native (p_step ask (p_stay _)),
+          steps_append_at host mapping prefix_shared shared_read.2, final)
+
+  abbrev pub LaunchReadResult : ProcessState → Type 0
+  LaunchReadResult out =
+      ((trap : LinuxState) × (a : Bits 64) × WaitingInput l trap (BitVec.add a (64 # 64)) × (out ≡ reading (launch_mask l) trap))
+      ⊎ ((s : LinuxState) × (out ≡ singleProcWith (launch_mask l) s) ×
+        (((request : LinuxState) × PreparedRequest l request ×
+          (s ≡ wrapSvcState request (ret request (neg ENOMEM)))) ⊎ StartupTrap s))
+
+  pub projects_launch_first_read : (ok : launchOk k64 image l ≡ true) →
+      mapping.page_bytes ≡ pageBytes k64 → end_of host.stack_room ≤ l.top - l.size →
+      (bytes : List (Bits 8)) → List.length bytes ≡ sysinfo_size →
+      ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+      ((s : LinuxState) → PreparedRequest l s → (((a : Bits 64) × Free s a request_bytes) ⊎ (Unit {0}))) →
+      (out : ProcessState) × LaunchReadResult out ×
+      (events : List KernelEvent) × (labels : List Label) × (last : Process (aarch64 abi)) ×
+      ProcSteps (startProcess k64 image l) events out × ProcessStepsAt host mapping first labels last ×
+      ExplainsAt host k64 mapping out events last
+  projects_launch_first_read ok geom room_top bytes len headroom choose =
+      let (s, result, events, labels, m, native, shared, matched) =
+          projects_launch_mmap_reply ok geom room_top bytes len headroom choose in
+      let mask = launch_mask l in
+      elim result [
+        inl (request, ready, reply) ↦
+          elim reply [
+            inl (a, free, placed) ↦
+              let explains_mapped = subst (λ q. ExplainsAt host k64 mapping (singleProcWith mask q) events m)
+                  placed matched in
+              let (trap, waiting, after, tail_labels, last, tail_native, projected, explained) =
+                  projects_mapped_read_request ok request a ready free events m explains_mapped in
+              let at_reply = subst (λ q. ProcSteps (singleProcWith mask q) after (reading mask trap))
+                  (sym placed) tail_native in
+              (reading mask trap, inl (trap, a, waiting, refl), events ++ after, labels ++ tail_labels,
+                  last, procSteps_trans native at_reply, steps_append_at host mapping shared projected, explained)
+          | inr refused ↦
+              (singleProcWith mask s, inr (s, refl, inl (request, ready, refused)),
+                  events, labels, m, native, shared, matched)
+          ]
+      | inr trapped ↦
+          (singleProcWith mask s, inr (s, refl, inr trapped), events, labels, m, native, shared, matched)
       ]

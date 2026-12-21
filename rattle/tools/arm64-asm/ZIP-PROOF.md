@@ -119,6 +119,15 @@ byte-specific proofs and rerun the native tests on the new file.
    positive byte count. It identifies the bytes written by the kernel
    and proves that they survive the caller's continuation when its
    writes are disjoint from the read buffer.
+
+   The shared launch proof now reaches the first blocking read at
+   `0x4383b4` after an admitted first allocation. The same native
+   steps establish the input vector, the 512 KiB writable buffer, and
+   the request on descriptor zero. The linked read returns to the
+   shared proof as a waiting process with its read request recorded.
+   A first allocation refusal or launch stack trap remains a separate
+   outcome of this theorem. The shared continuation from stdin replies
+   still needs to be joined to this launch path.
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.
