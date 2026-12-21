@@ -50,8 +50,10 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/checked-function-body.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-exit-at.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/ordinary-call.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-launch-host.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-size-copy-at.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-refill-call.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-passes.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-predecessor.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -950,6 +952,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LongFillSubtableStore.stores_long_subtable_slot \
     --show ZipGraceChecksumBlock.LongFillAllocatePointer.stores_new_long_root_pointer \
     --show ZipGraceChecksumBlock.LongFillSentinelBranch.stores_pointer_for_fresh_long_prefix \
+    --show ZipGraceChecksumBlock.LongFillSentinelInit.repeats_long_subtable_sentinels \
+    --show ZipGraceChecksumBlock.LongFillSentinelCopy.template_sentinel_pair \
+    --show ZipGraceChecksumBlock.LongFillSentinelCopy.copies_long_sentinel_subtable \
+    --show ZipGraceChecksumBlock.LongFillSentinelCopy.initializes_fresh_long_subtable \
+    --show ZipGraceChecksumBlock.LongFillSentinelCopy.commits_fresh_long_subtable_count \
+    --show ZipGraceChecksumBlock.LongFillSentinelCopy.initializes_and_commits_long_subtable \
     --show ZipGraceChecksumBlock.FixedTableFillFrame.enters_fixed_fill_frame \
     --show ZipGraceChecksumBlock.FixedTableFillEntry.prepares_fixed_table_fill \
     --show ZipGraceChecksumBlock.FixedFillWidenCall.calls_fixed_fill_widen_copy \
@@ -1455,6 +1463,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show Arm64Refinement.LaunchHost.launch_host_explained \
     --show ZipGraceExit.LinkedLaunch.executable_permissions \
     --show ZipGraceExit.LinkedLaunch.fixed_launch_explained \
+    --show Arm64Refinement.A64Plain.copy_steps_at \
+    --show Arm64Refinement.A64Plain.copied_case_at \
+    --show ZipGraceStart.first_limit_answer \
+    --show ZipGraceExit.LinkedLaunch.has_first_limit_svc \
+    --show ZipGraceExit.LinkedLaunch.admits_first_limit_query \
+    --show ZipGraceExit.LinkedLaunch.first_limit_reply_matches \
+    --show ZipGraceExit.LinkedLaunch.projects_first_limit_reply \
     --show ZipGraceExit.LinkedLaunch.projects_first_limit_query \
     --show ZipGraceExit.SharedExit.linked_exit_refines \
     --show Arm64Refinement.A64ExecStep.running_exec_step_at \
@@ -1471,6 +1486,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceMainReadMir.DecoderRefillHolds.captured_slice_holds \
     --show ZipGraceMainReadMir.DecoderRefillPasses.refill_passes \
     --show ZipGraceChecksumBlock.DecoderRefillNative.refill_abi_from_native \
+    --show RattleFunction.Proofs.PrivateEffects.keeps_agreement \
+    --show ZipGraceMainReadMir.DecoderRefillPredecessor.input_after_header \
+    --show ZipGraceMainReadMir.DecoderRefillPredecessor.input_after_header_block \
+    --show ZipGraceMainReadMir.DecoderRefillPredecessor.input_after_header_address \
+    --show ZipGraceMainReadMir.DecoderRefillPredecessor.refill_remaining \
+    --show ZipGraceMainReadMir.DecoderRefillPredecessor.refill_selects_short \
+    --show ZipGraceMainReadMir.DecoderRefillPredecessor.live_refill_from_guard \
+    --show ZipGraceChecksumBlock.DecoderRefillAgreement.prepared_keeps_sync \
     --show ZipGraceChecksumBlock.DecoderRefillNative.prepared_refill_calls \
     --show ZipGraceChecksumBlock.GraceRefillCall.refill_return_abi \
     --show Arm64Refinement.CheckedBody.checked_body \

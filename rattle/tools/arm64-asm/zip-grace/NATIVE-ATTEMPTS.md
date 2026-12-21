@@ -5,7 +5,7 @@ The reusable admission proof is in `ZipGraceNativeAttempts.{Numbers,Admission,Tr
 | Checked unit | Coverage | Evidence |
 |---|---|---|
 | ARM64 raw thread syscall numbers | 2/2, clone 220 and clone3 435 | `Numbers.thread_number_served` reduces both numbers through the actual page-aware classifier. A served clone asks for `starts_thread`. The classifier has no service for clone3. |
-| Native process-step event constructors | 24/24 constructors in this pinned `ProcStep` | `Trace.step_no_attempt` handles both `p_clone` and `p_clone_refused` before considering the reply. |
+| Native process-step event constructors | 23/23 constructors in this pinned `ProcStep` | `Trace.step_no_attempt` handles both `p_clone` and `p_clone_refused` before considering the reply. |
 | Spawn-event variants | 2/2, `ev_spawn` and `ev_spawn_refused` | `Trace.trace_no_attempts` handles every finite prefix from a source that satisfies `NoReachedThreadSvc`. |
 
 The event list alone cannot exclude an unmodelled syscall. At each matched, running, ready SVC, a missing service would allow the shared machine to begin an ordinary instruction. Instruction safety rules that out for the fetched SVC. A service for either number would let the shared machine enter `starts_thread` immediately. The complete optimizer-unit proof excludes this before success or refusal. The resulting `Result.grace_excludes_thread_svc` rules out raw requests as well as unmodelled clone3. `Result.grace_no_clone_attempts` derives the finite event assertion.

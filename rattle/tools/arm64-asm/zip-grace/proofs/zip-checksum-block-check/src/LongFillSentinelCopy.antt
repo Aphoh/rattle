@@ -1,0 +1,611 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Copy the linked 64-byte stack template to the newly allocated subtable.
+from AArch64.Eval use AddrMode-baseReg
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read32, Mem-read64, Mem-readSized, Mem-write64,
+    Option-r, Option-w, Option-x, Perm-rw, vmMetaUnit
+from AArch64.Ops use MemWidth-bytes, W64, X64
+from AArch64.Proofs.Loop use pinR
+from AArch64.Proofs.Mem use Outside, add_add, add_zero, allPerm_of, read64_write64
+from AArch64.Proofs.Sym use AllKnown, AllOut, AllRo, AllRw, Fits, Plan, Sym, adv, gam, lit, look_ok, permV, rdv, rel,
+    run_ok, step_sym, steps_app, store, stpV, symTo
+from AArch64.Semantics use Steps, isSvc0, step, stay
+from AArch64.State use Running
+from AArch64.Syntax use Offset, gpr, stp
+from Arm64.Args use get
+from Arm64Refinement.Claim use pinV
+from Arm64Refinement.PostClaim use freshAt
+from GraceZipElf.Fresh use image
+from GraceZipElf.Raw use packed_at, raw_byte
+from native.Bits use zero-bit_or
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from Prim.Native.Nat use ℕ, ◌/◌, ◌%◌
+from X86.Base.Bits use Bits, slice, toNat, zext
+from X86.Init use addBits, addNat, eqBits, mulNat, ◌#◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌, ◌==◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use beq_self, by_cases
+from std.Bool use false, true, not, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedFallbackTls use read32_cells_agree
+from ZipGraceChecksumBlock.FixedFillRootStore use root_slot
+from ZipGraceChecksumBlock.FrameWrites use above_slots, in_range, saves_outside_slots
+from ZipGraceChecksumBlock.LongFillAllocatePointer use LongPointerWritten
+from ZipGraceChecksumBlock.LongFillSentinelInit use LongSentinelTemplate, repeats_long_subtable_sentinels, sentinel_byte
+from ZipGraceChecksumBlock.LongFillSubtableStore use LongSubtableBacking, long_slot, long_subtable, long_subtable_backing
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.TableStepRepeatCall use low_word
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceFirstAllocator.Geometry use permission_log
+from ZipGraceMainEntry use TextIntact, fresh_cpu, tiny, tiny_fits
+from ZipGraceMainLimit use loaded_code_in, sub_zero
+from ZipGraceStart use words_at
+
+abbrev pub sentinel_pair : Bits 64
+sentinel_pair = 2194728288767 # 64
+
+-- A pair of sentinel cells has bytes ff 01 00 00 ff 01 00 00.
+pair_from_bytes :
+    (s : LinuxState) → (a : Bits 64) →
+    ((j : ℕ) → j < 8 → Mem-read8 s.mem (a + j # 64) ≡ sentinel_byte (j % 4)) →
+    Mem-read64 s.mem a ≡ sentinel_pair
+unfolding Mem-read64 Mem-read32 AArch64.Memory.Mem-read16 BitVec.append BitVec.toNat BitVec.ofNat
+pair_from_bytes s a bytes =
+    BitVec.ext _ _ (grind only (ap toNat (bytes 0 omega), ap toNat (bytes 1 omega),
+        ap toNat (bytes 2 omega), ap toNat (bytes 3 omega), ap toNat (bytes 4 omega),
+        ap toNat (bytes 5 omega), ap toNat (bytes 6 omega), ap toNat (bytes 7 omega)))
+
+pub template_sentinel_pair :
+    (s q : LinuxState) → LongSentinelTemplate s q → (off : ℕ) → off + 8 ≤ 64 → off % 4 ≡ 0 →
+    Mem-read64 q.mem (q.sp + (272 + off) # 64) ≡ sentinel_pair
+template_sentinel_pair s q ready off bound aligned =
+    let address = q.sp + 272 # 64 in
+    ap (Mem-read64 q.mem) (sym (add_add q.sp 272 off)) ∙ pair_from_bytes q (address + off # 64) (λ j small.
+        let residue : (off + j) % 4 ≡ j % 4 = omega aligned in
+        ap (Mem-read8 q.mem) (add_add address off j) ∙ ready.bytes (off + j) (omega (bound, small)) ∙
+        ap sentinel_byte residue)
+
+pub data SentinelChunk : Type 0 where
+    front next last_pair back : SentinelChunk
+
+abbrev pub chunk_offset : SentinelChunk → ℕ
+chunk_offset front = 0
+chunk_offset next = 16
+chunk_offset last_pair = 32
+chunk_offset back = 48
+
+abbrev chunk_pc : SentinelChunk → ℕ
+chunk_pc front = 0x420024
+chunk_pc next = 0x42002c
+chunk_pc last_pair = 0x420034
+chunk_pc back = 0x42003c
+
+abbrev left_dest : Bits 64 → SentinelChunk → Bits 64
+left_dest sub k = sub + chunk_offset k # 64
+
+abbrev right_dest : Bits 64 → SentinelChunk → Bits 64
+right_dest sub k = left_dest sub k + 8 # 64
+
+unfoldable chunk_plan : Bits 64 → SentinelChunk → Plan
+chunk_plan sub k = record (tiny (chunk_pc k) 2) {
+    above = 336; low = 0x490000;
+    rws = [(left_dest sub k, 8), (right_dest sub k, 8)];
+    known = [(rel ((272 + chunk_offset k) # 64), X64, sentinel_pair),
+             (rel ((280 + chunk_offset k) # 64), X64, sentinel_pair)];
+}
+
+abbrev chunk_entry : Bits 64 → SentinelChunk → Sym
+chunk_entry sub k = pinR (pinR (freshAt (chunk_pc k # 64)) (12 # 5) (lit sub)) (13 # 5) (rel (272 # 64))
+
+abbrev chunk_load : Bits 64 → SentinelChunk → Sym
+chunk_load sub k = get (symTo (chunk_plan sub k) 1 ((chunk_pc k + 4) # 64) (chunk_entry sub k))
+
+abbrev chunk_written : Bits 64 → SentinelChunk → Sym
+chunk_written sub k = adv (store (store (chunk_load sub k) X64 (lit (left_dest sub k)) (lit sentinel_pair))
+    X64 (lit (right_dest sub k)) (lit sentinel_pair))
+
+chunk_bound : (k : SentinelChunk) → chunk_offset k + 16 ≤ 64
+chunk_bound front = omega
+chunk_bound next = omega
+chunk_bound last_pair = omega
+chunk_bound back = omega
+
+chunk_aligned : (k : SentinelChunk) → chunk_offset k % 4 ≡ 0
+chunk_aligned front = refl
+chunk_aligned next = refl
+chunk_aligned last_pair = refl
+chunk_aligned back = refl
+
+chunk_text_low : (k : SentinelChunk) → 0x410000 ≤ chunk_pc k
+chunk_text_low front = omega
+chunk_text_low next = omega
+chunk_text_low last_pair = omega
+chunk_text_low back = omega
+
+chunk_text_high : (k : SentinelChunk) → chunk_pc k + 8 ≤ 0x4383f0
+chunk_text_high front = omega
+chunk_text_high next = omega
+chunk_text_high last_pair = omega
+chunk_text_high back = omega
+
+pair_step :
+    (p : Plan) → (mid : Sym) → (sub : Bits 64) → (off : ℕ) →
+    rdv mid (gpr (12 # 5)) ≡ lit sub →
+    permV p (lit (sub + off # 64)) 8 ≡ true →
+    permV p (lit ((sub + off # 64) + 8 # 64)) 8 ≡ true →
+    stpV p mid W64 (gpr (16 # 5)) (gpr (17 # 5)) (Offset (gpr (12 # 5)) (off # 64)) ≡
+    some (adv (store (store mid X64 (lit (sub + off # 64)) (rdv mid (gpr (16 # 5)))) X64
+        (lit ((sub + off # 64) + 8 # 64)) (rdv mid (gpr (17 # 5)))))
+unfolding stpV AArch64.Proofs.Sym.spOkV AArch64.Proofs.Sym.eamV AArch64.Proofs.Sym.addV
+    AArch64.Proofs.Sym.wbV AArch64.Proofs.Sym.bind AddrMode-baseReg MemWidth-bytes AArch64.Ops.RegWidth-toMemWidth
+pair_step p mid sub off ptr left right = rw (ptr, left, right) refl
+
+record ChunkTrace (sub : Bits 64) (k : SentinelChunk) : Type 0 where
+    load : symTo (chunk_plan sub k) 1 ((chunk_pc k + 4) # 64) (chunk_entry sub k) ≡ some (chunk_load sub k)
+    store_fetch : AArch64.Proofs.Sym.fetchV (chunk_plan sub k) (chunk_load sub k).ws (chunk_load sub k).pc ≡
+        some (stp W64 (gpr (16 # 5)) (gpr (17 # 5)) (Offset (gpr (12 # 5)) (chunk_offset k # 64)))
+    ptr : rdv (chunk_load sub k) (gpr (12 # 5)) ≡ lit sub
+    low : rdv (chunk_load sub k) (gpr (16 # 5)) ≡ lit sentinel_pair
+    high : rdv (chunk_load sub k) (gpr (17 # 5)) ≡ lit sentinel_pair
+    no_writes : (chunk_load sub k).ws ≡ []
+
+chunk_trace : (sub : Bits 64) → (k : SentinelChunk) → ChunkTrace sub k
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run chunk_plan tiny words_at packed_at raw_byte freshAt get pinR
+    AArch64.Proofs.Sym.look Option-r Option-w Option-x Perm-rw
+chunk_trace sub front = record { load = refl; store_fetch = refl; ptr = refl; low = refl; high = refl; no_writes = refl; }
+chunk_trace sub next = record { load = refl; store_fetch = refl; ptr = refl; low = refl; high = refl; no_writes = refl; }
+chunk_trace sub last_pair = record { load = refl; store_fetch = refl; ptr = refl; low = refl; high = refl; no_writes = refl; }
+chunk_trace sub back = record { load = refl; store_fetch = refl; ptr = refl; low = refl; high = refl; no_writes = refl; }
+
+record ChunkResult (s q : LinuxState) (sub : Bits 64) (k : SentinelChunk) : Type 0 where
+    pc : q.pc ≡ (chunk_pc k + 8) # 64
+    running : q.status ≡ Running
+    stack : q.sp ≡ s.sp
+    pointer : q.regs (12 # 5) ≡ sub
+    source : q.regs (13 # 5) ≡ q.sp + 272 # 64
+    table : q.regs (21 # 5) ≡ s.regs (21 # 5)
+    cursor : q.regs (26 # 5) ≡ s.regs (26 # 5)
+    count : q.regs (27 # 5) ≡ s.regs (27 # 5)
+    width : q.regs (24 # 5) ≡ s.regs (24 # 5)
+    guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    memory : q.mem ≡ Mem-write64 (Mem-write64 s.mem (left_dest sub k) sentinel_pair) (right_dest sub k) sentinel_pair
+    permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+
+chunk_outside :
+    (s q : LinuxState) → (sub : Bits 64) → (k : SentinelChunk) → LongSubtableBacking s sub →
+    ChunkResult s q sub k → (a : Bits 64) → Outside (left_dest sub k) 16 a →
+    q.mem.cells a ≡ s.mem.cells a
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+chunk_outside s q sub k backing written a clear =
+    let left = left_dest sub k in
+    let right = right_dest sub k in
+    let left_away : Outside left 8 a = grind only (clear, backing.below, chunk_bound k, BitVec.toNat_lt s.sp, BitVec.toNat_lt a) in
+    let right_away : Outside right 8 a = grind only (clear, backing.below, chunk_bound k, BitVec.toNat_lt s.sp, BitVec.toNat_lt a) in
+    ap (λ m. m.cells a) written.memory ∙
+    ZipGraceMainLimit.write64_away (Mem-write64 s.mem left sentinel_pair) right a sentinel_pair right_away ∙
+    ZipGraceMainLimit.write64_away s.mem left a sentinel_pair left_away
+
+chunk_effects : (s : LinuxState) → (sub : Bits 64) → (k : SentinelChunk) →
+    ChunkResult s (gam s (chunk_written sub k)) sub k
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run chunk_plan tiny words_at packed_at raw_byte freshAt get pinR
+    AArch64.Proofs.Sym.look Option-r Option-w Option-x Perm-rw
+chunk_effects s sub front = record {
+    pc = refl; running = refl; stack = add_zero s.sp; pointer = refl;
+    source = ap (λ addr. addr + 272 # 64) (sym (add_zero s.sp));
+    table = refl; cursor = refl; count = refl; width = refl; guard = refl; fp = refl;
+    memory = refl; permissions = permission_log s (chunk_written sub front).ws;
+}
+chunk_effects s sub next = record {
+    pc = refl; running = refl; stack = add_zero s.sp; pointer = refl;
+    source = ap (λ addr. addr + 272 # 64) (sym (add_zero s.sp));
+    table = refl; cursor = refl; count = refl; width = refl; guard = refl; fp = refl;
+    memory = refl; permissions = permission_log s (chunk_written sub next).ws;
+}
+chunk_effects s sub last_pair = record {
+    pc = refl; running = refl; stack = add_zero s.sp; pointer = refl;
+    source = ap (λ addr. addr + 272 # 64) (sym (add_zero s.sp));
+    table = refl; cursor = refl; count = refl; width = refl; guard = refl; fp = refl;
+    memory = refl; permissions = permission_log s (chunk_written sub last_pair).ws;
+}
+chunk_effects s sub back = record {
+    pc = refl; running = refl; stack = add_zero s.sp; pointer = refl;
+    source = ap (λ addr. addr + 272 # 64) (sym (add_zero s.sp));
+    table = refl; cursor = refl; count = refl; width = refl; guard = refl; fp = refl;
+    memory = refl; permissions = permission_log s (chunk_written sub back).ws;
+}
+
+copies_sentinel_chunk :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → (k : SentinelChunk) → s.pc ≡ chunk_pc k # 64 → s.status ≡ Running → InitStack s 640 →
+    (sub : Bits 64) → LongSubtableBacking s sub → s.regs (12 # 5) ≡ sub → s.regs (13 # 5) ≡ s.sp + 272 # 64 →
+    Mem-read64 s.mem (s.sp + (272 + chunk_offset k) # 64) ≡ sentinel_pair →
+    Mem-read64 s.mem (s.sp + (280 + chunk_offset k) # 64) ≡ sentinel_pair →
+    (q : LinuxState) × Steps svc s q × ChunkResult s q sub k × TextIntact l q
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run chunk_plan tiny words_at packed_at raw_byte freshAt get pinR
+    AllKnown AllRo AllRw Mem-readSized MemWidth-bytes isSvc0 BitVec.toNat BitVec.ofNat BitVec.add
+    permV AArch64.Proofs.Sym.inRws
+copies_sentinel_chunk {svc} l ok s text k pc live frame sub backing ptr template word0 word1 =
+    let off = chunk_offset k in
+    let limit = chunk_bound k in
+    let left = left_dest sub k in
+    let right = right_dest sub k in
+    let left_rights = λ (j : ℕ) (small : j < 8).
+        ap (Mem-perm s.mem) (add_add sub off j) ∙ backing.writable (off + j) (omega (limit, small)) in
+    let right_rights = λ (j : ℕ) (small : j < 8).
+        ap (λ a. Mem-perm s.mem (a + j # 64)) (add_add sub off 8) ∙
+        ap (Mem-perm s.mem) (add_add sub (off + 8) j) ∙ backing.writable (off + 8 + j) (omega (limit, small)) in
+    let fit : Fits (chunk_plan sub k) s = record {
+        aligned = frame.aligned; base = omega; low_lt = omega; room = inr frame.room; roof = omega frame.roof;
+        frame = λ j small. subst (λ a. Mem-perm s.mem (a + j # 64) ≡ some Perm-rw)
+            (sym (sub_zero s.sp)) (frame.writable j (omega small));
+        code = loaded_code_in l ok s text (chunk_pc k) 2 (chunk_text_low k) (chunk_text_high k);
+        rws = (allPerm_of s.mem (λ p. Option-w p && not (Option-x p)) left 8 (λ j small. rw (left_rights j small) refl),
+               allPerm_of s.mem Option-r left 8 (λ j small. rw (left_rights j small) refl),
+               (allPerm_of s.mem (λ p. Option-w p && not (Option-x p)) right 8 (λ j small. rw (right_rights j small) refl),
+                allPerm_of s.mem Option-r right 8 (λ j small. rw (right_rights j small) refl), tt));
+        ros = tt; known = (word0, (word1, tt));
+        tls_roof = omega (BitVec.toNat_lt s.tpidrEl0);
+        tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+        tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+    } in
+    let seed = freshAt (chunk_pc k # 64) in
+    let pinned = pinR seed (12 # 5) (lit sub) in
+    let warm = sym (pinV s pinned (13 # 5) (rel (272 # 64)) template) ∙
+        sym (pinV s seed (12 # 5) (lit sub) ptr) ∙ ap (λ a. gam s (freshAt a)) (sym pc) ∙ fresh_cpu s live in
+    let trace = chunk_trace sub k in
+    let mid = chunk_load sub k in
+    let final = chunk_written sub k in
+    let q = gam s final in
+    let prefix = run_ok fit svc 1 ((chunk_pc k + 4) # 64) (chunk_entry sub k) mid trace.load in
+    let apart : (left == right) ≡ false = grind only (backing.below, limit, BitVec.toNat_lt s.sp) in
+    let left_ok : permV (chunk_plan sub k) (lit left) 8 ≡ true = rw (beq_self left) refl in
+    let right_ok : permV (chunk_plan sub k) (lit right) 8 ≡ true = rw (apart, beq_self right) refl in
+    let store_ok = pair_step (chunk_plan sub k) mid sub off trace.ptr left_ok right_ok ∙ rw (trace.low, trace.high) refl in
+    let saved = step_sym fit svc mid final (stp W64 (gpr (16 # 5)) (gpr (17 # 5)) (Offset (gpr (12 # 5)) (off # 64)))
+        trace.store_fetch refl store_ok in
+    let result = chunk_effects s sub k in
+    (q, subst (λ t. Steps svc t q) warm (steps_app prefix (step saved (stay q))), result,
+        λ a lo hi. chunk_outside s q sub k backing result a
+            (grind only (hi, backing.high, backing.below, limit, BitVec.toNat_lt a, BitVec.toNat_lt s.sp)) ∙ text a lo hi)
+
+abbrev PairsBefore : LinuxState → Bits 64 → ℕ → Type 0
+PairsBefore s sub n = (j : ℕ) → j < n → Mem-read64 s.mem (sub + (8 * j) # 64) ≡ sentinel_pair
+
+pairs_offset : (k : SentinelChunk) → 8 * (chunk_offset k / 8) ≡ chunk_offset k
+pairs_offset front = refl
+pairs_offset next = refl
+pairs_offset last_pair = refl
+pairs_offset back = refl
+
+extends_sentinel_pairs :
+    (s q : LinuxState) → (sub : Bits 64) → (k : SentinelChunk) → LongSubtableBacking s sub →
+    ChunkResult s q sub k → PairsBefore s sub (chunk_offset k / 8) →
+    PairsBefore q sub (chunk_offset k / 8 + 2)
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+extends_sentinel_pairs s q sub k backing copied prior j inside =
+    let off = chunk_offset k in
+    let at = off / 8 in
+    let shape = pairs_offset k in
+    let span = chunk_bound k in
+    let roof = BitVec.toNat_lt s.sp in
+    let left = left_dest sub k in
+    let right = right_dest sub k in
+    let at_j = sub + (8 * j) # 64 in
+    let memo = copied.memory in
+    by_cases (ltb j at)
+        (λ yes. let earlier = (ltb-eq-true_iff j at).0 yes in
+            read64_agree q.mem s.mem at_j (λ byte small. chunk_outside s q sub k backing copied (at_j + byte # 64)
+                (grind only (earlier, small, shape, span, backing.below, roof))) ∙ prior j earlier)
+        (λ no. by_cases (eqb j at)
+            (λ yes. let equal = (eqb-eq-true_iff j at).0 yes in
+                let position = ap (λ n. sub + n # 64) (ap (λ n. 8 * n) equal ∙ shape) in
+                ap (Mem-read64 q.mem) position ∙ ap (λ m. Mem-read64 m left) memo ∙
+                read64_agree (Mem-write64 (Mem-write64 s.mem left sentinel_pair) right sentinel_pair)
+                    (Mem-write64 s.mem left sentinel_pair) left (λ byte small.
+                        ZipGraceMainLimit.write64_away (Mem-write64 s.mem left sentinel_pair) right (left + byte # 64) sentinel_pair
+                            (grind only (small, span, backing.below, roof))) ∙
+                read64_write64 s.mem left sentinel_pair)
+            (λ unequal.
+                let offset : 8 * j ≡ off + 8 = grind only (inside, no, unequal, shape) in
+                let position = ap (λ n. sub + n # 64) offset ∙ sym (add_add sub off 8) in
+                ap (Mem-read64 q.mem) position ∙ ap (λ m. Mem-read64 m right) memo ∙
+                read64_write64 (Mem-write64 s.mem left sentinel_pair) right sentinel_pair))
+
+record SentinelCopyFrame (s : LinuxState) (sub : Bits 64) : Type 0 where
+    frame : InitStack s 640
+    backing : LongSubtableBacking s sub
+    ptr : s.regs (12 # 5) ≡ sub
+    source : s.regs (13 # 5) ≡ s.sp + 272 # 64
+    words : (off : ℕ) → off + 8 ≤ 64 → off % 4 ≡ 0 → Mem-read64 s.mem (s.sp + (272 + off) # 64) ≡ sentinel_pair
+
+advances_sentinel_copy :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → (k : SentinelChunk) → s.pc ≡ chunk_pc k # 64 → s.status ≡ Running →
+    (sub : Bits 64) → SentinelCopyFrame s sub → PairsBefore s sub (chunk_offset k / 8) →
+    (q : LinuxState) × Steps svc s q × ChunkResult s q sub k × SentinelCopyFrame q sub ×
+    PairsBefore q sub (chunk_offset k / 8 + 2) × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+advances_sentinel_copy {svc} l ok s text k pc live sub frame prior =
+    let off = chunk_offset k in
+    let bound = chunk_bound k in
+    let left_offset : 280 + off ≡ 272 + (off + 8) = omega in
+    let (q, path, copied, q_text) = copies_sentinel_chunk {svc = svc} l ok s text k pc live frame.frame sub frame.backing
+        frame.ptr frame.source (frame.words off (omega bound) (chunk_aligned k))
+        (ap (Mem-read64 s.mem) (ap (λ n. s.sp + n # 64) left_offset) ∙
+            frame.words (off + 8) (omega bound) (omega (chunk_aligned k))) in
+    let backing : LongSubtableBacking q sub = record {
+        high = frame.backing.high; below = omega (frame.backing.below, ap toNat copied.stack);
+        writable = λ j small. copied.permissions (sub + j # 64) ∙ frame.backing.writable j small;
+    } in
+    (q, path, copied, record {
+        frame = transfer_stack_size s q 640 640 omega frame.frame copied.stack copied.permissions;
+        backing = backing; ptr = copied.pointer; source = copied.source;
+        words = λ a inside aligned.
+            ap (λ sp. Mem-read64 q.mem (sp + (272 + a) # 64)) copied.stack ∙
+            read64_agree q.mem s.mem (s.sp + (272 + a) # 64) (λ j small.
+                chunk_outside s q sub k frame.backing copied (s.sp + (272 + a) # 64 + j # 64)
+                    (grind only (inside, small, frame.backing.below, bound, frame.frame.roof))) ∙
+            frame.words a inside aligned;
+    }, extends_sentinel_pairs s q sub k frame.backing copied prior, q_text)
+
+record PreparedCopy (s q : LinuxState) (table : Bits 64) (allocation : ℕ) : Type 0 where
+    pc : q.pc ≡ 0x420024 # 64
+    running : q.status ≡ Running
+    stack : q.sp ≡ s.sp
+    pointer : q.regs (12 # 5) ≡ long_subtable table allocation
+    source : q.regs (13 # 5) ≡ q.sp + 272 # 64
+    table_reg : q.regs (21 # 5) ≡ s.regs (21 # 5)
+    width : q.regs (24 # 5) ≡ s.regs (24 # 5)
+    cursor : q.regs (26 # 5) ≡ s.regs (26 # 5)
+    count : q.regs (27 # 5) ≡ s.regs (27 # 5)
+    guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    mem : q.mem ≡ s.mem
+
+prepares_long_sentinel_copy :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x42000c # 64 → s.status ≡ Running → InitStack s 640 →
+    (table : Bits 64) → (allocation : ℕ) → allocation < 288 → s.regs (21 # 5) ≡ table →
+    s.regs (27 # 5) ≡ allocation # 64 →
+    (q : LinuxState) × Steps svc s q × PreparedCopy s q table allocation × TextIntact l q
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run tiny words_at packed_at raw_byte freshAt get pinR
+prepares_long_sentinel_copy {svc} l ok s text pc live frame table allocation bound table_reg count =
+    let p = tiny 0x42000c 6 in
+    let fit = tiny_fits s 0x42000c 6 frame.aligned (loaded_code_in l ok s text 0x42000c 6 omega omega) in
+    let seed = freshAt (0x42000c # 64) in
+    let pinned = pinR seed (21 # 5) (lit table) in
+    let start = pinR pinned (27 # 5) (lit (allocation # 64)) in
+    let end = get (symTo p 6 (0x420024 # 64) start) in
+    let q = gam s end in
+    let warm = sym (pinV s pinned (27 # 5) (lit (allocation # 64)) count) ∙
+        sym (pinV s seed (21 # 5) (lit table) table_reg) ∙ ap (λ a. gam s (freshAt a)) (sym pc) ∙ fresh_cpu s live in
+    (q, subst (λ t. Steps svc t q) warm (run_ok fit svc 6 (0x420024 # 64) start end refl), record {
+        pc = refl; running = refl; stack = add_zero s.sp;
+        pointer = BitVec.ext _ _ (grind only (bound, zero-bit_or, BitVec.toNat_lt table));
+        source = ap (λ addr. addr + 272 # 64) (sym (add_zero s.sp));
+        table_reg = sym table_reg; width = refl; cursor = refl; count = sym count; guard = refl; fp = refl; mem = refl;
+    }, text)
+
+pub record LongSubtableInitialized (s q : LinuxState) (table : Bits 64) (allocation : ℕ) : Type 0 where
+    pub pc : q.pc ≡ 0x420044 # 64
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ s.sp
+    pub table_reg : q.regs (21 # 5) ≡ s.regs (21 # 5)
+    pub width : q.regs (24 # 5) ≡ s.regs (24 # 5)
+    pub cursor : q.regs (26 # 5) ≡ s.regs (26 # 5)
+    pub count : q.regs (27 # 5) ≡ s.regs (27 # 5)
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub cells : (j : ℕ) → j < 16 → Mem-read32 q.mem (long_slot (long_subtable table allocation) j) ≡ 511 # 32
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub outside : (a : Bits 64) → Outside (long_subtable table allocation) 64 a → q.mem.cells a ≡ s.mem.cells a
+
+pairs_cover_slots :
+    (s : LinuxState) → (sub : Bits 64) → PairsBefore s sub 8 →
+    (j : ℕ) → j < 16 → Mem-read32 s.mem (long_slot sub j) ≡ 511 # 32
+unfolding Mem-read64 Mem-read32 AArch64.Memory.Mem-read16 zext slice BitVec.◌>>>◌ BitVec.append BitVec.setWidth BitVec.toNat BitVec.ofNat
+pairs_cover_slots s sub pairs j inside =
+    let i = j / 2 in
+    let addr = sub + (8 * i) # 64 in
+    let contents = pairs i (omega inside) in
+    by_cases (eqb (j % 2) 0)
+        (λ even.
+            let pos : 4 * j ≡ 8 * i = grind only even in
+            ap (Mem-read32 s.mem) (ap (λ x. sub + x # 64) pos) ∙
+            sym (low_word s.mem addr) ∙ ap (zext 32) contents)
+        (λ odd.
+            let pos : 4 * j ≡ 8 * i + 4 = grind only odd in
+            let high_addr = addr + 4 # 64 in
+            let high_raw : zext 32 (slice (Mem-read64 s.mem addr) 32 32) ≡ Mem-read32 s.mem high_addr =
+                rw (add_add addr 4 0, add_add addr 4 1, add_add addr 4 2, add_add addr 4 3)
+                    (BitVec.ext _ _ (grind only (
+                        BitVec.toNat_lt (Mem-read8 s.mem (addr + 0 # 64)), BitVec.toNat_lt (Mem-read8 s.mem (addr + 1 # 64)),
+                        BitVec.toNat_lt (Mem-read8 s.mem (addr + 2 # 64)), BitVec.toNat_lt (Mem-read8 s.mem (addr + 3 # 64)),
+                        BitVec.toNat_lt (Mem-read8 s.mem (addr + 4 # 64)), BitVec.toNat_lt (Mem-read8 s.mem (addr + 5 # 64)),
+                        BitVec.toNat_lt (Mem-read8 s.mem (addr + 6 # 64)), BitVec.toNat_lt (Mem-read8 s.mem (addr + 7 # 64))))) in
+            ap (Mem-read32 s.mem) (ap (λ x. sub + x # 64) pos ∙ sym (add_add sub (8 * i) 4)) ∙
+            sym high_raw ∙ ap (λ raw. zext 32 (slice raw 32 32)) contents)
+
+pub copies_long_sentinel_subtable :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s t : LinuxState) → TextIntact l t → LongSentinelTemplate s t → InitStack t 640 →
+    (table : Bits 64) → (allocation : ℕ) → allocation < 288 → t.regs (21 # 5) ≡ table →
+    t.regs (27 # 5) ≡ allocation # 64 → LongSubtableBacking t (long_subtable table allocation) →
+    (q : LinuxState) × Steps svc t q × LongSubtableInitialized t q table allocation × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+copies_long_sentinel_subtable {svc} l ok s t text template frame table allocation bound ptr count backing =
+    let sub = long_subtable table allocation in
+    let (a, prologue, started, a_text) = prepares_long_sentinel_copy {svc = svc} l ok t text template.pc template.running frame
+        table allocation bound ptr count in
+    let a_perms = λ (x : Bits 64). ap (λ m. Mem-perm m x) started.mem in
+    let ready : SentinelCopyFrame a sub = record {
+        frame = transfer_stack_size t a 640 640 omega frame started.stack a_perms;
+        backing = record {
+            high = backing.high; below = omega (backing.below, ap toNat started.stack);
+            writable = λ j small. a_perms (sub + j # 64) ∙ backing.writable j small;
+        };
+        ptr = started.pointer; source = started.source;
+        words = λ off inside aligned. ap (λ sp. Mem-read64 a.mem (sp + (272 + off) # 64)) started.stack ∙
+            ap (λ m. Mem-read64 m (t.sp + (272 + off) # 64)) started.mem ∙ template_sentinel_pair s t template off inside aligned;
+    } in
+    let (b, first, b_cut, b_frame, b_pairs, b_text) = advances_sentinel_copy {svc = svc} l ok a a_text
+        front started.pc started.running sub ready (λ _ impossible. absurd (omega impossible)) in
+    let (c, second, c_cut, c_frame, c_pairs, c_text) = advances_sentinel_copy {svc = svc} l ok b b_text
+        next b_cut.pc b_cut.running sub b_frame b_pairs in
+    let (d, third, d_cut, d_frame, d_pairs, d_text) = advances_sentinel_copy {svc = svc} l ok c c_text
+        last_pair c_cut.pc c_cut.running sub c_frame c_pairs in
+    let (q, fourth, q_cut, _, q_pairs, q_text) = advances_sentinel_copy {svc = svc} l ok d d_text
+        back d_cut.pc d_cut.running sub d_frame d_pairs in
+    let away = λ (x : Bits 64) (clear : Outside sub 64 x).
+        let range = backing.below in
+        let roof = BitVec.toNat_lt t.sp in
+        chunk_outside d q sub back d_frame.backing q_cut x (grind only (clear, range, roof, BitVec.toNat_lt x)) ∙
+        chunk_outside c d sub last_pair c_frame.backing d_cut x (grind only (clear, range, roof, BitVec.toNat_lt x)) ∙
+        chunk_outside b c sub next b_frame.backing c_cut x (grind only (clear, range, roof, BitVec.toNat_lt x)) ∙
+        chunk_outside a b sub front ready.backing b_cut x (grind only (clear, range, roof, BitVec.toNat_lt x)) ∙
+        ap (λ m. m.cells x) started.mem in
+    (q, steps_app prologue (steps_app first (steps_app second (steps_app third fourth))), record {
+        pc = q_cut.pc; running = q_cut.running;
+        stack = q_cut.stack ∙ d_cut.stack ∙ c_cut.stack ∙ b_cut.stack ∙ started.stack;
+        table_reg = q_cut.table ∙ d_cut.table ∙ c_cut.table ∙ b_cut.table ∙ started.table_reg;
+        width = q_cut.width ∙ d_cut.width ∙ c_cut.width ∙ b_cut.width ∙ started.width;
+        cursor = q_cut.cursor ∙ d_cut.cursor ∙ c_cut.cursor ∙ b_cut.cursor ∙ started.cursor;
+        count = q_cut.count ∙ d_cut.count ∙ c_cut.count ∙ b_cut.count ∙ started.count;
+        guard = q_cut.guard ∙ d_cut.guard ∙ c_cut.guard ∙ b_cut.guard ∙ started.guard;
+        fp = q_cut.fp ∙ d_cut.fp ∙ c_cut.fp ∙ b_cut.fp ∙ started.fp;
+        cells = pairs_cover_slots q sub q_pairs;
+        permissions = λ x. q_cut.permissions x ∙ d_cut.permissions x ∙ c_cut.permissions x ∙ b_cut.permissions x ∙ a_perms x;
+        outside = away;
+    }, q_text)
+
+pub record FreshLongSubtableReady (s q : LinuxState) (table : Bits 64) (index allocation : ℕ) : Type 0 where
+    pub pc : q.pc ≡ 0x420044 # 64
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ s.sp
+    pub frame : InitStack q 640
+    pub below : toNat table + 28176 ≤ toNat q.sp
+    pub table_reg : q.regs (21 # 5) ≡ table
+    pub width : q.regs (24 # 5) ≡ s.regs (24 # 5)
+    pub cursor : q.regs (26 # 5) ≡ s.regs (26 # 5)
+    pub count : q.regs (27 # 5) ≡ allocation # 64
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub pointer_word : Mem-read32 q.mem (root_slot table index) ≡ (512 + allocation) # 32
+    pub cells : (j : ℕ) → j < 16 → Mem-read32 q.mem (long_slot (long_subtable table allocation) j) ≡ 511 # 32
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub outside : (a : Bits 64) → Outside (long_subtable table allocation) 64 a →
+        Outside (s.sp + 264 # 64) 72 a → q.mem.cells a ≡ s.mem.cells a
+
+pub initializes_fresh_long_subtable :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (before s : LinuxState) → TextIntact l s → InitStack s 640 →
+    (table : Bits 64) → (index allocation : ℕ) → index < 2048 → allocation < 288 →
+    LongPointerWritten before s table index allocation → 0x441d84 ≤ toNat table →
+    toNat table + 28176 ≤ toNat s.sp →
+    ((j : ℕ) → j < 28176 → Mem-perm s.mem (table + j # 64) ≡ some Perm-rw) →
+    (q : LinuxState) × Steps svc s q × FreshLongSubtableReady s q table index allocation × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+initializes_fresh_long_subtable {svc} l ok before s text frame table index allocation root_bound capacity pointer high below writable =
+    let sub = long_subtable table allocation in
+    let (t, seed_path, template, t_text) = repeats_long_subtable_sentinels {svc = svc}
+        l ok s text pointer.pc pointer.running frame in
+    let t_frame = transfer_stack_size s t 640 640 omega frame template.stack template.permissions in
+    let backing = long_subtable_backing t table allocation capacity high (omega (below, ap toNat template.stack))
+        (λ j bound. template.permissions (table + j # 64) ∙ writable j bound) in
+    let (q, copy, ready, q_text) = copies_long_sentinel_subtable {svc = svc} l ok s t t_text template t_frame
+        table allocation capacity (template.table ∙ pointer.table_reg) (template.count ∙ pointer.count) backing in
+    let stack = ready.stack ∙ template.stack in
+    let rights = λ (a : Bits 64). ready.permissions a ∙ template.permissions a in
+    let outside = λ (a : Bits 64) (sub_clear : Outside sub 64 a) (frame_clear : Outside (s.sp + 264 # 64) 72 a).
+        ready.outside a sub_clear ∙ template.outside a frame_clear in
+    let extent : 8192 + 64 * allocation + 64 ≤ 28176 = omega capacity in
+    let root_addr = root_slot table index in
+    let root_preserved = read32_cells_agree q.mem s.mem root_addr (λ j small.
+        outside (root_addr + j # 64)
+            (grind only (root_bound, small, capacity, extent, below, frame.roof, BitVec.toNat_lt s.sp))
+            (grind only (root_bound, small, below, frame.roof))) ∙ pointer.updated in
+    (q, steps_app seed_path copy, record {
+        pc = ready.pc; running = ready.running; stack = stack;
+        frame = transfer_stack_size s q 640 640 omega frame stack rights; below = omega (below, ap toNat stack);
+        table_reg = ready.table_reg ∙ template.table ∙ pointer.table_reg;
+        width = ready.width ∙ template.width; cursor = ready.cursor ∙ template.cursor;
+        count = ready.count ∙ template.count ∙ pointer.count; guard = ready.guard ∙ template.guard; fp = ready.fp ∙ template.fp;
+        pointer_word = root_preserved; cells = ready.cells; permissions = rights; outside = outside;
+    }, q_text)
+
+unfoldable counter_plan : Plan
+counter_plan = record (tiny 0x420044 2) { above = 256; low = 0x490000; }
+
+pub record FreshLongSubtableCommitted (s q : LinuxState) (table : Bits 64) (index allocation : ℕ) : Type 0 where
+    pub pc : q.pc ≡ 0x42004c # 64
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ s.sp
+    pub next_count : Mem-read64 q.mem (q.sp + 248 # 64) ≡ (allocation + 1) # 64
+    pub pointer_word : Mem-read32 q.mem (root_slot table index) ≡ (512 + allocation) # 32
+    pub cells : (j : ℕ) → j < 16 → Mem-read32 q.mem (long_slot (long_subtable table allocation) j) ≡ 511 # 32
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub outside : (a : Bits 64) → Outside (s.sp + 248 # 64) 8 a → q.mem.cells a ≡ s.mem.cells a
+
+pub commits_fresh_long_subtable_count :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (before s : LinuxState) → TextIntact l s → (table : Bits 64) → (index allocation : ℕ) →
+    index < 2048 → allocation < 288 → FreshLongSubtableReady before s table index allocation →
+    (q : LinuxState) × Steps svc s q × FreshLongSubtableCommitted s q table index allocation × TextIntact l q
+unfolding AArch64.Unfold.all AArch64.Proofs.Sym.run counter_plan tiny words_at packed_at raw_byte freshAt get pinR
+    AllKnown AllOut AllRo AllRw Mem-readSized MemWidth-bytes above_slots in_range BitVec.toNat BitVec.ofNat BitVec.add
+commits_fresh_long_subtable_count {svc} l ok before s text table index allocation index_bound count_bound ready =
+    let frame = ready.frame in
+    let fit : Fits counter_plan s = record {
+        aligned = frame.aligned; base = omega; low_lt = omega; room = inr frame.room; roof = omega frame.roof;
+        frame = λ j small. subst (λ a. Mem-perm s.mem (a + j # 64) ≡ some Perm-rw)
+            (sym (sub_zero s.sp)) (frame.writable j (omega small));
+        code = loaded_code_in l ok s text 0x420044 2 omega omega;
+        rws = tt; ros = tt; known = tt;
+        tls_roof = omega (BitVec.toNat_lt s.tpidrEl0);
+        tls_base = λ h. absurd (omega h); tls_rw = λ _ h. absurd (omega h);
+        tls_low = λ h. absurd (omega h); tls_frame = λ h. absurd (omega h); tls_out = λ h. absurd (omega h);
+    } in
+    let seed = freshAt (0x420044 # 64) in
+    let pinned = pinR seed (27 # 5) (lit (allocation # 64)) in
+    let end = get (symTo counter_plan 2 (0x42004c # 64) pinned) in
+    let q = gam s end in
+    let warm = sym (pinV s seed (27 # 5) (lit (allocation # 64)) ready.count) ∙
+        ap (λ a. gam s (freshAt a)) (sym ready.pc) ∙ fresh_cpu s ready.running in
+    let stack = add_zero s.sp in
+    let outside = saves_outside_slots s 248 256 (omega frame.roof) end.ws refl in
+    let root_addr = root_slot table index in
+    let root = read32_cells_agree q.mem s.mem root_addr (λ j small.
+        outside (root_addr + j # 64) (grind only (index_bound, small, ready.below, frame.roof))) ∙ ready.pointer_word in
+    let all_cells = λ (j : ℕ) (inside : j < 16).
+        let addr = long_slot (long_subtable table allocation) j in
+        read32_cells_agree q.mem s.mem addr (λ i small.
+            outside (addr + i # 64) (grind only (inside, count_bound, small, ready.below, frame.roof))) ∙ ready.cells j inside in
+    let saved = ap (λ sp. Mem-read64 q.mem (sp + 248 # 64)) stack ∙
+        look_ok fit end.ws X64 (rel (248 # 64)) (lit ((allocation + 1) # 64))
+            (ap (λ n. some (lit n)) (BitVec.ext _ _ (grind only (count_bound, zero-bit_or)))) in
+    (q, subst (λ t. Steps svc t q) warm (run_ok fit svc 2 (0x42004c # 64) pinned end refl), record {
+        pc = refl; running = refl; stack = stack; next_count = saved; pointer_word = root; cells = all_cells;
+        permissions = permission_log s end.ws; outside = outside;
+    }, λ a lo hi. outside a (grind only (hi, frame.room, frame.roof, BitVec.toNat_lt a)) ∙ text a lo hi)
+
+pub initializes_and_commits_long_subtable :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (before s : LinuxState) → TextIntact l s → InitStack s 640 →
+    (table : Bits 64) → (index allocation : ℕ) → index < 2048 → allocation < 288 →
+    LongPointerWritten before s table index allocation → 0x441d84 ≤ toNat table →
+    toNat table + 28176 ≤ toNat s.sp →
+    ((j : ℕ) → j < 28176 → Mem-perm s.mem (table + j # 64) ≡ some Perm-rw) →
+    (t q : LinuxState) × Steps svc s q × FreshLongSubtableReady s t table index allocation ×
+    FreshLongSubtableCommitted t q table index allocation × TextIntact l q
+initializes_and_commits_long_subtable {svc} l ok before s text frame table index allocation index_bound capacity pointer high below writable =
+    let (t, init, installed, t_text) = initializes_fresh_long_subtable {svc = svc} l ok before s text frame table index allocation
+        index_bound capacity pointer high below writable in
+    let (q, commit, done, q_text) = commits_fresh_long_subtable_count {svc = svc} l ok s t t_text table index allocation
+        index_bound capacity installed in
+    (t, q, steps_app init commit, installed, done, q_text)

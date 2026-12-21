@@ -1843,6 +1843,30 @@ instance bindings still come from the caller-supplied link information.
 The next boundary is the matching syscall reply and its memory writes.
 [Launch replay](zip-grace/fixture/grace-shared-launch-replay.log)
 
-The integrated replay checked 142,718 items in both kernels and audited
-33 changed roots with no axioms. The optional mixed-process replay
-checked 112,034 items and audited 105 roots with no axioms.
+The refill predecessor now checks the live MIR from the ordered
+short-input loop guard to the native-call boundary. It proves the
+remaining-length test, constructs both arguments, and preserves
+the input slice's original block provenance when adding the header
+offset. A shared memory-agreement rule transports the relation
+across the 40-byte stack write given privacy and live-byte evidence.
+The earlier loop-entry match and the compiled callee remain open.
+[Refill predecessor replay](zip-grace/fixture/grace-refill-predecessor-replay.log)
+
+The fresh long-code subtable proof reuses the checked repeat helper
+after writing the first sentinel. It follows the four native copies
+and the allocation count update. At the first allocation join, the
+chosen root still points to the subtable and all 16 entries hold
+sentinel 511. The reuse branch and transition from the join to the
+packed entry store are separate obligations.
+[Sentinel initialization replay](zip-grace/fixture/dynamic-long-sentinel-replay.log)
+
+The page-aware copy proof now checks the first `prlimit64` reply.
+It reuses the shared kernel's size service, matches the native writes
+to all 16 reply bytes, and returns to the linked instruction after
+the trap with matching process state. The launch theorem joins this
+reply directly to the checked entry path.
+[First limit reply replay](zip-grace/fixture/grace-first-limit-reply-replay.log)
+
+The integrated replay checked 143,002 items in both kernels and audited
+21 changed roots with no axioms. The optional mixed-process replay
+checked 112,046 items and audited 105 roots with no axioms.

@@ -18,11 +18,17 @@ for module in (early / 'src').glob('*.antt'):
     if module.stem == 'Startup':
         source = source.replace('RunnerSvc, plain_prlimit',
             'RunnerSvc, runner_prlimit\nfrom ZipGraceProcessStartup use plain_prlimit')
+        answer = (
+            '    let supplied = prlimit s.os.stackSoft s.os.stackHard a.0 a.1 (rw a.2 refl)\n'
+            '        a.3 not_zero (inl (a.2, refl, refl)) (query_writable l ok) in\n'
+            '    (raw, (supplied, inl (plain_prlimit a.0)), refl)'
+        )
+        if source.count(answer) != 1:
+            raise ValueError('expected one checked first-limit answer')
         source = source.replace(
-            '    steps_app (to_prlimit64 RunnerSvc l ok)\n        (step (exec_svc refl (fetch_query l ok) (raw, (supplied, inl (plain_prlimit a.0)), refl)) (stay _))',
+            answer,
             '    let chosen = runner_prlimit s a.0 a.1 a.2 a.3 not_zero (query_writable l ok) in\n'
-            '    steps_app (to_prlimit64 RunnerSvc l ok)\n'
-            '        (step (exec_svc refl (fetch_query l ok) (raw, inl (plain_prlimit a.0, chosen), refl)) (stay _))'
+            '    (raw, inl (plain_prlimit a.0, chosen), refl)',
         )
     if module.stem == 'MainLimit':
         source = source.replace('RunnerSvc, plain_prlimit, plain_sysinfo',

@@ -118,6 +118,23 @@ needs a whole-process match covering every attempted thread syscall.
 ELF-09 remains partial. [Complete MIR capture](../zip-grace/complete-mir/README.md)
 
 The native classifier proof checks both thread-creation syscall numbers
-and all 24 native process-step constructors. The conditional theorem still
+and all 23 native process-step constructors. The conditional theorem still
 needs a process match at reachable thread-number SVC sites to close
 ELF-09. [Native attempt replay](../zip-grace/fixture/native-thread-number-replay.log)
+
+## Shared proof interfaces
+
+Both targets can supply the processor-parameterized
+`RattleFunction.Implements` contract and reuse the MIR call and return
+rules. Each backend checks how its linked instructions, argument
+registers, stack, and syscall convention meet those contracts. The
+current x86 compiler's `IsCompiledFrom` theorem explicitly names x86-64.
+The Arm executable proof needs the corresponding linked program result
+over the Arm Linux model. Both results can feed the same Rattle-level
+application contract. A custom assembly routine supplies a proof of its
+own function contract.
+
+For ELF-02, the launch match now extends through the first
+`prlimit64` reply and checks the 16 bytes written into the modeled
+stack. Remaining runtime startup and entry into the application keep
+this row partial. [First limit reply replay](../zip-grace/fixture/grace-first-limit-reply-replay.log)
