@@ -1922,9 +1922,20 @@ and the first write to odd lane 1. The trace checks one of the eight
 replicas for this code under its pre-state premises.
 [Second-distance replay](zip-grace/fixture/grace-long-distance-fixture-chain-replay.log)
 
-Both AnTT kernels accepted 143,439 items in the integrated replay and
-reported no axioms for all seven changed declarations audited here. The
-separate mixed-input replay checked 112,084 items and reported no axioms
-for 105 named declarations. Both used the fixed ELF above.
+The shared startup path checks both initial stack scans and the return
+from `__rt_find_top`. It covers a zero stack-top result and scanning the
+last argument or environment string when present. The next linked call
+stores `argv` and `envp` in the runtime globals at `0x460050` and
+`0x460058`. Pure native tails use the same process adapter from the
+post-`prlimit64` state, with the concrete loader and 64 KiB mapping
+premises carried through both paths. Startup after the stores remains to
+be composed.
+[Stack-top return replay](zip-grace/fixture/grace-find-top-return-replay.log) ·
+[Argument stores replay](zip-grace/fixture/grace-argv-envp-stores-replay.log)
+
+The integrated replay checked 143,463 items in both AnTT kernels
+and all six newly audited declarations reported no axioms. The separate
+mixed-input replay checked 112,096 items and audited 105 declarations
+with no axioms.
 [Integrated replay](zip-grace/replay.log) ·
 [Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)

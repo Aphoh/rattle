@@ -1509,6 +1509,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceFindTop.scans_argv_from_head \
     --show ZipGraceFindTop.scans_arguments_and_env_from_head \
     --show ZipGraceFindTop.scans_arguments_and_env \
+    --show ZipGraceFindTop.finds_stack_top_args_from_entry \
+    --show ZipGraceFindTop.finds_stack_top_args \
+    --show ZipGraceExit.LinkedLaunch.projects_find_top_return \
+    --show ZipGraceArgStores.stores_argv_envp_after_top \
+    --show ZipGraceArgStores.stores_argv_envp \
+    --show ZipGraceExit.LinkedLaunch.projects_argv_envp_stores \
     --show ZipGraceExit.LinkedLaunch.projects_arg_env_scans \
     --show ZipGraceExit.LinkedLaunch.projects_find_top_call \
     --show ZipGraceExit.LinkedLaunch.projects_first_limit_reply \
