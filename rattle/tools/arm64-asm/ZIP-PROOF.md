@@ -146,6 +146,12 @@ byte-specific proofs and rerun the native tests on the new file.
    decoder with the accumulated input bytes. This result takes an
    admitted first allocation and the modeled reply sequence. Larger
    input needs the shared growth, copy and cleanup cases.
+   With a backed decoder stack at that entry, the matched path
+   advances to the first zeroed allocation call. It checks the
+   linked call target, computes the size from the actual accumulated
+   length, and passes alignment one. The shared sizing lemmas check
+   the same saturating arithmetic as the captured MIR. The backed
+   decoder stack and the allocator reply remain separate obligations.
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.

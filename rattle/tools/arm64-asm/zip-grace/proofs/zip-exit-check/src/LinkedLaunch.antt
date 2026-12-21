@@ -32,6 +32,8 @@ from Arm64Refinement.A64Start use a64_first, launch_ram
 from Arm64Refinement.LaunchHost use launch_base, launch_host, launch_host_explained
 from Arm64Refinement.Processor use Abi, aarch64, is_code
 from GraceZipElf.Fresh use image, image_of, parsed, segment_of, stack_above_image
+from GraceZipWholeSvc.Mapping use at_launch
+from GraceZipWholeSvc.Preserve use process_launch
 from GraceZipElf.Raw use file, packed_at, raw_byte
 from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleBehavior.Behavior use overflowed
@@ -75,6 +77,10 @@ from ZipGraceHeapMapFrame.RepeatPath use PendingPrefix, ReadsToEof, accumulates_
 from ZipGraceHeapMapFrame.SharedFirstRead use grace_first_read_keeps_pages, grace_read_keeps_pages
 from ZipGraceHeapMapFrame.ShortInputLaunch use modeled_stdin_eof, modeled_stdin_eof_is_wrapped
 from ZipGraceReadArgs.Decode use DecoderEntry
+from ZipGraceReadArgs.DecodeAlloc use AllocationCall, permitted_limit
+from ZipGraceReadArgs.DecodeSizeMir use SourceSizing, mir_first_decoder_size
+from ZipGraceReadArgs.DecodeSizing use initial_size
+from ZipGraceReadArgs.DecodeStart use AllocatorCaller, DecoderStack, decoder_first_allocation
 from ZipGraceReadArgs.Process use reading
 from ZipGraceReadArgs.ReadReply use pure_eof_from_snapshot
 from ZipGraceReadCall use ReadTrap
@@ -91,7 +97,7 @@ from ZipGraceFirstHeapMap use MapHeadroom, MmapReady, allocated, pure_main_first
 from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap, prepare_reached_request
 from ZipGraceMapSuccessBridge.SharedMmap use first_mmap_shared_owned_success, first_mmap_shared_refusal, first_mmap_shared_success
 from ZipGraceLaunchMain use LaunchMainReady
-from ZipGraceMainEntry use ActionIntact, PipeTrap, installs_sigpipe, pipe_wrapped
+from ZipGraceMainEntry use ActionIntact, PipeTrap, TextIntact, installs_sigpipe, pipe_wrapped
 from Arm64Refinement.A64Adv use adv_head
 from ZipGraceStartupReturn use ProbeAdmission, StartupStackReady
 from ZipGraceProcessMainTail use prepared_main_tail, pure_restore_growth
@@ -1748,4 +1754,77 @@ mod _ {abi : Abi} (base : Host (aarch64 abi)) (mapping : MappingBudget) (l : Lau
       | inr (stop, placed, trap) ↦
           (stop, inr trap, events, labels, m, subst (ProcSteps (startProcess k64 image l) events) placed native,
               shared, subst (λ p. ExplainsAt host k64 mapping p events m) placed matched)
+      ]
+
+  pub record DecoderAllocation (s q : LinuxState) (n : ℕ) : Type 0 where
+      pub before : LinuxState
+      pub bytes : Bits 64
+      pub call : AllocationCall before q bytes
+      pub caller : AllocatorCaller s q bytes
+      pub size : toNat bytes ≡ initial_size n
+      pub mir : SourceSizing n
+      pub pc : q.pc ≡ 0x416474 # 64
+      pub x0 : q.regs (0 # 5) ≡ bytes
+      pub align_one : q.regs (1 # 5) ≡ 1 # 64
+
+  pub projects_decoder_allocation_call : (ok : launchOk k64 image l ≡ true) →
+      (entry s : LinuxState) → (base_addr : Bits 64) → (used : ℕ) → used ≤ 262144 →
+      DecoderEntry entry s base_addr (used # 64) → TextIntact l s → DecoderStack s →
+      (evs : List KernelEvent) → (m : Process (aarch64 abi)) →
+      ExplainsAt host k64 mapping (singleProcWith (launch_mask l) s) evs m →
+      (q : LinuxState) × DecoderAllocation s q used ×
+      (events : List KernelEvent) × (labels : List Label) × (last : Process (aarch64 abi)) ×
+      ProcSteps (singleProcWith (launch_mask l) s) events (singleProcWith (launch_mask l) q) ×
+      ProcessStepsAt host mapping m labels last ×
+      ExplainsAt host k64 mapping (singleProcWith (launch_mask l) q) (evs ++ events) last
+  unfolding BitVec.toNat BitVec.ofNat
+  projects_decoder_allocation_call ok entry s base_addr used bound input text stack evs m explained =
+      let (before, q, bytes, trace, size, call, caller) =
+          decoder_first_allocation {svc = NoSvc} l ok s text input.pc input.running stack in
+      let n : toNat (s.regs (1 # 5)) ≡ used = ap toNat input.length_arg ∙ grind only bound in
+      let exact = size ∙ ap initial_size n in
+      let permitted : ltb permitted_limit (toNat bytes) ≡ false = grind only (bound, exact) in
+      let args = call.args permitted in
+      let ready : DecoderAllocation s q used = record {
+          before = before; bytes = bytes; call = call; caller = caller; size = exact;
+          mir = mir_first_decoder_size used; pc = call.pc ∙ rw permitted refl;
+          x0 = args.0; align_one = args.1;
+      } in
+      let (delta, labels, last, native, shared, matched) =
+          projects_running_pure_suffix_at host k64 mapping (λ _. refl) (launch_mask l) trace call.running m evs explained in
+      (q, ready, delta, labels, last, native, shared, matched)
+
+  pub projects_launch_decoder_allocation : (ok : launchOk k64 image l ≡ true) →
+      mapping.page_bytes ≡ pageBytes k64 → end_of host.stack_room ≤ l.top - l.size →
+      host.system_calls "read" ≡ linux_calls "read" →
+      (bytes : List (Bits 8)) → List.length bytes ≡ sysinfo_size →
+      ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+      ((s : LinuxState) → PreparedRequest l s → (a : Bits 64) × Free s a request_bytes) →
+      ((trap : LinuxState) → (base_addr : Bits 64) → (ready : WaitingInput l trap base_addr) →
+          ReadsToEof l ok (launch_mask l) base_addr ready.call trap 0
+              (begins_prefix l trap base_addr ready ready.width)) →
+      ((entry s : LinuxState) → (base_addr : Bits 64) → (used : ℕ) →
+          used ≤ 262144 → DecoderEntry entry s base_addr (used # 64) → DecoderStack s) →
+      (out : LinuxState) ×
+      (((entry s : LinuxState) × (base_addr : Bits 64) × (used : ℕ) × (input : List (Bits 8)) ×
+          (used ≤ 262144) × DecoderEntry entry s base_addr (used # 64) ×
+          (readBytes s.mem base_addr used ≡ input) × DecoderAllocation s out used) ⊎ StartupTrap out) ×
+      (events : List KernelEvent) × (labels : List Label) × (last : Process (aarch64 abi)) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+      ProcessStepsAt host mapping first labels last ×
+      ExplainsAt host k64 mapping (singleProcWith (launch_mask l) out) events last
+  projects_launch_decoder_allocation ok geom room_top calls bytes len headroom place replies backs =
+      let (s, result, events, labels, m, native, shared, explained) =
+          projects_launch_reads_to_eof ok geom room_top calls bytes len headroom place replies in
+      elim result [
+        inl (entry, base_addr, used, input, bound, args, contents) ↦
+          let intact = process_launch l ok native in
+          let text : TextIntact l s = λ addr lo hi. intact addr lo (omega hi) ∙ sym (at_launch l ok addr lo (omega hi)) in
+          let frame = backs entry s base_addr used bound args in
+          let (q, call, delta, suffix, last, tail_native, tail_shared, final) =
+              projects_decoder_allocation_call ok entry s base_addr used bound args text frame events m explained in
+          (q, inl (entry, s, base_addr, used, input, bound, args, contents, call),
+              events ++ delta, labels ++ suffix, last, procSteps_trans native tail_native,
+              steps_append_at host mapping shared tail_shared, final)
+      | inr trapped ↦ (s, inr trapped, events, labels, m, native, shared, explained)
       ]
