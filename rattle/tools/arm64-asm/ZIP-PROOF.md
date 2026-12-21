@@ -126,8 +126,14 @@ byte-specific proofs and rerun the native tests on the new file.
    the request on descriptor zero. The linked read returns to the
    shared proof as a waiting process with its read request recorded.
    A first allocation refusal or launch stack trap remains a separate
-   outcome of this theorem. The shared continuation from stdin replies
-   still needs to be joined to this launch path.
+   outcome of this theorem. For immediate EOF, using the modeled Linux
+   read table, the shared proof now consumes the zero-byte reply and
+   follows the linked branch into the decoder with an empty slice.
+   The common read reply adapter takes permission for each byte
+   actually written. EOF supplies that premise because it writes no
+   bytes. Positive replies on this path still need the mapped buffer's
+   shared ownership proof. Decoder execution and cleanup after this
+   entry are outside this result.
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.
