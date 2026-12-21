@@ -1,17 +1,18 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Instantiate the shared launch match with the frozen Grace image.
-from AArch64.Linux.Abi use RLIMIT_STACK, k64, pageBytes, rlimits, sys_prlimit64
+from AArch64.Linux.Abi use RLIMIT_STACK, k64, pageBytes, rlimits, sys_prlimit64, sys_sysinfo, sysinfo_size
 from AArch64.Linux.Load use Launch, cell, launchOk, pageDown, segCell, start
 from AArch64.Linux.Facts use ofNat_add, room, sp_nat
-from AArch64.Linux.Process use LinuxState, LinuxSvc, le64, pages, prlimit, ret, writeBytes, x
+from AArch64.Linux.Process use LinuxState, LinuxSvc, Proc, le64, pages, prlimit, ret, sysinfo, writeBytes, x
 from AArch64.Linux.Threads use KernelEvent, ProcessState, ProcSteps, applyCpu, ev_none, fromCpu, mainThread, mainThreadWith,
-    nthThread, setThread, singleProc, singleProcWith, startProcess, p_stay, p_step, procSteps_trans, threadAt, threadCpu
+    nthThread, setThread, singleProc, singleProcWith, startProcess, p_stay, p_step, procSteps_trans, svcEvent, threadAt, threadCpu
 from AArch64.Memory use Mem-canWrite, Mem-perm, Mem-read8, Option-r, Option-w, Option-x, cellPerm, Perm-ro, Perm-rw, Perm-rx, vmMetaUnit
 from AArch64.Proofs.Area use canWrite_at
 from AArch64.Proofs.Mem use add_zero, allPerm_of
 from AArch64.Proofs.Sym use Sym, applyW, gam, val
-from AArch64.Semantics use evalSvcRel, wrapSvcState
-from AArch64.State use setMem
+from AArch64.Semantics use evalSvcRel, fetchMem, wrapSvcState
+from AArch64.State use Running, setMem
+from AArch64.Syntax use system
 from Arm64Refinement.A64Bridge use pos_bits_wide, regs_of, ret_regs, ret_resumes, steps_append_at
 from Arm64Refinement.A64Dispatch use OutAt, reg_is
 from Arm64Refinement.A64Kernel use has_code, reg, runtime_numbers
@@ -28,7 +29,7 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleBehavior.Budget use MappingBudget
 from RattleLanguage.Bytes use Range, range
 from RattleThreads.Buffers use patched
-from RattleThreads.Kernel use reads_size, stack_limit
+from RattleThreads.Kernel use kernel_writes, memory_size, reads_size, stack_limit
 from RattleThreads.Machine use Host, IsAnswer, Label, Process
 from RattleThreads.Runs use ProcessStepsAt
 from X86.Base.Bits use Bits, toNat
@@ -39,6 +40,7 @@ from native.Bool use leb, ltb
 from std.Bool use false, not, true, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
 from std.List use List, [], ◌++◌, ◌∷◌
+use X86.Std.List
 from std.Logic use inl
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from ZipGraceArgStores use arguments_stored_after_top, stores_argv_envp_after_top
@@ -46,14 +48,17 @@ from ZipGraceArgEnv use walks_environment_with
 from ZipGraceArgTail use completes_environment_with
 from ZipGraceAuxv use walks_auxv_with
 from ZipGraceTlsConnect use TlsAtLimit, follows_headers_with
-from ZipGraceLimitMain use MainQuery,
-    buffer, enters_main_limit_with, frame_bounds, limit_buffer_nat, main_permissions
+from ZipGraceLimitMain use MainFrame, MainQuery, buffer, clamps_after_sysinfo_with, enters_main_limit_with,
+    fits_first_clamp, fits_second_clamp, fits_sysinfo,
+    frame_bounds, frame_write_reply, limit_answer, limit_buffer_nat, limit_bytes, main_buffer_writable, main_permissions, write_answer,
+    prepares_sysinfo_with, same_frame, stack_limit_at, syscall_fetch, sysinfo_word
 from ZipGraceArgJoin use EnvWalkReady, reaches_env_walk_after_stores
 from ZipGraceArgs use calls_find_top_after_limit, find_top_state
 from ZipGraceLimit use after_store, returns_after_limit_reply
 from ZipGraceFindTop use finds_stack_top_args_from_entry, scans_arguments_and_env_from_head, starts_argv_loop_from_entry
 from ZipGraceHeapMapFrame.SharedPureResume use projects_running_pure_suffix_at
-from ZipGraceProcessStartup use NoSvc, launch_mask, lift_startup_plain, plain_prlimit, start_process_agrees
+from ZipGraceProcessStartup use NoSvc, launch_mask, lift_startup_plain, plain_prlimit, plain_sysinfo, start_process_agrees
+from Arm64.Written use wb_cells, wrap_same
 from ZipGraceStart use after_limit, fetch_query, first_limit_answer, launch_cpu, query_arguments, query_cpu, query_writable, stack_default_query, to_prlimit64
 
 abbrev pub executable_pages : Range
@@ -476,3 +481,187 @@ mod _ {abi : Abi} (base : Host (aarch64 abi)) (mapping : MappingBudget) (l : Lau
       let final = subst (λ event. ProcSteps p [ event ] next) quiet (p_step last (p_stay _)) in
       (s, events ++ [ ev_none ], labels ++ out.0, out.1, procSteps_trans native final,
         steps_append_at host mapping shared out.2, out.3)
+
+  pub second_limit_after_agrees : (ok : launchOk k64 image l ≡ true) → (tls s : LinuxState) →
+      MainQuery l tls s → second_limit_after s ≡ limit_answer s
+  unfolding ret setMem
+  second_limit_after_agrees ok tls s q =
+      let input = x s 3 in
+      let bs = limit_bytes s in
+      let raw = second_limit_raw s in
+      let ok_write : Mem-canWrite s.mem input (List.length bs) ≡ true = rw (le64_len s.os.stackSoft s.os.stackHard)
+          (second_limit_write ok tls s q) in
+      let wrapped = wrap_same s raw (λ a. wb_cells bs s.mem input a ok_write) refl in
+      wrapped ∙ ap (λ a. ret (setMem s (writeBytes s.mem a bs)) (0 # 64)) q.query.old_buffer
+
+  pub record SysinfoQuery (s t : LinuxState) : Type 0 where
+      pub pc : t.pc ≡ 0x410594 # 64
+      pub running : t.status ≡ Running
+      pub trap : fetchMem {OsExt = Proc} t.mem t.pc ≡ some (system false (0 # 16))
+      pub number : x t 8 ≡ sys_sysinfo
+      pub output : x t 0 ≡ buffer t
+      pub writable : Mem-canWrite t.mem (buffer t) sysinfo_size ≡ true
+      pub retained_limit : x t 10 ≡ stack_limit_at (limit_answer s)
+      pub init : x t 12 ≡ 0x800000 # 64
+      pub frame : MainFrame l t
+      pub mem_same : t.mem ≡ (limit_answer s).mem
+      pub sp_same : t.sp ≡ s.sp
+      pub proc_same : t.os ≡ s.os
+      pub tls_same : t.tpidrEl0 ≡ s.tpidrEl0
+
+  pub projects_sysinfo_query : (ok : launchOk k64 image l ≡ true) →
+      (s t : LinuxState) × SysinfoQuery s t ×
+      (events : List KernelEvent) × (labels : List Label) × (end : Process (aarch64 abi)) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) t) ×
+      ProcessStepsAt host mapping first labels end ×
+      ExplainsAt host k64 mapping (singleProcWith (launch_mask l) t) events end
+  unfolding projects_second_limit_reply ret setMem x BitVec.ofNat BitVec.toNat
+  projects_sysinfo_query ok =
+      let (s, events, labels, mid, native, shared, matched) = projects_second_limit_reply ok in
+      let (tls, _, q, _, _, _, _, _, _) = projects_second_limit_query ok in
+      let query = q.query in
+      let reply = limit_answer s in
+      let agrees = second_limit_after_agrees ok tls s q in
+      let f1 = frame_write_reply l ok s q.frame (limit_bytes s)
+          (rw (le64_len s.os.stackSoft s.os.stackHard) omega) in
+      let trace = prepares_sysinfo_with NoSvc reply (rw query.pc (ofNat_add 0x410578 4)) query.running refl (fits_sysinfo l ok reply f1) in
+      let t = trace.0 in
+      let frame = same_frame l reply t f1 trace.3 trace.8 in
+      let proof : SysinfoQuery s t = record {
+          pc = trace.2; running = trace.11;
+          trap = syscall_fetch l ok t frame 0x410594 omega omega refl trace.2 sysinfo_word;
+          number = trace.4; output = trace.5 ∙ ap (λ v. BitVec.add v (16 # 64)) (sym trace.3);
+          writable = main_buffer_writable l ok t frame;
+          retained_limit = trace.6; init = trace.7; frame = frame;
+          mem_same = trace.8; sp_same = trace.3; proc_same = trace.10; tls_same = trace.9;
+        } in
+      let run = subst (λ prior. AArch64.Semantics.Steps NoSvc prior t) (sym agrees) trace.1 in
+      let (last_events, last_labels, end, tail, shared_tail, final) =
+          projects_running_pure_suffix_at host k64 mapping (λ _. refl) (launch_mask l) run trace.11 mid events matched in
+      (s, t, proof, events ++ last_events, labels ++ last_labels, end, procSteps_trans native tail,
+        steps_append_at host mapping shared shared_tail, final)
+
+  pub has_sysinfo_svc : launchOk k64 image l ≡ true →
+      has_code host.image 0x410594 [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+  unfolding startProcess singleProc start cell segCell image image_of parsed segment_of
+      Mem-perm Mem-read8 cellPerm Option-r Option-w Perm-ro Perm-rx Perm-rw
+      pages pageDown pageBytes BitVec.toNat BitVec.ofNat
+      X86User.Proofs.Unfold.all file packed_at raw_byte
+  has_sysinfo_svc ok =
+      let above = stack_above_image l ok in
+      let b0 : leb (l.top - l.size) 0x410594 ≡ false = grind_qf only above in
+      let b1 : leb (l.top - l.size) 0x410595 ≡ false = grind_qf only above in
+      let b2 : leb (l.top - l.size) 0x410596 ≡ false = grind_qf only above in
+      let b3 : leb (l.top - l.size) 0x410597 ≡ false = grind_qf only above in
+      rw (b0, b1, b2, b3) refl
+
+  abbrev pub sysinfo_after : LinuxState → List (Bits 8) → LinuxState
+  sysinfo_after t bytes = wrapSvcState t (write_answer t (x t 0) bytes)
+
+  pub sysinfo_after_agrees : (s t : LinuxState) → SysinfoQuery s t →
+      (bytes : List (Bits 8)) → List.length bytes ≡ sysinfo_size →
+      sysinfo_after t bytes ≡ write_answer t (buffer t) bytes
+  unfolding ret setMem
+  sysinfo_after_agrees s t q bytes len =
+      let input = x t 0 in
+      let raw = write_answer t input bytes in
+      let fits : Mem-canWrite t.mem input (List.length bytes) ≡ true =
+          rw (q.output, len) q.writable in
+      let wrapped = wrap_same t raw (λ a. wb_cells bytes t.mem input a fits) refl in
+      wrapped ∙ ap (λ a. write_answer t a bytes) q.output
+
+  sysinfo_quiet : (tid : ℕ) (s t : LinuxState) → x s 8 ≡ sys_sysinfo → svcEvent tid s t ≡ ev_none
+  unfolding svcEvent X86.Std.BitVec.toNat sys_sysinfo X86.Std.BitVec.ofNat
+      AArch64.Linux.Abi.sys_write AArch64.Linux.Abi.sys_mmap AArch64.Linux.Abi.sys_munmap
+      AArch64.Linux.Abi.sys_mremap AArch64.Linux.Abi.sys_ppoll AArch64.Linux.Abi.sys_rt_sigaction
+  sysinfo_quiet _ _ _ nr = rw nr refl
+
+  pub sysinfo_reply_matches : (ok : launchOk k64 image l ≡ true) → (s t : LinuxState) → SysinfoQuery s t →
+      (bytes : List (Bits 8)) → List.length bytes ≡ sysinfo_size →
+      (evs : List KernelEvent) → (m : Process (aarch64 abi)) →
+      let p = singleProcWith (launch_mask l) t in
+      ExplainsAt host k64 mapping p evs m →
+      OutAt host k64 mapping p (singleProcWith (launch_mask l) (sysinfo_after t bytes)) ev_none evs m (some 0)
+  unfolding AArch64.Unfold.all threadAt threadCpu nthThread gam applyW start fromCpu applyCpu setThread
+      ret setMem writeBytes BitVec.toNat BitVec.ofNat startProcess sysinfo_size AArch64.Linux.Abi.sys_sysinfo
+  sysinfo_reply_matches ok s t q bytes len evs m matched =
+      let p = singleProcWith (launch_mask l) t in
+      let thread = mainThreadWith (launch_mask l) t in
+      let r = regs_of thread in
+      let a = x t 0 in
+      let place = toNat a in
+      let frame = frame_bounds l ok t q.frame in
+      let addr = ap toNat q.output ∙ limit_buffer_nat t frame.1 in
+      let raw0 = reg_is thread 0 a (sym (x_tx p thread 0)) in
+      let service : host.kernel.service_at r ≡ some (reads_size memory_size (toNat a)) =
+          let nr = reg_is thread 8 sys_sysinfo (sym (x_tx p thread 8) ∙ q.number) in
+          let number : toNat sys_sysinfo ≡ 179 = refl in
+          let nz : ltb 0 (reg r 0) ≡ true = rw raw0 (grind (addr, frame.0)) in
+          rw (ap toNat q.pc, has_sysinfo_svc ok, nr, number, runtime_numbers.9, nz, raw0) refl in
+      let wcan : Mem-canWrite t.mem a (List.length bytes) ≡ true = rw (q.output, len) q.writable in
+      let writable : (n : ℕ) → place ≤ n → n < place + List.length bytes →
+          host.is_loaded_writable n || m.mapped n ≡ true =
+          λ n lo hi.
+            let i = n - place in
+            let byte_addr : BitVec.add a (i # 64) ≡ n # 64 =
+                ap (λ v. BitVec.add v (i # 64)) (sym (ofNat_toNat a)) ∙ ofNat_add place i ∙
+                ap (λ z. z # 64) (grind lo) in
+            let here = canWrite_at ⦃vm = vmMetaUnit⦄ t.mem a (List.length bytes) wcan i (grind (lo, hi)) in
+            rw (sym (q.frame.perms (n # 64)), sym byte_addr, here) refl in
+      let resumed = subst (λ z. host.kernel.Resumes r z (ret_regs r (0 # 64)))
+          (pos_bits_wide 0 grind) (ret_resumes r (0 # 64) (rw (ap toNat q.pc) grind)) in
+      let fits : place + List.length bytes ≤ 2 ^ 64 = grind only (addr, frame.1, len) in
+      let writes : (n : ℕ) → place ≤ n → n < place + List.length bytes →
+          kernel_writes (reads_size memory_size place) n ≡ true =
+          λ n lo hi. grind only (lo, hi, len) in
+      let result = copied_case_at host k64 mapping {t = thread} 0 0 memory_size bytes
+          matched q.running refl refl service
+          writes fits writable resumed (λ _. tt)
+          wcan (λ next. sysinfo_quiet thread.tid t next q.number) in
+      let next = singleProcWith (launch_mask l) (sysinfo_after t bytes) in
+      let quiet = sysinfo_quiet 1 t (sysinfo_after t bytes) q.number in
+      subst (λ event. OutAt host k64 mapping p next event evs m (some 0)) quiet result
+
+  pub projects_sysinfo_reply : (ok : launchOk k64 image l ≡ true) →
+      (bytes : List (Bits 8)) → List.length bytes ≡ sysinfo_size →
+      (s t : LinuxState) × SysinfoQuery s t ×
+      (events : List KernelEvent) × (labels : List Label) × (end : Process (aarch64 abi)) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) (sysinfo_after t bytes)) ×
+      ProcessStepsAt host mapping first labels end ×
+      ExplainsAt host k64 mapping (singleProcWith (launch_mask l) (sysinfo_after t bytes)) events end
+  projects_sysinfo_reply ok bytes len =
+      let (s, t, q, events, labels, mid, native, shared, matched) = projects_sysinfo_query ok in
+      let out = sysinfo_reply_matches ok s t q bytes len events mid matched in
+      let wcan : Mem-canWrite t.mem (x t 0) sysinfo_size ≡ true = rw q.output q.writable in
+      let served = sysinfo bytes q.number len wcan in
+      let raw = write_answer t (x t 0) bytes in
+      let reply = lift_startup_plain (launch_mask l) q.running q.trap (plain_sysinfo q.number) (raw, served, refl) in
+      let quiet = sysinfo_quiet 1 t (sysinfo_after t bytes) q.number in
+      let p = singleProcWith (launch_mask l) t in
+      let next = singleProcWith (launch_mask l) (sysinfo_after t bytes) in
+      let final = subst (λ event. ProcSteps p [ event ] next) quiet (p_step reply (p_stay _)) in
+      (s, t, q, events ++ [ ev_none ], labels ++ out.0, out.1, procSteps_trans native final,
+        steps_append_at host mapping shared out.2, out.3)
+
+  pub projects_memory_clamps : (ok : launchOk k64 image l ≡ true) →
+      (bytes : List (Bits 8)) → List.length bytes ≡ sysinfo_size →
+      (out : LinuxState) × (out.pc ≡ 0x4105c8 # 64) × MainFrame l out ×
+      (events : List KernelEvent) × (labels : List Label) × (end : Process (aarch64 abi)) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+      ProcessStepsAt host mapping first labels end ×
+      ExplainsAt host k64 mapping (singleProcWith (launch_mask l) out) events end
+  unfolding ret setMem x BitVec.ofNat BitVec.toNat sysinfo_size
+  projects_memory_clamps ok bytes len =
+      let (s, t, q, events, labels, mid, native, shared, matched) = projects_sysinfo_reply ok bytes len in
+      let reply = write_answer t (buffer t) bytes in
+      let agrees = sysinfo_after_agrees s t q bytes len in
+      let frame = frame_write_reply l ok t q.frame bytes (rw len omega) in
+      let out = clamps_after_sysinfo_with NoSvc reply (rw q.pc (ofNat_add 0x410594 4)) q.running refl q.init
+          (fits_first_clamp l ok reply frame)
+          (λ u mem sp. fits_second_clamp l ok u (same_frame l reply u frame sp mem)) in
+      let run = subst (λ prior. AArch64.Semantics.Steps NoSvc prior out.0) (sym agrees) out.1 in
+      let (last_events, last_labels, end, tail, shared_tail, final) =
+          projects_running_pure_suffix_at host k64 mapping (λ _. refl) (launch_mask l) run out.6 mid events matched in
+      (out.0, out.2, same_frame l reply out.0 frame out.3 out.4,
+        events ++ last_events, labels ++ last_labels, end, procSteps_trans native tail,
+        steps_append_at host mapping shared shared_tail, final)

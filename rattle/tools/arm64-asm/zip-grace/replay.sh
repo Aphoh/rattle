@@ -1547,6 +1547,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.second_limit_answer \
     --show ZipGraceExit.LinkedLaunch.second_limit_reply_matches \
     --show ZipGraceExit.LinkedLaunch.projects_second_limit_reply \
+    --show ZipGraceExit.LinkedLaunch.sysinfo_reply_matches \
+    --show ZipGraceExit.LinkedLaunch.projects_sysinfo_reply \
+    --show ZipGraceExit.LinkedLaunch.projects_memory_clamps \
+    --show ZipGraceMainLimit.clamps_after_sysinfo_with \
+    --show ZipGraceExit.LinkedLaunch.second_limit_after_agrees \
+    --show ZipGraceExit.LinkedLaunch.projects_sysinfo_query \
+    --show ZipGraceMainLimit.main_buffer_writable \
+    --show ZipGraceMainLimit.prepares_sysinfo_with \
     --show ZipGraceExit.LinkedLaunch.projects_second_limit_query \
     --show ZipGraceMainLimit.enters_main_limit_with \
     --show ZipGraceTlsConnect.follows_headers_with \

@@ -1977,9 +1977,16 @@ buffer retains the loader's permissions. The simulation matches the
 write to that buffer and resumes at the next linked instruction.
 [Second stack-limit reply replay](zip-grace/fixture/grace-second-limit-reply-replay.log)
 
-Both AnTT kernels accepted 144,284 items in the integrated replay and
-all 35 newly audited declarations reported no axioms. The separate
-mixed-input replay checked 112,218 items and 105 named declarations
-with no axioms.
+The shared startup replay now matches every admitted 112-byte
+`sysinfo` answer. It checks the native output buffer and the exact
+copy and return, then matches the two memory-size clamps and carries
+the main frame to the start of the relocated clamp. The existing
+shared kernel permits all bytes in the model's `sysinfo` answer.
+[Memory sizing replay](zip-grace/fixture/grace-sysinfo-clamps-replay.log)
+
+The integrated replay checked 144,351 items and audited eight newly
+checked declarations with no axioms. The separate mixed-input replay
+checked 112,236 items and audited 105 declarations with no axioms.
+Both replays used both AnTT kernels.
 [Integrated replay](zip-grace/replay.log) ·
 [Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)
