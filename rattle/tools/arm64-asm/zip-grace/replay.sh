@@ -524,4 +524,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedArenaGlobals.initial_arena_globals \
     --show ZipGraceChecksumBlock.FixedArenaProcessMap.process_maps_and_selects_arena \
     --show ZipGraceChecksumBlock.FixedArenaFirstProcess.process_maps_first_arena_and_claims_id \
+    --show ZipGraceChecksumBlock.FixedCacheSlot.reads_fixed_cache_bin \
+    --show ZipGraceChecksumBlock.FixedArenaArrays.zeroes_arena_array \
+    --show ZipGraceChecksumBlock.FixedArenaCopies.copies_arena_array \
+    --show ZipGraceChecksumBlock.FixedArenaRecentRoom.initializes_recent_room \
     "$ANTT_CACHE_DIR"

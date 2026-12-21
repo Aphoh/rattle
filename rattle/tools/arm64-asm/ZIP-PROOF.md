@@ -293,10 +293,14 @@ byte-specific proofs and rerun the native tests on the new file.
    checks the initial spare and ID words for every admitted launch.
    For the populated TLS cache route, the linked
    sizing loop computes an exponent of 5 and a size class of 87 for the
-   table pair. These local theorems take writable frames and the required
-   readable or writable allocator slots as premises. Connecting the
-   allocator stages through the returned heap pointer, populating the
-   tables and decoding Huffman blocks remain open.
+   table pair and loads the corresponding page pointer at cache offset
+   728. Separate local arena proofs reuse the native repeat and copy
+   theorems to check four zero-filled arrays, the initial room counters,
+   and five stack copies used to build the allocator object. They also
+   preserve the pending arena pointer in x24. These theorems take
+   writable frames and the required readable or writable allocator
+   slots as premises. Connecting these steps through the returned heap
+   pointer, populating the tables and decoding Huffman blocks remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
