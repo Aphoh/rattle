@@ -61,7 +61,7 @@ main = main.replace("from ZipGraceEarlyPrefix.Startup use ", "from ZipGraceStart
 main = main[:main.index('pub probe_offset')]
 main = main.replace('main_limit_plan_words, reaches_native_probe, relocated_clamp_words, post_tls_calls_limit_with',
                     'main_limit_plan_words, relocated_clamp_words, post_tls_bl_word')
-for start, finish in [('pub record MainFrame', 'pub write_bytes_below'), ('pub record StackLoopReady', 'pub launch_reaches_stack_loop')]:
+for start, finish in [('pub record MainFrame', 'pub write_bytes_below'), ('pub record StackLoopReady', 'pub stack_loop_ready')]:
     a, b = main.index(start), main.index(finish)
     main = main[:a] + main[b:]
 i = main.index('abbrev pub write_answer')

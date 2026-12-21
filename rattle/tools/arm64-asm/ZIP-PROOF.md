@@ -1984,9 +1984,16 @@ the main frame to the start of the relocated clamp. The existing
 shared kernel permits all bytes in the model's `sysinfo` answer.
 [Memory sizing replay](zip-grace/fixture/grace-sysinfo-clamps-replay.log)
 
-The integrated replay checked 144,351 items and audited eight newly
-checked declarations with no axioms. The separate mixed-input replay
-checked 112,236 items and audited 105 declarations with no axioms.
-Both replays used both AnTT kernels.
+The shared process simulation carries the native launcher through the
+relocated clamp to the stack-loop entry `0x4105dc`. It supplies the
+existing `StackLoopReady` input for the native probe proof, including
+the preserved frame, pre-clamp memory below the sysinfo buffer, TLS,
+and the bound on the top slot. The next composition must follow stack
+growth and refusal paths in the shared process model.
+[Stack-loop entry replay](zip-grace/fixture/grace-stack-loop-ready-replay.log)
+
+The integrated replay checked 144,381 items in both AnTT kernels and
+all five newly audited declarations reported no axioms. The mixed-input
+replay checked 112,248 items with 105 axiom-free named declarations.
 [Integrated replay](zip-grace/replay.log) ·
 [Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)

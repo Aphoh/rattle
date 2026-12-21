@@ -48,10 +48,10 @@ from ZipGraceArgEnv use walks_environment_with
 from ZipGraceArgTail use completes_environment_with
 from ZipGraceAuxv use walks_auxv_with
 from ZipGraceTlsConnect use TlsAtLimit, follows_headers_with
-from ZipGraceLimitMain use MainFrame, MainQuery, buffer, clamps_after_sysinfo_with, enters_main_limit_with,
+from ZipGraceLimitMain use MainFrame, MainQuery, StackLoopReady, buffer, clamps_after_sysinfo_with, enters_main_limit_with,
     fits_first_clamp, fits_second_clamp, fits_sysinfo,
     frame_bounds, frame_write_reply, limit_answer, limit_buffer_nat, limit_bytes, main_buffer_writable, main_permissions, write_answer,
-    prepares_sysinfo_with, same_frame, stack_limit_at, syscall_fetch, sysinfo_word
+    prepares_sysinfo_with, relocated_clamp_with, same_frame, stack_limit_at, stack_loop_ready, syscall_fetch, sysinfo_word, write_bytes_below
 from ZipGraceArgJoin use EnvWalkReady, reaches_env_walk_after_stores
 from ZipGraceArgs use calls_find_top_after_limit, find_top_state
 from ZipGraceLimit use after_store, returns_after_limit_reply
@@ -643,14 +643,24 @@ mod _ {abi : Abi} (base : Host (aarch64 abi)) (mapping : MappingBudget) (l : Lau
       (s, t, q, events ++ [ ev_none ], labels ++ out.0, out.1, procSteps_trans native final,
         steps_append_at host mapping shared out.2, out.3)
 
+  pub record MemorySized (query out : LinuxState) : Type 0 where
+      pub pc : out.pc ≡ 0x4105c8 # 64
+      pub running : out.status ≡ Running
+      pub frame : MainFrame l out
+      pub sp : out.sp ≡ query.sp
+      pub tls : out.tpidrEl0 ≡ query.tpidrEl0
+      pub os : out.os ≡ query.os
+      pub bound : toNat (x out 10) < 2 ^ 45
+      pub below : (a : Bits 64) → toNat a < toNat (buffer query) → out.mem.cells a ≡ query.mem.cells a
+
   pub projects_memory_clamps : (ok : launchOk k64 image l ≡ true) →
       (bytes : List (Bits 8)) → List.length bytes ≡ sysinfo_size →
-      (out : LinuxState) × (out.pc ≡ 0x4105c8 # 64) × MainFrame l out ×
+      (query out : LinuxState) × MemorySized query out ×
       (events : List KernelEvent) × (labels : List Label) × (end : Process (aarch64 abi)) ×
       ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
       ProcessStepsAt host mapping first labels end ×
       ExplainsAt host k64 mapping (singleProcWith (launch_mask l) out) events end
-  unfolding ret setMem x BitVec.ofNat BitVec.toNat sysinfo_size
+  unfolding ret setMem x BitVec.ofNat BitVec.toNat sysinfo_size projects_sysinfo_reply projects_sysinfo_query projects_second_limit_reply
   projects_memory_clamps ok bytes len =
       let (s, t, q, events, labels, mid, native, shared, matched) = projects_sysinfo_reply ok bytes len in
       let reply = write_answer t (buffer t) bytes in
@@ -662,6 +672,44 @@ mod _ {abi : Abi} (base : Host (aarch64 abi)) (mapping : MappingBudget) (l : Lau
       let run = subst (λ prior. AArch64.Semantics.Steps NoSvc prior out.0) (sym agrees) out.1 in
       let (last_events, last_labels, end, tail, shared_tail, final) =
           projects_running_pure_suffix_at host k64 mapping (λ _. refl) (launch_mask l) run out.6 mid events matched in
-      (out.0, out.2, same_frame l reply out.0 frame out.3 out.4,
+      let source_bounds = frame_bounds l ok t q.frame in
+      let source_addr = limit_buffer_nat t source_bounds.1 in
+      let original = (projects_second_limit_query ok).2.frame in
+      let original_bounds = frame_bounds l ok s original in
+      let original_addr = limit_buffer_nat s original_bounds.1 in
+      let buffer_eq : buffer t ≡ buffer s = ap (λ v. BitVec.add v (16 # 64)) q.sp_same in
+      let sized : MemorySized s out.0 = record {
+          pc = out.2; running = out.6; frame = same_frame l reply out.0 frame out.3 out.4;
+          sp = out.3 ∙ q.sp_same; tls = out.7 ∙ q.tls_same; os = out.8 ∙ q.proc_same; bound = out.5;
+          below = λ a lo. ap (λ mem. mem.cells a) out.4
+              ∙ write_bytes_below t.mem (buffer t) a bytes (rw buffer_eq lo)
+                  (rw (source_addr, len) (omega source_bounds.1))
+              ∙ ap (λ mem. mem.cells a) q.mem_same
+              ∙ write_bytes_below s.mem (buffer s) a (limit_bytes s) lo
+                  (rw (original_addr, le64_len s.os.stackSoft s.os.stackHard) (omega original_bounds.1));
+        } in
+      (s, out.0, sized,
         events ++ last_events, labels ++ last_labels, end, procSteps_trans native tail,
         steps_append_at host mapping shared shared_tail, final)
+
+  pub projects_stack_loop : (ok : launchOk k64 image l ≡ true) →
+      (bytes : List (Bits 8)) → List.length bytes ≡ sysinfo_size →
+      (entry query out : LinuxState) × StackLoopReady l entry query out ×
+      (events : List KernelEvent) × (labels : List Label) × (end : Process (aarch64 abi)) ×
+      ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+      ProcessStepsAt host mapping first labels end ×
+      ExplainsAt host k64 mapping (singleProcWith (launch_mask l) out) events end
+  unfolding projects_memory_clamps projects_sysinfo_reply projects_sysinfo_query projects_second_limit_reply projects_second_limit_query
+  projects_stack_loop ok bytes len =
+      let (query, sized, facts, events, labels, mid, native, shared, matched) = projects_memory_clamps ok bytes len in
+      let start = projects_initial_tls ok in
+      let call = projects_second_limit_query ok in
+      let clamp = relocated_clamp_with NoSvc l ok sized facts.frame facts.pc facts.running facts.bound in
+      let out = clamp.0 in
+      let ready = stack_loop_ready l ok start.0 query sized out start.1 call.2
+          facts.frame facts.sp facts.tls facts.os facts.below clamp.2 clamp.10 clamp.3 clamp.4
+          clamp.5 clamp.6 clamp.7 clamp.8 clamp.9 in
+      let (last_events, last_labels, end, tail, shared_tail, final) =
+          projects_running_pure_suffix_at host k64 mapping (λ _. refl) (launch_mask l) clamp.1 clamp.10 mid events matched in
+      (start.0, query, out, ready, events ++ last_events, labels ++ last_labels, end,
+        procSteps_trans native tail, steps_append_at host mapping shared shared_tail, final)
