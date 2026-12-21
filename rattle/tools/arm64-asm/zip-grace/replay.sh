@@ -956,6 +956,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicTriplesInduction.finishes_hclen_loop \
     --show ZipGraceChecksumBlock.DynamicTriplesInitialize.initializes_hclen_loop \
     --show ZipGraceChecksumBlock.DynamicTriplesInitialize.initializes_and_finishes_hclen_loop \
+    --show ZipGraceChecksumBlock.DynamicHclenExitCopy.copies_hclen_exit_scratch \
+    --show ZipGraceChecksumBlock.DynamicHclenExitCopy.copies_hclen_exit_value \
+    --show ZipGraceChecksumBlock.DynamicHclenCodeCall.calls_dynamic_hclen_code_set \
+    --show ZipGraceChecksumBlock.DynamicHclenCodeSetInput.completed_hclen_enters_code_set \
+    --show ZipGraceChecksumBlock.DynamicHclenCodeSetInput.preserves_code_set_storage \
+    --show ZipGraceChecksumBlock.DynamicHclenCodeSetInput.hclen_loop_result_enters_code_set \
     --show ZipGraceChecksumBlock.FixedSymbolsFastInterface.calls_fast_when_eligible \
     --show ZipGraceChecksumBlock.FixedSymbolsFastInterface.dispatches_fast_reply \
     --show ZipGraceChecksumBlock.FixedSymbolsFastMore.reloops_fast_more \
@@ -1003,6 +1009,17 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedSymbolsFastLiteralIteration.runs_fast_direct_literal \
     --show ZipGraceChecksumBlock.FixedSymbolsFastWorkLiteral.runs_fast_fixed_work_literal \
     --show ZipGraceChecksumBlock.FixedSymbolsFastWorkLiteral.runs_guarded_fast_fixed_literal \
+    --show ZipGraceChecksumBlock.AdlerInit.aligned_reader_bytes \
+    --show ZipGraceChecksumBlock.AdlerInit.initializes_checksum_after_alignment \
+    --show ZipGraceChecksumBlock.AdlerTrailerEntry.computes_output_checksum_from_reader \
+    --show ZipGraceChecksumBlock.AdlerTrailerEntry.prepares_reader_trailer \
+    --show ZipGraceChecksumBlock.TrailerComplete.validates_output_checksum_from_reader \
+    --show ZipGraceChecksumBlock.DecoderVerifiedReturn.returns_verified_output_from_reader \
+    --show ZipGraceChecksumBlock.DecoderStdout.process_writes_verified_output \
+    --show ZipGraceChecksumBlock.DecoderTrailerPack.packages_checksum_trailer \
+    --show ZipGraceChecksumBlock.DecoderTrailerPack.initializes_coded_checksum_from_cleanup \
+    --show ZipGraceChecksumBlock.CodedDecoderReturn.process_returns_coded_output_after_cleanup \
+    --show ZipGraceChecksumBlock.CodedDecoderReturn.process_requests_coded_stdout \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

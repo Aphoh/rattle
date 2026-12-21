@@ -23,8 +23,8 @@ from native.List use length
 from std.Bool use true
 from std.List use List
 from std.Option use some
-from std.Path use ap, sym, ◌≡◌, ◌∙◌
-from ZipGraceChecksumBlock.AdlerInit use InitFrame, initializes_checksum
+from std.Path use ap, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.AdlerInit use AlignedInitFrame, Initialized, aligned_consumed, aligned_consumed_zero, initializes_checksum_after_alignment
 from ZipGraceChecksumBlock.AdlerIteration use AdlerFrame
 from ZipGraceChecksumBlock.AdlerLoop use LoopExit, Slice, adler_loop
 from ZipGraceChecksumBlock.AdlerPack use PackFrame, packs_adler
@@ -54,26 +54,40 @@ pub record TrailerEntry (s t q : LinuxState) (consumed produced : Bits 64) (byte
     pub permissions : (address : Bits 64) → Mem-perm q.mem address ≡ Mem-perm s.mem address
     pub cells : (address : Bits 64) → Outside (block_base s) (128 + frame_bytes) address → q.mem.cells address ≡ s.mem.cells address
 
-pub computes_output_checksum :
+pub record TrailerReader (s : LinuxState) (consumed : Bits 64) : Type 0 where
+    pub remaining : Bits 64
+    pub cursor : Bits 64
+    pub bits_at : Mem-read64 s.mem (s.sp + 2536 # 64) ≡ remaining
+    pub cursor_at : Mem-read64 s.mem (s.sp + 2544 # 64) ≡ cursor
+    pub aligned : aligned_consumed cursor remaining ≡ consumed
+
+pub aligned_trailer_reader : (s : LinuxState) → (consumed : Bits 64) →
+    Mem-read64 s.mem (s.sp + 2536 # 64) ≡ 0 # 64 →
+    Mem-read64 s.mem (s.sp + 2544 # 64) ≡ consumed → TrailerReader s consumed
+aligned_trailer_reader s consumed bits cursor =
+    record { remaining = 0 # 64; cursor = consumed; bits_at = bits; cursor_at = cursor; aligned = aligned_consumed_zero consumed }
+
+pub computes_output_checksum_from_reader :
     {svc : LinuxState → LinuxState → Type 0} →
     (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
     TextIntact l s → s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running →
     (consumed produced output : Bits 64) → (bytes : List ℕ) →
-    Mem-read64 s.mem (s.sp + 2536 # 64) ≡ 0 # 64 →
-    Mem-read64 s.mem (s.sp + 2544 # 64) ≡ consumed →
+    TrailerReader s consumed →
     Mem-read64 s.mem (s.sp + 2552 # 64) ≡ produced →
     Mem-read64 s.mem (s.sp + 72 # 64) ≡ output →
     TrailerStack s → Slice s output bytes → toNat produced ≡ length bytes →
     (t : LinuxState) × (q : LinuxState) × Steps svc s q × TrailerEntry s t q consumed produced bytes
 unfolding BitVec.ofNat BitVec.toNat BitVec.sub
-computes_output_checksum {svc} l ok s text pc running consumed produced output bytes
-    reservoir cursor count pointer stack slice span =
-    let init : InitFrame s consumed produced output = record {
+computes_output_checksum_from_reader {svc} l ok s text pc running consumed produced output bytes
+    reader count pointer stack slice span =
+    let init : AlignedInitFrame s reader.cursor reader.remaining produced output = record {
         aligned = stack.aligned; room = omega stack.room; roof = stack.roof;
         writable = λ i small. stack.above i (omega small);
-        bits = reservoir; cursor = cursor; produced_word = count; output_word = pointer;
+        bits = reader.bits_at; cursor_word = reader.cursor_at; produced_word = count; output_word = pointer;
     } in
-    let (t, prefix, initial) = initializes_checksum {svc = svc} l ok s text pc running consumed produced output init in
+    let (t, prefix, prepared) = initializes_checksum_after_alignment {svc = svc} l ok s text pc running
+        reader.cursor reader.remaining produced output init in
+    let initial = subst (λ value. Initialized s t value produced output) reader.aligned prepared in
     let outside = λ (address : Bits 64) (away : Outside (block_base s) (128 + frame_bytes) address).
         let ext : Outside s.sp frame_bytes address =
             grind only (away, stack.room, stack.roof, BitVec.toNat_lt s.sp, BitVec.toNat_lt address) in
@@ -116,6 +130,21 @@ computes_output_checksum {svc} l ok s text pc running consumed produced output b
         available = known 2736 omega ∙ initial.available;
     })
 
+pub computes_output_checksum :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running →
+    (consumed produced output : Bits 64) → (bytes : List ℕ) →
+    Mem-read64 s.mem (s.sp + 2536 # 64) ≡ 0 # 64 →
+    Mem-read64 s.mem (s.sp + 2544 # 64) ≡ consumed →
+    Mem-read64 s.mem (s.sp + 2552 # 64) ≡ produced →
+    Mem-read64 s.mem (s.sp + 72 # 64) ≡ output →
+    TrailerStack s → Slice s output bytes → toNat produced ≡ length bytes →
+    (t : LinuxState) × (q : LinuxState) × Steps svc s q × TrailerEntry s t q consumed produced bytes
+computes_output_checksum {svc} l ok s text pc running consumed produced output bytes
+    reservoir cursor count pointer stack slice span =
+    computes_output_checksum_from_reader {svc = svc} l ok s text pc running consumed produced output bytes (aligned_trailer_reader s consumed reservoir cursor) count pointer stack slice span
+
 pub record PackedTrailer (s q : LinuxState) (consumed produced : Bits 64) (bytes : List ℕ) : Type 0 where
     pub pc : q.pc ≡ 0x41bef0 # 64
     pub running : q.status ≡ Running
@@ -132,21 +161,20 @@ pub record PackedTrailer (s q : LinuxState) (consumed produced : Bits 64) (bytes
     pub permissions : (address : Bits 64) → Mem-perm q.mem address ≡ Mem-perm s.mem address
     pub cells : (address : Bits 64) → Outside (block_base s) (128 + frame_bytes) address → q.mem.cells address ≡ s.mem.cells address
 
-pub prepares_adler_trailer :
+pub prepares_reader_trailer :
     {svc : LinuxState → LinuxState → Type 0} →
     (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
     TextIntact l s → s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running →
     (consumed produced output : Bits 64) → (bytes : List ℕ) →
-    Mem-read64 s.mem (s.sp + 2536 # 64) ≡ 0 # 64 →
-    Mem-read64 s.mem (s.sp + 2544 # 64) ≡ consumed →
+    TrailerReader s consumed →
     Mem-read64 s.mem (s.sp + 2552 # 64) ≡ produced →
     Mem-read64 s.mem (s.sp + 72 # 64) ≡ output →
     TrailerStack s → Slice s output bytes → toNat produced ≡ length bytes →
     (q : LinuxState) × Steps svc s q × PackedTrailer s q consumed produced bytes
 unfolding BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub
-prepares_adler_trailer {svc} l ok s text pc running consumed produced output bytes bits cursor count pointer stack slice span =
-    let (_, t, prefix, checked) = computes_output_checksum {svc = svc} l ok s text pc running
-        consumed produced output bytes bits cursor count pointer stack slice span in
+prepares_reader_trailer {svc} l ok s text pc running consumed produced output bytes reader count pointer stack slice span =
+    let (_, t, prefix, checked) = computes_output_checksum_from_reader {svc = svc} l ok s text pc running
+        consumed produced output bytes reader count pointer stack slice span in
     let totals = sums 1 0 bytes in
     let first = totals.0 # 64 in
     let second = totals.1 # 64 in
@@ -185,3 +213,17 @@ prepares_adler_trailer {svc} l ok s text pc running consumed produced output byt
             stored.cells address (grind only (away, stack.room, stack.roof, ap toNat checked.sp, BitVec.toNat_lt address))
                 ∙ checked.cells address away;
     })
+
+pub prepares_adler_trailer :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) →
+    TextIntact l s → s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running →
+    (consumed produced output : Bits 64) → (bytes : List ℕ) →
+    Mem-read64 s.mem (s.sp + 2536 # 64) ≡ 0 # 64 →
+    Mem-read64 s.mem (s.sp + 2544 # 64) ≡ consumed →
+    Mem-read64 s.mem (s.sp + 2552 # 64) ≡ produced →
+    Mem-read64 s.mem (s.sp + 72 # 64) ≡ output →
+    TrailerStack s → Slice s output bytes → toNat produced ≡ length bytes →
+    (q : LinuxState) × Steps svc s q × PackedTrailer s q consumed produced bytes
+prepares_adler_trailer {svc} l ok s text pc running consumed produced output bytes bits cursor count pointer stack slice span =
+    prepares_reader_trailer {svc = svc} l ok s text pc running consumed produced output bytes (aligned_trailer_reader s consumed bits cursor) count pointer stack slice span

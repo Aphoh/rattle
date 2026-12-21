@@ -1159,3 +1159,31 @@ to the trailer remain separate.
 The optional mixed HCLEN checker supplies both refill branches to the
 initialization-to-exit induction at the corrected SP + 3583 array base.
 It requires physical source and reader evidence at each refill.
+
+### Coded-block trailer and dynamic code-builder call
+
+The coded-block success path now carries the staged decoder reader
+to the trailer. Starting at the final cleanup join `0x41b74c`, the
+native code packs the remaining-bit count, input cursor, and output
+end into the trailer slots. The native division and subtraction
+identify the checksum boundary as the first whole byte at or after
+the final bit position. The existing checksum and decoder-return
+proofs use that boundary and preserve the exact output bytes. A
+process theorem reaches the real stdout write request with those
+bytes under the verified checksum, supported result-frame, buffer,
+and nonempty output premises. The table release that precedes
+`0x41b74c` and the composition with input and exit remain open.
+
+The dynamic HCLEN proof now follows all 19 bytes through the three
+linked copies and the call at `0x41a7ac` to `Code::set` at
+`0x41f4c8`. It establishes the code object pointer, length-array
+pointer, count and return address, with the exact length-array
+contents and preserved source reader. It takes the saved caller
+slots and the code object backing as premises.
+
+The optional fixed checker now handles a finite run of wide fixed
+literals followed by a short end-of-block refill and the actual
+native symbols return. It uses the actual wide and short cursor
+guards and derives the exact short readable suffix from the source
+memory. The helper stack and the underlying buffer geometry remain
+explicit premises.

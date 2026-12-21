@@ -13,6 +13,7 @@ stream=0
 end=0
 iteration=0
 terminal=0
+short_run=0
 dynamic=0
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
@@ -30,7 +31,7 @@ case "${1:-}" in
         caller=1
         shift
         ;;
-    --fill-last-symbols-hit|--fill-last-symbols-consume|--fill-last-symbols-stream|--fill-last-symbols-end|--fill-last-symbols-iteration|--fill-last-symbols-terminal)
+    --fill-last-symbols-hit|--fill-last-symbols-consume|--fill-last-symbols-stream|--fill-last-symbols-end|--fill-last-symbols-iteration|--fill-last-symbols-terminal|--fill-last-symbols-run)
         if [ "$1" != --fill-last-symbols-hit ]; then consume=1; fi
         if [ "$1" = --fill-last-symbols-stream ]; then stream=1; fi
         if [ "$1" = --fill-last-symbols-end ]; then stream=1; end=1; fi
@@ -38,6 +39,7 @@ case "${1:-}" in
             stream=1; end=1; iteration=1
         fi
         if [ "$1" = --fill-last-symbols-terminal ]; then terminal=1; fi
+        if [ "$1" = --fill-last-symbols-run ]; then stream=1; end=1; iteration=1; terminal=1; short_run=1; fi
         fixture=fill-last
         symbols=1
         caller=1
@@ -56,7 +58,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-symbols-run | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -206,6 +208,23 @@ ANTT
                 --show ZipGraceChecksumBlock.FixedSymbolsShortTerminal.returns_short_invalid_iteration \
                 --show ZipGraceChecksumBlock.FixedSymbolsShortTerminal.resolves_short_iteration
         fi
+        if [ "$short_run" -eq 1 ]; then
+            # Only this private checker copy factors the shared continuation.
+            mkdir "$work/run"
+            cp "$project/src/FixedSymbolsLiteralRun.antt" "$project/src/FixedSymbolsShortTerminal.antt" "$work/run/"
+            patch --batch --forward -F0 -p0 -d "$work/run" < "$checker/iteration/wide-short-continuation.patch"
+            cp "$checker/iteration/FixedSymbolsShortRun.antt" "$work/run/"
+            for proof in "$work/run"/*.antt; do
+                mv "$proof" "$project/src/$(basename "$proof")"
+            done
+            printf '\npub mod FixedSymbolsShortRun\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.FixedSymbolsShortRun use returns_short_literal_run' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.FixedSymbolsLiteralRun.returns_wide_literal_run \
+                --show ZipGraceChecksumBlock.FixedSymbolsLiteralRun.prepend_wide_literal \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortTerminal.returns_short_end_iteration_with_dispatch \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortRun.readable_short_suffix \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortRun.returns_short_literal_run
+        fi
         ;;
     table:0:0)
         python3 -B "$checker/frame-profile.py" "$work/input.elf" 0x4219b4 > "$project/src/TableFrameData.antt.new"
@@ -275,6 +294,7 @@ printf '\nmod CheckerAudit\n' >> "$project/src/Lib.antt.new"
 mv "$project/src/Lib.antt.new" "$project/src/Lib.antt"
 
 if [ -n "${ANTT_CACHE_DIR:-}" ]; then
+    if [ "$short_run" -eq 1 ]; then fixture=fill-last-symbols-run; fi
     ANTT_CACHE_DIR="$ANTT_CACHE_DIR/$fixture/$hash"
     mkdir -p "$ANTT_CACHE_DIR"
     ANTT_CACHE_DIR=$(realpath "$ANTT_CACHE_DIR")
