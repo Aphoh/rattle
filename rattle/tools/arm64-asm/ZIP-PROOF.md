@@ -269,9 +269,13 @@ byte-specific proofs and rerun the native tests on the new file.
    the compiler report from an assembly-identical build. An encoding
    theorem relates every defined byte of the 28,176-byte native result
    to the complete MIR result and allows arbitrary bytes in padding.
-   The first fixed-Huffman call follows from the parent constructor's
-   stack frames and lifts to a single-threaded process path with no
-   syscalls. The second call, table population and decoding remain open.
+   Both fixed-Huffman calls follow from the parent constructor's stack
+   frames and lift to a single-threaded process path with no syscalls.
+   The second call preserves the first result. A separate checked
+   continuation preserves both result relations as it copies the
+   tables into the caller's paired stack object, assuming writable
+   stack space for both copies. Allocating and populating the tables
+   and checking decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

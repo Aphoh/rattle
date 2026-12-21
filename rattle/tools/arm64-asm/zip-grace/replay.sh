@@ -499,4 +499,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTableFirstReturn.prepares_first_table_builder \
     --show ZipGraceChecksumBlock.FixedTableFirstReturn.fixed_branch_returns_first_table \
     --show ZipGraceChecksumBlock.FixedTableFirstReturn.process_fixed_first_table_refines_mir \
+    --show ZipGraceChecksumBlock.FixedTableSecondCall.calls_second_builder \
+    --show ZipGraceChecksumBlock.FixedTablePair.fixed_branch_builds_tables \
+    --show ZipGraceChecksumBlock.FixedTablePair.process_fixed_branch_builds_tables \
+    --show ZipGraceChecksumBlock.FixedTableStackPair.stages_fixed_tables \
     "$ANTT_CACHE_DIR"
