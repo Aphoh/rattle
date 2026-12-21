@@ -161,7 +161,20 @@ byte-specific proofs and rerun the native tests on the new file.
    allocation return and the decoder's short-header rejection without
    reading an input byte. It verifies the same rejection in the
    existing zlib contract. This path uses a backed allocator frame
-   and stops at the linked decoder error dispatch before cleanup.
+   and reaches the linked decoder error dispatch before cleanup.
+   The composed return then stores the native `None` tag in the actual
+   main-frame result slot and restores the decoder's saved registers.
+   The proof recovers the result address and saved registers from the
+   captured prologue and the allocator's unchanged caller frame. It
+   assumes the backing for the live caller and allocator stack intervals.
+   From the returned `None` tag, a separate proof checks the rejection
+   branch in main and the release call for the original 524,288-byte
+   input buffer. When the checked large-buffer release absorbs the
+   buffer into the allocator cache, that proof follows main to
+   `exit_group(2)` with stdout unchanged. The launch proof still needs
+   to establish the release's metadata and cache premises and connect
+   this last segment to the reached state.
+   [Empty decoder and rejection replay](zip-grace/fixture/grace-empty-return-replay.log)
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.
