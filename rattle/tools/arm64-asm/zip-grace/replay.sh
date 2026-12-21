@@ -515,4 +515,13 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedArenaMap.arena_page_extent \
     --show ZipGraceChecksumBlock.FixedArenaMap.process_arena_map_success \
     --show ZipGraceChecksumBlock.FixedArenaMap.process_arena_map_refused \
+    --show ZipGraceChecksumBlock.FixedArenaFlow.routes_local_arena \
+    --show ZipGraceChecksumBlock.FixedArenaFlow.empty_local_arena_requests_page \
+    --show ZipGraceChecksumBlock.FixedArenaMapReturn.reply_keeps_used \
+    --show ZipGraceChecksumBlock.FixedArenaMapReturn.successful_arena_map_returns \
+    --show ZipGraceChecksumBlock.FixedArenaMapCaller.retains_arena_mapping \
+    --show ZipGraceChecksumBlock.FixedArenaId.claims_first_arena_id \
+    --show ZipGraceChecksumBlock.FixedArenaGlobals.initial_arena_globals \
+    --show ZipGraceChecksumBlock.FixedArenaProcessMap.process_maps_and_selects_arena \
+    --show ZipGraceChecksumBlock.FixedArenaFirstProcess.process_maps_first_arena_and_claims_id \
     "$ANTT_CACHE_DIR"

@@ -284,7 +284,14 @@ byte-specific proofs and rerun the native tests on the new file.
    nonzero pointer or enters the linked mapping helper with a 2,104-byte
    request. The Linux model rounds that request to one 64 KiB page
    and checks both a successful fresh mapping and an ENOMEM reply in
-   the singleton process. For the populated TLS cache route, the linked
+   the singleton process. The successful path now follows the native
+   mapping helper back to the arena caller, selects the mapped pointer,
+   and executes the first ID claim from the linked compare-and-swap
+   loop. This composed singleton path starts at the local arena entry,
+   assuming an empty spare slot, ID word one, the admitted fresh mapping,
+   and writable stack and allocator slots. A separate loader theorem
+   checks the initial spare and ID words for every admitted launch.
+   For the populated TLS cache route, the linked
    sizing loop computes an exponent of 5 and a size class of 87 for the
    table pair. These local theorems take writable frames and the required
    readable or writable allocator slots as premises. Connecting the
