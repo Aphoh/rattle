@@ -65,6 +65,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-catalog.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-sigpipe-at.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-read.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-eof.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-input.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1646,6 +1647,19 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.projects_first_read_eof_reply \
     --show ZipGraceExit.LinkedLaunch.projects_first_eof_decoder_entry \
     --show ZipGraceExit.LinkedLaunch.projects_launch_first_eof \
+    --show Arm64Refinement.A64ExecSim.exec_sim_keeps_pages_at \
+    --show Arm64Refinement.A64ExecStep.running_exec_keeps_pages_at \
+    --show Arm64Refinement.A64MapSim.mmap_case_with_pages_at \
+    --show Arm64Refinement.A64Plain.call_out_keeps_pages_at \
+    --show Arm64Refinement.A64Plain.read_return_with_rights_at \
+    --show ZipGraceFirstHeapMap.first_mmap_grants_pages \
+    --show ZipGraceMapSuccessBridge.SharedMmap.first_mmap_shared_owned_success \
+    --show ZipGraceHeapMapFrame.SharedPureResume.projects_pure_suffix_keeps_pages_at \
+    --show ZipGraceHeapMapFrame.SharedFirstRead.grace_first_read_keeps_pages \
+    --show ZipGraceExit.LinkedLaunch.projects_first_read_reply \
+    --show ZipGraceExit.LinkedLaunch.projects_mapped_read_keeps_pages \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_owned_read \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_first_input \
     --show ZipGraceHeapMapFrame.LaunchPath.prepare_reached_request \
     --show ZipGraceFirstHeapMap.pure_main_first_mmap \
     --show ZipGraceNullKeep.pure_main_first_map \

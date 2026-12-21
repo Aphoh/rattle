@@ -131,9 +131,14 @@ byte-specific proofs and rerun the native tests on the new file.
    follows the linked branch into the decoder with an empty slice.
    The common read reply adapter takes permission for each byte
    actually written. EOF supplies that premise because it writes no
-   bytes. Positive replies on this path still need the mapped buffer's
-   shared ownership proof. Decoder execution and cleanup after this
-   entry are outside this result.
+   bytes. The first allocation also establishes shared ownership
+   of the complete input buffer. The native instruction and blocking
+   request simulations preserve that ownership. Under an admitted
+   successful first mapping and the Linux read table, the first reply
+   theorem covers any modeled data, EOF, or error reply and the linked
+   main continuation. The proof recovers the actual bytes in the
+   reached input buffer on success and the kernel error code on failure.
+   The rest of the input loop and decoder need separate composition.
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.
