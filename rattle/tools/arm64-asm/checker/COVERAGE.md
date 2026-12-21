@@ -10,7 +10,7 @@ passed 17 of 17 per ELF.
 
 | Measure | Checked | Evidence |
 | --- | --- | --- |
-| MIR forms | 2/23 (9%) | MIR-03 and MIR-04. The table proof also covers the parts of MIR-01, MIR-02, MIR-05 and MIR-23 used by `Table::new`. |
+| MIR forms | 23/23 | Within the two named function proofs. The `Bits::fill_last` memory replay starts with the modeled unread input block and checks the temporary stack allocations. |
 | ABI obligations | 6/6 | The two named native paths, including both branch outcomes and their linked helper targets. |
 | Runtime helper cases | 4/4 | RT-01 through RT-04 for the two named paths and their stated premises. |
 | Fixed ELF obligations | 1/10 (10%) | ELF-01 in the Linux model. The proof bundle records partial coverage and explicit premises for the other modeled paths. |
@@ -95,3 +95,14 @@ replays remain evidence for their rows. [Fixed ELF proof and premises](../ZIP-PR
 | ELF-08 | Trailer and errors | Check the checksum and corrupt and truncated streams. |
 | ELF-09 | Thread exclusion | Rule out thread creation and reliance on inter-thread ordering. |
 | ELF-10 | Process contract | Join launch, runtime, and decompression through exit. |
+
+## Next coverage boundaries
+
+- Vary an internal stack slot in `Bits::fill_last`. Rebuild with a
+  shifted local address and replay the function theorem with unchanged
+  semantic lemmas, including both outcomes of the copy branch.
+- Vary linked addresses. Rebuild so a function entry and its helper targets
+  move, then replay the same function proof using the new linked addresses.
+- Close the fixed ELF caller premises. Instantiate the function theorem
+  with the decoder's memory and its native call site, then use the returned
+  state to continue the block loop.

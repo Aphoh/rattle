@@ -68,11 +68,12 @@ SHA-256 to the table above.
 The [recorded results](grace/fixtures.log) include all three DEFLATE block
 types, 32 KiB and 64 KiB boundaries, damaged streams, and I/O errors.
 
-The checker rejects a changed linked call even when frame extraction still
-succeeds. To reproduce, use `python3 redirect-repeat.py ELF redirected.elf`
-on the baseline and run the table replay on `redirected.elf`. AnTT rejects
-the first repeat-call proof because the machine branch now targets
-`__rt_copy`. The altered file is only an input to the checker.
+Run `python3 test-rejections.py "$PR30_SOURCE" "$OUT/baseline.elf"` to
+check three separate failures. The tests redirect the first repeat call
+to copy, replace the return instruction with a trap, and add 16 to the
+frame size in the generated certificate while retaining the original ELF.
+Each test requires rejection at the corresponding AnTT proof. The mutated
+ELFs are used only as checker inputs.
 
 ## Input-dependent branch and runtime calls
 
@@ -119,7 +120,15 @@ decoding an independently compressed empty output. The x10 build also
 passed the 17 independent fixtures. [Branch trace](grace/fill-last-branches.log),
 [x10 fixtures](grace/fill-last-variant.log)
 
-The native result still needs a checked connection to the full denotation
-of the captured MIR, including memory effects and the return encoding.
-Whole-program decompression and thread exclusion are tracked with the
+The function theorem connects native execution to the captured MIR
+denotation and the layout of its result. It checks all 24 output bytes
+against the native result slot. It also checks the MIR memory requests
+against `perform_memory`, starting with one block for the native unread
+input bytes. The input block remains unchanged and all four temporary
+stack blocks are freed. The source function's frame and table reservations
+remain explicit in the denotation.
+
+The memory result is local to this function and its modeled input block.
+Lifting it into the decoder's full caller memory, composing whole-program
+decompression, and proving thread exclusion are tracked with the
 [fixed ELF proof](../ZIP-PROOF.md).

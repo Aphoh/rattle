@@ -1,0 +1,82 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Use the exact byte-array zero store and the prefix load/store to answer all
+-- eight subsequent reads. Reconcile the typed MIR result with the native ABI.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Denotation use returning, run_body
+from RattleLanguage.Bytes use Bytes, byte_number, from_offset, in_range, overwrite, range
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, uninit
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Init use addNat, subNat, ◌-◌, ◌+◌, ◌<◌, ◌|||◌, ◌<<<◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from native.Bool use ltb
+from std.Bool use false, true
+from std.Option use some
+from std.Path use ap, refl, subst, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FillLastCompute use updated, value
+from ZipGraceChecksumBlock.FillLastContext use arguments, context, reader, types
+from ZipGraceChecksumBlock.FillLastFull use padded
+from ZipGraceChecksumBlock.FillLastLoad use half, quad, join_bound, packed, shift
+from ZipGraceChecksumBlock.FillLastMir use body
+from ZipGraceChecksumBlock.FillLastMirResult use cleared, mir_path, trace, zeroed
+from ZipGraceChecksumBlock.FillLastPacked use little_endian
+from ZipGraceChecksumBlock.FillLastResult use result_bits, result_count, result_cursor
+from ZipGraceChecksumBlock.FillLastScript use Path
+from ZipGraceChecksumBlock.FillLastStorage use Input, Stack
+
+abbrev pub scratch : Declarations → Pointer → ℕ → Bytes → Bytes
+scratch d dst n b = overwrite (range dst.address n) b
+    (overwrite (range dst.address 8) (cleared d) (λ _. uninit))
+
+abbrev pub answers : Declarations → Pointer → ℕ → Bytes → ℕ → Bytes
+answers d dst n b i = overwrite (range 0 1)
+    (from_offset (dst.address + i) (scratch d dst n b)) (λ _. uninit)
+
+abbrev pub Matches : ℕ → Bytes → (ℕ → Bits 8) → Type 0
+Matches n b input = (i : ℕ) → i < n → byte_number (b i) ≡ some (toNat (input i))
+
+pub answers_match : (d : Declarations) → (dst : Pointer) → (n : ℕ) → (b : Bytes) →
+    (input : ℕ → Bits 8) → Matches n b input → (i : ℕ) → i < 8 →
+    byte_number (answers d dst n b i 0) ≡ some (toNat (padded n input i))
+unfolding BitVec.toNat BitVec.ofNat
+answers_match d dst n b input bytes i short =
+    let offset : dst.address + i + 0 - dst.address ≡ i = omega in
+    by_cases (ltb i n)
+        (λ yes.
+            let inside : in_range (range dst.address n) (dst.address + i + 0) ≡ true = grind only yes in
+            rw (yes, inside, offset) (bytes i (grind only yes)))
+        (λ no.
+            let outside : in_range (range dst.address n) (dst.address + i + 0) ≡ false = grind only no in
+            let zero : in_range (range dst.address 8) (dst.address + i + 0) ≡ true = grind only short in
+            rw (no, outside, zero, offset, zeroed d i short) refl)
+
+pub same_value : (bits count : Bits 64) → (input : ℕ → Bits 8) → toNat count < 64 →
+    value (toNat bits) (toNat count) (λ i. toNat (input i)) ≡
+        toNat (bits ||| (little_endian input <<< toNat count))
+unfolding BitVec.toNat BitVec.ofNat BitVec.◌|||◌ BitVec.◌<<<◌ BitVec.setWidth zext
+same_value bits count input few =
+    let f = λ (i : ℕ). toNat (input i) in
+    let bounded = join_bound 64 (toNat bits) (shift 64 (packed f) (toNat count)) omega in
+    let h = λ (i : ℕ). join_bound 16 (f i) (shift 16 (f (i + 1)) 8) omega in
+    let q = λ (i : ℕ). join_bound 32 (half f i) (shift 32 (half f (i + 2)) 16) omega in
+    let w = join_bound 64 (quad f 0) (shift 64 (quad f 4) 32) omega in
+    grind only (h 0, h 2, h 4, h 6, q 0, q 4, w, few, bounded, BitVec.toNat_lt bits, BitVec.toNat_lt (input 0), BitVec.toNat_lt (input 1), BitVec.toNat_lt (input 2), BitVec.toNat_lt (input 3), BitVec.toNat_lt (input 4), BitVec.toNat_lt (input 5), BitVec.toNat_lt (input 6), BitVec.toNat_lt (input 7))
+
+pub mir_fill_last : (d : Declarations) → (src : Pointer) → (limit bits count cursor : Bits 64) →
+    (dst slot p q : Pointer) → (b : Bytes) → (input : ℕ → Bits 8) →
+    Input src (toNat limit) (toNat bits) (toNat count) (toNat cursor) →
+    Stack src (toNat limit) (toNat cursor) dst slot p q →
+    Matches (toNat limit - toNat cursor) b input →
+    let n = toNat limit - toNat cursor in
+    Path (run_body (context d) types body (arguments src (toNat limit) (toNat bits) (toNat count) (toNat cursor)))
+        (trace d src (toNat limit) (toNat cursor) dst slot p q b (answers d dst n b))
+        (returning (reader (toNat (result_bits bits count limit cursor input))
+            (result_count count limit cursor) (result_cursor count limit cursor)))
+mir_fill_last d src limit bits count cursor dst slot p q b input h stack bytes =
+    let n = toNat limit - toNat cursor in
+    let payload = padded n input in
+    let run = mir_path d src (toNat limit) (toNat bits) (toNat count) (toNat cursor)
+        dst slot p q b (answers d dst n b) (λ i. toNat (payload i)) h stack
+        (λ i small. BitVec.toNat_lt (payload i)) (answers_match d dst n b input bytes) in
+    rw (std.Path.sym (same_value bits count payload h.few)) run

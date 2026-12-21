@@ -1,0 +1,105 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A path through a scripted Rattle tree records both the memory request and its answer.
+from Prim.Native.Nat use ℕ, zero, suc
+from RattleDenotation.Context use Context, performs
+from RattleDenotation.Denotation use Flow, normally, run_body, write, and_then
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, update
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, free_stack
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use Pointer, Value, ptr, unit
+from RattleLanguage.Syntax use Body, Statement, Ty, skip, with_storage, ◌⨾◌
+from RattleMachineTests.Script use Script, Scripted, exactly, op_script, ret_script, scripted_body, scripted_statement, then_script, tree_of
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Tree use Tree, node, pure
+from std.Option use some
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Path use subst, ◌≡◌
+
+abbrev pub Event : Type 0
+Event = (m : MemoryOp) × MemoryAnswer m
+
+pub data Trace {A : Type 0} : Script A → List Event → A → Type 0 where
+    done : (v : A) → Trace (ret_script v) [] v
+    issue : (m : MemoryOp) → (answer : MemoryAnswer m) →
+        {k : MemoryAnswer m → Script A} → {events : List Event} → {v : A} →
+        Trace (k answer) events v →
+        Trace (op_script (inl (on_memory m)) k) ((m, answer) ∷ events) v
+
+pub data Path {A : Type 0} : Tree (Op ⊕ Call) A → List Event → A → Type 0 where
+    finished : (v : A) → Path (pure v) [] v
+    request : (m : MemoryOp) → (answer : MemoryAnswer m) →
+        {k : MemoryAnswer m → Tree (Op ⊕ Call) A} → {events : List Event} → {v : A} →
+        Path (k answer) events v →
+        Path (node (op (inl (on_memory m)) k)) ((m, answer) ∷ events) v
+
+pub sound : {A : Type 0} → {s : Script A} → {events : List Event} → {v : A} →
+    Trace s events v → Path (tree_of s) events v
+sound (done v) = finished v
+sound (issue m answer {k = k} rest) = request m answer {k = λ r. tree_of (k r)} (sound rest)
+
+pub append : {A B : Type 0} → {s : Script A} → {events tail : List Event} → {x : A} → {y : B} →
+    (next : A → Script B) → Trace s events x → Trace (next x) tail y →
+    Trace (then_script s next) (events ++ tail) y
+append next (done v) rest = rest
+append next (issue m answer {k = k} run) rest =
+    issue m answer {k = λ r. then_script (k r) next} (append next run rest)
+
+abbrev pub Runs : Context → List Ty → Body → Locals → List Event → Flow → Type 0
+Runs ctx types body before events flow = Trace (scripted_body ctx types body before).script events flow
+
+pub path : (ctx : Context) → (types : List Ty) → (body : Body) → (before : Locals) →
+    (events : List Event) → (flow : Flow) → Runs ctx types body before events flow →
+    Path (run_body ctx types body before) events flow
+path ctx types body before events flow run =
+    subst (λ t. Path t events flow) ((scripted_body ctx types body before).denotes tt) (sound run)
+
+abbrev pub drop : ℕ → Body → Body
+drop zero b = b
+drop (suc n) (first ⨾ rest) = drop n rest
+drop _ skip = skip
+
+abbrev pub inside : Body → Body
+inside (with_storage _ _ b ⨾ _) = b
+inside _ = skip
+
+abbrev pub take : ℕ → Body → Body
+take zero b = skip
+take (suc n) (first ⨾ rest) = first ⨾ take n rest
+take _ skip = skip
+
+abbrev pub after : Context → List Ty → Body → Flow → Script Flow
+after ctx types body flow = (elim flow as (λ a. Scripted (and_then (run_body ctx types body) a)) [
+    normally middle ↦ scripted_body ctx types body middle
+  | RattleDenotation.Denotation.exiting n locals ↦ exactly (ret_script (RattleDenotation.Denotation.exiting n locals))
+  | RattleDenotation.Denotation.returning v ↦ exactly (ret_script (RattleDenotation.Denotation.returning v))
+]).script
+
+abbrev pub Does : Context → List Ty → Statement → Locals → List Event → Flow → Type 0
+Does ctx types s before events flow = Trace (scripted_statement ctx types s before).script events flow
+
+pub cons : (ctx : Context) → (types : List Ty) → (s : Statement) → (rest : Body) →
+    (before mid : Locals) → (events tail : List Event) → (out : Flow) →
+    is_some (late_method s) ≡ false →
+    Does ctx types s before events (normally mid) → Runs ctx types rest mid tail out →
+    Runs ctx types (s ⨾ rest) before (events ++ tail) out
+cons ctx types s rest before mid events tail out plain first last =
+    rw plain (append (after ctx types rest) first last)
+
+abbrev pub close : Pointer → ℕ → Flow → Script Flow
+close p size flow = op_script (inl (on_memory (free_stack p size))) (λ _. ret_script flow)
+
+pub scope : (ctx : Context) → (types : List Ty) → (id : ℕ) → (ty : Ty) → (inner : Body) →
+    (before : Locals) → (events : List Event) → (out : Flow) → (p : Pointer) → (size align : ℕ) →
+    begin_storage ctx ty ≡ performs (on_memory (allocate_stack size align)) (λ q. some (ptr q)) →
+    write ctx types before id (ptr p) ≡ some (update before id (ptr p)) →
+    end_storage ctx ty (ptr p) ≡ performs (on_memory (free_stack p size)) (λ _. some unit) →
+    Runs ctx types inner (update before id (ptr p)) events out →
+    Does ctx types (with_storage id ty inner) before
+        ((allocate_stack size align, p) ∷ (events ++ [ (free_stack p size, tt) ])) out
+scope ctx types id ty inner before events out p size align begin put end run =
+    rw begin (issue (allocate_stack size align) p
+        (rw (put, end) (append (close p size) run (issue (free_stack p size) tt (done out)))))

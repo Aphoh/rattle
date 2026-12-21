@@ -78,21 +78,31 @@ ANTT
         python3 -B "$checker/quote-fill-last.py" "$checker/../zip-grace/decoder/fixture/decompress.mir.gz" \
             --check "$checker/fill-last/FillLastMir.antt"
         for module in FillLastBranch FillLastPrefix FillLastSetup LinkedPrefixCopy \
-            FillLastWord FillLastUpdate FillLastReturn FillLastFull FillLastPacked; do
+            FillLastWord FillLastUpdate FillLastReturn FillLastFull FillLastPacked \
+            FillLastContext FillLastScript FillLastCopy FillLastStorage FillLastScalar \
+            FillLastLoad FillLastCompute FillLastMirResult FillLastAgreement \
+            FillLastMemory FillLastMemoryTrace FillLastDenotation; do
             printf '\nmod %s\n' "$module" >> "$project/src/Lib.antt.new"
         done
-        for module in FillLastInit FillLastMir FillLastTaken FillLastResult; do
+        for module in FillLastInit FillLastMir FillLastTaken FillLastResult FillLastCertificate FillLastChecked FillLastFunction; do
             printf '\npub mod %s\n' "$module" >> "$project/src/Lib.antt.new"
         done
+        printf '\nmod FillLastEncoding\nmod FillLastRefinement\n' >> "$project/src/Lib.antt.new"
         cat > "$project/src/CheckerAudit.antt" <<'ANTT'
 from ZipGraceChecksumBlock.FillLastInit use initialize
 from ZipGraceChecksumBlock.FillLastMir use fill_last
 from ZipGraceChecksumBlock.FillLastTaken use fill_last_taken
 from ZipGraceChecksumBlock.FillLastResult use native_fill_last
+from ZipGraceChecksumBlock.FillLastCertificate use fill_last_certificate
+from ZipGraceChecksumBlock.FillLastChecked use checked_fill_last
+from ZipGraceChecksumBlock.FillLastFunction use fill_last_function
 ANTT
         set -- --show ZipGraceChecksumBlock.FillLastInit.initialize \
             --show ZipGraceChecksumBlock.FillLastTaken.fill_last_taken \
-            --show ZipGraceChecksumBlock.FillLastResult.native_fill_last
+            --show ZipGraceChecksumBlock.FillLastResult.native_fill_last \
+            --show ZipGraceChecksumBlock.FillLastCertificate.fill_last_certificate \
+            --show ZipGraceChecksumBlock.FillLastChecked.checked_fill_last \
+            --show ZipGraceChecksumBlock.FillLastFunction.fill_last_function
         ;;
 esac
 printf '\nmod CheckerAudit\n' >> "$project/src/Lib.antt.new"
