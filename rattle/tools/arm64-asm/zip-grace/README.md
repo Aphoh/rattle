@@ -260,9 +260,10 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
   and intact text.
 
 The fixed-Huffman initialization proof covers the branch for absent tables
-through both native stack guards and the first 288-byte zero fill. It reuses
-the linked distance-one repeat theorem and assumes mapped writable stack
-space below both new frames.
+through both native stack guards and the zero fills for the five scratch
+arrays used by `Code::new`. It reuses the linked overlapping repeat
+theorems and assumes mapped writable stack space below both new frames.
+The final aggregate stores and decoding table population remain open.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer

@@ -243,10 +243,12 @@ byte-specific proofs and rerun the native tests on the new file.
    checking Huffman decoding remain open. The fixed-Huffman branch,
    when its tables are absent, now has a linked proof through the first
    table constructor and nested empty-table builder. It checks the two
-   stack guards and proves that the first 288-byte scratch array is
-   zeroed by the linked repeat routine. It takes writable stack space
-   for both frames and their stack-limit bounds as premises. The later
-   initialization and population of the tables remain open.
+   stack guards and proves that all five scratch arrays used by
+   `Code::new` are zeroed by the linked repeat routine. Each fill
+   preserves the arrays initialized before it. The proof takes
+   writable stack space and stack-limit bounds for both frames as
+   premises. Copying these arrays into the final table representation
+   and populating the decoding tables remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

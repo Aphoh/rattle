@@ -437,4 +437,14 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.EmptyTableWeights.zeroes_weights \
     --show ZipGraceChecksumBlock.EmptyTableWeights.builder_zeroes_weights \
     --show ZipGraceChecksumBlock.FixedTableInitialization.fixed_table_path_zeroes_weights \
+    --show ZipGraceChecksumBlock.TableRepeatZero.repeat_from_zero_seed \
+    --show ZipGraceChecksumBlock.TableArrayZero.finishes_zero_array \
+    --show ZipGraceChecksumBlock.TableCodeArrays.zeroes_used \
+    --show ZipGraceChecksumBlock.TableCodeArrays.zeroes_first \
+    --show ZipGraceChecksumBlock.TableCodeArrays.zeroes_sorted \
+    --show ZipGraceChecksumBlock.TableCodeArrays.zeroes_words \
+    --show ZipGraceChecksumBlock.TableCodeInit.initializes_code_arrays \
+    --show ZipGraceChecksumBlock.TableCodeInit.builder_initializes_code_arrays \
+    --show ZipGraceChecksumBlock.FixedTableInitialization.fixed_table_builds_first_frame \
+    --show ZipGraceChecksumBlock.FixedTableInitialization.fixed_table_path_initializes_code_arrays \
     "$ANTT_CACHE_DIR"
