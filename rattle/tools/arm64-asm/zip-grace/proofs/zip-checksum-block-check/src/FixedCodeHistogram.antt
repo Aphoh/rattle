@@ -1,0 +1,231 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Induct over the native histogram loop for both fixed code-length sequences.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree, read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-allPerm, Mem-perm, Mem-read16, Mem-read64, Mem-readSized, Mem-write8, Mem-write16, Option-r, vmMetaUnit
+from AArch64.Ops use B8
+from AArch64.Proofs.Mem use Outside, add_zero, perm_write8
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps, stay
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from Prim.Native.Nat use ℕ, zero, suc
+from X86.Base.Bits use Bits, slice, toNat, zext
+from X86.Init use addBits, addNat, mulNat, ◌#◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use and_left, and_right, by_cases
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedCodeHistogramInit use FixedHistogramStart
+from ZipGraceChecksumBlock.FixedCodeLengthCopyCall use FixedCodeKind, expected_length, length_address, length_count
+from ZipGraceChecksumBlock.FixedCodeLengthCopyCall.FixedCodeKind use literal, distance
+from ZipGraceChecksumBlock.FixedCodeListing use read_written_halfword, write16_away
+from ZipGraceChecksumBlock.FixedFallbackTls use read16_cells_agree
+from ZipGraceChecksumBlock.FixedHistogramIteration use counts_one_fixed_symbol, leaves_fixed_histogram_loop, length_below_16, prefix_count
+from ZipGraceChecksumBlock.FixedCodeLengths use fixed_literal_length
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceMainEntry use TextIntact
+
+literal_count : (k : FixedCodeKind) → length_count k ≤ 288
+literal_count literal = omega
+literal_count distance = omega
+
+input_low : (k : FixedCodeKind) → (i : ℕ) → i < length_count k →
+    toNat (length_address k + i # 64) < 0x490000
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+input_low literal i small = grind only small
+input_low distance i small = grind only small
+
+unpack_symbol : (i : ℕ) → i < 288 → zext 64 (i # 16) ≡ i # 64
+unfolding zext BitVec.setWidth BitVec.toNat BitVec.ofNat
+unpack_symbol i small = BitVec.ext _ _ (grind only small)
+
+incremented_count : (k : FixedCodeKind) → (i : ℕ) →
+    prefix_count k (suc i) (expected_length k i) ≡ suc (prefix_count k i (expected_length k i))
+unfolding prefix_count
+incremented_count k i = rw ((eqb-eq-true_iff (expected_length k i) (expected_length k i)).1 refl) refl
+
+untouched_count : (k : FixedCodeKind) → (i bits : ℕ) → eqb (expected_length k i) bits ≡ false →
+    prefix_count k (suc i) bits ≡ prefix_count k i bits
+unfolding prefix_count
+untouched_count k i bits away = rw away refl
+
+pub record FixedHistogramFrame (s : LinuxState) (k : FixedCodeKind) (code : Bits 64) (i : ℕ) : Type 0 where
+    pub pc : s.pc ≡ 0x41f720 # 64
+    pub running : s.status ≡ Running
+    pub frame : InitStack s 1504
+    pub code_ptr : s.regs (20 # 5) ≡ code
+    pub next_ptr : s.regs (21 # 5) ≡ s.sp + 1306 # 64
+    pub count : s.regs (22 # 5) ≡ length_count k # 64
+    pub coded_ptr : s.regs (24 # 5) ≡ s.sp + 728 # 64
+    pub index : s.regs (26 # 5) ≡ i # 64
+    pub source : Mem-read64 s.mem s.sp ≡ length_address k
+    pub symbols : (j : ℕ) → j < length_count k → Mem-read16 s.mem (s.sp + (728 + 2 * j) # 64) ≡ j # 16
+    pub input_bytes : (j : ℕ) → j < length_count k →
+        Mem-readSized s.mem B8 false (length_address k + j # 64) ≡ expected_length k j # 64
+    pub readable : (j : ℕ) → j < length_count k → Mem-allPerm s.mem Option-r (length_address k + j # 64) 1 ≡ true
+    pub histogram : (bits : ℕ) → bits < 16 →
+        Mem-read16 s.mem (s.sp + (1306 + 2 * bits) # 64) ≡ prefix_count k i bits # 16
+
+pub extends_fixed_length_histogram :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → (k : FixedCodeKind) → (code : Bits 64) → (i : ℕ) → i < length_count k →
+    FixedHistogramFrame s k code i → (q : LinuxState) × Steps svc s q × FixedHistogramFrame q k code (suc i) × TextIntact l q
+unfolding prefix_count BitVec.toNat BitVec.ofNat BitVec.add Mem-readSized Mem-allPerm Mem-write16
+extends_fixed_length_histogram {svc} l ok s text k code i small ready =
+    let frame = ready.frame in
+    let narrow = transfer_stack_size s s 1504 1338 omega frame refl (λ _. refl) in
+    let limit = literal_count k in
+    let len = expected_length k i in
+    let len_in_range = length_below_16 k i in
+    let previous = prefix_count k i len in
+    let previous_fits = ZipGraceChecksumBlock.FixedHistogramIteration.prefix_count_bound k i len in
+    let source = ap (Mem-read64 s.mem) (add_zero s.sp) ∙ ready.source in
+    let symbol = ap (zext 64) (ready.symbols i small) ∙ unpack_symbol i (omega (small, limit)) in
+    let old = ap (zext 64) (ready.histogram len len_in_range) ∙ unpack_symbol previous (omega (small, limit, previous_fits)) in
+    let (q, path, counted) = counts_one_fixed_symbol {svc = svc} l ok s text ready.pc ready.running narrow k i small
+        ready.next_ptr ready.coded_ptr ready.count ready.index source symbol (ready.input_bytes i small) old (ready.readable i small) in
+    let addr = s.sp + (1306 + 2 * len) # 64 in
+    let half = suc previous # 16 in
+    let rights = λ (a : Bits 64). ap (λ m. Mem-perm m a) counted.mem ∙
+        (let first = Mem-write8 s.mem (addr + 0 # 64) (slice half 0 8) in
+         perm_write8 first (addr + 1 # 64) a (slice half 8 8) ∙ perm_write8 s.mem (addr + 0 # 64) a (slice half 0 8)) in
+    let untouched = λ (a : Bits 64) (away : Outside addr 2 a).
+        ap (λ m. m.cells a) counted.mem ∙ write16_away s.mem addr a half away in
+    let values = λ (bits : ℕ) (fits : bits < 16).
+        let pos = s.sp + (1306 + 2 * bits) # 64 in
+        let standard : Mem-read16 q.mem pos ≡ prefix_count k (suc i) bits # 16 = by_cases (eqb len bits)
+            (λ hit. let exact = (eqb-eq-true_iff _ _).0 hit in
+                let same_addr = ap (λ n. s.sp + (1306 + 2 * n) # 64) (sym exact) in
+                let value = sym (incremented_count k i) ∙ ap (prefix_count k (suc i)) exact in
+                ap (Mem-read16 q.mem) same_addr ∙ ap (λ m. Mem-read16 m addr) counted.mem ∙
+                    read_written_halfword s.mem addr half ∙ ap (λ n. n # 16) value)
+            (λ away. read16_cells_agree q.mem s.mem pos (λ j byte.
+                untouched (pos + j # 64) (grind only (away, byte, fits, len_in_range, frame.roof))) ∙
+                ready.histogram bits fits ∙ ap (λ n. n # 16) (sym (untouched_count k i bits away))) in
+        ap (λ p. Mem-read16 q.mem (p + (1306 + 2 * bits) # 64)) counted.stack ∙ standard in
+    (q, path, record {
+        pc = counted.pc; running = counted.running;
+        frame = transfer_stack_size s q 1504 1504 omega frame counted.stack rights;
+        code_ptr = counted.code ∙ ready.code_ptr; next_ptr = counted.next;
+        count = counted.count; coded_ptr = counted.coded; index = counted.index;
+        source = ap (Mem-read64 q.mem) counted.stack ∙
+            read64_agree q.mem s.mem s.sp (λ j byte. untouched (s.sp + j # 64)
+                (grind only (byte, len_in_range, frame.roof))) ∙ ready.source;
+        symbols = λ j before.
+            let pos = s.sp + (728 + 2 * j) # 64 in
+            ap (λ sp. Mem-read16 q.mem (sp + (728 + 2 * j) # 64)) counted.stack ∙
+            read16_cells_agree q.mem s.mem pos (λ byte inside. untouched (pos + byte # 64)
+                (grind only (before, limit, inside, len_in_range, frame.roof))) ∙ ready.symbols j before;
+        input_bytes = λ j before.
+            let b = length_address k + j # 64 in
+            let preserved = untouched b (grind only (input_low k j before, len_in_range, frame.room, frame.roof)) in
+            ap (zext 64) (read8_agree q.mem s.mem b preserved) ∙ ready.input_bytes j before;
+        readable = λ j before. rw (rights (length_address k + j # 64)) (ready.readable j before);
+        histogram = values;
+    }, λ b lo hi. untouched b (grind only (hi, len_in_range, frame.room, frame.roof, BitVec.toNat_lt b)) ∙ text b lo hi)
+
+pub fixed_histogram_up_to :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (k : FixedCodeKind) → (code : Bits 64) → (n : ℕ) → n ≤ length_count k →
+    (s : LinuxState) → TextIntact l s → FixedHistogramFrame s k code 0 →
+    (q : LinuxState) × Steps svc s q × FixedHistogramFrame q k code n × TextIntact l q
+fixed_histogram_up_to {svc} l ok k code zero bound s text ready = (s, stay s, ready, text)
+fixed_histogram_up_to {svc} l ok k code (suc n) bound s text ready =
+    let (t, prefix, part, code_text) = fixed_histogram_up_to {svc = svc} l ok k code n (omega bound) s text ready in
+    let (q, tail, done, q_text) = extends_fixed_length_histogram {svc = svc} l ok t code_text k code n (omega bound) part in
+    (q, steps_app prefix tail, done, q_text)
+
+pub counts_all_fixed_lengths :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → (k : FixedCodeKind) → (code : Bits 64) → FixedHistogramStart s k code →
+    (q : LinuxState) × Steps svc s q × FixedHistogramFrame q k code (length_count k) × TextIntact l q
+unfolding prefix_count
+counts_all_fixed_lengths {svc} l ok s text k code ready =
+    fixed_histogram_up_to {svc = svc} l ok k code (length_count k) omega s text record {
+        pc = ready.pc; running = ready.running; frame = ready.frame;
+        code_ptr = ready.code_ptr; next_ptr = ready.next_ptr; count = ready.count; coded_ptr = ready.coded_ptr;
+        index = ready.index; source = ready.source; symbols = ready.symbols; input_bytes = ready.input_bytes;
+        readable = ready.readable; histogram = ready.zero;
+    }
+
+unfoldable pub fixed_bin : FixedCodeKind → ℕ → ℕ
+fixed_bin literal bits = cond (eqb bits 7) 24 (cond (eqb bits 8) 152 (cond (eqb bits 9) 112 0))
+fixed_bin distance bits = cond (eqb bits 5) 32 0
+
+unfoldable checks_bins : FixedCodeKind → ℕ → Bool
+checks_bins k zero = true
+checks_bins k (suc bits) =
+    eqb (prefix_count k (length_count k) bits) (fixed_bin k bits) && checks_bins k bits
+
+literal_bins : checks_bins literal 16 ≡ true
+unfolding checks_bins prefix_count fixed_bin fixed_literal_length
+literal_bins = refl
+
+distance_bins : checks_bins distance 16 ≡ true
+unfolding checks_bins prefix_count fixed_bin
+distance_bins = refl
+
+at_bin : (k : FixedCodeKind) → (n : ℕ) → checks_bins k n ≡ true → (bits : ℕ) → bits < n →
+    prefix_count k (length_count k) bits ≡ fixed_bin k bits
+unfolding checks_bins
+at_bin k zero valid bits small = absurd (omega small)
+at_bin k (suc n) valid bits small =
+    let top = eqb (prefix_count k (length_count k) n) (fixed_bin k n) in
+    by_cases (ltb bits n)
+        (λ earlier. at_bin k n (and_right top (checks_bins k n) valid) bits (grind only earlier))
+        (λ last. let index : bits ≡ n = grind only (last, small) in
+            rw index ((eqb-eq-true_iff _ _).0 (and_left top (checks_bins k n) valid)))
+
+pub fixed_histogram_bin : (k : FixedCodeKind) → (bits : ℕ) → bits < 16 →
+    prefix_count k (length_count k) bits ≡ fixed_bin k bits
+fixed_histogram_bin literal bits small = at_bin literal 16 literal_bins bits small
+fixed_histogram_bin distance bits small = at_bin distance 16 distance_bins bits small
+
+pub record FixedHistogramDone (q : LinuxState) (k : FixedCodeKind) (code : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ 0x41f7b8 # 64
+    pub running : q.status ≡ Running
+    pub frame : InitStack q 1504
+    pub code_ptr : q.regs (20 # 5) ≡ code
+    pub next_ptr : q.regs (21 # 5) ≡ q.sp + 1306 # 64
+    pub count : q.regs (22 # 5) ≡ length_count k # 64
+    pub coded_ptr : q.regs (24 # 5) ≡ q.sp + 728 # 64
+    pub source : Mem-read64 q.mem q.sp ≡ length_address k
+    pub symbols : (j : ℕ) → j < length_count k → Mem-read16 q.mem (q.sp + (728 + 2 * j) # 64) ≡ j # 16
+    pub input_bytes : (j : ℕ) → j < length_count k →
+        Mem-readSized q.mem B8 false (length_address k + j # 64) ≡ expected_length k j # 64
+    pub readable : (j : ℕ) → j < length_count k → Mem-allPerm q.mem Option-r (length_address k + j # 64) 1 ≡ true
+    pub histogram : (bits : ℕ) → bits < 16 →
+        Mem-read16 q.mem (q.sp + (1306 + 2 * bits) # 64) ≡ fixed_bin k bits # 16
+
+pub finishes_fixed_length_histogram :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → (k : FixedCodeKind) → (code : Bits 64) → FixedHistogramStart s k code →
+    (q : LinuxState) × Steps svc s q × FixedHistogramDone q k code × TextIntact l q
+finishes_fixed_length_histogram {svc} l ok s text k code ready =
+    let (t, prefix, values, t_text) = counts_all_fixed_lengths {svc = svc} l ok s text k code ready in
+    let (q, tail, exited, q_text) = leaves_fixed_histogram_loop {svc = svc}
+        l ok t t_text values.pc values.running values.frame k values.count values.index in
+    (q, steps_app prefix tail, record {
+        pc = exited.pc; running = exited.running;
+        frame = transfer_stack_size t q 1504 1504 omega values.frame exited.stack (λ a. ap (λ m. Mem-perm m a) exited.mem);
+        code_ptr = exited.code ∙ values.code_ptr;
+        next_ptr = exited.next ∙ values.next_ptr ∙ ap (λ p. p + 1306 # 64) (sym exited.stack);
+        count = exited.count;
+        coded_ptr = exited.coded ∙ values.coded_ptr ∙ ap (λ p. p + 728 # 64) (sym exited.stack);
+        source = ap (Mem-read64 q.mem) exited.stack ∙ ap (λ m. Mem-read64 m t.sp) exited.mem ∙ values.source;
+        symbols = λ j small.
+            ap (λ p. Mem-read16 q.mem (p + (728 + 2 * j) # 64)) exited.stack ∙
+            ap (λ m. Mem-read16 m (t.sp + (728 + 2 * j) # 64)) exited.mem ∙ values.symbols j small;
+        input_bytes = λ j small.
+            ap (λ m. Mem-readSized m B8 false (length_address k + j # 64)) exited.mem ∙ values.input_bytes j small;
+        readable = λ j small. ap (λ m. Mem-allPerm m Option-r (length_address k + j # 64) 1) exited.mem ∙ values.readable j small;
+        histogram = λ bits small.
+            ap (λ p. Mem-read16 q.mem (p + (1306 + 2 * bits) # 64)) exited.stack ∙
+            ap (λ m. Mem-read16 m (t.sp + (1306 + 2 * bits) # 64)) exited.mem ∙
+            values.histogram bits small ∙ ap (λ n. n # 16) (fixed_histogram_bin k bits small);
+    }, q_text)

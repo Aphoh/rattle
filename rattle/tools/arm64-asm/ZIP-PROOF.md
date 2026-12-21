@@ -539,9 +539,15 @@ byte-specific proofs and rerun the native tests on the new file.
    32 distance iterations at its fixed index. At the loop exit
    `0x41f6e4`, the scratch list contains every input symbol in order
    and the count equals the input length. The proof assumes the
-   readable fixed length bytes at the loop entry. The remaining parts
-   of `Code::set` compute the length counts,
-   canonical ranks, and words. Carrying startup state through input
+   readable fixed length bytes at the loop entry. The next native loop
+   initializes the 16 histogram slots, walks the symbol list, and
+   increments the slot selected by each input length. A checked
+   induction reaches `0x41f7b8` with 24, 152 and 112 entries of lengths
+   7, 8 and 9 for literals/lengths, and 32 entries of length 5 for
+   distances. All other slots are zero. The two loop proofs reuse
+   the same checked stack-relative register move and symbolic write
+   checks. The remaining parts of `Code::set` compute the cumulative
+   ranges, canonical ranks, and words. Carrying startup state through input
    handling, linking the return proof to this continuation, computing
    the populated tables, other allocator paths, and the full decoder
    contract remain open.
