@@ -1,0 +1,107 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Byte ranges for generated native certificates. The base can be a physical
+-- pointer, a stack frame, or the destination of an indirect return.
+from AArch64.Linux.Facts use read8_agree
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-read8, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_add
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from native.Bool use ltb
+from native.Nat use mod-add-mod, zero-add
+from std.Bool use cond
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+
+abbrev pub Span : LinuxState → Bits 64 → ℕ → (ℕ → Bits 8) → Type 0
+Span s ptr n f = (i : ℕ) → i < n → Mem-read8 s.mem (ptr + i # 64) ≡ f i
+
+pub span_join : (s : LinuxState) → (ptr : Bits 64) → (m n : ℕ) → (f : ℕ → Bits 8) →
+    Span s ptr m f → Span s (ptr + m # 64) n (λ i. f (m + i)) → Span s ptr (m + n) f
+span_join s ptr m n f left right i small = by_cases (ltb i m)
+    (λ first. left i (grind only first))
+    (λ second.
+        let j = i - m in
+        let at : m + j ≡ i = grind only second in
+        let addr = add_add ptr m j ∙ ap (λ k. ptr + k # 64) at in
+        ap (Mem-read8 s.mem) (sym addr) ∙ right j (omega (at, small)) ∙ ap f at)
+
+-- The boundary must be a whole number of periods. A nonzero phase
+-- remains expressible with span_join and a shifted byte function.
+pub span_join_periodic :
+    (s : LinuxState) → (ptr : Bits 64) → (m n period : ℕ) → (byte : ℕ → Bits 8) →
+    m % period ≡ 0 →
+    Span s ptr m (λ i. byte (i % period)) →
+    Span s (ptr + m # 64) n (λ i. byte (i % period)) →
+    Span s ptr (m + n) (λ i. byte (i % period))
+span_join_periodic s ptr m n period byte aligned left right =
+    span_join s ptr m n (λ i. byte (i % period)) left (λ i small.
+        let residue : (m + i) % period ≡ i % period = sym (mod-add-mod m period i) ∙
+            ap (λ k. k % period) (ap (λ k. k + i) aligned ∙ zero-add i) in
+        right i small ∙ ap byte (sym residue))
+
+-- Consecutive constant fields in a frame. The addresses are normalized
+-- relative to one base so that certificates need no bit-vector arithmetic.
+pub span_join_constant :
+    (s : LinuxState) → (base : Bits 64) → (off m n : ℕ) → (b : Bits 8) →
+    Span s (base + off # 64) m (λ _. b) →
+    Span s (base + (off + m) # 64) n (λ _. b) →
+    Span s (base + off # 64) (m + n) (λ _. b)
+span_join_constant s base off m n b left right =
+    span_join s (base + off # 64) m n (λ _. b) left (rw (add_add base off m) right)
+
+pub span_slice :
+    (s : LinuxState) → (ptr : Bits 64) → (total off n : ℕ) → (f : ℕ → Bits 8) →
+    off + n ≤ total → Span s ptr total f → Span s (ptr + off # 64) n (λ i. f (off + i))
+span_slice s ptr total off n f fit bytes i small =
+    ap (Mem-read8 s.mem) (add_add ptr off i) ∙ bytes (off + i) (omega (small, fit))
+
+-- The copy equation refers to the source before the operation. Only
+-- the requested subrange needs an initialization proof.
+abbrev pub Copied : LinuxState → LinuxState → Bits 64 → Bits 64 → ℕ → Type 0
+Copied s q src dst n = (i : ℕ) → i < n →
+    Mem-read8 q.mem (dst + i # 64) ≡ Mem-read8 s.mem (src + i # 64)
+
+pub span_copy :
+    (s q : LinuxState) → (src dst : Bits 64) → (total off n : ℕ) → (f : ℕ → Bits 8) →
+    off + n ≤ total → Copied s q src dst total →
+    Span s (src + off # 64) n f → Span q (dst + off # 64) n f
+span_copy s q src dst total off n f fit copy bytes i small =
+    ap (Mem-read8 q.mem) (add_add dst off i) ∙ copy (off + i) (omega (fit, small)) ∙
+    ap (Mem-read8 s.mem) (sym (add_add src off i)) ∙ bytes i small
+
+-- A conditional bulk copy may cover only a prefix of the result.
+-- For count zero the two source obligations are vacuous.
+pub span_prefix_copy :
+    (s q : LinuxState) → (src dst : Bits 64) → (count total : ℕ) → (input old : ℕ → Bits 8) →
+    count ≤ total → toNat dst + total < 2 ^ 64 →
+    Copied s q src dst count →
+    ((a : Bits 64) → Outside dst count a → q.mem.cells a ≡ s.mem.cells a) →
+    Span s src count input → Span s dst total old →
+    Span q dst total (λ i. cond (ltb i count) (input i) (old i))
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+span_prefix_copy s q src dst count total input old fit roof copy outside initial before i small =
+    by_cases (ltb i count)
+        (λ hit. rw hit (copy i (grind only hit) ∙ initial i (grind only hit)))
+        (λ miss.
+            let a = dst + i # 64 in
+            let away : Outside dst count a = grind only (miss, small, roof, BitVec.toNat_lt dst) in
+            rw miss (read8_agree q.mem s.mem a (outside a away) ∙ before i small))
+
+pub span_preserved :
+    (s q : LinuxState) → (base : Bits 64) → (off n dst count : ℕ) → (f : ℕ → Bits 8) →
+    toNat base + off + n < 2 ^ 64 → toNat base + dst + count < 2 ^ 64 →
+    (off + n ≤ dst) ⊎ (dst + count ≤ off) →
+    ((a : Bits 64) → Outside (base + dst # 64) count a → q.mem.cells a ≡ s.mem.cells a) →
+    Span s (base + off # 64) n f → Span q (base + off # 64) n f
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+span_preserved s q base off n dst count f here there apart outside bytes i small =
+    let a = base + off # 64 + i # 64 in
+    let away : Outside (base + dst # 64) count a = elim apart [
+        inl lo ↦ grind only (lo, here, there, small, BitVec.toNat_lt base)
+      | inr hi ↦ grind only (hi, here, there, small, BitVec.toNat_lt base)
+    ] in
+    read8_agree q.mem s.mem a (outside a away) ∙ bytes i small

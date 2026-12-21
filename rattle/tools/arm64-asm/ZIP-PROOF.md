@@ -1564,3 +1564,39 @@ The integrated replay accepted 123,924 items and 1,224 named axiom-free
 audits in both pinned kernels. The optional replay accepted 108,757
 items and 77 named axiom-free audits. Both used the same fixed ELF as
 the native Grace receipt.
+
+## Cold allocation metadata and dynamic short refill
+
+The mixed input proof derives the arena, queue and both page records at
+the native output return at `0x4189a4`. It also preserves every writable
+byte address from the original cold-decoder state. The successful arena
+and segment mappings fall below the supplied writable stack reservation
+for both the direct and adjusted mmap choices.
+
+The warm entry needs 170,816 writable bytes below the decoder stack
+pointer, including the nested fixed-table builders, with the guard at or
+below the bottom of that interval. The loader proof now derives this
+reservation when the mapped launch stack has 177,184 bytes below its
+initial stack pointer and the runtime guard admits the same depth.
+A separate checked theorem carries the supplied reserve and real
+allocator metadata from the cold return through the first fixed header
+and reaches the warm queue unlink at `0x425c44`. The input must be
+mapped below the decoder stack. The next composition carries the
+reservation from the same launch through the cold allocation before
+applying this theorem.
+
+The dynamic HCLEN length reader now checks the linked short refill
+return for 0–7 unread bytes, including padding, the root lookup, and
+the symbol width and extra bits check. A successful iteration restores
+the loop invariant under the run-admission premise. Exhaustion
+reaches `0x41b000` and agrees with the codec's failed length decode.
+The theorem uses intact linked text, guarded writable stack frames,
+a populated root table, and readable input bytes that match the
+logical input and lie outside the refill helper's write ranges.
+
+The integrated replay checked 124,662 items and 1,237 named axiom-free
+audits in both kernels. It used the fixed ELF from the native Grace
+receipt.
+
+The optional mixed and thread replay checked 108,887 items and 77 named
+axiom-free audits against the same ELF.

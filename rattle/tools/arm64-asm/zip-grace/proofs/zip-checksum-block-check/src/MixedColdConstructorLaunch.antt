@@ -26,6 +26,10 @@ from ZipGraceChecksumBlock.FixedMediumEpilogue use SavedMediumRegs, allocator, c
 from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
 from ZipGraceChecksumBlock.FixedMediumMapCall use medium_spare
 from ZipGraceChecksumBlock.FixedMediumMmap use mapped_bytes
+from ZipGraceChecksumBlock.FixedMediumRetry use remainder
+from ZipGraceChecksumBlock.MixedColdMetadata use ColdMetadata, move_cold_metadata
+from ZipGraceChecksumBlock.MixedColdMetadataSource use reached_bin_metadata
+from ZipGraceChecksumBlock.FixedPageSweepCall use spare_page
 from ZipGraceChecksumBlock.FixedPageEntry use PageEntryWords, advance_page_entry_words, page_saved_registers
 from ZipGraceChecksumBlock.MixedColdBinLaunch use ReachedColdBin, reached_cold_bin_returns
 from ZipGraceChecksumBlock.MixedColdBudget use ColdBudget, Reaches
@@ -85,6 +89,12 @@ pub record ColdRefillAt (l : Launch) (q : LinuxState) (base : Bits 64) : Type 0 
     pub words : PageEntryWords context.entry q
     pub cells : (b : Bits 64) → toNat start.sp ≤ toNat b → Mem-perm start.mem b ≡ some Perm-rw →
         q.mem.cells b ≡ start.mem.cells b
+    pub avoids_rw : (b : Bits 64) → Mem-perm context.root.mem b ≡ some Perm-rw → Outside base mapped_bytes b
+    pub root_rw : (b : Bits 64) → Mem-perm context.root.mem b ≡ some Perm-rw → Mem-perm q.mem b ≡ some Perm-rw
+    pub base_aligned : remainder base ≡ 0
+    pub metadata : ColdMetadata q context.arena base
+    pub page_owner : Mem-read64 q.mem (base + 128 # 64 + 64 # 64) ≡ 1 # 64
+    pub spare_away : (i : ℕ) → i < 8 → Outside base mapped_bytes (spare_page + i # 64)
     pub head : Mem-read64 q.mem (allocator_bin_address context.arena 81) ≡ base + 128 # 64
     pub refill : (field : InitialBlockField) →
         Mem-read64 q.mem (base + 128 # 64 + block_field_offset field # 64) ≡
@@ -114,6 +124,10 @@ cold_bin_returns_to_refill l ok mask s base r =
     let header = page.header in
     let arena = entry.arena in
     let first = entry.first in
+    let to_constructor = λ (b : Bits 64) (original : Mem-perm entry.root.mem b ≡ some Perm-rw).
+        let initial = first.initial.preserves_rw b (first.prefix.permissions b ∙ original) in
+        let entered = ap (λ m. Mem-perm m b) first.miss.mem ∙ first.class.permissions b ∙ initial in
+        entry.prepared.permissions b ∙ entered in
     let node = base + 128 # 64 in
     let (q, pure, done, text) = returns_first_constructed_page {svc = NoSvc} l ok s r.text result.pc result.running node
         result.value frame saved in
@@ -156,6 +170,12 @@ cold_bin_returns_to_refill l ok mask s base r =
         kept = λ i small. safe _ (away.kept i small);
     }) in
     let head = allocator_bin_address arena 81 in
+    let (metadata, owner, spare_away) = reached_bin_metadata l s base r in
+    let current = move_cold_metadata s q arena base metadata
+        (λ i small. same (arena + i # 64)
+            (grind only (small, location, entry.prepared.arena_below, room, roof)))
+        (λ i small. same (spare_page + i # 64) (grind only (small, location, room, roof)))
+        (λ i small _. same (base + i # 64) (grind only (small, before, high, frame.roof))) in
     (q, events, path, record {
         start = start; context = entry;
         returned = record {
@@ -172,6 +192,13 @@ cold_bin_returns_to_refill l ok mask s base r =
             writable = λ i small. ap (λ p. Mem-perm q.mem (p + i # 64)) sp ∙ ap cellPerm (caller i small) ∙ upper.writable i small;
         };
         saved = allocator_saved; words = words; cells = old;
+        avoids_rw = λ b original. header.avoids_rw b (to_constructor b original);
+        root_rw = λ b original.
+            let mapped = header.preserves_rw b (to_constructor b original) in
+            ap (λ m. Mem-perm m b) done.mem ∙ perm_write64 s.mem spill b node ∙ r.permissions b ∙ mapped;
+        base_aligned = ready.aligned; metadata = current; spare_away = spare_away;
+        page_owner = read64_agree q.mem s.mem (base + 128 # 64 + 64 # 64)
+            (λ i small. same (base + 128 # 64 + 64 # 64 + i # 64) (grind only (small, before, high, frame.roof))) ∙ owner;
         head = read64_agree q.mem s.mem head (λ i small.
             same (head + i # 64) (grind only (small, location, entry.prepared.arena_below, room, roof))) ∙ result.head;
         refill = λ field.

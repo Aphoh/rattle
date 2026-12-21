@@ -924,6 +924,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenRunGuard.checks_later_hclen_run \
     --show ZipGraceChecksumBlock.DynamicHclenRunResolve.accepts_resolved_wide_hclen_run \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.advances_wide_hclen_length_iteration \
+    --show ZipGraceChecksumBlock.DynamicLengthFillLastFull.fill_last \
+    --show ZipGraceChecksumBlock.DynamicLengthShortNative.runs_hclen_length_short_caller \
+    --show ZipGraceChecksumBlock.DynamicLengthShortReader.fills_short_hclen_length_reader \
+    --show ZipGraceChecksumBlock.DynamicLengthShortRoot.reads_hclen_short_root \
+    --show ZipGraceChecksumBlock.DynamicHclenRunGuard.rejects_hclen_run_without_bits \
+    --show ZipGraceChecksumBlock.DynamicLengthShortExhaustion.rejects_exhausted_hclen_short_run \
+    --show ZipGraceChecksumBlock.DynamicHclenShortLengthLoop.advances_short_hclen_length_iteration \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.successful_codec_admits_hclen_symbol \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.hands_off_short_hclen_length_iteration \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.finishes_hclen_length_loop \
@@ -1269,6 +1276,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedColdPageLaunch.reached_output_takes_page \
     --show ZipGraceChecksumBlock.MixedColdPageLaunch.launch_queues_cold_output \
     --show ZipGraceChecksumBlock.MixedColdAllocatorReturn.cold_refill_returns_first_output \
+    --show ZipGraceChecksumBlock.MixedColdFullMetadata.cold_metadata_at_decoder \
+    --show ZipGraceChecksumBlock.MixedColdInitial.launch_positions_cold_allocator_reserving \
+    --show ZipGraceChecksumBlock.MixedColdFullRights.cold_output_preserves_rw \
+    --show ZipGraceChecksumBlock.MixedColdFullRights.cold_heap_below_reserve \
+    --show ZipGraceChecksumBlock.MixedWarmLaunchResources.reserved_cold_output_enters_warm_unlink \
+    --show ZipGraceChecksumBlock.MixedColdWarmEntry.cold_output_enters_warm_unlink \
     --show ZipGraceChecksumBlock.MixedColdFullOutput.launch_reaches_decoder_with_cold_output \
     --show ZipGraceChecksumBlock.MixedColdOutputReturn.returns_zeroed_cold_output \
     --show ZipGraceChecksumBlock.MixedColdDecoderCaller.restores_cold_decoder_caller \

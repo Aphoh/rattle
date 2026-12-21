@@ -100,6 +100,7 @@ source_tree="$work/source"
 ln -sfn "$source_tree" "$source_tree/zip-growth-copy/proof-base"
 python3 -B - "$baseline" "$source_tree" <<'PYPROJECT'
 from pathlib import Path
+import re
 import sys
 
 baseline, source_tree = sys.argv[1:]
@@ -109,6 +110,25 @@ for project in math.glob("*/antt-project.json"):
     replacement = project.with_suffix(".new")
     replacement.write_text(text.replace(baseline, source_tree), encoding="utf-8")
     replacement.replace(project)
+
+# These main-proof modules expose the preservation facts used by the dynamic
+# length reader. Keep them available under private names when introducing the
+# optional checker's independently exported fill-last variants.
+src = Path(source_tree) / "rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src"
+shared = ("FillLastBranch", "FillLastPacked", "FillLastPrefix", "FillLastTaken", "FillLastUpdate", "FillLastWord")
+main_names = {name: "DynamicLength" + name for name in shared if (src / (name + ".antt")).exists()}
+if main_names:
+    module_ref = re.compile(r"\b(?:" + "|".join(main_names) + r")\b")
+    for path in src.glob("*.antt"):
+        original = path.read_text(encoding="utf-8")
+        renamed = module_ref.sub(lambda match: main_names[match.group()], original)
+        dest = path.with_stem(main_names.get(path.stem, path.stem))
+        if renamed != original or dest != path:
+            replacement = dest.with_suffix(".antt.new")
+            replacement.write_text(renamed, encoding="utf-8")
+            replacement.replace(dest)
+            if dest != path:
+                path.unlink()
 PYPROJECT
 
 project="$source_tree/rattle/tools/arm64-asm/proofs/zip-checksum-block-check"
@@ -500,7 +520,22 @@ ANTT
         ;;
 esac
 printf '\nmod CheckerAudit\n' >> "$project/src/Lib.antt.new"
-mv "$project/src/Lib.antt.new" "$project/src/Lib.antt"
+# A few support modules are shared with the prepared main proof. Keep one
+# declaration per file and retain public visibility from either declaration.
+awk '
+    /^(pub )?mod [[:alnum:]_]+$/ {
+        name = $NF
+        if (name in first) {
+            if ($1 == "pub") line[first[name]] = $0
+            next
+        }
+        first[name] = NR
+    }
+    { line[NR] = $0 }
+    END { for (i = 1; i <= NR; i++) if (i in line) print line[i] }
+' "$project/src/Lib.antt.new" > "$project/src/Lib.antt.ready"
+mv "$project/src/Lib.antt.ready" "$project/src/Lib.antt"
+rm "$project/src/Lib.antt.new"
 
 if [ -n "${ANTT_CACHE_DIR:-}" ]; then
     if [ "$short_run" -eq 1 ]; then fixture=fill-last-symbols-run; fi
