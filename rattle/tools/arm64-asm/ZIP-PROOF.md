@@ -310,8 +310,12 @@ byte-specific proofs and rerun the native tests on the new file.
    spare slot, the initial ID word, an admitted fresh nonzero mapping,
    and stack room. A further native theorem checks the fallback sizing
    path and its choice of bin 87 for the 56,352-byte table pair.
-   Obtaining a block for that bin, populating the Huffman tables and
-   decoding Huffman blocks remain open.
+   The composed singleton path preserves the caller's size and
+   alignment, reads the initially empty bin, and reaches the actual
+   page allocator call with the arena pointer and bin 87. Its
+   guarded prologue selects the large-bin case. Obtaining a block
+   for that bin, populating the Huffman tables and decoding Huffman
+   blocks remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

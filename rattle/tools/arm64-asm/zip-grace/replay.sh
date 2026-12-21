@@ -542,4 +542,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedArenaPlacement.fresh_mapping_avoids_text \
     --show ZipGraceChecksumBlock.FixedArenaPlacement.fresh_mapping_avoids_stack \
     --show ZipGraceChecksumBlock.FixedFallbackClass.chooses_fallback_bin \
+    --show ZipGraceChecksumBlock.FixedArenaPlacement.fresh_mapping_avoids_used \
+    --show ZipGraceChecksumBlock.FixedFallbackMiss.calls_table_bin_allocator \
+    --show ZipGraceChecksumBlock.FixedFallbackFlow.process_first_arena_dispatches_page \
+    --show ZipGraceChecksumBlock.FixedPageEntry.enters_large_page_allocator \
     "$ANTT_CACHE_DIR"
