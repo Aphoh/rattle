@@ -465,8 +465,17 @@ byte-specific proofs and rerun the native tests on the new file.
    branch. It preserves the fallback result word and memory permissions.
    The trace assumes its writable TLS range below the guarded stack
    and a zero initial registration state. Deriving those TLS premises
-   across the allocator, installing the destructor, and composing the
-   fallback return remain open.
+   across the allocator remains open. The composed continuation from
+   `0x421ed8` checks the flags, first destructor node, and native
+   epilogue, including return to the linked caller at `0x41dc90`.
+   It returns the saved block in `x0`, restores SP and `x19`–`x27`
+   and `x29`, and checks the destructor list head, callable entry,
+   and argument. This trace requires the backed 208-byte frame with
+   the actual saved slots, the saved result, and writable TLS with
+   initial state, old flags, and list head all zero. The fallback
+   prologue derives its save slots from the real instructions.
+   Those slots and TLS facts still need to be carried through the
+   intervening allocation trace.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
