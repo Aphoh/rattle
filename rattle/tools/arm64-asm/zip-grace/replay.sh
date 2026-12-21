@@ -807,6 +807,15 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicSortLoop.sorts_dynamic_prefix \
     --show ZipGraceChecksumBlock.DynamicSortLoop.finishes_dynamic_sort \
     --show ZipGraceChecksumBlock.DynamicSortLoop.canonical_sort_from_dynamic_boundary \
+    --show ZipGraceChecksumBlock.DynamicCodeReturn.jumps_to_code_epilogue \
+    --show ZipGraceChecksumBlock.DynamicCodeReturn.dynamic_boundary_reaches_code_epilogue \
+    --show ZipGraceChecksumBlock.DynamicCodeReturn.returns_dynamic_code_from_boundary \
+    --show ZipGraceChecksumBlock.DynamicCodeReturn.returns_dynamic_code_after_cumulative_scan \
+    --show ZipGraceChecksumBlock.DynamicWholeField.loads_dynamic_hclen_used \
+    --show ZipGraceChecksumBlock.DynamicWholeBranch.checks_dynamic_hclen_whole \
+    --show ZipGraceChecksumBlock.DynamicRunFillCall.calls_dynamic_run_table_fill \
+    --show ZipGraceChecksumBlock.DynamicHclenCaller.dispatches_dynamic_hclen_after_code_return \
+    --show ZipGraceChecksumBlock.DynamicHclenCaller.dynamic_code_return_reaches_fill_or_header_failure \
     --show ZipGraceChecksumBlock.FixedCodedScratch.code_set_prepares_fixed_symbol_listing \
     --show ZipGraceChecksumBlock.FixedCodeListIteration.lists_one_fixed_symbol \
     --show ZipGraceChecksumBlock.FixedCodeListing.extends_fixed_symbol_list \
@@ -1112,6 +1121,37 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.SmallQuietBinRelease.releases_last_small_bin_block \
     --show ZipGraceChecksumBlock.SmallQuietRelease.returns_from_small_quiet_release \
     --show ZipGraceChecksumBlock.MainDropQuietSmall.quiet_small_main_release \
+    --show ZipGraceChecksumBlock.MainDropFinish.finishes_after_stdout_from \
+    --show ZipGraceChecksumBlock.DecoderExit.exits_from_reader_trailer \
+    --show ZipGraceChecksumBlock.CodedDecoderExit.exits_from_coded_cleanup \
+    --show ZipGraceChecksumBlock.QuietCodedDecoderExit.exits_from_quiet_fixed_release \
+    --show ZipGraceChecksumBlock.MixedStoredExit.exits_from_mixed_footer_with \
+    --show ZipGraceChecksumBlock.MixedColdOutputCall.calls_cold_local_allocator_for_mixed_output \
+    --show ZipGraceChecksumBlock.MixedColdArenaFlow.mixed_cold_arena_dispatches_output_page \
+    --show ZipGraceChecksumBlock.MixedColdOutputMmap.cold_output_reaches_medium_mmap \
+    --show ZipGraceChecksumBlock.MixedWarmTableAllocation.calls_page_allocator_for_empty_warm_table_bin \
+    --show ZipGraceChecksumBlock.MixedWarmTableAllocation.saves_warm_table_allocator_return \
+    --show ZipGraceChecksumBlock.MixedWarmSelectSegment.selects_mixed_warm_medium_segment \
+    --show ZipGraceChecksumBlock.MixedWarmUnlinkPrep.examines_singleton_warm_links \
+    --show ZipGraceChecksumBlock.MixedWarmAttachCall.calls_warm_segment_attach \
+    --show ZipGraceChecksumBlock.MixedWarmAllocatorAttach.warm_medium_constructor_calls_attach \
+    --show ZipGraceChecksumBlock.MixedPageRefillCall.calls_first_page_constructor_for_bin \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageSelect.selects_warm_second_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_second_blank_medium_page \
+    --show ZipGraceChecksumBlock.KeepBandClassify.upper_three_index \
+    --show ZipGraceChecksumBlock.MixedInputRelease.scan_bounds \
+    --show ZipGraceChecksumBlock.MixedInputRelease.absorbed \
+    --show ZipGraceChecksumBlock.MixedInputRelease.outer_stack \
+    --show ZipGraceChecksumBlock.MixedInputRelease.keep_resources \
+    --show ZipGraceChecksumBlock.MixedInputRelease.input_scan_absorbed \
+    --show ZipGraceChecksumBlock.MixedInputRelease.releases_mixed_input \
+    --show ZipGraceChecksumBlock.MixedInputRelease.mixed_release_pair \
+    --show ZipGraceChecksumBlock.MixedInputRelease.transfer_input_release \
+    --show ZipGraceChecksumBlock.MixedInputRelease.exits_after_mixed_output \
+    --show ZipGraceChecksumBlock.MixedQuietReleasePair.quiet_excludes_input \
+    --show ZipGraceChecksumBlock.MixedQuietReleasePair.quiet_release_pair_at \
+    --show ZipGraceChecksumBlock.MixedFooterInputRelease.carries_input_release_from_footer \
+    --show ZipGraceChecksumBlock.MixedFooterInputRelease.releases_mixed_buffers_from_footer \
     --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_literal_word \
     --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_end_word \
     --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_reference_stream \

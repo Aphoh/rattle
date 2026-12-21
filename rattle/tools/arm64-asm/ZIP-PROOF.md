@@ -1353,3 +1353,36 @@ connections and the final input-buffer release remain separate proof
 obligations. The optional replay passed 105,730 items and 61 axiom-free
 audits in both kernels. The integrated replay passed 119,992 items and
 1,009 axiom-free audits in both kernels.
+
+The dynamic code-length proof now returns from Code::set to 0x41a7b0
+with the caller ABI restored. The caller reads the actual used[15]
+field and accepts exactly 32,768. Underfull and overflow cases reach
+the native header-failure join at 0x41b06c. The accepted path builds
+the exact Numbers descriptor and enters Table::fill at 0x41fac8 with
+the run table pointer. The linked fill and first decoded-length read
+follow this call boundary.
+
+For the mixed fixture, there are checked cuts from the cold bin-81
+arena initialization to the page miss, and from the bin-81 page
+constructor to the medium mmap trap. On the warm bin-87 route, the
+existing segment is unlinked and its queue count decremented before
+the attach call at 0x42cf24. Given the occupied first page and vacant
+second page, the linked page walk selects segment+256, stores the
+in-use and held flags, and increments the segment's page count to
+two. The cold and warm allocator returns are still open.
+
+The mixed input buffer's large-release proof starts at the actual
+main cleanup call. With the exact allocation extent word and an empty
+kept-mapping slot at index 16, the native scan inserts the input and
+continues to the return path. The preceding quiet output release preserves
+the header and cache entry under the stated address exclusions. The
+footer-to-cleanup frame threads those words from the exact decoder
+footer through Adler-32, vector return, stdout and the success-status
+store. It passes those facts to the releases at the reached states.
+The output release still takes its local ownership and allocator
+premises, and launch must supply the exact input-extent and cache facts.
+
+Both kernels passed 120,727 items and 1,049 axiom-free audits in the
+integrated replay. The optional mixed-thread replay passed 105,767 items
+and 61 axiom-free audits in both kernels. These use the same fixed ELF
+and the existing 64 KiB Grace fixture receipts.
