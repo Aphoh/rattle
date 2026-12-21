@@ -1718,3 +1718,37 @@ and native execution. The linked machine code still needs a certificate.
 The integrated replay checked 126,611 items in both kernels and audited
 32 changed roots with no axioms. The optional mixed-process replay
 checked 111,977 items and audited 105 roots with no axioms.
+
+## Complete compiler input for thread exclusion
+
+The exact PR 27 producer now captures both whole-program optimizer
+units and checks that decoding and serializing them returns the same
+bytes. The stock listing tool quotes every one of the 792 declarations
+with a function ID. The emitter then consumes those decoded units and
+reproduces the pinned assembly byte for byte. Both kernels checked the
+quoted MIR's thread-service exclusion theorem. A negative test inserted
+a spawn operation in a function absent from the linked listing. The
+complete-table check rejected the change.
+
+| Captured input | SHA-256 |
+| --- | --- |
+| Serialized complete optimizer units | `d1ac682c41a3376f7b9900f0d7b57a3158d6802f1e9054b7088e773d848577de` |
+| Quotation | `9914fd38873c588447ac477a27af6422bf61725bffe12f70ce1d69c1930cfdfd` |
+| Function ID ledger | `2f5ecc933d836e60d15766aa8742998736781a2420c77e34ff4a7c107e003882` |
+| Emitted assembly | `83671681842b8b74676a7c4c2e758a5beb84853826e6dfe92ee2d37e725d54cb` |
+
+The producer and quotation establish reproducible provenance. The
+machine-checked theorem checks the concrete quote. To apply it to every
+native attempt, the linked process proof must supply the simulation
+and cover the native thread-creation entry points. [Capture and replay](zip-grace/complete-mir/README.md)
+
+The dynamic distance proof now reaches the real `Table::fill` call
+from the admitted decoder guard, preserves the decoded `Code`, and
+checks the first widening. The two initialized root slots hold the
+sentinel 511. There are 2,048 root slots and this cut has populated
+zero canonical symbols. The next steps are symbol writes, complete
+widening, long-code storage, and return. [Distance replay](zip-grace/fixture/dynamic-distance-fill-seed-replay.log)
+
+The integrated replay checked 129,451 items in both kernels and audited
+seven changed roots with no axioms. The optional mixed-process replay
+checked 111,977 items and audited 105 roots with no axioms.

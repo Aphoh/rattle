@@ -106,3 +106,13 @@ replays remain evidence for their rows. [Fixed ELF proof and premises](../ZIP-PR
 - Close the fixed ELF caller premises. Instantiate the function theorem
   with the decoder's memory and its native call site, then use the returned
   state to continue the block loop.
+
+## Complete MIR evidence for ELF-09
+
+The exact producer accounts for 792 of 792 optimized MIR function
+entries, including every item ID in the linked listing. Both kernels
+check that no MIR body in the full quote can request thread creation.
+This denominator is the combined size of the two optimizer units and
+includes bodies outside the 83 linked ranges. The native boundary still
+needs a whole-process match covering every attempted thread syscall.
+ELF-09 remains partial. [Complete MIR capture](../zip-grace/complete-mir/README.md)

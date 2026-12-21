@@ -39,6 +39,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-no-spawn.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/linked-spawn.patch"
 python3 -B "$bundle/quote-mir-spawn.py" "$bundle/decoder/fixture" \
     --check "$bundle/proofs/zip-mir-spawn-check/src/Captured.antt"
+python3 -B "$bundle/complete-mir/prepare.py" "$source"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-request.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-reply.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-rematch.patch"
@@ -131,7 +132,7 @@ fi
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
 jobs=${ANTT_JOBS:-4}
-for project in refinement zip-mir-spawn-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
+for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
     zip-process-main-tail-check zip-launch-main-check zip-deterministic-startup-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
@@ -924,6 +925,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodeSpecMath.spec_listed_symbol \
     --show ZipGraceChecksumBlock.FixedDecoderBeforeFill.fixed_decoder_reaches_fill_setup \
     --show ZipGraceChecksumBlock.FixedTableFirstFillCall.calls_fixed_distance_fill \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_fill_code \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_rows_on_widen \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillStart.starts_decoded_distance_fill \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillStart.widens_decoded_distance_seed \
     --show ZipGraceChecksumBlock.FixedTableFillFrame.enters_fixed_fill_frame \
     --show ZipGraceChecksumBlock.FixedTableFillEntry.prepares_fixed_table_fill \
     --show ZipGraceChecksumBlock.FixedFillWidenCall.calls_fixed_fill_widen_copy \
@@ -1392,6 +1397,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceMirSpawn.Captured.after_checked \
     --show ZipGraceMirSpawn.Captured.before_if_covered \
     --show ZipGraceMirSpawn.Captured.after_if_covered \
+    --show ZipGraceCompleteMir.Result.complete_units_checked \
+    --show ZipGraceCompleteMir.Result.optimized_mir_cannot_spawn \
+    --show ZipGraceCompleteMir.Result.optimized_mir_excludes_thread_service \
     --show Arm64Refinement.A64ExecStep.running_exec_step_at \
     --show Arm64Refinement.CheckedBody.checked_body \
     --show Arm64Refinement.Straight.checked_function \
