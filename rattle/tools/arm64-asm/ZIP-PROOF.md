@@ -350,10 +350,18 @@ byte-specific proofs and rerun the native tests on the new file.
    the original mapping address at offset 56, its requested length
    at offset 4,224, and flag 1 at offset 4,232. It restores the saved
    registers and returns the segment pointer to `rt_f54` at `0x42cd60`.
-   This proof assumes an aligned writable segment, a disjoint stack,
-   and the matching saved caller registers. Continuing from `rt_f54`
-   to the allocated page and table, and composing Huffman decoding,
-   remain open.
+   The composed process proof now follows the observed Grace retry
+   branch from the page constructor at `0x425c44` all the way back
+   to `rt_f54` at `0x42cd60`. It derives the saved caller words from
+   the linked prologue and preserves them through both mappings and
+   the intervening unmap. It assumes the stated fresh arena and
+   guarded stack, an admitted positive misaligned first placement,
+   and an admitted 2 MiB-aligned retry placement above the executable.
+   The page model supplies the writable segment and disjoint stack
+   for installation. The retained native trace had first base
+   `0xe041abca0000`, retry length `0x29fff0`, and aligned retry base
+   `0xe041abc00000`. Continuing from `rt_f54` to the allocated page
+   and table, and composing Huffman decoding, remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
