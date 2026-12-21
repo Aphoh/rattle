@@ -2220,9 +2220,17 @@ rank iteration with the distance table. The long-code Numbers
 proof also shares its control-flow and memory contract across the
 two descriptors. It checks the zero-extra branches and the
 bounded table read. The existing distance-table return replays
-through that lookup. The literal long-width insertion, table
-return, and decoder join remain open.
-[Shared literal and distance proof replay](zip-grace/replay.log)
+through that lookup.
+
+The literal table now returns at its native site `0x41e3bc` with
+the original `Filled` contract. It shares the ownership bridge,
+fresh and reused row insertion, long-width induction, and
+saved-register epilogue with the distance table. The two call
+theorems accept their respective native code fields and backed caller
+frames. The remaining join must derive these premises from the
+same reached dynamic header and carry both returned tables into
+the decoder.
+[Dynamic table return replay](zip-grace/replay.log)
 
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned

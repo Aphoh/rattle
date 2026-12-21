@@ -81,12 +81,14 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-distance-width-loop
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-distance-fill-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-distance-fill-reused-table-and-native-code.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-literal-fill-and-long-numbers.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-literal-table-return.patch"
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongRankGate\npub mod LongRankWord\npub mod LongWidthAdvance\npub mod LongRankControl\npub mod LongRootChoice\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceRankStep\npub mod LongDistanceWidthLoop\npub mod LongDistanceAllWidths\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod ShortDistanceSlotBridge\npub mod InitialDistanceCodecTable\npub mod LongDistanceEnter\npub mod DecodedDistanceComplete\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedCanonicalCode\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedLiteralShortFill\npub mod LongNumbersCheck\npub mod LongNumbersRun\npub mod FixedFillEntryContract\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DecodedCodecFillReturn\npub mod DecodedLiteralComplete\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1029,6 +1031,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LongNumbersCheck.checked_long_numbers_symbol \
     --show ZipGraceChecksumBlock.LongNumbersRun.loads_long_numbers \
     --show ZipGraceChecksumBlock.FixedFillEntryContract.fixed_codec_entry_totals \
+    --show ZipGraceChecksumBlock.DecodedLiteralComplete.fills_decoded_literal_table_from_native_code \
+    --show ZipGraceChecksumBlock.DecodedCodecFillReturn.returns_after_decoded_short_root \
+    --show ZipGraceChecksumBlock.InitialDistanceCodecTable.obtains_initial_native_codec_ownership \
+    --show ZipGraceChecksumBlock.ResolvedLongDistanceInsert.inserts_resolved_long_codec_row \
+    --show ZipGraceChecksumBlock.LongFillFreshDistanceInsert.allocates_then_inserts_valid_long_codec \
+    --show ZipGraceChecksumBlock.LongDistanceReuseRun.reuses_then_inserts_valid_long_codec \
+    --show ZipGraceChecksumBlock.LongDistanceAllWidths.fills_codec_long_widths \
+    --show ZipGraceChecksumBlock.LongDistanceAllWidths.native_codec_long_widths_satisfy_filled \
     --show ZipGraceChecksumBlock.LongDistanceFixtureExtras.loads_fixture_long_distance_extra \
     --show ZipGraceChecksumBlock.LongDistanceFixtureChain.fixture_reuses_then_writes_second_distance \
     --show ZipGraceChecksumBlock.LongFillReplicaGate.exits_empty_long_replica_loop \
