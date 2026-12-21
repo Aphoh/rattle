@@ -919,8 +919,11 @@ empty long-code ranges, and restores the caller's stack and saved registers
 on return from `Table::fill`. For the literal/length and distance tables, the
 root memory represents `filled_words` at width eleven. A companion proof
 shows that every root entry carries its unique upstream `At` symbol and exact
-packed fields, with no sentinel in either fixed alphabet. The connected
-`Tables::set` caller and remainder of the decoder are still open.
+packed fields, with no sentinel in either fixed alphabet. The decoder theorem composes the two fills and exits `Tables::set` successfully
+at `0x419808` starting from the constructor continuation at `0x419798`. It
+establishes both exact root tables, the saved heap pair, and the caller's
+frame under explicit memory and linked extra-bit premises. The subsequent
+decoder execution and connection to launch remain open.
 
 ## Saved return addresses and thread exclusion
 
