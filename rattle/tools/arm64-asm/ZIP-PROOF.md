@@ -196,7 +196,11 @@ byte-specific proofs and rerun the native tests on the new file.
    byte from the supplied input buffer. A second proof starts with
    the assembled word and the empty reservoir and checks the exact
    reservoir, bit count and cursor stored at refill completion. The
-   byte assembly and shorter input path still need to be connected. The
+   eight-byte assembly still needs to be connected. For zero to seven
+   remaining bytes, the linked branch builds the three-word reader on
+   the stack and calls `rt_f14` with the captured source, input limit,
+   and return buffer. The helper execution and return still need to be
+   connected. The
    linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

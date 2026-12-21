@@ -370,4 +370,7 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredRefillEntry.prepares_fast_refill \
     --show ZipGraceChecksumBlock.StoredRefillEntry.reads_fast_refill_first_byte \
     --show ZipGraceChecksumBlock.StoredRefillEntry.commits_empty_fast_refill \
+    --show ZipGraceChecksumBlock.StoredRefillEntry.takes_short_refill \
+    --show ZipGraceChecksumBlock.StoredRefillShort.calls_short_refill \
+    --show ZipGraceChecksumBlock.StoredRefillShort.enters_short_refill \
     "$ANTT_CACHE_DIR"
