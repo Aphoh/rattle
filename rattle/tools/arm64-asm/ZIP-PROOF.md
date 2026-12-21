@@ -346,7 +346,11 @@ byte-specific proofs and rerun the native tests on the new file.
    that stays nonzero. It also requires the stated metadata, stack,
    and nonoverlap premises at the reached states. Establishing those
    premises from real allocation history and verifying the other
-   small-release outcomes remain open.
+   small-release outcomes remain open. The same verified local
+   path now composes with either native vector destructor in main
+   and hands back the caller state required by the process exit
+   continuation. That connection assumes the allocator writes
+   spare the executable and the surviving main frame.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
