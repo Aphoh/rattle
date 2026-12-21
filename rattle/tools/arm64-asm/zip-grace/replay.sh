@@ -573,6 +573,15 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedSweep.sweeps_empty_arena \
     --show ZipGraceChecksumBlock.FixedGain.first_gain \
     --show ZipGraceChecksumBlock.FixedPageSweepFlow.allocator_sweeps_first_arena \
+    --show ZipGraceChecksumBlock.FixedPageRefillCall.calls_first_page_constructor \
+    --show ZipGraceChecksumBlock.FixedMediumRoute.calls_medium \
+    --show ZipGraceChecksumBlock.FixedMediumMapCall.calls_medium_segment_mapper \
+    --show ZipGraceChecksumBlock.FixedSegmentMapCall.calls_segment_mmap \
+    --show ZipGraceChecksumBlock.FixedMediumMmap.reaches_medium_mmap \
+    --show ZipGraceChecksumBlock.FixedMediumMmap.process_medium_map_success \
+    --show ZipGraceChecksumBlock.FixedMediumMmap.process_medium_map_refused \
+    --show ZipGraceChecksumBlock.FixedMediumMmapFlow.medium_mapping_request \
+    --show ZipGraceChecksumBlock.FixedFirstMediumMmap.first_page_reaches_mmap \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \

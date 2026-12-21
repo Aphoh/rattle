@@ -323,8 +323,17 @@ byte-specific proofs and rerun the native tests on the new file.
    follows the linked sweep call and checks all 97 empty-bin iterations.
    Under the fresh arena counter and empty spare-page premises it
    increments the gain and sweep counters, resets the interval to eight,
-   and returns to the allocator at `0x422534`. The next allocation call
-   for the bin, table population, and Huffman decoding remain open.
+   and returns to the allocator at `0x422534`. The next linked call
+   enters the page constructor at `0x425c44` with the arena, bin 87,
+   and the pending-page flag. From that entry, a separate theorem
+   follows the first medium-page path through the empty spare slot
+   to the actual `mmap` syscall at `0x410b50`. Its request is
+   `0x1ffff0` bytes, which maps 2 MiB with 64 KiB pages. The proof
+   assumes guarded stack space, the stated fresh arena fields, and
+   a writable empty medium spare slot. It checks the modeled successful
+   reply for an admitted placement and the ENOMEM reply. The mapping
+   alignment and retry logic, allocation return, table population,
+   and Huffman decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
