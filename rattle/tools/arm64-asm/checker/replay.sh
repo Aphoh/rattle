@@ -449,6 +449,10 @@ ANTT
             printf '%s\n' 'pub mod MixedReachedInputRelease' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedInputRelease use reached_mixed_input_release' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedReachedInputRelease.reached_mixed_input_release
+            cp "$checker/fill-last/MixedMainSavedFromDecoder.antt" "$project/src/"
+            printf '%s\n' 'pub mod MixedMainSavedFromDecoder' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedMainSavedFromDecoder use caller_saved_from_reached_main_stack' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedMainSavedFromDecoder.caller_saved_from_reached_main_stack
             cp "$checker/fill-last/MixedLaunchSerial.antt" "$project/src/"
             printf '\npub mod MixedLaunchSerial\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedLaunchSerial use serial_mixed_launch_through_input' >> "$project/src/CheckerAudit.antt"
@@ -523,6 +527,29 @@ ANTT
             done
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedColdExitFromReturnSource use cold_output_exits_with_native_return_and_quiet_output' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedColdExitFromReturnSource.cold_output_exits_with_native_return_and_quiet_output
+            mkdir "$work/output-page"
+            for module in FixedSymbolsFastShortExample MixedColdExitFromReturnSource MixedReachedWarmExit MixedStoredJoin \
+                MixedWarmConstructorAdapter MixedWarmToExit MixedWarmUnlinkExit; do
+                cp "$project/src/$module.antt" "$work/output-page/"
+            done
+            patch --batch --forward -F0 -p0 -d "$work/output-page" < "$checker/mixed-output-page.patch"
+            for proof in "$work/output-page/"*.antt; do
+                mv "$proof" "$project/src/$(basename "$proof")"
+            done
+            cp "$checker/fill-last/MixedFooterOutputPage.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedFooterOutputPage" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedFooterOutputPage use transports_cold_output_page' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedFooterOutputPage.transports_cold_output_page
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedFooterOutputPage use cold_output_keeps_quiet_page' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedFooterOutputPage.cold_output_keeps_quiet_page
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedColdExitFromReturnSource use cold_output_exits_with_cold_output_page' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedColdExitFromReturnSource.cold_output_exits_with_cold_output_page
+            mkdir "$work/output-page-origin"
+            cp "$project/src/MixedColdExitFromReturnSource.antt" "$work/output-page-origin/"
+            patch --batch --forward -F0 -p0 -d "$work/output-page-origin" < "$checker/mixed-output-page-origin.patch"
+            mv "$work/output-page-origin/MixedColdExitFromReturnSource.antt" "$project/src/"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedColdExitFromReturnSource use cold_output_exits_with_native_output_page' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedColdExitFromReturnSource.cold_output_exits_with_native_output_page
         fi
         ;;
     table:0:0)

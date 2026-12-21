@@ -3,12 +3,13 @@
 set -eu
 
 prepare_only=0
-if [ "${1:-}" = --prepare-only ]; then
-    prepare_only=1
-    shift
-fi
+kernel_only=0
+case "${1:-}" in
+    --prepare-only) prepare_only=1; shift ;;
+    --kernel-only) kernel_only=1; shift ;;
+esac
 if [ "$#" -ne 2 ]; then
-    echo "Usage: sh $0 [--prepare-only] PR30_SOURCE_DIRECTORY DECOMPRESS_ELF" >&2
+    echo "Usage: sh $0 [--prepare-only | --kernel-only] PR30_SOURCE_DIRECTORY DECOMPRESS_ELF" >&2
     exit 2
 fi
 
@@ -134,6 +135,13 @@ for project in refinement zip-argv-memory-check zip-tls-check zip-startup-return
         antt check -j "$jobs" src
     )
 done
+# The named audit can hit the kernel's proof-term display limit after acceptance.
+# This mode checks the same object cache without rendering terms.
+if [ "$kernel_only" -eq 1 ]; then
+    antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string "$cache"
+    exit 0
+fi
+
 antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceMainMirPrefix.Process.process_with_source \
     --show ZipGraceAllocatorMir.Pair.process_launch_paired_allocator_return \
@@ -947,6 +955,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenMixedExit.mixed_dynamic_lengths_call_literal_code_with_initial_backing \
     --show ZipGraceChecksumBlock.DynamicHclenFirstReaderEntry.sets_up_dynamic_hclen_length_loop_head \
     --show ZipGraceChecksumBlock.DynamicHclenSourceEntry.enters_dynamic_length_loop_from_hclen_fill \
+    --show ZipGraceChecksumBlock.DynamicHclenShortBacking.carries_hclen_wire_memory \
+    --show ZipGraceChecksumBlock.DynamicHclenShortBacking.short_hclen_backing_from_wire \
+    --show ZipGraceChecksumBlock.DynamicHclenMixedLengthLoop.runs_framed_mixed_hclen_length_loop \
+    --show ZipGraceChecksumBlock.DynamicHclenMixedExit.framed_dynamic_lengths_call_literal_code_with_initial_backing \
+    --show ZipGraceChecksumBlock.DynamicHclenSourceHandoff.runs_dynamic_hclen_from_fill_to_literal_code \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.successful_codec_admits_hclen_symbol \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.hands_off_short_hclen_length_iteration \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.finishes_hclen_length_loop \
@@ -1298,6 +1311,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceProcessStartup.pure_lift_no_attempts \
     --show ZipGraceProcessStartup.startup_lift_no_attempts \
     --show ZipGraceProcessStartup.probe_loop_no_attempts \
+    --show ZipGraceChecksumBlock.MixedColdInitial.launch_cold_root_no_attempts \
+    --show ZipGraceChecksumBlock.MixedReservedLaunch.launch_cold_output_no_attempts \
+    --show ZipGraceChecksumBlock.MixedReservedLaunch.launch_warm_entry_no_attempts \
+    --show ZipGraceChecksumBlock.MixedWarmLaunchResources.cold_output_saved_main_link \
+    --show ZipGraceHeapMapFrame.DecoderBudget.from_main_reserving_in_stack \
+    --show ZipGraceHeapMapAny.Path.arbitrary_map_body_returns_stack_outside_scratch \
+    --show ZipGraceReadArgs.Decode.enters_decoder_with_saved_input \
     --show ZipGraceHeapMapFrame.DecoderBudget.initial_request_in_stack_no_attempts \
     --show ZipGraceEarlyPrefix.launch_main_no_attempts \
     --show ZipGraceEarlyPrefix.launch_first_call_no_attempts \

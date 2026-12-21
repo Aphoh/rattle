@@ -1631,28 +1631,37 @@ axiom-free audits. Both checked the same fixed ELF used for the native
 Grace fixtures. Whole-program thread exclusion and the full
 decompression contract remain open.
 
-## Native return frame and first mmap events
+## Native cold mapping and warm entry
 
-The main replay now rules out both successful and refused clone attempts
-on the constructed path from ELF launch through startup and main's first
-mmap request or startup trap. This extends the event-level result to
-the mmap boundary. Whole-program thread exclusion remains open.
+The checked startup and input path now carries its event proof through
+the original input mmap, the short read and EOF, and decoder entry.
+The cold path then accounts for both direct and adjusted arena and
+output mappings, including the unmaps on the adjusted route. Both
+successful and refused clone attempts are excluded through the reached
+warm allocator entry at `0x4221a0`, or through the earlier startup trap.
+This result covers the execution constructed under the launch, stack,
+and placement premises.
 
-The dynamic HCLEN driver takes its initial 324 zero bytes and saved
-counts from the linked `Table::fill` entry, with the native wide and
-short stack bounds. Short-refill backing at each call remains a premise
-in this replay.
+The optional mixed proof derives the main caller link from the actual
+linked stack stores and preserves it through the cold allocation. It
+also derives output-page fields from the cold allocation and transports
+them through the warm allocation, first literal, and stored copy.
+The callback for the final output cleanup supplies only thread-pointer
+preservation there. The pre-copy allocator facts and other caller
+facts remain explicit.
 
-The optional mixed fixture proof derives more of the native return frame
-from the original launch. It carries the high caller stack from the
-actual cold output allocation and constructs the input-release facts
-from its reached input header, cache slot, and writable cache band.
-The post-stdout output release uses reached gate, list, and retire
-conditions. It still requires thread-pointer preservation and first
-output-page facts at that point. The initial allocator, host I/O, and
-remaining saved caller words are explicit premises.
+The dynamic length driver now derives the native source array and
+short-reader backing from the checked `Table::fill` handoff, under the
+readable payload and separation premises. It reaches the linked
+literal `Code::set` call.
 
-The isolated main replay accepted 125,231 items and 1,272 named
-axiom-free audits. The optional mixed and thread replay accepted 111,250
-items and 99 named axiom-free audits. Both used the same fixed ELF as
-the Grace run.
+The main replay accepted 125,533 items and 1,284 named axiom-free audits.
+The optional replay on the GCP AMD64 worker accepted 111,532 items and
+104 named axiom-free audits. Both used the same pinned ELF as the native
+Grace fixtures.
+
+Both kernels accepted the named audit. AnTT reported that several
+auxiliary proof terms exceeded its display limit and emitted their
+hashes. A second replay of the exact same object cache with term
+display disabled passed with exit status zero. Use `--kernel-only`
+for the replay without term display.

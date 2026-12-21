@@ -1,6 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Preserve the native first allocator's empty slot and initialized writable
 -- words through the input mapping, read, EOF and decoder preparation.
+from ZipGraceProcessStartup.CloneEvents use NoCloneAttempts, append_no_attempts
+from ZipGraceChecksumBlock.MixedDecoderBudget use backed_request_enters_mixed_decoder_stack_and_link
+from ZipGraceChecksumBlock.MixedInputBacking use mapped_allocator_from_input_with_events
+from ZipGraceHeapMapFrame.DecoderBudget use initial_request_in_stack_no_attempts
 from AArch64.Linux.Abi use k64, pageBytes, sysinfo_size
 from AArch64.Proofs.Mem use Outside
 from AArch64.Linux.Facts use read64_agree
@@ -28,8 +32,7 @@ from ZipGraceChecksumBlock.FixedMediumMapCall use medium_spare
 from ZipGraceChecksumBlock.FixedPageSweepCall use spare_page
 from ZipGraceChecksumBlock.KeepSwap use slot_address
 from ZipGraceChecksumBlock.MixedColdBudget use ColdBudget, ColdReached, Placement, Reaches, ShortBudget, classify_launch, cold_stack_at_allocator
-from ZipGraceChecksumBlock.MixedDecoderBudget use backed_request_enters_mixed_decoder_stack_low
-from ZipGraceChecksumBlock.MixedInputBacking use MappedAllocatorCall, mapped_allocator_from_input
+from ZipGraceChecksumBlock.MixedInputBacking use MappedAllocatorCall
 from ZipGraceProcessStartup use launch_mask
 from ZipGraceHeapMapAny.Placement use admitted_alignment
 from ZipGraceHeapMapAny.Success use input_end
@@ -117,7 +120,7 @@ pub restrict_reserved_caller :
     ReservedCaller extra s top → ReservedCaller smaller s top
 unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
 restrict_reserved_caller extra smaller shrinks s top reserve = record {
-    aligned = reserve.aligned; room = omega reserve.room; upper = reserve.upper; caller = reserve.caller; guard = omega reserve.guard;
+    aligned = reserve.aligned; room = omega reserve.room; upper = reserve.upper; main_link = reserve.main_link; caller = reserve.caller; guard = omega reserve.guard;
     writable = λ i small.
         let offset = extra - smaller + i in
         let same : top - (3968 + smaller) # 64 + i # 64 ≡ top - (3968 + extra) # 64 + offset # 64 =
@@ -129,6 +132,7 @@ pub record ColdRootReserve (extra : ℕ) (s : LinuxState) (input : Bits 64) : Ty
     pub aligned : toNat s.sp % 16 ≡ 0
     pub room : 0x490000 + extra ≤ toNat s.sp
     pub upper : toNat s.sp + 6368 ≤ 2 ^ 48
+    pub main_link : Mem-read64 s.mem (s.sp + 3968 # 64 + 2392 # 64) ≡ 0x410034 # 64
     pub caller : (i : ℕ) → i < 2400 → Mem-perm s.mem (s.sp + 3968 # 64 + i # 64) ≡ some Perm-rw
     pub guard : toNat (s.regs (28 # 5)) + extra ≤ toNat s.sp
     pub writable : (i : ℕ) → i < extra → Mem-perm s.mem (s.sp - extra # 64 + i # 64) ≡ some Perm-rw
@@ -140,11 +144,12 @@ pub cold_root_stack_reserve :
     (l : Launch) → (s input before call : LinuxState) → (top a : Bits 64) →
     ReservedCaller extra s top → Free s a request_bytes →
     MappedAllocatorCall l input before call (a + 64 # 64) →
+    Mem-read64 input.mem (top + 2392 # 64) ≡ 0x410034 # 64 →
     input.sp ≡ top → input.regs (28 # 5) ≡ s.regs (28 # 5) →
     ((p : Bits 64) → Mem-perm s.mem p ≡ some Perm-rw → Mem-perm input.mem p ≡ some Perm-rw) →
     ColdRootReserve extra call (a + 64 # 64)
 unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
-cold_root_stack_reserve extra fits l s input before call top a reserve free done sp guard kept =
+cold_root_stack_reserve extra fits l s input before call top a reserve free done input_link sp guard kept =
     let base = a + 64 # 64 in
     let addr = done.saved.stack ∙ ap (λ p. p - 3968 # 64) sp in
     let bound = BitVec.toNat_lt top in
@@ -158,6 +163,10 @@ cold_root_stack_reserve extra fits l s input before call top a reserve free done
         aligned = grind only (ap toNat addr, reserve.room, reserve.aligned, bound);
         room = grind only (ap toNat addr, reserve.room, bound);
         upper = grind only (ap toNat addr, reserve.room, reserve.upper, bound);
+        main_link = ap (λ p. Mem-read64 call.mem (p + 2392 # 64)) main_stack ∙
+            read64_agree call.mem input.mem (top + 2392 # 64) (λ i small.
+                let saved = top + 2392 # 64 + i # 64 in
+                done.saved.outside_cells saved (grind only (ap toNat sp, reserve.room, reserve.upper, small, bound))) ∙ input_link;
         caller = λ i small. done.saved.permissions _ ∙ kept _
             (ap (λ p. Mem-perm s.mem (p + i # 64)) main_stack ∙ reserve.caller i small);
         guard = grind only (ap toNat (done.saved.guard ∙ guard), ap toNat addr, reserve.guard, reserve.room, bound);
@@ -173,36 +182,47 @@ cold_root_stack_reserve extra fits l s input before call top a reserve free done
         ];
     }
 
+pub launch_positions_cold_allocator_reserving_with_events :
+    (extra : ℕ) → 6128 ≤ extra → extra + 6368 ≤ request_bytes →
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
+    LaunchStackExtent l extra → LaunchAllowance extra l ok sysinfo size → InitialPlacement l →
+    (outcome : Reaches l (λ out. ((at : Positioned l out) × ColdRootReserve extra out at.0.0.3) ⊎ StartupTrap out)) × NoCloneAttempts outcome.1
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+launch_positions_cold_allocator_reserving_with_events extra large fits l ok sysinfo size extent budget place =
+    let request = launch_prepares_initial_request_in_stack extra l ok sysinfo size extent budget in
+    let s = request.0 in let events = request.1 in let prefix = request.2 in let expected = request.3 in
+    let first = initial_request_in_stack_no_attempts extra l ok sysinfo size extent budget in
+    elim expected [
+      inr trapped ↦ ((s, events, prefix, inr trapped), first)
+    | inl ready ↦
+        let (a, free) = place s ready.0 events prefix in
+        let top = s.sp + frame_size # 64 in
+        let decoder = decoder_from_reserve extra s top ready.1 in
+        let ((entry, input, middle, path, backed, sp, limit, kept, low, next_tp), entry_events, main_link) =
+            backed_request_enters_mixed_decoder_stack_and_link l ok s a ready.0 decoder free in
+        let base = a + 64 # 64 in
+        let ((before, out, suffix, tail, call), before_events) =
+            mapped_allocator_from_input_with_events l ok entry input base backed.at backed.bytes backed.text backed.header
+                backed.permissions backed.stack backed.placement in
+        let reserved = restrict_reserved_caller extra 6128 large s top ready.1 in
+        let cold = cold_stack_at_allocator l s entry input before out top a reserved free backed call sp limit kept in
+        let deep = cold_root_stack_reserve extra fits l s input before out top a ready.1 free call main_link sp limit kept in
+        let heap = move_initial_heap l s input ready.2 next_tp low in
+        let initial = move_initial_heap l input out heap call.saved.tp (λ b hi _. call.saved.outside_cells b
+            (grind only (hi, ap toNat call.saved.stack, cold.stack.room, BitVec.toNat_lt input.sp))) in
+        ((out, events ++ (middle ++ suffix), procSteps_trans prefix (procSteps_trans path tail),
+            inl ((((entry, input, before, base, cold), cold_words_at_call l ok out initial),
+                grind only (free.1, admitted_alignment s a ready.0.frame.page free)), deep)), append_no_attempts
+                    first (append_no_attempts entry_events before_events))
+    ]
+
 pub launch_positions_cold_allocator_reserving :
     (extra : ℕ) → 6128 ≤ extra → extra + 6368 ≤ request_bytes →
     (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
     LaunchStackExtent l extra → LaunchAllowance extra l ok sysinfo size → InitialPlacement l →
     Reaches l (λ out. ((at : Positioned l out) × ColdRootReserve extra out at.0.0.3) ⊎ StartupTrap out)
-unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
 launch_positions_cold_allocator_reserving extra large fits l ok sysinfo size extent budget place =
-    let (s, events, prefix, expected) = launch_prepares_initial_request_in_stack extra l ok sysinfo size extent budget in
-    elim expected [
-      inr trapped ↦ (s, events, prefix, inr trapped)
-    | inl ready ↦
-        let (a, free) = place s ready.0 events prefix in
-        let top = s.sp + frame_size # 64 in
-        let decoder = decoder_from_reserve extra s top ready.1 in
-        let (entry, input, middle, path, backed, sp, limit, kept, low, next_tp) =
-            backed_request_enters_mixed_decoder_stack_low l ok s a ready.0 decoder free in
-        let base = a + 64 # 64 in
-        let (before, out, suffix, tail, call) =
-            mapped_allocator_from_input l ok entry input base backed.at backed.bytes backed.text backed.header
-                backed.permissions backed.stack backed.placement in
-        let reserved = restrict_reserved_caller extra 6128 large s top ready.1 in
-        let cold = cold_stack_at_allocator l s entry input before out top a reserved free backed call sp limit kept in
-        let deep = cold_root_stack_reserve extra fits l s input before out top a ready.1 free call sp limit kept in
-        let heap = move_initial_heap l s input ready.2 next_tp low in
-        let initial = move_initial_heap l input out heap call.saved.tp (λ b hi _. call.saved.outside_cells b
-            (grind only (hi, ap toNat call.saved.stack, cold.stack.room, BitVec.toNat_lt input.sp))) in
-        (out, events ++ (middle ++ suffix), procSteps_trans prefix (procSteps_trans path tail),
-            inl ((((entry, input, before, base, cold), cold_words_at_call l ok out initial),
-                grind only (free.1, admitted_alignment s a ready.0.frame.page free)), deep))
-    ]
+    (launch_positions_cold_allocator_reserving_with_events extra large fits l ok sysinfo size extent budget place).0
 
 pub launch_positions_cold_allocator :
     (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
@@ -233,3 +253,15 @@ pub launch_classifies_cold_initialization :
 launch_classifies_cold_initialization l ok sysinfo size place =
     classify_launch 6128 l ok sysinfo size (Initialized l)
         (λ budget. launch_initializes_cold_allocator l ok sysinfo size budget place)
+
+-- This is the same event list as the reserved launch, including the startup trap.
+-- A successful input mapping uses its actual svcEvent. Both reads use exact
+-- call and return events, and the decoder prefix is a pure running lift.
+pub launch_cold_root_no_attempts :
+    (extra : ℕ) → (large : 6128 ≤ extra) → (fits : extra + 6368 ≤ request_bytes) →
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
+    (extent : LaunchStackExtent l extra) → (budget : LaunchAllowance extra l ok sysinfo size) → (place : InitialPlacement l) →
+    NoCloneAttempts (launch_positions_cold_allocator_reserving extra large fits l ok sysinfo size extent budget place).1
+unfolding launch_positions_cold_allocator_reserving
+launch_cold_root_no_attempts extra large fits l ok sysinfo size extent budget place =
+    (launch_positions_cold_allocator_reserving_with_events extra large fits l ok sysinfo size extent budget place).1
