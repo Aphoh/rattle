@@ -272,4 +272,14 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceExit.process_exits_from_main \
     --show ZipGraceChecksumBlock.LargeGiveBack.large_give_back_calls_keep \
     --show ZipGraceChecksumBlock.GiveBackExit.returns_from_give_back \
+    --show ZipGraceChecksumBlock.KeepSwap.prepares_swap \
+    --show ZipGraceChecksumBlock.KeepSwap.swaps_cache_word \
+    --show ZipGraceChecksumBlock.KeepScan.scans_one_cell \
+    --show ZipGraceChecksumBlock.KeepAdvance.advances_scan \
+    --show ZipGraceChecksumBlock.KeepLoop.steps_cache_loop \
+    --show ZipGraceChecksumBlock.KeepLoop.runs_cache_scan \
+    --show ZipGraceChecksumBlock.KeepLoop.cache_scan_preserves \
+    --show ZipGraceChecksumBlock.KeepEviction.selects_eviction \
+    --show ZipGraceChecksumBlock.KeepExit.returns_from_keep \
+    --show ZipGraceChecksumBlock.KeepNoEviction.returns_after_cache_insert \
     "$ANTT_CACHE_DIR"

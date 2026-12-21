@@ -257,8 +257,16 @@ byte-specific proofs and rerun the native tests on the new file.
    byte alignment. For capacities above 0x3f000 the checked
    deallocator prefix calls `rt_f3` with that exact pointer and
    capacity. Its checked epilogue restores the saved registers and
-   returns to the original caller once `rt_f3` returns. A separate
-   process proof follows the saved status
+   returns to the original caller once `rt_f3` returns. The
+   `rt_f3` cache scan has a proof for any admitted start and end
+   index. Each in-range atomic swap writes the incoming pointer and
+   carries the exact displaced pointer to the next iteration. The
+   proof preserves all permissions and every cell outside the cache
+   table. When the final carried pointer is zero, the native keep
+   return restores the saved registers without a syscall. Establishing
+   the initial scan indices from allocation metadata and following a
+   remaining displaced pointer through unmapping are separate steps.
+   A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
    the cleanup calls have returned with the saved main frame intact.
