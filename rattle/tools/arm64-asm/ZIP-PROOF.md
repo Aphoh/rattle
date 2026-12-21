@@ -409,10 +409,14 @@ byte-specific proofs and rerun the native tests on the new file.
    store. Next it preserves the used/page-count words (one and
    four), checks the classification branches, increments the
    four-page unfilled counter, and selects the unfilled queue
-   path at `0x42d2b8`. A separate native theorem checks the
-   empty queue head load under its frame and emptiness premises.
-   Queue insertion, allocation return, whole-process thread
-   exclusion and Huffman composition remain open.
+   path at `0x42d2b8`. The composed proof derives the initially
+   empty queue head from the arena, then checks the two segment
+   links and the queue head store through `0x42d334`. The
+   attachment epilogue is checked separately with its explicit
+   saved-register and stack premises. Page-owner assignment,
+   page-bin insertion, the connection to the attachment return,
+   whole-process thread exclusion and Huffman composition remain
+   open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
