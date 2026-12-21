@@ -555,4 +555,10 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedFallbackMiss.calls_table_bin_allocator \
     --show ZipGraceChecksumBlock.FixedFallbackFlow.process_first_arena_dispatches_page \
     --show ZipGraceChecksumBlock.FixedPageEntry.enters_large_page_allocator \
+    --show ZipGraceChecksumBlock.FixedEmptyDrain.drains_empty_delayed_list \
+    --show ZipGraceChecksumBlock.FixedPageDrainCall.empty_page_calls_drain \
+    --show ZipGraceChecksumBlock.FixedPageDrainFlow.drains_then_checks_empty_bin \
+    --show ZipGraceChecksumBlock.FixedEmptyPageSearch.searches_empty_page_bin \
+    --show ZipGraceChecksumBlock.FixedPageBinMiss.returns_page_miss \
+    --show ZipGraceChecksumBlock.FixedPageEntryMiss.allocator_enters_and_misses \
     "$ANTT_CACHE_DIR"

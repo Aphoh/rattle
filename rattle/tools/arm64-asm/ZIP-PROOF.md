@@ -313,7 +313,13 @@ byte-specific proofs and rerun the native tests on the new file.
    The composed singleton path preserves the caller's size and
    alignment, reads the initially empty bin, and reaches the actual
    page allocator call with the arena pointer and bin 87. Its
-   guarded prologue selects the large-bin case. Obtaining a block
+   guarded prologue selects the large-bin case. A further proof follows
+   the linked page allocator from its real entry through draining the
+   empty delayed list, calling the bin 87 search, and returning from that
+   search with a null page at `0x4223f8`. It assumes a writable, guarded
+   768-byte stack, a disjoint writable arena, and the three empty words
+   used by this path. It preserves the arena pointer, bin, stack limit,
+   and the pending-page flag on the way to the sweep. Obtaining a block
    for that bin, populating the Huffman tables and decoding Huffman
    blocks remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
