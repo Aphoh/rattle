@@ -245,7 +245,11 @@ byte-specific proofs and rerun the native tests on the new file.
    table constructor and nested empty-table builder. It checks the two
    stack guards and proves that all five scratch arrays used by
    `Code::new` are zeroed by the linked repeat routine. Each fill
-   preserves the arrays initialized before it. The proof takes
+   preserves the arrays initialized before it. The replay re-quotes
+   the actual optimized `Table::new` MIR, executes its initial five
+   assignments in the Rattle denotation, and proves that every byte
+   of those locals agrees with the corresponding native stack bytes.
+   The proof takes
    writable stack space and stack-limit bounds for both frames as
    premises. Copying these arrays into the final table representation
    and populating the decoding tables remain open.
