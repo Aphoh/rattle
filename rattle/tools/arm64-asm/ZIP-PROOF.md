@@ -1187,3 +1187,29 @@ native symbols return. It uses the actual wide and short cursor
 guards and derives the exact short readable suffix from the source
 memory. The helper stack and the underlying buffer geometry remain
 explicit premises.
+
+### Coded stdout drain and exit, and the local fixed table release
+
+From the final native cleanup join, the coded-trailer result now
+feeds the existing stdout drain, output/input release and process
+exit contracts. The proof carries the exact output bytes to the
+drain and the linked exit code under the recorded valid checksum,
+caller frame, modeled host and release premises. The separate
+fixed literal output adapter derives its exact checksum slice from
+the native emitted bytes and the table-release preservation
+interface.
+
+The native local fixed table release now checks allocation metadata
+and owner equality at the linked acquire load, computes the exact
+bin, pushes the freed block, and decrements the page's live count.
+When the count stays positive it reaches the real cleanup join.
+For zero it checks the linked retire call target, arguments and
+return address. The retire body and linking all release outcomes
+remain open.
+
+The dynamic code-builder reuses the positive-length code setup and
+array copy. The theorem instantiates these helpers for the 19 HCLEN
+lengths, sets the native symbol count and initializes the listing
+scratch and counters. A generic native listing-count step covers
+each three-bit length at an admitted loaded entry. The complete
+dynamic listing, measurement, sort and table population remain open.

@@ -759,6 +759,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodeLengthCopyCall.code_set_copies_linked_fixed_lengths \
     --show ZipGraceChecksumBlock.FixedCodeSymbolCount.stores_code_symbol_count \
     --show ZipGraceChecksumBlock.FixedCodedScratch.initializes_coded_array_and_loop_counters \
+    --show ZipGraceChecksumBlock.FixedCodeLengthCopyCall.code_set_calls_slice_copy \
+    --show ZipGraceChecksumBlock.FixedCodeLengthCopyCall.code_set_copies_slice \
+    --show ZipGraceChecksumBlock.DynamicCodeSetListingInput.copies_dynamic_code_lengths \
+    --show ZipGraceChecksumBlock.DynamicCodeSetListingInput.prepares_dynamic_code_listing \
+    --show ZipGraceChecksumBlock.DynamicCodeListingCount.advances_listing_after_length_load \
     --show ZipGraceChecksumBlock.FixedCodedScratch.code_set_prepares_fixed_symbol_listing \
     --show ZipGraceChecksumBlock.FixedCodeListIteration.lists_one_fixed_symbol \
     --show ZipGraceChecksumBlock.FixedCodeListing.extends_fixed_symbol_list \
@@ -1020,6 +1025,16 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecoderTrailerPack.initializes_coded_checksum_from_cleanup \
     --show ZipGraceChecksumBlock.CodedDecoderReturn.process_returns_coded_output_after_cleanup \
     --show ZipGraceChecksumBlock.CodedDecoderReturn.process_requests_coded_stdout \
+    --show ZipGraceChecksumBlock.CodedDecoderReturn.prepares_coded_trailer \
+    --show ZipGraceChecksumBlock.DecoderDrain.drains_output_from_reader \
+    --show ZipGraceChecksumBlock.DecoderExit.exits_after_reader_trailer \
+    --show ZipGraceChecksumBlock.CodedDecoderExit.exits_after_coded_cleanup \
+    --show ZipGraceChecksumBlock.FixedLiteralOutput.length_of_wide_literals \
+    --show ZipGraceChecksumBlock.FixedLiteralOutput.fixed_literal_output_slice \
+    --show ZipGraceChecksumBlock.FixedLiteralOutput.writes_fixed_literal_output_after_release \
+    --show ZipGraceChecksumBlock.FixedLiteralOutput.exits_fixed_literal_output_after_release \
+    --show ZipGraceChecksumBlock.FixedTableReleaseLocal.prepares_fixed_local_release \
+    --show ZipGraceChecksumBlock.FixedTableReleasePush.pushes_fixed_table_and_dispatches \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

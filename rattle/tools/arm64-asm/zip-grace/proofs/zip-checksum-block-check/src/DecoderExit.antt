@@ -16,7 +16,7 @@ from std.List use List, ◌++◌, map
 from std.Option use some
 from std.Path use ap, sym, ◌≡◌, ◌∙◌
 from ZipGraceChecksumBlock.AdlerLoop use Slice
-from ZipGraceChecksumBlock.AdlerTrailerEntry use TrailerStack
+from ZipGraceChecksumBlock.AdlerTrailerEntry use TrailerReader, TrailerStack, aligned_trailer_reader
 from ZipGraceChecksumBlock.DecoderSuccessReturn use ReturnFrame
 from ZipGraceChecksumBlock.DecoderStdout use caller_top
 from ZipGraceChecksumBlock.MainStdoutLoop use DrainResult, StdoutHost
@@ -28,7 +28,7 @@ from ZipGraceMainEntry use TextIntact
 from AArch64.Linux.Facts use read64_agree
 from AArch64.Proofs.Mem use Outside, add_add
 from X86.Init use addBits, addNat, eqBits, ◌#◌, ◌+◌, ◌<◌, ◌≤◌, ◌==◌
-from ZipGraceChecksumBlock.DecoderDrain use DecoderCaller, DecodedCleanup, drains_decoded_output
+from ZipGraceChecksumBlock.DecoderDrain use DecoderCaller, DecodedCleanup, drains_output_from_reader
 from ZipGraceChecksumBlock.EnterBlock use block_base
 from ZipGraceChecksumBlock.MainCleanup use CleanupFrame
 from ZipGraceChecksumBlock.MainDropFinish use ReleasePair, finishes_after_stdout_with
@@ -79,6 +79,54 @@ pub record DecoderExit (q final : LinuxState) (code : Bits 8) : Type 0 where
     pub write_failure : q.pc ≡ 0x412c8c # 64 → code ≡ 1 # 8
     pub stdout : final.os.out ≡ q.os.out
 
+pub exits_after_reader_trailer :
+    (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → StdoutHost → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running →
+    (consumed produced output capacity result previous : Bits 64) → (bytes : List ℕ) → (words : CallWords) →
+    TrailerReader s consumed →
+    Mem-read64 s.mem (s.sp + 2552 # 64) ≡ produced →
+    TrailerStack s → TrailerAccess s consumed → Slice s output bytes →
+    ReturnFrame s result output capacity previous words →
+    toNat produced ≡ length bytes → toNat produced ≤ toNat capacity →
+    (capacity ≡ produced → previous ≡ produced) →
+    accepts_output s consumed bytes ≡ true →
+    ((i : ℕ) → i < length bytes → Outside (block_base s) (128 + 3860) (output + i # 64)) →
+    ((i : ℕ) → i < length bytes → Outside result 24 (output + i # 64)) →
+    words.x30 ≡ 0x412a7c # 64 → result ≡ caller_top s + 1552 # 64 →
+    (output == 0 # 64) ≡ false → toNat produced < 2 ^ 63 →
+    s.os.handlers SIGPIPE ≡ SIG_IGN → DecoderCaller s output produced →
+    (main_words : CallWords) → CallerSaved s words main_words → (in_ptr in_cap : Bits 64) →
+    Mem-read64 s.mem (caller_top s + 1520 # 64) ≡ in_ptr →
+    Mem-read64 s.mem (caller_top s + 1528 # 64) ≡ in_cap →
+    ReleasePair mask l output capacity in_ptr in_cap →
+    (q final : LinuxState) × (events : List KernelEvent) × (code : Bits 8) ×
+    ProcSteps (singleProcWith mask s) events (record (singleProcWith mask final) { status = Exited (zext 64 code) }) ×
+    (drain : DrainResult s q (map (λ b. b # 8) bytes)) × DecoderExit q final code
+exits_after_reader_trailer mask l ok host s text pc running consumed produced output capacity result previous bytes words
+    reader count stack access slice frame span within prior good free_stack free_result
+    link output_slot nonnull small ignored caller main_words saved in_ptr in_cap ip ic releases =
+    let (q, before, from_decoder, clean, drain) = drains_output_from_reader mask l ok host s text pc running
+        consumed produced output capacity result previous bytes words reader count stack access slice frame
+        span within prior good free_stack free_result link output_slot nonnull small ignored caller in
+    let ready = cleanup_saved_frame l s q output capacity words main_words saved clean in
+    let output_frame : CleanupFrame ZipGraceChecksumBlock.MainCleanup.output q output capacity = record {
+        aligned = ready.aligned; low = omega ready.room; roof = omega ready.roof;
+        stack = λ i short. ready.stack i (omega short);
+        pointer_word = clean.owned_pointer; capacity_word = clean.owned_capacity;
+    } in
+    let input_word = λ (i : ℕ) (bound : i + 8 ≤ 1552).
+        let base = caller_top s in
+        ap (λ at. Mem-read64 q.mem (at + i # 64)) clean.sp ∙
+        read64_agree q.mem s.mem (base + i # 64) (λ j short.
+            let address = add_add base i j in
+            ap q.mem.cells address ∙ clean.input_words (i + j) (omega (bound, short)) ∙ ap s.mem.cells (sym address)) in
+    let (final, after, code, finished, status, os) = finishes_after_stdout_with mask l ok q clean.text drain.running
+        main_words ready drain.remaining drain.cleanup output capacity in_ptr in_cap output_frame
+        (input_word 1520 omega ∙ ip) (input_word 1528 omega ∙ ic) releases in
+    (q, final, before ++ after, code, procSteps_trans from_decoder finished, drain, record {
+        success = status.0; write_failure = status.1; stdout = ap (λ state. state.out) os;
+    })
+
 pub exits_after_verified_trailer :
     (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → StdoutHost → (s : LinuxState) → TextIntact l s →
     s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running →
@@ -106,24 +154,6 @@ pub exits_after_verified_trailer :
 exits_after_verified_trailer mask l ok host s text pc running consumed produced output capacity result previous bytes words
     reservoir cursor count stack access slice frame span within prior good free_stack free_result
     link output_slot nonnull small ignored caller main_words saved in_ptr in_cap ip ic releases =
-    let (q, before, from_decoder, clean, drain) = drains_decoded_output mask l ok host s text pc running
-        consumed produced output capacity result previous bytes words reservoir cursor count stack access slice frame
-        span within prior good free_stack free_result link output_slot nonnull small ignored caller in
-    let ready = cleanup_saved_frame l s q output capacity words main_words saved clean in
-    let output_frame : CleanupFrame ZipGraceChecksumBlock.MainCleanup.output q output capacity = record {
-        aligned = ready.aligned; low = omega ready.room; roof = omega ready.roof;
-        stack = λ i short. ready.stack i (omega short);
-        pointer_word = clean.owned_pointer; capacity_word = clean.owned_capacity;
-    } in
-    let input_word = λ (i : ℕ) (bound : i + 8 ≤ 1552).
-        let base = caller_top s in
-        ap (λ at. Mem-read64 q.mem (at + i # 64)) clean.sp ∙
-        read64_agree q.mem s.mem (base + i # 64) (λ j short.
-            let address = add_add base i j in
-            ap q.mem.cells address ∙ clean.input_words (i + j) (omega (bound, short)) ∙ ap s.mem.cells (sym address)) in
-    let (final, after, code, finished, status, os) = finishes_after_stdout_with mask l ok q clean.text drain.running
-        main_words ready drain.remaining drain.cleanup output capacity in_ptr in_cap output_frame
-        (input_word 1520 omega ∙ ip) (input_word 1528 omega ∙ ic) releases in
-    (q, final, before ++ after, code, procSteps_trans from_decoder finished, drain, record {
-        success = status.0; write_failure = status.1; stdout = ap (λ state. state.out) os;
-    })
+    exits_after_reader_trailer mask l ok host s text pc running consumed produced output capacity result previous bytes words
+        (aligned_trailer_reader s consumed reservoir cursor) count stack access slice frame span within prior good free_stack free_result
+        link output_slot nonnull small ignored caller main_words saved in_ptr in_cap ip ic releases

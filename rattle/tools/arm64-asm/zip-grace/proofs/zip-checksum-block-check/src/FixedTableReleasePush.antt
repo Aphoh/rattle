@@ -1,0 +1,144 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Compose the local push, live-count decrement, and retirement dispatch.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-allPerm, Mem-canWrite, Mem-perm, Mem-read64, Mem-write64, Option-r, vmMetaUnit
+from AArch64.Proofs.Mem use Apart, Outside, add_add, allPerm_write64, canWrite_write64, outside_shift, perm_write64, read64_write64
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, eqBits, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
+from std.Bool use Bool, true
+from std.Path use ap, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.FixedTableReleaseRetire use dispatches_fixed_release_retire, fixed_release_next
+from ZipGraceChecksumBlock.FixedTableReleaseStores use FixedReleaseStoreAccess, FixedReleaseStored,
+    links_fixed_release_node, updates_fixed_release_head, decrements_fixed_release_count
+from ZipGraceChecksumBlock.SmallReleaseList use head_address
+from ZipGraceChecksumBlock.SmallReleaseCount use count_address
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceFirstAllocator.CallerFrame use cell_outside_write
+from ZipGraceMainEntry use TextIntact
+
+pub record FixedReleasePushInputs (s : LinuxState) (table cache bin old live_count : Bits 64) : Type 0 where
+    pub table_at : Mem-read64 s.mem (s.sp + 2472 # 64) ≡ table
+    pub cache_at : Mem-read64 s.mem (s.sp + 2480 # 64) ≡ cache
+    pub bin_at : Mem-read64 s.mem (s.sp + 2520 # 64) ≡ bin
+    pub old_at : Mem-read64 s.mem (head_address bin) ≡ old
+    pub count_at : Mem-read64 s.mem (count_address bin) ≡ live_count
+    pub positive : 0 < toNat live_count
+    pub node_rights : FixedReleaseStoreAccess s table
+    pub head_rights : FixedReleaseStoreAccess s (head_address bin)
+    pub count_rights : FixedReleaseStoreAccess s (count_address bin)
+    pub node_frame : Apart table 8 s.sp 2528
+    pub head_frame : Apart (head_address bin) 8 s.sp 2528
+    pub count_frame : Apart (count_address bin) 8 s.sp 2528
+    pub node_distinct : Outside (head_address bin) 8 table
+    pub count_distinct : (i : ℕ) → i < 8 →
+        Outside table 8 (count_address bin + i # 64) × Outside (head_address bin) 8 (count_address bin + i # 64)
+
+pub record FixedReleaseHeapUpdated (s q : LinuxState) (table cache bin old live_count : Bits 64) (empty : Bool) : Type 0 where
+    pub pc : q.pc ≡ fixed_release_next empty
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub mem : q.mem ≡ Mem-write64 (Mem-write64 (Mem-write64 s.mem table old) (head_address bin) table)
+        (count_address bin) (live_count - 1 # 64)
+    pub cache_arg : empty ≡ true → q.regs (0 # 5) ≡ cache
+    pub bin_arg : empty ≡ true → q.regs (1 # 5) ≡ bin
+    pub link : empty ≡ true → q.regs (30 # 5) ≡ 0x41b728 # 64
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub tp : q.tpidrEl0 ≡ s.tpidrEl0
+    pub os : q.os ≡ s.os
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub outside : (a : Bits 64) → Outside table 8 a → Outside (head_address bin) 8 a →
+        Outside (count_address bin) 8 a → q.mem.cells a ≡ s.mem.cells a
+
+moves_store_access : (s q : LinuxState) → (next written value a : Bits 64) →
+    FixedReleaseStored s q next written value → FixedReleaseStoreAccess s a → FixedReleaseStoreAccess q a
+moves_store_access s q next written value a stored access = record {
+    valid = access.valid;
+    read = ap (λ m. Mem-allPerm m Option-r a 8) stored.mem ∙ allPerm_write64 s.mem written value Option-r a 8 ∙ access.read;
+    write = ap (λ m. Mem-canWrite m a 8) stored.mem ∙ canWrite_write64 s.mem written value a 8 ∙ access.write;
+}
+
+stored_cells : (s q : LinuxState) → (next addr value a : Bits 64) →
+    FixedReleaseStored s q next addr value → Outside addr 8 a → q.mem.cells a ≡ s.mem.cells a
+stored_cells s q next addr value a stored apart =
+    ap (λ m. m.cells a) stored.mem ∙ cell_outside_write s.mem addr value a apart
+
+keeps_release_word : (s q : LinuxState) → (next addr value : Bits 64) → (off : ℕ) → off + 8 ≤ 2528 →
+    FixedReleaseStored s q next addr value → Apart addr 8 s.sp 2528 →
+    Mem-read64 q.mem (q.sp + off # 64) ≡ Mem-read64 s.mem (s.sp + off # 64)
+keeps_release_word s q next addr value off upper stored apart =
+    ap (λ b. Mem-read64 q.mem (b + off # 64)) stored.sp ∙ read64_agree q.mem s.mem (s.sp + off # 64) (λ j byte.
+        let loc = s.sp + (off + j) # 64 in
+        let at = add_add s.sp off j in
+        ap q.mem.cells at ∙ stored_cells s q next addr value loc stored
+            (outside_shift addr s.sp 8 2528 (off + j) apart (omega (upper, byte))) ∙ ap s.mem.cells (sym at))
+
+pub pushes_fixed_table_and_dispatches :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41b6a4 # 64 → s.status ≡ Running → InitStack s 2528 →
+    (table cache bin old live_count : Bits 64) → FixedReleasePushInputs s table cache bin old live_count →
+    (empty : Bool) → ((live_count - 1 # 64) == 0 # 64) ≡ empty →
+    (q : LinuxState) × Steps svc s q × FixedReleaseHeapUpdated s q table cache bin old live_count empty × TextIntact l q
+pushes_fixed_table_and_dispatches {svc} l ok s text pc live frame table cache bin old live_count inputs empty empty_check =
+    let head = head_address bin in
+    let count = count_address bin in
+    let remaining = live_count - 1 # 64 in
+    let (a, p1, node, a_text) = links_fixed_release_node {svc = svc} l ok s text pc live frame table bin old
+        inputs.table_at inputs.bin_at inputs.old_at inputs.head_rights.read inputs.node_distinct inputs.node_rights in
+    let a_perm = λ (p : Bits 64). ap (λ m. Mem-perm m p) node.mem ∙ perm_write64 s.mem table p old in
+    let a_frame = transfer_stack_size s a 2528 2528 omega frame node.sp a_perm in
+    let a_table = keeps_release_word s a (0x41b6bc # 64) table old 2472 omega node inputs.node_frame ∙ inputs.table_at in
+    let a_bin = keeps_release_word s a (0x41b6bc # 64) table old 2520 omega node inputs.node_frame ∙ inputs.bin_at in
+    let a_cache = keeps_release_word s a (0x41b6bc # 64) table old 2480 omega node inputs.node_frame ∙ inputs.cache_at in
+    let (b, p2, linked, b_text) = updates_fixed_release_head {svc = svc} l ok a a_text node.pc node.running a_frame bin table a_bin a_table
+        (moves_store_access s a (0x41b6bc # 64) table old head node inputs.head_rights) in
+    let b_perm = λ (p : Bits 64). ap (λ m. Mem-perm m p) linked.mem ∙ perm_write64 a.mem head p table in
+    let b_frame = transfer_stack_size a b 2528 2528 omega a_frame linked.sp b_perm in
+    let a_head_apart : Apart head 8 a.sp 2528 =
+        subst (λ sp. Apart head 8 sp 2528) (sym node.sp) inputs.head_frame in
+    let b_bin = keeps_release_word a b (0x41b6cc # 64) head table 2520 omega linked a_head_apart ∙ a_bin in
+    let b_cache = keeps_release_word a b (0x41b6cc # 64) head table 2480 omega linked a_head_apart ∙ a_cache in
+    let b_count = read64_agree b.mem s.mem count (λ i byte.
+        let addr = count + i # 64 in
+        let apart = inputs.count_distinct i byte in
+        stored_cells a b (0x41b6cc # 64) head table addr linked apart.1 ∙
+        stored_cells s a (0x41b6bc # 64) table old addr node apart.0) ∙ inputs.count_at in
+    let b_count_access = moves_store_access a b (0x41b6cc # 64) head table count linked
+        (moves_store_access s a (0x41b6bc # 64) table old count node inputs.count_rights) in
+    let (c, p3, decreased, c_text) = decrements_fixed_release_count {svc = svc} l ok b b_text linked.pc linked.running b_frame
+        bin live_count b_bin b_count b_count_access in
+    let c_perm = λ (p : Bits 64). ap (λ m. Mem-perm m p) decreased.mem ∙ perm_write64 b.mem count p remaining in
+    let c_frame = transfer_stack_size b c 2528 2528 omega b_frame decreased.sp c_perm in
+    let b_count_apart : Apart count 8 b.sp 2528 =
+        subst (λ sp. Apart count 8 sp 2528) (sym (linked.sp ∙ node.sp)) inputs.count_frame in
+    let c_bin = keeps_release_word b c (0x41b6ec # 64) count remaining 2520 omega decreased b_count_apart ∙ b_bin in
+    let c_cache = keeps_release_word b c (0x41b6ec # 64) count remaining 2480 omega decreased b_count_apart ∙ b_cache in
+    let c_count = ap (λ m. Mem-read64 m count) decreased.mem ∙ read64_write64 b.mem count remaining in
+    let c_read = (moves_store_access b c (0x41b6ec # 64) count remaining count decreased b_count_access).read in
+    let (q, p4, branch, q_text) = dispatches_fixed_release_retire {svc = svc} l ok c c_text decreased.pc decreased.running c_frame
+        bin cache remaining c_bin c_cache c_count c_read empty empty_check in
+    let mem = branch.mem ∙ decreased.mem ∙ ap (λ m. Mem-write64 m count remaining) linked.mem ∙
+        ap (λ m. Mem-write64 (Mem-write64 m head table) count remaining) node.mem in
+    (q, steps_app p1 (steps_app p2 (steps_app p3 p4)), record {
+        pc = branch.pc; running = branch.running; sp = branch.sp ∙ decreased.sp ∙ linked.sp ∙ node.sp; mem = mem;
+        cache_arg = branch.cache_arg; bin_arg = branch.bin_arg; link = branch.link;
+        fp = branch.fp ∙ decreased.fp ∙ linked.fp ∙ node.fp;
+        guard = branch.guard ∙ decreased.guard ∙ linked.guard ∙ node.guard;
+        tp = branch.tp ∙ decreased.tp ∙ linked.tp ∙ node.tp;
+        os = branch.os ∙ decreased.os ∙ linked.os ∙ node.os;
+        permissions = λ a. ap (λ m. Mem-perm m a) branch.mem ∙ c_perm a ∙ b_perm a ∙ a_perm a;
+        outside = λ address nd hd ct. ap (λ m. m.cells address) branch.mem ∙
+            stored_cells b c (0x41b6ec # 64) count remaining address decreased ct ∙
+            stored_cells a b (0x41b6cc # 64) head table address linked hd ∙
+            stored_cells s a (0x41b6bc # 64) table old address node nd;
+    }, q_text)
