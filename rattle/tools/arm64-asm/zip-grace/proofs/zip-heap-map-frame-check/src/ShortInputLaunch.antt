@@ -22,13 +22,14 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 from ZipGraceFirstHeapMap use MapHeadroom, request_bytes
-from ZipGraceHeapMapAny.Success use HeaderMemory, input_end, move_header
+from ZipGraceHeapMapAny.Success use HeaderMemory, HeaderSeparate, input_end, move_header
 from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap
 from ZipGraceHeapMapFrame.ReadPath use WaitingInput, launch_requests_read_with_header
-from ZipGraceHeapMapFrame.RepeatPath use accumulates_one_read_with_cells, accumulated_prefix_enters_decoder_with_cells, begins_prefix, begins_prefix_empty
+from ZipGraceHeapMapFrame.RepeatPath use accumulates_one_read_with_cells_stack, accumulated_prefix_enters_decoder_with_cells_stack, begins_prefix, begins_prefix_empty
 from ZipGraceLaunchMain use LaunchMainReady
 from ZipGraceMainEntry use TextIntact
 from ZipGraceProcessStartup use launch_mask
+from ZipGraceReadArgs.Process use reading
 from ZipGraceReadArgs.Decode use DecoderEntry
 from ZipGraceReadCall use ReadTrap
 
@@ -74,6 +75,43 @@ modeled_stdin_eof call trap base count asked =
     let raw = read_result trap [] in
     (wrapSvcState trap raw, (raw, answer, refl), refl)
 
+pub exact_short_read_with_stack :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (bytes : List (Bits 8)) → 0 < length bytes → length bytes ≤ 262144 → FirstExactRead l bytes →
+    (trap : LinuxState) → (base : Bits 64) → (waiting : WaitingInput l trap base) →
+    HeaderMemory trap base → HeaderSeparate waiting.call base →
+    (entry out : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (reading mask trap) events (singleProcWith mask out) ×
+    DecoderEntry entry out base (length bytes # 64) × (readBytes out.mem base (length bytes) ≡ bytes) ×
+    TextIntact l out × HeaderMemory out base ×
+    ((i : ℕ) → i < length bytes → Mem-perm out.mem (base + i # 64) ≡ some Perm-rw) ×
+    (out.sp ≡ waiting.call.sp) × (out.regs (28 # 5) ≡ trap.regs (28 # 5)) ×
+    ((a : Bits 64) → Mem-perm out.mem a ≡ Mem-perm trap.mem a)
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-perm
+exact_short_read_with_stack l ok mask bytes nonempty fits read trap base waiting header apart =
+    let n = length bytes in
+    let count_identity : 0 + n ≡ n = omega in
+    let (width, answer) = read trap base waiting in
+    let (reply, reply_step, count, data_) = answer in
+    let pending = begins_prefix l trap base waiting width in
+    let (call2, trap2, first_events, first_path, next, received, _, appended, payload, same_sp, kept, perms, guard) =
+        accumulates_one_read_with_cells_stack l ok mask waiting.call trap reply base 0 n pending reply_step nonempty (omega fits) count in
+    let (reply2, reply2_step, end) = modeled_stdin_eof call2 trap2 _ _ next.ready in
+    let (entry, out, last_events, last_path, frame, contents, text, last_kept, same_byte, sp, limit, preserved) =
+        accumulated_prefix_enters_decoder_with_cells_stack l ok mask call2 trap2 reply2 base (0 + n) next reply2_step end in
+    let stored = sym payload ∙ ap (λ addr. readBytes reply.mem addr n) (add_zero base) ∙ data_ in
+    let first_bytes = begins_prefix_empty l trap base waiting width in
+    let no_prefix = ap (λ prefix. prefix ++ received) first_bytes in
+    let exact = ap (readBytes out.mem base) (sym count_identity) ∙ contents ∙ appended ∙ no_prefix ∙ stored in
+    let separate : (i : ℕ) → i < 8 → Outside base 524288 (input_end base + i # 64) =
+        λ i h. grind only (header.room, header.roof, h) in
+    let retained = move_header trap out base header (λ i h.
+        last_kept _ (rw same_sp (apart i h)) (separate i h) ∙ kept _ (apart i h) (separate i h)) in
+    (entry, out, first_events ++ last_events, procSteps_trans first_path last_path,
+        subst (λ m. DecoderEntry entry out base (m # 64)) count_identity frame, exact, text, retained,
+        (λ i h. ap cellPerm (same_byte i (omega h)) ∙ perms (base + i # 64) ∙ waiting.writable i (omega (h, fits))),
+        sp ∙ same_sp, limit ∙ guard, λ a. preserved a ∙ perms a)
+
 pub launch_with_exact_short_input_and_header :
     (l : Launch) → launchOk k64 image l ≡ true →
     (sysinfo bytes : List (Bits 8)) → length sysinfo ≡ sysinfo_size → 0 < length bytes → length bytes ≤ 262144 →
@@ -85,37 +123,18 @@ pub launch_with_exact_short_input_and_header :
     (((entry : LinuxState) × (base : Bits 64) × DecoderEntry entry out base (length bytes # 64) ×
         (readBytes out.mem base (length bytes) ≡ bytes) × TextIntact l out × HeaderMemory out base ×
         ((i : ℕ) → i < length bytes → Mem-perm out.mem (base + i # 64) ≡ some Perm-rw)) ⊎ StartupTrap out)
-unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-perm
 launch_with_exact_short_input_and_header l ok sysinfo bytes size nonempty fits room place read =
     let mask = launch_mask l in
-    let n = length bytes in
-    let count_identity : 0 + n ≡ n = omega in
     let (p, before, path, result) = launch_requests_read_with_header l ok sysinfo size room place in
     elim result [
       inr trapped ↦ (trapped.0, before, subst (ProcSteps (startProcess k64 image l) before) trapped.1 path, inr trapped.2)
     | inl first ↦
         let (trap, region, group, waiting, header, apart) = first in
         let base = region + 64 # 64 in
-        let (width, answer) = read trap base waiting in
-        let (reply, reply_step, count, data_) = answer in
-        let pending = begins_prefix l trap base waiting width in
-        let (call2, trap2, first_events, first_path, next, received, _, appended, payload, same_sp, kept, perms) =
-            accumulates_one_read_with_cells l ok mask waiting.call trap reply base 0 n pending reply_step nonempty (omega fits) count in
-        let (reply2, reply2_step, end) = modeled_stdin_eof call2 trap2 _ _ next.ready in
-        let (entry, out, last_events, last_path, frame, contents, text, last_kept, same_byte) =
-            accumulated_prefix_enters_decoder_with_cells l ok mask call2 trap2 reply2 base (0 + n) next reply2_step end in
         let prefix = subst (ProcSteps (startProcess k64 image l) before) group path in
-        let stored = sym payload ∙ ap (λ addr. readBytes reply.mem addr n) (add_zero base) ∙ data_ in
-        let first_bytes = begins_prefix_empty l trap base waiting width in
-        let no_prefix = ap (λ prefix. prefix ++ received) first_bytes in
-        let exact = ap (readBytes out.mem base) (sym count_identity) ∙ contents ∙ appended ∙ no_prefix ∙ stored in
-        let separate : (i : ℕ) → i < 8 → Outside base 524288 (input_end base + i # 64) =
-            λ i h. grind only (header.room, header.roof, h) in
-        let retained = move_header trap out base header (λ i h.
-            last_kept _ (rw same_sp (apart i h)) (separate i h) ∙ kept _ (apart i h) (separate i h)) in
-        (out, before ++ (first_events ++ last_events), procSteps_trans prefix (procSteps_trans first_path last_path),
-            inl (entry, base, subst (λ m. DecoderEntry entry out base (m # 64)) count_identity frame, exact, text, retained,
-                λ i h. ap cellPerm (same_byte i (omega h)) ∙ perms (base + i # 64) ∙ waiting.writable i (omega (h, fits))))
+        let (entry, out, events, tail, frame, exact, text, retained, writable, _, _, _) =
+            exact_short_read_with_stack l ok mask bytes nonempty fits read trap base waiting header apart in
+        (out, before ++ events, procSteps_trans prefix tail, inl (entry, base, frame, exact, text, retained, writable))
     ]
 
 pub launch_with_exact_short_input :

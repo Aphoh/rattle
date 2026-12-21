@@ -1,0 +1,227 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Carry the native first-page width and segment geometry through its stack spills.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-allPerm, Mem-perm, Mem-read64, Mem-write64, Option-r, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Apart, Outside, add_add, allPerm_of, perm_write64, read64_write64, read64_write64_apart
+from AArch64.Proofs.Sym use steps_app
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use true
+from std.List use List
+from std.Logic use inl
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedMediumBlockRefill use InitialBlockField, block_field_initial_for, block_field_offset,
+    initialized_first_block_word_for
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.FixedMediumPageCapacity use computes_first_medium_page_bytes, copies_masked_segment_base, loads_medium_page_shift,
+    masks_page_pointer_to_segment, spills_first_medium_page_stride
+from ZipGraceChecksumBlock.FixedMediumPageReset use ResetRights
+from ZipGraceChecksumBlock.FixedMediumRetry use remainder
+from ZipGraceChecksumBlock.MixedColdFirstPageFlow use FirstColdPage
+from ZipGraceChecksumBlock.MixedColdReset use initializes_cold_page_fields
+from ZipGraceChecksumBlock.FixedMediumPageReserve use MediumPageInitializedFor
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+
+pub record ColdResetEntry (s q : LinuxState) (base arena : Bits 64) : Type 0 where
+    pub pc : q.pc ≡ 0x42d0b8 # 64
+    pub running : q.status ≡ Running
+    pub page : q.regs (20 # 5) ≡ base + 128 # 64
+    pub segment : q.regs (19 # 5) ≡ base
+    pub arena_reg : q.regs (22 # 5) ≡ arena
+    pub bin : q.regs (23 # 5) ≡ 81 # 64
+    pub usable : q.regs (0 # 5) ≡ 519680 # 64
+    pub sp : q.sp ≡ s.sp
+    pub stack : InitStack q 192
+    pub width : Mem-read64 q.mem q.sp ≡ 20480 # 64
+    pub payload : Mem-read64 q.mem (base + 128 # 64 + 80 # 64) ≡ base + 4608 # 64
+    pub rights : ResetRights q (base + 128 # 64)
+
+abbrev StoreAt : LinuxState → LinuxState → ℕ → Bits 64 → Type 0
+StoreAt s q off value = q.mem ≡ Mem-write64 s.mem (s.sp + off # 64) value
+
+word_after_spill :
+    (s q : LinuxState) → (slot : ℕ) → (value addr : Bits 64) → StoreAt s q slot value →
+    Apart (s.sp + slot # 64) 8 addr 8 → Mem-read64 q.mem addr ≡ Mem-read64 s.mem addr
+word_after_spill s q slot value addr wrote away =
+    ap (λ m. Mem-read64 m addr) wrote ∙ read64_write64_apart s.mem (s.sp + slot # 64) addr value away
+
+permission_after_spill :
+    (s q : LinuxState) → (slot : ℕ) → (value : Bits 64) → StoreAt s q slot value →
+    (addr : Bits 64) → Mem-perm q.mem addr ≡ Mem-perm s.mem addr
+permission_after_spill s q slot value wrote addr =
+    ap (λ m. Mem-perm m addr) wrote ∙ perm_write64 s.mem (s.sp + slot # 64) addr value
+
+pub cold_first_page_reaches_reset :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (root s : LinuxState) → (base arena : Bits 64) → FirstColdPage l root s base arena →
+    remainder base ≡ 0 → toNat base + 640 ≤ toNat s.sp →
+    (q : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × ColdResetEntry s q base arena × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Option-r Perm-rw Mem-allPerm
+cold_first_page_reaches_reset l ok mask root s base arena first aligned below =
+    let header = first.header in
+    let call = first.call in
+    let picked = first.taken in
+    let root_stack = picked.stack ∙ ap (λ a. a - 192 # 64) call.sp in
+    let original = ap toNat root_stack in
+    let backing : InitStack s 192 = record {
+        aligned = grind only (original, header.child.aligned, header.frame.roof, header.child.room);
+        room = grind only (original, header.child.room, header.frame.roof);
+        roof = grind only (original, header.child.room, header.frame.roof);
+        writable = λ i short. picked.permissions (s.sp + i # 64) ∙ call.permissions (s.sp + i # 64) ∙
+            ap (λ a. Mem-perm first.header_entry.mem (a + i # 64)) root_stack ∙ header.child.writable i short;
+    } in
+    let preserves_word = λ (off : ℕ) (inside : off + 8 ≤ 640)
+        (count : (i : ℕ) → i < 8 → Outside (base + 48 # 64) 8 (base + off # 64 + i # 64))
+        (used : (i : ℕ) → i < 8 → Outside (base + 241 # 64) 1 (base + off # 64 + i # 64))
+        (held : (i : ℕ) → i < 8 → Outside (base + 244 # 64) 1 (base + off # 64 + i # 64)).
+        read64_agree s.mem first.header_entry.mem (base + off # 64) (λ i small.
+            let a = base + off # 64 + i # 64 in
+            let no_stack : Outside (first.entry.sp - 192 # 64) 192 a =
+                grind only (below, ap toNat picked.stack, ap toNat call.sp, header.child.room,
+                    header.frame.roof, inside, small, header.roof, BitVec.toNat_lt a) in
+            picked.keeps_cells a no_stack (count i small) (used i small) (held i small) ∙
+                call.outside a (grind only (below, original, header.child.room, header.frame.roof, header.roof, inside, small))) in
+    let shift_in = preserves_word 24 omega
+        (λ i small. grind only (header.roof, small)) (λ i small. grind only (header.roof, small))
+        (λ i small. grind only (header.roof, small)) ∙ header.shift in
+    let payload_in = preserves_word 208 omega
+        (λ i small. grind only (header.roof, small)) (λ i small. grind only (header.roof, small))
+        (λ i small. grind only (header.roof, small)) ∙ header.first_payload in
+    let permissions = λ (i : ℕ) (small : i < 640).
+        picked.permissions (base + i # 64) ∙ call.permissions (base + i # 64) ∙ header.rights i small in
+    let (a, mask_base, masked, a_text) = masks_page_pointer_to_segment {svc = NoSvc} l ok s first.text picked.pc picked.running
+        base picked.page header.roof aligned (transfer_stack_size s s 192 16 omega backing refl (λ _. refl)) in
+    let perms_a = permission_after_spill s a 8 base masked.mem in
+    let stack_a = transfer_stack_size s a 192 192 omega backing masked.sp perms_a in
+    let masked_word = ap (Mem-read64 a.mem) (ap (λ p. p + 8 # 64) masked.sp) ∙
+        ap (λ m. Mem-read64 m (s.sp + 8 # 64)) masked.mem ∙ read64_write64 s.mem (s.sp + 8 # 64) base in
+    let (b, copy, pc_b, running_b, sp_b, page_b, segment_b, arena_b, bin_b, _, mem_b, b_text, _) =
+        copies_masked_segment_base {svc = NoSvc} l ok a a_text masked.pc masked.running base (base + 128 # 64) masked.page
+            (transfer_stack_size a a 192 24 omega stack_a refl (λ _. refl)) masked_word in
+    let perms_b = permission_after_spill a b 16 base mem_b in
+    let stack_b = transfer_stack_size a b 192 192 omega stack_a sp_b perms_b in
+    let b_position = ap toNat (sp_b ∙ masked.sp) in
+    let base_word = ap (Mem-read64 b.mem) (ap (λ p. p + 16 # 64) sp_b) ∙
+        ap (λ m. Mem-read64 m (a.sp + 16 # 64)) mem_b ∙ read64_write64 a.mem (a.sp + 16 # 64) base in
+    let b_shift = word_after_spill a b 16 base (base + 24 # 64) mem_b
+        (grind only (below, ap toNat masked.sp, header.roof, backing.roof)) ∙
+        word_after_spill s a 8 base (base + 24 # 64) masked.mem (grind only (below, header.roof, backing.roof)) ∙ shift_in in
+    let readable_b : Mem-allPerm b.mem Option-r (base + 24 # 64) 8 ≡ true =
+        allPerm_of b.mem Option-r (base + 24 # 64) 8 (λ i small.
+            let addr = base + 24 # 64 + i # 64 in
+            let perm = perms_b addr ∙ perms_a addr ∙ ap (Mem-perm s.mem) (add_add base 24 i) ∙ permissions (24 + i) (omega small) in
+            rw perm refl) in
+    let (c, shift, shifted, c_text) = loads_medium_page_shift {svc = NoSvc} l ok b b_text pc_b running_b
+        base header.above header.roof (grind only (below, b_position))
+        (transfer_stack_size b b 192 40 omega stack_b refl (λ _. refl)) base_word b_shift readable_b in
+    let perms_c = permission_after_spill b c 24 (19 # 64) shifted.mem in
+    let stack_c = transfer_stack_size b c 192 192 omega stack_b shifted.sp perms_c in
+    let (d, stride, spilled, d_text) = spills_first_medium_page_stride {svc = NoSvc} l ok c c_text shifted.pc shifted.running
+        shifted.x9 shifted.x10 (transfer_stack_size c c 192 40 omega stack_c refl (λ _. refl)) in
+    let perms_d = permission_after_spill c d 32 (0x80000 # 64) spilled.mem in
+    let stack_d = transfer_stack_size c d 192 192 omega stack_c spilled.sp perms_d in
+    let after_sp = spilled.sp ∙ shifted.sp ∙ sp_b ∙ masked.sp in
+    let after_base = ap (Mem-read64 d.mem) (ap (λ p. p + 16 # 64) spilled.sp) ∙
+        word_after_spill c d 32 (0x80000 # 64) (c.sp + 16 # 64) spilled.mem (grind only stack_c.roof) ∙
+        ap (Mem-read64 c.mem) (ap (λ p. p + 16 # 64) shifted.sp) ∙
+        word_after_spill b c 24 (19 # 64) (b.sp + 16 # 64) shifted.mem (grind only stack_b.roof) ∙ base_word in
+    let after_shift = ap (Mem-read64 d.mem) (ap (λ p. p + 24 # 64) spilled.sp) ∙
+        word_after_spill c d 32 (0x80000 # 64) (c.sp + 24 # 64) spilled.mem (grind only stack_c.roof) ∙
+        ap (Mem-read64 c.mem) (ap (λ p. p + 24 # 64) shifted.sp) ∙
+        ap (λ m. Mem-read64 m (b.sp + 24 # 64)) shifted.mem ∙ read64_write64 b.mem (b.sp + 24 # 64) (19 # 64) in
+    let after_stride = ap (Mem-read64 d.mem) (ap (λ p. p + 32 # 64) spilled.sp) ∙
+        ap (λ m. Mem-read64 m (c.sp + 32 # 64)) spilled.mem ∙ read64_write64 c.mem (c.sp + 32 # 64) (0x80000 # 64) in
+    let ptr = base + 208 # 64 in
+    let payload = word_after_spill c d 32 (0x80000 # 64) ptr spilled.mem
+            (grind only (below, ap toNat (shifted.sp ∙ sp_b ∙ masked.sp), header.roof, stack_c.roof)) ∙
+        word_after_spill b c 24 (19 # 64) ptr shifted.mem
+            (grind only (below, b_position, header.roof, stack_b.roof)) ∙
+        word_after_spill a b 16 base ptr mem_b
+            (grind only (below, ap toNat masked.sp, header.roof, stack_a.roof)) ∙
+        word_after_spill s a 8 base ptr masked.mem (grind only (below, header.roof, backing.roof)) ∙ payload_in in
+    let perms_merged = λ (addr : Bits 64). perms_d addr ∙ perms_c addr ∙ perms_b addr ∙ perms_a addr in
+    let readable_d : Mem-allPerm d.mem Option-r ptr 8 ≡ true =
+        allPerm_of d.mem Option-r ptr 8 (λ i small.
+            let addr = ptr + i # 64 in
+            let perm = perms_merged addr ∙ ap (Mem-perm s.mem) (add_add base 208 i) ∙ permissions (208 + i) (omega small) in
+            rw perm refl) in
+    let (_, q, lengths, offset, ready, page, text_q) = computes_first_medium_page_bytes {svc = NoSvc} l ok d d_text
+        spilled.pc spilled.running base (spilled.page ∙ shifted.page ∙ page_b)
+        header.above header.roof (grind only (below, ap toNat after_sp))
+        (transfer_stack_size d d 192 56 omega stack_d refl (λ _. refl)) after_base after_shift after_stride payload readable_d in
+    let qstack = ready.sp ∙ offset.sp in
+    let written40 = Mem-write64 d.mem (d.sp + 40 # 64) (base + 4608 # 64) in
+    let length_perm = λ (addr : Bits 64).
+        ap (λ m. Mem-perm m addr) (ready.mem ∙ offset.mem) ∙
+            perm_write64 written40 (d.sp + 48 # 64) addr (base + 4608 # 64) ∙
+            perm_write64 d.mem (d.sp + 40 # 64) addr (base + 4608 # 64) in
+    let kept_payload = ap (Mem-read64 q.mem) (add_add base 128 80) ∙
+        ap (λ m. Mem-read64 m ptr) (ready.mem ∙ offset.mem) ∙
+        read64_write64_apart written40 (d.sp + 48 # 64) ptr (base + 4608 # 64)
+            (grind only (below, ap toNat after_sp, header.roof, stack_d.roof)) ∙
+        read64_write64_apart d.mem (d.sp + 40 # 64) ptr (base + 4608 # 64)
+            (grind only (below, ap toNat after_sp, header.roof, stack_d.roof)) ∙ payload in
+    let kept_width = ap (Mem-read64 q.mem) qstack ∙
+        ap (λ m. Mem-read64 m d.sp) (ready.mem ∙ offset.mem) ∙
+        read64_write64_apart written40 (d.sp + 48 # 64) d.sp (base + 4608 # 64) (grind only stack_d.roof) ∙
+        read64_write64_apart d.mem (d.sp + 40 # 64) d.sp (base + 4608 # 64) (grind only stack_d.roof) ∙
+        ap (Mem-read64 d.mem) spilled.sp ∙ word_after_spill c d 32 (0x80000 # 64) c.sp spilled.mem (grind only stack_c.roof) ∙
+        ap (Mem-read64 c.mem) shifted.sp ∙ word_after_spill b c 24 (19 # 64) b.sp shifted.mem (grind only stack_b.roof) ∙
+        ap (Mem-read64 b.mem) sp_b ∙ word_after_spill a b 16 base a.sp mem_b (grind only stack_a.roof) ∙
+        ap (Mem-read64 a.mem) masked.sp ∙ word_after_spill s a 8 base s.sp masked.mem (grind only backing.roof) ∙ picked.block_size in
+    let (events, path) = lift_pure_running mask
+        (steps_app mask_base (steps_app copy (steps_app shift (steps_app stride lengths)))) ready.running in
+    (q, events, path, record {
+        pc = ready.pc; running = ready.running; page = page;
+        segment = ready.segment ∙ offset.segment ∙ spilled.segment ∙ shifted.segment ∙ segment_b ∙ masked.segment ∙ picked.mapped_segment;
+        arena_reg = ready.arena ∙ offset.arena ∙ spilled.arena ∙ shifted.arena ∙ arena_b ∙ masked.arena ∙ picked.owner_arena;
+        bin = ready.bin ∙ offset.bin ∙ spilled.bin ∙ shifted.bin ∙ bin_b ∙ masked.bin ∙ picked.selected_bin;
+        usable = ready.bytes; sp = qstack ∙ after_sp;
+        stack = transfer_stack_size d q 192 192 omega stack_d qstack length_perm;
+        width = kept_width; payload = kept_payload;
+        rights = λ i small. let addr = base + 128 # 64 + i # 64 in
+            length_perm addr ∙ perms_merged addr ∙ ap (Mem-perm s.mem) (add_add base 128 i) ∙ permissions (128 + i) (omega small);
+    }, text_q)
+
+pub cold_first_page_initializes_block_fields :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (root s : LinuxState) → (base arena : Bits 64) → FirstColdPage l root s base arena →
+    remainder base ≡ 0 → toNat base + 640 ≤ toNat s.sp →
+    (before q : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
+    ColdResetEntry s before base arena ×
+    MediumPageInitializedFor before q (base + 128 # 64) (81 # 64) (519680 # 64) (20480 # 64) × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+cold_first_page_initializes_block_fields l ok mask root s base arena first aligned below =
+    let (before, _, path, state, code) = cold_first_page_reaches_reset l ok mask root s base arena first aligned below in
+    let (q, pure, initialized, intact) = initializes_cold_page_fields {svc = NoSvc} l ok before code state.pc state.running
+        (base + 128 # 64) state.page state.bin state.usable
+        (grind only (first.header.above, first.header.roof)) (grind only (first.header.roof, aligned))
+        (inl (grind only (below, ap toNat state.sp, first.header.roof)))
+        (transfer_stack_size before before 192 8 omega state.stack refl (λ _. refl)) state.width state.rights in
+    let (_, native) = lift_pure_running mask pure initialized.running in
+    (before, q, _, procSteps_trans path native, state, initialized, intact)
+
+pub cold_reset_matches_refill_words :
+    (s before q : LinuxState) → (base arena : Bits 64) →
+    toNat (base + 128 # 64) + 116 < 2 ^ 48 → ColdResetEntry s before base arena →
+    MediumPageInitializedFor before q (base + 128 # 64) (81 # 64) (519680 # 64) (20480 # 64) →
+    (field : InitialBlockField) →
+    Mem-read64 q.mem (base + 128 # 64 + block_field_offset field # 64) ≡
+        block_field_initial_for field (base + 4608 # 64) (519680 # 64) (20480 # 64)
+cold_reset_matches_refill_words s before q base arena high ready initialized field =
+    let page = base + 128 # 64 in
+    ap (λ m. Mem-read64 m (page + block_field_offset field # 64)) initialized.mem ∙
+        initialized_first_block_word_for before.mem page (base + 4608 # 64) (81 # 64) (519680 # 64) (20480 # 64)
+            high ready.payload field

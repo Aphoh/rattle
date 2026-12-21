@@ -4,7 +4,7 @@ from AArch64.Linux.Abi use k64, sysinfo_size
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use Free, LinuxState, readBytes
 from AArch64.Memory use Mem-allPerm, Mem-perm, cellPerm, Mem-read64, Option-r, Perm-rw, vmMetaUnit
-from AArch64.Proofs.Mem use allPerm_of
+from AArch64.Proofs.Mem use Outside, allPerm_of
 from Prim.Native.Nat use ℕ
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, startProcess
 from GraceZipElf.Fresh use image
@@ -32,7 +32,8 @@ from ZipGraceReadArgs.Decode use DecoderEntry
 
 from ZipGraceChecksumBlock.MixedInputLaunch use mixed_wire
 from ZipGraceChecksumBlock.MixedDecoderSetup use mixed_decoder_calls_input_sized_allocator
-from ZipGraceChecksumBlock.MixedFirstHeader use mixed_first_capacity
+from ZipGraceChecksumBlock.MixedFirstHeader use MixedFirstWire, mixed_first_capacity
+from ZipGraceChecksumBlock.MixedInputBytes use mixed_launch_input_is_decoder_wire
 from ZipGraceReadArgs.DecodeAlloc use AllocationCall
 from ZipGraceReadArgs.DecodeStart use AllocatorCaller, DecoderStack, frame_base
 from ZipGraceReadArgs.Process use read_span_agrees
@@ -75,6 +76,84 @@ launch_mixed_input_with_header l ok sysinfo size room place =
       | inr trapped ↦ inr trapped
     ], mixed_fixture_matches_zlib_contract)
 
+pub record MappedAllocatorCall (l : Launch) (input before call : LinuxState) (base : Bits 64) : Type 0 where
+    pub args : AllocationCall before call mixed_first_capacity
+    pub saved : AllocatorCaller input call mixed_first_capacity
+    pub text : TextIntact l call
+    pub bytes : readBytes call.mem base 17 ≡ mixed_wire
+    pub wire : MixedFirstWire call base
+    pub header : MappedInputHeader call base
+    pub permissions : WirePermissions call base
+    pub separate : (i : ℕ) → i < 17 → Outside call.sp 3968 (base + i # 64)
+    pub header_separate : (i : ℕ) → i < 8 → Outside call.sp 3968 (end_header_address base + i # 64)
+
+abbrev pub DecoderPlacement : LinuxState → Bits 64 → Type 0
+DecoderPlacement input base =
+    (toNat base + 17 ≤ toNat (frame_base input)) ⊎ (toNat input.sp + 8 ≤ toNat base)
+
+abbrev pub AllocatorContinuation : Launch → LinuxState → Bits 64 → Type 0
+AllocatorContinuation l input base =
+    DecoderStack input → DecoderPlacement input base →
+    (before call : LinuxState) × (events : List KernelEvent) ×
+        ProcSteps (singleProcWith (launch_mask l) input) events (singleProcWith (launch_mask l) call) ×
+        MappedAllocatorCall l input before call base
+
+pub mapped_allocator_from_input :
+    (l : Launch) → launchOk k64 image l ≡ true →
+    (entry input : LinuxState) → (base : Bits 64) → DecoderEntry entry input base (17 # 64) →
+    readBytes input.mem base 17 ≡ mixed_wire → TextIntact l input → MappedInputHeader input base →
+    WirePermissions input base → AllocatorContinuation l input base
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-perm
+mapped_allocator_from_input l ok entry input base at bytes text header permissions frame apart =
+    let (before, call, execution, args, saved) = mixed_decoder_calls_input_sized_allocator {svc = NoSvc} l ok
+        input text at.pc at.running frame at.length_arg in
+    let (suffix, tail) = lift_pure_running (launch_mask l) execution args.running in
+    let top = BitVec.toNat_lt input.sp in
+    let h = header.mapped in
+    let separate : (i : ℕ) → i < 17 → Outside (frame_base input) 3968 (base + i # 64) = λ i small. elim apart [
+        inl below ↦ grind only (h.roof, below, frame.room, top, small)
+      | inr above ↦ grind only (h.roof, above, frame.room, top, small)
+    ] in
+    let lower : (i : ℕ) → i < 8 → Outside (frame_base input) 3968 (input_end base + i # 64) = λ i small. elim apart [
+        inl below ↦ grind only (h.room, h.roof, below, frame.room, top, small)
+      | inr above ↦ grind only (h.room, h.roof, above, frame.room, top, small)
+    ] in
+    let kept = λ (i : ℕ) (small : i < 17). saved.outside_cells (base + i # 64) (separate i small) in
+    let exact = read_span_agrees call.mem input.mem base 17 kept ∙ bytes in
+    let carried = move_header input call base h
+        (λ i small. saved.outside_cells (input_end base + i # 64) (lower i small)) in
+    (before, call, suffix, tail, record {
+        args = args; saved = saved;
+        text = λ a lo hi. saved.outside_cells a (grind only (frame.room, top, lo, hi, BitVec.toNat_lt a)) ∙ text a lo hi;
+        bytes = exact; wire = mixed_launch_input_is_decoder_wire call base exact;
+        header = mapped_input_header call base carried;
+        permissions = λ i small. ap cellPerm (kept i small) ∙ permissions i small;
+        separate = λ i small. rw saved.stack (separate i small);
+        header_separate = λ i small. grind only (lower i small, h.aligned, h.room, h.roof, small, ap toNat saved.stack);
+    })
+
+-- A consumer may prove the placement and frame at this particular state.
+pub launch_mixed_allocator_continuation :
+    (l : Launch) → launchOk k64 image l ≡ true →
+    (sysinfo : List (Bits 8)) → length sysinfo ≡ sysinfo_size →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → (addr : Bits 64) × Free s addr request_bytes) →
+    (out : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+    (((entry : LinuxState) × (base : Bits 64) × DecoderEntry entry out base (17 # 64) ×
+        (readBytes out.mem base 17 ≡ mixed_wire) × TextIntact l out × MappedInputHeader out base ×
+        WirePermissions out base × AllocatorContinuation l out base) ⊎ StartupTrap out) ×
+    (decode mixed_envelope ≡ some mixed_output)
+launch_mixed_allocator_continuation l ok sysinfo size room place =
+    let (input, events, prefix, expected, decoded) = launch_mixed_input_with_header l ok sysinfo size room place in
+    (input, events, prefix, elim expected [
+        inr trapped ↦ inr trapped
+      | inl reached ↦
+        let (entry, base, at, bytes, text, header, permissions) = reached in
+        inl (entry, base, at, bytes, text, header, permissions,
+            mapped_allocator_from_input l ok entry input base at bytes text header permissions)
+    ], decoded)
+
 -- The deeper decoder frame is a new stack obligation. Supply its geometry
 -- only for the reached input and the actual mapped header.
 pub launch_mixed_allocator_with_header :
@@ -91,29 +170,14 @@ pub launch_mixed_allocator_with_header :
         AllocationCall before out mixed_first_capacity × AllocatorCaller input out mixed_first_capacity ×
         (readBytes out.mem base 17 ≡ mixed_wire) × MappedInputHeader out base × WirePermissions out base) ⊎ StartupTrap out) ×
     (decode mixed_envelope ≡ some mixed_output)
-unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-perm
 launch_mixed_allocator_with_header l ok sysinfo size room place decoder =
-    let (input, events, prefix, expected, decoded) = launch_mixed_input_with_header l ok sysinfo size room place in
+    let (input, events, prefix, expected, decoded) = launch_mixed_allocator_continuation l ok sysinfo size room place in
     elim expected [
       inr trapped ↦ (input, events, prefix, inr trapped, decoded)
     | inl reached ↦
-        let (entry, base, at, bytes, text, header, permissions) = reached in
+        let (entry, base, at, bytes, text, header, permissions, continuation) = reached in
         let (frame, apart) = decoder entry input base at header permissions bytes in
-        let (before, call, execution, args, saved) = mixed_decoder_calls_input_sized_allocator {svc = NoSvc} l ok
-            input text at.pc at.running frame at.length_arg in
-        let (suffix, tail) = lift_pure_running (launch_mask l) execution args.running in
-        let top = BitVec.toNat_lt input.sp in
-        let h = header.mapped in
-        let kept = λ (i : ℕ) (small : i < 17). saved.outside_cells (base + i # 64) (elim apart [
-            inl below ↦ grind only (h.roof, below, frame.room, top, small)
-          | inr above ↦ grind only (h.roof, above, frame.room, top, small)
-        ]) in
-        let exact = read_span_agrees call.mem input.mem base 17 kept ∙ bytes in
-        let carried = move_header input call base h (λ i small. saved.outside_cells (input_end base + i # 64) (elim apart [
-            inl below ↦ grind only (h.room, h.roof, below, frame.room, top, small)
-          | inr above ↦ grind only (h.room, h.roof, above, frame.room, top, small)
-        ])) in
+        let (before, call, suffix, tail, done) = continuation frame apart in
         (call, events ++ suffix, procSteps_trans prefix tail,
-            inl (entry, input, before, base, at, args, saved, exact, mapped_input_header call base carried,
-                λ i small. ap cellPerm (kept i small) ∙ permissions i small), decoded)
+            inl (entry, input, before, base, at, done.args, done.saved, done.bytes, done.header, done.permissions), decoded)
     ]

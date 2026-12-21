@@ -1415,3 +1415,38 @@ The native root fill invariant and short reader path remain open.
 The integrated replay passed 121,359 items and 1,086 named axiom-free
 audits in both kernels. The optional mixed-thread replay passed
 105,821 items and 61 named axiom-free audits in both kernels.
+
+The cold bin-81 proof follows the selected first page through the linked
+geometry calculation and block reset. It verifies the 519,680 usable
+bytes, 20,480-byte block width, 25 reserved blocks and six initial
+refill words. This cut uses the placement with the segment below the
+allocator frame. The same native reset proof still checks the earlier
+bin-87 geometry. A local ARM64 trace of the fixed ELF records both page
+resets in zip-grace/fixture/mixed-cold-page.log.
+
+On the warm path, the linked second-page initialization supplies the
+actual refill fields, the constructor and allocator restore their
+saved frames, and the path returns and saves segment+0x80000 at
+0x41de9c. Live warm arena geometry, allocator entry state, and the
+enclosing saved frame are explicit premises at the start of this cut.
+
+For the exact mixed input, the checked 64 KiB process launch can now
+derive the decoder's 3,968-byte frame and buffer separation after
+startup, using a guard budget on the actual main entry and the
+successful mapping placement. The proof carries the input header and
+bytes to the 17,544-byte allocation call. It models the startup trap
+as a separate outcome. The nested allocator frame has its own resource
+requirement.
+
+The dynamic HCLEN fill copies the exact linked descriptor and enters
+the root table loop using first[1], which is allowed to be nonzero. It
+checks the first widening and states the invariant that yields a
+populated physical table after all rows are owned. The short reader
+checks the fewer-than-eight-byte guard, calls the linked Bits::fill_last,
+and joins to the lookup entry given the helper result. The variable
+root writes and the short helper's stream correctness are downstream.
+
+Both kernels passed 121,839 items and 1,147 named axiom-free audits in
+the integrated replay. The optional mixed-thread replay passed 106,005
+items and 61 named axiom-free audits. The independent native Grace
+receipts and the ELF hash are unchanged.

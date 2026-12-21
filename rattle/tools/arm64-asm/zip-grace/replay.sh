@@ -885,6 +885,19 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedFillShort.fills_fixed_short_levels \
     --show ZipGraceChecksumBlock.FixedTableFillLongTail.finishes_fixed_empty_long_tail \
     --show ZipGraceChecksumBlock.FixedTableFillEpilogue.returns_from_fixed_table_fill \
+    --show ZipGraceChecksumBlock.FixedTableFillDescriptor.copies_fill_descriptor \
+    --show ZipGraceChecksumBlock.FixedTableFillEntry.prepares_table_fill \
+    --show ZipGraceChecksumBlock.FixedTableFillRootInit.initializes_fill_root \
+    --show ZipGraceChecksumBlock.FixedTableFillLoopEntry.enters_root_loop \
+    --show ZipGraceChecksumBlock.DynamicHclenFillStart.starts_dynamic_hclen_fill \
+    --show ZipGraceChecksumBlock.DynamicHclenFillLevel.widens_hclen_first_root_slots \
+    --show ZipGraceChecksumBlock.FixedFillSymbolGate.tests_hclen_fill_symbol_gate \
+    --show ZipGraceChecksumBlock.DynamicHclenFillLevel.guards_dynamic_hclen_fill_cursor \
+    --show ZipGraceChecksumBlock.DynamicHclenFillLevel.hclen_fill_symbol_at_cursor \
+    --show ZipGraceChecksumBlock.DynamicHclenRows.widening_preserves_hclen_rows \
+    --show ZipGraceChecksumBlock.DynamicHclenRows.writing_hclen_symbol_extends_rows \
+    --show ZipGraceChecksumBlock.DynamicHclenRows.hclen_ranges_empty_after_seven \
+    --show ZipGraceChecksumBlock.DynamicHclenRows.populated_hclen_root_from_owned_rows \
     --show ZipGraceChecksumBlock.FixedFillEndToEnd.fills_and_returns_fixed_table \
     --show ZipGraceChecksumBlock.FixedFillRootSpec.fixed_root_resolves_word \
     --show ZipGraceChecksumBlock.DynamicLengthRootLoad.loads_dynamic_hclen_root \
@@ -897,6 +910,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicLengthWideCommit.commits_hclen_wide_refill \
     --show ZipGraceChecksumBlock.DynamicLengthWideRoot.dynamic_wide_commit_resolves_hclen_root \
     --show ZipGraceChecksumBlock.DynamicLengthWideRead.reads_dynamic_hclen_wide_root \
+    --show ZipGraceChecksumBlock.DynamicLengthShortCall.calls_hclen_length_short_refill \
+    --show ZipGraceChecksumBlock.DynamicLengthShortCall.joins_hclen_length_short_refill \
+    --show ZipGraceChecksumBlock.DynamicLengthShortEntry.selects_hclen_length_short_refill \
+    --show ZipGraceChecksumBlock.DynamicLengthShortEntry.reaches_hclen_length_fill_last \
     --show ZipGraceChecksumBlock.FixedFillRootSpec.fixed_root_not_sentinel \
     --show ZipGraceChecksumBlock.FixedFillRootSpec.fixed_root_symbol_unique \
     --show ZipGraceChecksumBlock.TableGuardBridge.table_restore \
@@ -1173,6 +1190,50 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedColdOutputPageHeaders.initializes_cold_bin81_page_headers \
     --show ZipGraceChecksumBlock.MixedColdFirstPageTake.takes_cold_first_medium_page \
     --show ZipGraceChecksumBlock.MixedColdFirstPageFlow.cold_bin81_takes_first_page \
+    --show ZipGraceChecksumBlock.FixedMediumPageReserve.stores_medium_block_size_for \
+    --show ZipGraceChecksumBlock.FixedMediumPageReserve.stores_medium_reserved_blocks_for \
+    --show ZipGraceChecksumBlock.FixedMediumPageReserve.initializes_first_medium_page_for \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.initialized_first_block_word_for \
+    --show ZipGraceChecksumBlock.MixedColdReset.cold_medium_reserved_blocks \
+    --show ZipGraceChecksumBlock.MixedColdReset.initializes_cold_page_fields \
+    --show ZipGraceChecksumBlock.MixedColdFirstPageGeometry.cold_first_page_reaches_reset \
+    --show ZipGraceChecksumBlock.MixedColdFirstPageGeometry.cold_first_page_initializes_block_fields \
+    --show ZipGraceChecksumBlock.MixedColdFirstPageGeometry.cold_reset_matches_refill_words \
+    --show ZipGraceChecksumBlock.MixedWarmAllocatorEpilogue.returns_to_warm_table_allocator \
+    --show ZipGraceChecksumBlock.MixedWarmTableBlockReturn.warm_table_block_returns_and_is_saved \
+    --show ZipGraceChecksumBlock.MixedWarmSecondTableFlow.returns_warm_second_table \
+    --show ZipGraceChecksumBlock.MixedInputBacking.mapped_allocator_from_input \
+    --show ZipGraceChecksumBlock.MixedInputBacking.launch_mixed_allocator_continuation \
+    --show ZipGraceChecksumBlock.MixedDecoderBudget.backed_request_enters_mixed_decoder \
+    --show ZipGraceChecksumBlock.MixedDecoderBudget.launch_backed_mixed_allocator \
+    --show ZipGraceHeapMapAny.Path.arbitrary_map_body_returns_stack \
+    --show ZipGraceHeapMapAny.Sizing.sizing_limit \
+    --show ZipGraceHeapMapAny.Success.process_builds_input_vector_with_header_stack \
+    --show ZipGraceHeapMapAny.Tail.end_limit \
+    --show ZipGraceHeapMapAny.Tail.return_limit \
+    --show ZipGraceHeapMapAny.Vector.makes_vector_with_cells_stack \
+    --show ZipGraceHeapMapFrame.DecoderBudget.from_main \
+    --show ZipGraceHeapMapFrame.DecoderBudget.launch_prepares_backed_request \
+    --show ZipGraceHeapMapFrame.DecoderBudget.free_input_placement \
+    --show ZipGraceHeapMapFrame.DecoderBudget.transfer_decoder_stack \
+    --show ZipGraceHeapMapFrame.request_limit \
+    --show ZipGraceHeapMapFrame.request_permissions \
+    --show ZipGraceHeapMapFrame.ReadPath.mapped_vector_requests_read_with_header_stack \
+    --show ZipGraceHeapMapFrame.RepeatPath.accumulates_one_read_with_cells_stack \
+    --show ZipGraceHeapMapFrame.RepeatPath.accumulated_prefix_enters_decoder_with_cells_stack \
+    --show ZipGraceHeapMapFrame.ShortInputLaunch.exact_short_read_with_stack \
+    --show ZipGraceHeapMapReturn.successful_syscall_returns_stack \
+    --show ZipGraceReadArgs.Eof.prepares_input_slice_stack \
+    --show ZipGraceReadArgs.Eof.eof_calls_decoder_stack \
+    --show ZipGraceReadArgs.InputStart.vector_requests_first_read_with_cells_stack \
+    --show ZipGraceReadArgs.prepares_and_reaches_read_for_stack \
+    --show ZipGraceReadArgs.loads_read_descriptor_for_stack \
+    --show ZipGraceReadArgs.descriptor_to_read_for_stack \
+    --show ZipGraceReadArgs.Process.process_read_request_stack \
+    --show ZipGraceReadArgs.Process.process_eof_calls_decoder_stack \
+    --show ZipGraceReadArgs.Process.process_loop_requests_read_stack \
+    --show ZipGraceReadArgs.ReadReply.process_eof_from_snapshot_stack \
+    --show ZipGraceReadArgs.ReadReply.next_read_uses_vector_stack \
     --show ZipGraceChecksumBlock.MixedWarmSecondGeometryFlow.second_medium_page_reaches_initialization \
     --show ZipGraceChecksumBlock.MixedWarmSecondResetFlow.resets_warm_second_medium_page \
     --show ZipGraceChecksumBlock.MixedWarmSecondAttach.returns_warm_second_medium_page \
