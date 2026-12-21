@@ -1,0 +1,129 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Connect a verified trailer state to stdout, both releases, and the native process exit.
+from AArch64.Linux.Abi use SIGPIPE, SIG_IGN, k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, vmMetaUnit
+from AArch64.State use Exited, Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from X86.Base.Bits use Bits, toNat, zext
+use X86.Std.BitVec
+from native.List use length
+from std.Bool use false, true
+from std.List use List, ◌++◌, map
+from std.Option use some
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.AdlerLoop use Slice
+from ZipGraceChecksumBlock.AdlerTrailerEntry use TrailerStack
+from ZipGraceChecksumBlock.DecoderSuccessReturn use ReturnFrame
+from ZipGraceChecksumBlock.DecoderStdout use caller_top
+from ZipGraceChecksumBlock.MainStdoutLoop use DrainResult, StdoutHost
+from ZipGraceChecksumBlock.ReturnBlock use CallWords
+from ZipGraceChecksumBlock.TrailerComplete use TrailerAccess, accepts_output
+from ZipGraceMainEntry use TextIntact
+
+
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Proofs.Mem use Outside, add_add
+from X86.Init use addBits, addNat, eqBits, ◌#◌, ◌+◌, ◌<◌, ◌≤◌, ◌==◌
+from ZipGraceChecksumBlock.DecoderDrain use DecoderCaller, DecodedCleanup, drains_decoded_output
+from ZipGraceChecksumBlock.EnterBlock use block_base
+from ZipGraceChecksumBlock.MainCleanup use CleanupFrame
+from ZipGraceChecksumBlock.MainDropFinish use ReleasePair, finishes_after_stdout_with
+from ZipGraceChecksumBlock.MainEpilogue use SavedMain
+from ZipGraceChecksumBlock.MainFinish use MainSaved
+
+-- Main's saved registers is still addressed relative to the decoder's caller stack.
+pub record CallerSaved (s : LinuxState) (decoder_words main_words : CallWords) : Type 0 where
+    pub aligned : toNat (caller_top s) % 16 ≡ 0
+    pub room : 0x490000 ≤ toNat (caller_top s)
+    pub roof : toNat (caller_top s) + 2400 < 2 ^ 64
+    pub stack : (i : ℕ) → i < 2400 → Mem-perm s.mem (caller_top s + i # 64) ≡ some Perm-rw
+    pub fp : decoder_words.x29 ≡ caller_top s + 2384 # 64
+    pub abi : SavedMain (record s { sp = caller_top s }) main_words
+    pub link : main_words.x30 ≡ 0x410034 # 64
+
+pub cleanup_saved_frame :
+    (l : Launch) → (s q : LinuxState) → (pointer capacity : Bits 64) →
+    (decoder_words main_words : CallWords) → CallerSaved s decoder_words main_words →
+    DecodedCleanup l s q pointer capacity decoder_words → MainSaved q main_words
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+cleanup_saved_frame l s q pointer capacity decoder_words main_words saved clean =
+    let sp = clean.sp in
+    let word = λ (i : ℕ) (high : 1728 ≤ i) (fits : i + 8 ≤ 2400).
+        let base = caller_top s in
+        ap (λ at. Mem-read64 q.mem (at + i # 64)) sp ∙
+        read64_agree q.mem s.mem (base + i # 64) (λ j small.
+            let address = add_add base i j in
+            ap q.mem.cells address ∙ clean.saved_frame (i + j) (omega high) (omega (saved.roof, fits, small))
+                ∙ ap s.mem.cells (sym address)) in
+    record {
+        aligned = rw sp saved.aligned; room = rw sp saved.room; roof = rw sp saved.roof;
+        stack = λ i small. clean.permissions (q.sp + i # 64) ∙ (rw sp (saved.stack i small));
+        fp = clean.fp ∙ saved.fp ∙ ap (λ at. at + 2384 # 64) (sym sp);
+        abi = record {
+            x19 = word 2368 omega omega ∙ saved.abi.x19; x20 = word 2376 omega omega ∙ saved.abi.x20;
+            x21 = word 2352 omega omega ∙ saved.abi.x21; x22 = word 2360 omega omega ∙ saved.abi.x22;
+            x23 = word 2336 omega omega ∙ saved.abi.x23; x24 = word 2344 omega omega ∙ saved.abi.x24;
+            x25 = word 2320 omega omega ∙ saved.abi.x25; x26 = word 2328 omega omega ∙ saved.abi.x26;
+            x27 = word 2304 omega omega ∙ saved.abi.x27; x29 = word 2384 omega omega ∙ saved.abi.x29;
+            x30 = word 2392 omega omega ∙ saved.abi.x30;
+        };
+        link = saved.link;
+    }
+
+pub record DecoderExit (q final : LinuxState) (code : Bits 8) : Type 0 where
+    pub success : q.pc ≡ 0x412c84 # 64 → code ≡ 0 # 8
+    pub write_failure : q.pc ≡ 0x412c8c # 64 → code ≡ 1 # 8
+    pub stdout : final.os.out ≡ q.os.out
+
+pub exits_after_verified_trailer :
+    (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → StdoutHost → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running →
+    (consumed produced output capacity result previous : Bits 64) → (bytes : List ℕ) → (words : CallWords) →
+    Mem-read64 s.mem (s.sp + 2536 # 64) ≡ 0 # 64 →
+    Mem-read64 s.mem (s.sp + 2544 # 64) ≡ consumed →
+    Mem-read64 s.mem (s.sp + 2552 # 64) ≡ produced →
+    TrailerStack s → TrailerAccess s consumed → Slice s output bytes →
+    ReturnFrame s result output capacity previous words →
+    toNat produced ≡ length bytes → toNat produced ≤ toNat capacity →
+    (capacity ≡ produced → previous ≡ produced) →
+    accepts_output s consumed bytes ≡ true →
+    ((i : ℕ) → i < length bytes → Outside (block_base s) (128 + 3860) (output + i # 64)) →
+    ((i : ℕ) → i < length bytes → Outside result 24 (output + i # 64)) →
+    words.x30 ≡ 0x412a7c # 64 → result ≡ caller_top s + 1552 # 64 →
+    (output == 0 # 64) ≡ false → toNat produced < 2 ^ 63 →
+    s.os.handlers SIGPIPE ≡ SIG_IGN → DecoderCaller s output produced →
+    (main_words : CallWords) → CallerSaved s words main_words → (in_ptr in_cap : Bits 64) →
+    Mem-read64 s.mem (caller_top s + 1520 # 64) ≡ in_ptr →
+    Mem-read64 s.mem (caller_top s + 1528 # 64) ≡ in_cap →
+    ReleasePair mask l output capacity in_ptr in_cap →
+    (q final : LinuxState) × (events : List KernelEvent) × (code : Bits 8) ×
+    ProcSteps (singleProcWith mask s) events (record (singleProcWith mask final) { status = Exited (zext 64 code) }) ×
+    (drain : DrainResult s q (map (λ b. b # 8) bytes)) × DecoderExit q final code
+exits_after_verified_trailer mask l ok host s text pc running consumed produced output capacity result previous bytes words
+    reservoir cursor count stack access slice frame span within prior good free_stack free_result
+    link output_slot nonnull small ignored caller main_words saved in_ptr in_cap ip ic releases =
+    let (q, before, from_decoder, clean, drain) = drains_decoded_output mask l ok host s text pc running
+        consumed produced output capacity result previous bytes words reservoir cursor count stack access slice frame
+        span within prior good free_stack free_result link output_slot nonnull small ignored caller in
+    let ready = cleanup_saved_frame l s q output capacity words main_words saved clean in
+    let output_frame : CleanupFrame ZipGraceChecksumBlock.MainCleanup.output q output capacity = record {
+        aligned = ready.aligned; low = omega ready.room; roof = omega ready.roof;
+        stack = λ i short. ready.stack i (omega short);
+        pointer_word = clean.owned_pointer; capacity_word = clean.owned_capacity;
+    } in
+    let input_word = λ (i : ℕ) (bound : i + 8 ≤ 1552).
+        let base = caller_top s in
+        ap (λ at. Mem-read64 q.mem (at + i # 64)) clean.sp ∙
+        read64_agree q.mem s.mem (base + i # 64) (λ j short.
+            let address = add_add base i j in
+            ap q.mem.cells address ∙ clean.input_words (i + j) (omega (bound, short)) ∙ ap s.mem.cells (sym address)) in
+    let (final, after, code, finished, status, os) = finishes_after_stdout_with mask l ok q clean.text drain.running
+        main_words ready drain.remaining drain.cleanup output capacity in_ptr in_cap output_frame
+        (input_word 1520 omega ∙ ip) (input_word 1528 omega ∙ ic) releases in
+    (q, final, before ++ after, code, procSteps_trans from_decoder finished, drain, record {
+        success = status.0; write_failure = status.1; stdout = ap (λ state. state.out) os;
+    })

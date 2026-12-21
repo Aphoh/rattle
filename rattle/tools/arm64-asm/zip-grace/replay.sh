@@ -319,4 +319,7 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MainDropLarge.empty_main_release \
     --show ZipGraceChecksumBlock.MainDropFinish.releases_and_exits_from \
     --show ZipGraceChecksumBlock.MainDropFinish.finishes_after_stdout \
+    --show ZipGraceChecksumBlock.MainDropFinish.finishes_after_stdout_with \
+    --show ZipGraceChecksumBlock.DecoderExit.cleanup_saved_frame \
+    --show ZipGraceChecksumBlock.DecoderExit.exits_after_verified_trailer \
     "$ANTT_CACHE_DIR"

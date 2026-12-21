@@ -250,8 +250,8 @@ byte-specific proofs and rerun the native tests on the new file.
    list. The composition keeps the trailer, caller-frame, readable
    output, and host-reply premises. The composition also passes the
    address and capacity of the owned output vector, the unchanged
-   input-vector slots, and the unchanged saved caller frame to the
-   cleanup entry. Local cleanup proofs cover both vector destructor
+   input-vector slots, the unchanged saved caller frame, the frame
+   pointer, and the stack-limit register to the cleanup entry. Local cleanup proofs cover both vector destructor
    call sites. Each skips a zero capacity or enters
    the same linked deallocator with the saved pointer, capacity and
    byte alignment. For capacities above 0x3f000 the checked
@@ -301,15 +301,18 @@ byte-specific proofs and rerun the native tests on the new file.
    at its actual caller state, carries the input vector and saved
    registers across those calls, and emits the exact exit code.
    It includes stdout writing status 0 before cleanup and the
-   existing status 1 on the write-failure path. The matching-control
+   existing status 1 on the write-failure path. A composed process
+   theorem now runs from the accepted trailer through the exact stdout
+   prefix, both vector releases, and Linux process exit with that status.
+   It takes the saved main frame and verified allocator release
+   continuations as premises. The matching-control
    cases, smaller allocations, and the establishment of the
    deallocator premises at both calls remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
    the cleanup calls have returned with the saved main frame intact.
-   Connecting the deallocator calls and their returns, completing the
-   decoder error return, and establishing the final cursors from the
+   Completing the decoder error return and establishing the final cursors from the
    remaining native decoder paths remain open.
 5. **Prove emitted functions.** Reuse the MIR function theorem. Check
    linked instructions against MIR one operation at a time. Compose the
