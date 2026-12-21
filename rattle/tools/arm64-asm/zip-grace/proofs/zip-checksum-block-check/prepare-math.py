@@ -2,6 +2,7 @@
 """Mount the upstream checksum and bit-reader invariants."""
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -28,23 +29,40 @@ def project(directory, name, mounts, upstream, files, root=None):
     )
 
 
+format_root = rattle / "examples/zlib/format"
+tables = (format_root / "src/tables.rt").read_text(encoding="utf-8")
+table_source = ["from Prim.Native.Nat use ℕ", "from std.List use List, [], ◌∷◌", ""]
+for name in ("LENGTH_BASES", "LENGTH_EXTRAS", "DISTANCE_BASES", "DISTANCE_EXTRAS", "LENGTH_CODE_ORDER"):
+    declaration = re.search(rf"(?m)^pub static {name}: \[usize; (\d+)\] = \[([\s\d,]+)\];$", tables)
+    if declaration is None:
+        raise ValueError(f"unrecognized Rattle table declaration {name}")
+    values = [int(value) for value in declaration[2].split(",") if value.strip()]
+    if len(values) != int(declaration[1]):
+        raise ValueError(f"wrong Rattle table length for {name}")
+    table_source.extend((f"unfoldable pub tables-{name} : List ℕ",
+                         f"tables-{name} = {' ∷ '.join(map(str, values))} ∷ []", ""))
+project("format-types", "Rattle.format.types", {}, format_root, [], "\n".join(table_source))
+format_files = ["Adler32", "Parser", "Bits", "Bytes", "Deflate", "Huffman", "Tables"]
 project(
-    "format", "Rattle.format.specs", {},
-    rattle / "examples/zlib/format/specs", ["Adler32.antt", "Parser.antt", "Bits.antt", "Bytes.antt"],
-    "pub mod Adler32\npub mod Parser\npub mod Bits\npub mod Bytes\n",
+    "format", "Rattle.format.specs", {"Rattle.format.types": "../format-types"}, format_root / "specs",
+    [name + ".antt" for name in format_files], "".join(f"pub mod {name}\n" for name in format_files),
 )
 format_mount = {"Rattle.format.specs": "../format"}
 project(
     "checksum", "Rattle.checksum.specs", format_mount,
     rattle / "third_party/adler2/checksum/specs", ["Lib.antt", "Labels.antt"],
 )
+lemma_modules = ["Base", "Buffer", "Num", "BitLaws", "LittleEndian", "Chained", "Words",
+                 "Stored", "Readers", "HuffmanLaws", "Paste"]
+chained = ["Bits", "Deflate", "Huffman"]
 project(
     "lemmas", "Rattle.lemmas.specs", format_mount, rattle / "examples/zlib/lemmas/specs",
-    ["Base.antt", "Base/Bitwise.antt", "Base/Lists.antt", "Base/Numbers.antt", "Base/Tests.antt",
-     "Buffer.antt", "Num.antt", "BitLaws.antt", "LittleEndian.antt", "Chained/Bits.antt", "Words.antt"],
-    "pub mod Base\npub mod Buffer\npub mod Num\npub mod BitLaws\npub mod LittleEndian\npub mod Chained\npub mod Words\n",
+    [name + ".antt" for name in lemma_modules if name != "Chained"]
+    + ["Base/Bitwise.antt", "Base/Lists.antt", "Base/Numbers.antt", "Base/Tests.antt"]
+    + [f"Chained/{name}.antt" for name in chained],
+    "".join(f"pub mod {name}\n" for name in lemma_modules),
 )
-(dest / "lemmas/src/Chained.antt").write_text("pub mod Bits\n", encoding="utf-8")
+(dest / "lemmas/src/Chained.antt").write_text("".join(f"pub mod {name}\n" for name in chained), encoding="utf-8")
 project(
     "proofs", "Rattle.checksum.crate.proofs",
     format_mount | {"Rattle.checksum.specs": "../checksum", "Rattle.lemmas.specs": "../lemmas"},

@@ -225,9 +225,14 @@ byte-specific proofs and rerun the native tests on the new file.
    length pair includes the input and output capacity checks. For a
    positive final stored block with no allocated Huffman tables, the
    proof continues from copy setup through the native trailer entry
-   and preserves every copied byte. Iteration across arbitrary block
-   sequences and the empty final-block return remain open. The linked
-   `checksum::block` routine now has an entry-to-return proof for
+   and preserves every copied byte. The empty stored path reuses the
+   same native backedge and reaches the trailer if the block is final
+   and the Huffman table slots are empty. The positive-length copy
+   agrees with the existing codec's stored-block parser given the
+   admitted input byte representation, length fields, and stack and
+   mapping premises. The parser lemmas also cover a short header, a
+   mismatched complement and a truncated payload. Iteration across
+   arbitrary block sequences remains open. The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
    stack pointer. The proof assumes a writable stack and an input slice
