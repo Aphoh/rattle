@@ -523,7 +523,14 @@ byte-specific proofs and rerun the native tests on the new file.
    the fixed code-length sequences. This continuation preserves the
    returned heap pair and reads the same lengths when the read-only
    cells are intact. It assumes the backed caller and callee frame
-   and a heap below both. Carrying startup state through input
+   and a heap below both. At either fixed input size, the linked
+   `Code::set` prologue and its length copy now check through
+   `0x41f600`. The proof uses the existing native copy refinement
+   to establish all 288 or 32 bytes at offset 1,216 in the destination
+   `Code` object. It requires the guarded frame, readable source,
+   writable allocation, nonoverlapping ranges, and intact source
+   bytes. The remaining parts of `Code::set` compute the length counts,
+   canonical ranks, and words. Carrying startup state through input
    handling, linking the return proof to this continuation, computing
    the populated tables, other allocator paths, and the full decoder
    contract remain open.

@@ -750,6 +750,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodeLengths.loaded_fixed_distance_length \
     --show ZipGraceChecksumBlock.FixedCodeSetCall.tables_set_calls_literal_code_set \
     --show ZipGraceChecksumBlock.FixedCodeSetInput.fixed_decoder_enters_code_set \
+    --show ZipGraceChecksumBlock.FixedCodeLengthCopyCall.code_set_calls_length_copy \
+    --show ZipGraceChecksumBlock.FixedCodeLengthCopyCall.code_set_copies_lengths \
+    --show ZipGraceChecksumBlock.FixedCodeLengthCopyCall.code_set_copies_linked_fixed_lengths \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \
