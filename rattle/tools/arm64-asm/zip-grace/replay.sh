@@ -839,6 +839,15 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedDecoderLookupLoad.loads_fixed_decoder_root \
     --show ZipGraceChecksumBlock.FixedDecoderLookupSelect.selects_fixed_root_hit \
     --show ZipGraceChecksumBlock.FixedDecoderFirstLookup.decoder_takes_direct_fixed_root \
+    --show ZipGraceChecksumBlock.FixedSymbolsRefillGuard.selects_slow_symbols_refill \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideRefill.refills_symbols_wide \
+    --show ZipGraceChecksumBlock.FixedSymbolsShortCall.calls_symbols_short_refill \
+    --show ZipGraceChecksumBlock.FixedSymbolsShortCall.joins_symbols_short_refill \
+    --show ZipGraceChecksumBlock.FixedDecoderWideHit.decoder_refills_wide_and_matches_first_fixed_symbol \
+    --show ZipGraceChecksumBlock.FixedSymbolsCountGuard.tests_fixed_root_count \
+    --show ZipGraceChecksumBlock.FixedSymbolsConsume.consumes_fixed_root_bits \
+    --show ZipGraceChecksumBlock.FixedDecoderWideConsume.decoder_consumes_first_wide_fixed_symbol \
+    --show ZipGraceChecksumBlock.FixedDecoderWideConsume.process_consumes_first_wide_fixed_symbol \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

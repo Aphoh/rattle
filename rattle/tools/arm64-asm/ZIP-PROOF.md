@@ -932,8 +932,17 @@ words, caller memory and the previously stated heap and read-only memory
 premises. A separate exact native segment runs from `0x41e69c` through
 the modulo-2048 root load and direct-hit selection at `0x41e768`.
 It supplies the upstream `At` witness for the buffered word and checks
-the packed entry visible to the next instruction. The refill, consumption
-and remaining process composition are still open.
+the packed entry visible to the next instruction. The connected wide-refill
+theorem now advances the constructor continuation at `0x419798` to
+`0x41e7cc`, after consuming the first matched fixed symbol, given the named
+stack, input and allocation premises. It checks that the wide refill uses
+the original eight input bytes and proves the resulting reader words.
+A process corollary follows the same pure steps with one thread. Separate
+lemmas check the short-helper call and its returned reader copy. The
+short-helper bridge, subsequent symbols and whole-program refinement remain
+open. A fresh Grace run of the pinned ELF passed the independent stdin
+suite and the stored-growth test.
+[Native replay receipt](zip-grace/fixture/grace-fixed-elf-recheck.log)
 
 ## Saved return addresses and thread exclusion
 
