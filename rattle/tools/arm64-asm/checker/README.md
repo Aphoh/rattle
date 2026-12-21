@@ -265,3 +265,7 @@ the shared short refill helper to the dynamic HCLEN caller at `0x41a590`.
 It checks a resumed indexed iteration and the exact exhaustion marker on
 the insufficient-input route. The array address comes from the shared
 dynamic layout (SP + 3583).
+
+The dynamic HCLEN mode also checks the mixed refill adapter and
+the initializer-to-array-exit theorem, under the per-reachable-state
+`TripleWireAdmission` premises.

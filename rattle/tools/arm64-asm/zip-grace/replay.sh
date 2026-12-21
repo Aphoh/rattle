@@ -989,6 +989,20 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedDecoderBlockDecision.decides_after_committing_symbols \
     --show ZipGraceChecksumBlock.FixedDecoderBlockDecision.commits_returned_literal_block \
     --show ZipGraceChecksumBlock.FixedSymbolsFastSkip.reloops_symbols_more_after_fast_skip \
+    --show ZipGraceChecksumBlock.FixedDecoderHandoff.aligned_retry_above_linked_data \
+    --show ZipGraceChecksumBlock.FixedDecoderHandoff.fixed_handoff_commits_literal_block \
+    --show ZipGraceChecksumBlock.FixedDecoderLiteralBlock.enters_first_fixed_symbol_loop_with_frame \
+    --show ZipGraceChecksumBlock.FixedDecoderLiteralBlock.process_commits_fixed_constructor_literal_block \
+    --show ZipGraceChecksumBlock.FixedDecoderBlockDecision.literal_run_reaches_decoder_decision \
+    --show ZipGraceChecksumBlock.FixedHeaderDispatch.fixed_header_enters_table_branch \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideLiteral.packages_wide_symbols_literal \
+    --show ZipGraceChecksumBlock.FixedSymbolsWideLiteral.reloops_wide_literal_after_fast_skip \
+    --show ZipGraceChecksumBlock.DecoderCacheCleanupGate.selects_decoder_cache_cleanup \
+    --show ZipGraceChecksumBlock.DecoderCacheCleanupGate.follows_empty_cache_skip \
+    --show ZipGraceChecksumBlock.DecoderCacheCleanupGate.chooses_fixed_release_when_dynamic_cache_empty \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastLiteralIteration.runs_fast_direct_literal \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastWorkLiteral.runs_fast_fixed_work_literal \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastWorkLiteral.runs_guarded_fast_fixed_literal \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

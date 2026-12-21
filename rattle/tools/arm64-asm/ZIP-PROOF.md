@@ -1133,3 +1133,29 @@ The fast no-work composition also starts at the normal More tag path,
 enters the actual fast call when eligible, and restores the slow loop
 head. It assumes the extra guarded fast frame and the native input or
 output inequality that excludes work.
+
+### Guarded fast literal work and the fixed-block decision
+
+The fast symbols routine at `0x420cd4` now has an exact linked
+direct-literal iteration from `0x420db4` back to that loop head.
+The 208 executed instructions test both native guards, gather the
+eight bytes, commit the refill words, select the direct table entry,
+consume its bits, store the byte, advance the output end and preload
+the next root. The theorem assumes the preloaded fixed entry, exact
+source bytes, backed stack/table/window and the stated reader bounds.
+It proves one iteration. The other fast cases and the induction over
+fast work remain open.
+
+For the admitted finite wide literal runs, the fixed constructor and
+decoder reply proofs now preserve the saved header word from the initial
+fixed branch and read its actual final bit after committing the exact
+reader and output end. The first aligned retry also discharges the
+fixed table's separation from linked data using its checked 2 MiB
+alignment. The final-cache dispatch checks both null tests. When the
+dynamic cache is empty and the fixed cache populated, it reaches the
+fixed table's native release entry. The release body and its connection
+to the trailer remain separate.
+
+The optional mixed HCLEN checker supplies both refill branches to the
+initialization-to-exit induction at the corrected SP + 3583 array base.
+It requires physical source and reader evidence at each refill.

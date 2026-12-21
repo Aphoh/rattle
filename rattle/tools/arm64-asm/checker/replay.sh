@@ -109,15 +109,17 @@ case "$fixture:$symbols:$dynamic" in
             DynamicTripleShortRefillRepeat DynamicTripleFillLastSetup DynamicTripleFillLastInit \
             DynamicTripleFillLastReturn DynamicTripleFillLastFull \
             DynamicTripleShortEntry DynamicTripleShortCall DynamicTripleShortNative \
-            DynamicTripleShortMath DynamicTripleShortRefill DynamicTripleShortDisposition; do
+            DynamicTripleShortMath DynamicTripleShortRefill DynamicTripleShortDisposition DynamicTripleMixedRefill; do
             printf '\npub mod %s\n' "$module" >> "$project/src/Lib.antt.new"
         done
         cat > "$project/src/CheckerAudit.antt" <<'ANTT'
 from ZipGraceChecksumBlock.DynamicTripleShortRefill use short_triple_refill
 from ZipGraceChecksumBlock.DynamicTripleShortDisposition use runs_short_hclen_iteration
+from ZipGraceChecksumBlock.DynamicTripleMixedRefill use linked_mixed_hclen_refill
 ANTT
         set -- --show ZipGraceChecksumBlock.DynamicTripleShortRefill.short_triple_refill \
-            --show ZipGraceChecksumBlock.DynamicTripleShortDisposition.runs_short_hclen_iteration
+            --show ZipGraceChecksumBlock.DynamicTripleShortDisposition.runs_short_hclen_iteration \
+            --show ZipGraceChecksumBlock.DynamicTripleMixedRefill.linked_mixed_hclen_refill
         ;;
     fill-last:1:0)
         if [ "$end" -eq 1 ]; then
