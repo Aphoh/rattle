@@ -944,6 +944,20 @@ open. A fresh Grace run of the pinned ELF passed the independent stdin
 suite and the stored-growth test.
 [Native replay receipt](zip-grace/fixture/grace-fixed-elf-recheck.log)
 
+The wide path connects the original compressed bytes to the existing
+buffered-bit and Huffman decoder specifications. For a literal symbol and
+a writable in-range output slot, the native path reaches the byte store at
+`0x41e840`. The decoded symbol determines exactly the emitted byte and the
+number of bits consumed. The captured slow-symbols MIR quote separately
+checks the root index, count guard and arithmetic on the admitted consume
+path. Its executable root load uses a concrete checked entry. General
+matching of arbitrary native loads to MIR is still open.
+
+The [short refill caller replay](checker/) checks the linked helper body
+under the slow symbols layout from `0x41e628` to `0x41e69c` in both kernels.
+It starts with the checked caller reader words, frame and readable suffix
+premises. [Caller replay receipt](zip-grace/fill-last-caller/symbols-replay.log)
+
 ## Saved return addresses and thread exclusion
 
 The single-thread trace proof derives the live return-address and TLS invariants

@@ -1,0 +1,127 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Follow a literal in the existing decoder specification to its actual first output byte.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk, start
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read16, Mem-read64, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from native.Bool use eqb, leb, leb-eq-false_iff, ltb, ltb-eq-true_iff
+from native.List use drop, length, take
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.lemmas.specs.Buffer use Buffered
+from Rattle.lemmas.specs.Chained.Deflate use Decoded, decode_one, match_of, value_of
+from Rattle.lemmas.specs.Chained.Huffman use bind, with_code, words
+from Rattle.lemmas.specs.Look use At, At-unique
+from Rattle.lemmas.specs.Num use ahead, num
+from Rattle.lemmas.specs.Chained.Bits use pick
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, mulNat, ◌#◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedCodeLengthCopyCall use FixedCodeKind, expected_length
+from ZipGraceChecksumBlock.FixedCodeLengthCopyCall.FixedCodeKind use literal, distance
+from ZipGraceChecksumBlock.FixedCodeSpecMath use spec_code, spec_lengths
+from ZipGraceChecksumBlock.FixedDecoderBeforeFill use FixedDecoderCallMemory
+from ZipGraceChecksumBlock.FixedDecoderFirstCall use FirstFixedSymbolsInput
+from ZipGraceChecksumBlock.FixedDecoderWideConsume use FirstFixedWideConsumed
+from ZipGraceChecksumBlock.FixedDecoderWideHit use FixedWideReadInput, wide_reservoir
+from ZipGraceChecksumBlock.FixedDecoderWideStream use FixedSymbolStream, decoder_consumes_first_symbol_of_stream,
+    first_fixed_code_decodes
+from ZipGraceChecksumBlock.FixedFallbackTls use read16_cells_agree
+from ZipGraceChecksumBlock.FixedFillExtras use FixedExtraTable, fixed_extras, has_extra_slot
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.FixedSymbolsAbi use BitsWordsAt
+from ZipGraceChecksumBlock.FixedSymbolsCountGuard use fixed_total
+from ZipGraceChecksumBlock.FixedSymbolsDispatch use dispatches_fixed_symbol,
+    selected_fixed_symbol
+from ZipGraceChecksumBlock.FixedSymbolsLiteralStore use FixedLiteralStored, stores_first_fixed_literal
+from ZipGraceChecksumBlock.StoredRefillContract use memory_bytes
+from ZipGraceMainEntry use TextIntact
+
+pub literal_has_no_extra : (v : ℕ) → v < 256 → fixed_total literal v ≡ expected_length literal v
+literal_has_no_extra v small =
+    let cutoff : leb 257 v ≡ false = (leb-eq-false_iff _ _).1 (omega small) in
+    let absent : has_extra_slot literal v ≡ false = ap (λ b. b && native.Bool.ltb (v - 257) 29) cutoff in
+    ap (λ b. expected_length literal v + cond b (native.List.get_or (fixed_extras literal) (v - 257) 0) 0) absent ∙ omega
+
+pub stream_takes_literal :
+    (q : LinuxState) → (input_bytes : List ℕ) → (at v : ℕ) → FixedSymbolStream q input_bytes at v → v < 256 →
+    (continue : List ℕ → List ℕ → Decoded) → (out : List ℕ) →
+    decode_one (words (spec_lengths literal)) (words (spec_lengths distance)) continue (ahead input_bytes at) out ≡
+        continue (ahead input_bytes (at + fixed_total literal v)) (out ++ [ v ])
+unfolding decode_one with_code bind value_of
+stream_takes_literal q input_bytes at v stream small continue out =
+    let ws = words (spec_lengths literal) in
+    let ds = words (spec_lengths distance) in
+    let rest = ahead input_bytes (at + expected_length literal v) in
+    let on_hit = λ (symbol : ℕ) (bits : List ℕ). value_of ws ds continue symbol bits out in
+    let code = first_fixed_code_decodes q input_bytes at v stream in
+    let picked = (ltb-eq-true_iff _ _).1 small in
+    let choice = λ (b : Bool). pick b (continue rest (out ++ [ v ]))
+        (pick (eqb v 256) (some (out, rest))
+            (match_of ws ds continue (v - 257) rest out)) in
+    ap (λ decoded. bind decoded on_hit) code ∙ ap choice picked ∙
+    ap (λ n. continue (ahead input_bytes (at + n)) (out ++ [ v ])) (sym (literal_has_no_extra v small))
+
+pub record FirstFixedLiteralOutput (s h t u d q : LinuxState) (input window capacity end bits count cursor : Bits 64)
+    (input_bytes : List ℕ) (at v : ℕ) : Type 0 where
+    pub consumed : FirstFixedWideConsumed s h t u input window capacity end bits count cursor
+    pub selected : consumed.loaded.hit.symbol ≡ v
+    pub stream : FixedSymbolStream u input_bytes at v
+    pub stored : FixedLiteralStored d q (window + end) v
+
+pub decoder_stores_first_fixed_literal :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x419798 # 64 → s.status ≡ Running →
+    (pair input window capacity end : Bits 64) → s.regs (0 # 5) ≡ pair → FixedDecoderCallMemory s pair →
+    ((addr : Bits 64) → 0x44003a ≤ toNat addr → toNat addr < 0x44017a →
+        s.mem.cells addr ≡ (start k64 image l).mem.cells addr) →
+    ((k : FixedCodeKind) → FixedExtraTable s k) →
+    FirstFixedSymbolsInput s input window capacity end →
+    (bits count cursor : Bits 64) → BitsWordsAt s (s.sp + 472 # 64) bits count cursor →
+    toNat count < 64 → toNat cursor + 8 ≤ toNat (s.regs (22 # 5)) → FixedWideReadInput s pair input cursor →
+    (input_bytes : List ℕ) → (at : ℕ) → length input_bytes ≡ toNat (s.regs (22 # 5)) →
+    at + toNat count ≡ toNat cursor * 8 → Buffered input_bytes at (toNat bits) (toNat count) →
+    memory_bytes s (input + cursor) ≡ take 8 (drop (toNat cursor) input_bytes) →
+    (v : ℕ) → v < 256 → At (spec_lengths literal) v (expected_length literal v) (num input_bytes at) →
+    toNat end < toNat capacity → 0x4383f0 ≤ toNat (window + end) → Mem-perm s.mem (window + end) ≡ some Perm-rw →
+    (h t u d q : LinuxState) × Steps svc s q × FirstFixedLiteralOutput s h t u d q input window capacity end bits count cursor input_bytes at v × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+decoder_stores_first_fixed_literal {svc} l ok s text pc live pair input window capacity end ptr memory ro extras locals bits count cursor
+    reader few enough admitted input_bytes at size position buffered bytes v small matches space high write =
+    let (h, t, u, prefix, ongoing, stream, u_text) =
+        decoder_consumes_first_symbol_of_stream {svc = svc} l ok s text pc live pair input window capacity end ptr memory ro extras locals
+            bits count cursor reader few enough admitted input_bytes at size position buffered bytes in
+    let found = ongoing.loaded.hit.symbol in
+    let same : found ≡ v =
+        At-unique (spec_lengths literal) found (expected_length literal found) v (expected_length literal v)
+            (num input_bytes at) (spec_code literal) stream.matches matches in
+    let symbol_slot = ap (λ a. Mem-read16 u.mem (a + 224 # 64)) ongoing.consumed.sp ∙
+        read16_cells_agree u.mem t.mem (t.sp + 224 # 64) (λ j small'.
+            ongoing.consumed.outside (t.sp + 224 # 64 + j # 64)
+                (grind only (small', ongoing.loaded.frame.roof, BitVec.toNat_lt t.sp))) ∙
+        selected_fixed_symbol h t literal (wide_reservoir s input bits count cursor) ongoing.loaded.hit ∙
+        ap (λ n. n # 16) same in
+    let u_frame = transfer_stack_size u u 1648 232 omega ongoing.frame refl (λ _. refl) in
+    let (d, dispatch, chosen, d_text) =
+        dispatches_fixed_symbol {svc = svc} l ok u u_text ongoing.consumed.pc ongoing.consumed.running u_frame v (omega small) symbol_slot in
+    let literal_pc = chosen.pc ∙ ap (λ b. cond b 0x41e7fc
+            (cond (native.Bool.eqb v 256) 0x41e8ec (cond (ltb v 286) 0x41e964 0x41e948)) # 64) ((ltb-eq-true_iff _ _).1 small) in
+    let d_frame = transfer_stack_size u d 232 232 omega u_frame chosen.sp (λ p. ap (λ m. Mem-perm m p) chosen.mem) in
+    let cap = ap (λ sp. Mem-read64 d.mem (sp + 112 # 64)) chosen.sp ∙
+        ap (λ m. Mem-read64 m (u.sp + 112 # 64)) chosen.mem ∙ ongoing.capacity_slot in
+    let symbol_word = ap (λ sp. Mem-read16 d.mem (sp + 224 # 64)) chosen.sp ∙
+        ap (λ m. Mem-read16 m (u.sp + 224 # 64)) chosen.mem ∙ symbol_slot in
+    let permission = ap (λ m. Mem-perm m (window + end)) chosen.mem ∙ ongoing.permissions (window + end) ∙ write in
+    let (q, store, stored, q_text) =
+        stores_first_fixed_literal {svc = svc} l ok d d_text literal_pc chosen.running d_frame window end capacity v small space
+            (chosen.window ∙ ongoing.window_reg) (chosen.end ∙ ongoing.end_reg) cap symbol_word high permission in
+    (h, t, u, d, q, steps_app prefix (steps_app dispatch store), record {
+        consumed = ongoing; selected = same; stream = subst (FixedSymbolStream u input_bytes at) same stream; stored = stored;
+    }, q_text)

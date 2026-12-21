@@ -6,9 +6,21 @@ ulimit -s "$(ulimit -Hs)"
 
 fixture=table
 caller=0
+symbols=0
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
         fixture=fill-last
+        shift
+        ;;
+    --fill-last-symbols)
+        fixture=fill-last
+        symbols=1
+        shift
+        ;;
+    --fill-last-symbols-caller)
+        fixture=fill-last
+        symbols=1
+        caller=1
         shift
         ;;
     --fill-last-caller)
@@ -18,7 +30,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -30,7 +42,7 @@ if [ ! -d "$baseline/zip-growth-copy/projects/check-bindings" ]; then
     exit 1
 fi
 
-work=$(mktemp -d "$(dirname "$baseline")/.rattle-checker.XXXXXX")
+work=$(mktemp -d "${CHECKER_TMPDIR:-$(dirname "$baseline")}/.rattle-checker.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp "$elf" "$work/input.elf"
 hash=$(sha256sum < "$work/input.elf")
@@ -63,8 +75,30 @@ mv "$source_tree/elf-raw/src/Raw.antt.new" "$source_tree/elf-raw/src/Raw.antt"
 
 cp "$project/src/Lib.antt" "$project/src/Lib.antt.new"
 printf '\nmod ResultSpans\n' >> "$project/src/Lib.antt.new"
-case "$fixture" in
-    table)
+case "$fixture:$symbols" in
+    fill-last:1)
+        python3 -B "$checker/fill-last-layout.py" "$project/src"
+        for module in FillLastBranch FillLastPrefix FillLastSetup LinkedPrefixCopy \
+            FillLastInit FillLastTaken FillLastWord FillLastUpdate FillLastReturn FillLastFull \
+            SymbolsRefillRepeat SymbolsFillLastSetup SymbolsFillLastInit \
+            SymbolsFillLastReturn SymbolsFillLastFull; do
+            printf '\npub mod %s\n' "$module" >> "$project/src/Lib.antt.new"
+        done
+        cat > "$project/src/CheckerAudit.antt" <<'ANTT'
+from ZipGraceChecksumBlock.FillLastFull use Call
+from ZipGraceChecksumBlock.SymbolsFillLastFull use fill_last
+ANTT
+        set -- --show ZipGraceChecksumBlock.FillLastFull.fill_last \
+            --show ZipGraceChecksumBlock.SymbolsFillLastInit.initialize \
+            --show ZipGraceChecksumBlock.SymbolsFillLastReturn.fill_last_return \
+            --show ZipGraceChecksumBlock.SymbolsFillLastFull.fill_last
+        if [ "$caller" -eq 1 ]; then
+            printf '\npub mod SymbolsFillLastCallsite\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFillLastCallsite use process_symbols_short_refill' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.SymbolsFillLastCallsite.process_symbols_short_refill
+        fi
+        ;;
+    table:0)
         python3 -B "$checker/frame-profile.py" "$work/input.elf" 0x4219b4 > "$project/src/TableFrameData.antt.new"
         mv "$project/src/TableFrameData.antt.new" "$project/src/TableFrameData.antt"
         for module in TableFrameData TableReturnSpans; do
@@ -80,7 +114,7 @@ ANTT
             --show ZipGraceChecksumBlock.TableNewMirResult.mir_returns_table \
             --show ZipGraceChecksumBlock.TableReturnEncoding.return_ranges_refine_mir
         ;;
-    fill-last)
+    fill-last:0)
         python3 -B "$checker/quote-fill-last.py" "$checker/../zip-grace/decoder/fixture/decompress.mir.gz" \
             --check "$checker/fill-last/FillLastMir.antt"
         for module in FillLastBranch FillLastPrefix FillLastSetup LinkedPrefixCopy \

@@ -105,6 +105,36 @@ The cursor advances by the smaller of the available byte count and the
 number of whole bytes that fit. The returned word combines the previous
 word with the shifted, zero-padded little-endian input.
 
+Run `sh replay.sh --fill-last-symbols "$PR30_SOURCE" "$OUT/baseline.elf"`
+to audit the native function under two caller layouts. The checker
+specializes the existing symbolic plans in the temporary source tree.
+Both use the same linked instructions at `0x41c554`, initialization result,
+branch and copy proofs, and word and update proofs. The caller frame
+bounds and result addresses are relative to SP at function entry.
+
+| Caller | Reader in x0 | Result in x8 | Return PC in x30 | Writable bytes above SP |
+|---|---:|---:|---:|---:|
+| Block header | SP + 248 | SP + 272 | `0x418e34` | 296 |
+| First slow symbols refill | SP + 160 | SP + 184 | `0x41e678` | 208 |
+
+`SymbolsFillLastFull.fill_last` assumes the second layout's entry registers,
+frame, permissions, readable suffix, count bound and intact text. It proves
+native steps to the supplied continuation, the three result words, the
+specified preserved registers, the restored SP and the write bounds.
+Its 304-byte callee frame is unchanged. The second layout still needs a MIR certificate.
+
+On a prepared Grace source tree containing `FixedSymbolsShortCall`,
+run `sh replay.sh --fill-last-symbols-caller "$PR30_SOURCE" "$OUT/baseline.elf"`.
+This also checks `SymbolsFillLastCallsite.process_symbols_short_refill`
+from `0x41e628` through the join at `0x41e69c`. The caller proof supplies
+the helper arguments, reader contents, output slot and continuation.
+It takes the native entry state, intact text, source and length slots,
+reader words, count below 64, a writable 208-byte caller region,
+a guarded 304-byte helper frame and the readable, separate suffix
+of zero to seven bytes. It gives the single-thread process path, output
+words at SP + 120, frame and permission preservation, and the two
+write bounds. The decoder must still establish the entry conditions.
+
 For a branch register change, run the rebuild with `--fill-last` before
 its three arguments and pass its new `variant.elf` to the same replay.
 This build uses x10 in place of x9 for the two conditional branch tests.

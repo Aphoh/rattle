@@ -72,8 +72,12 @@ python3 -B "$bundle/decoder/fixture/quote-all-stored.py" "$bundle/decoder/fixtur
     --check "$bundle/proofs/zip-main-read-mir-check/src/DecoderAllStored/Quote.antt"
 python3 -B "$bundle/decoder/fixture/quote-table-new.py" "$bundle/decoder/fixture/decompress.mir.gz" \
     --check "$bundle/proofs/zip-checksum-block-check/src/TableNewMir.antt"
+python3 -B "$bundle/decoder/fixture/quote-symbols-first.py" "$bundle/decoder/fixture/decompress.mir.gz" \
+    --check "$bundle/proofs/zip-symbols-mir-check/src/FixedSymbolsMirQuote.antt"
 python3 -B "$bundle/decoder/fixture/quote-table-layout.py" "$bundle/decoder/fixture/table-layout.txt" \
     --check "$bundle/proofs/zip-checksum-block-check/src/TableNewTypes.antt"
+cmp "$bundle/proofs/zip-checksum-block-check/src/TableNewTypes.antt" \
+    "$bundle/proofs/zip-symbols-mir-check/src/TableNewTypes.antt"
 bash rattle/bootstrap/mounts/generate.sh
 python3 -B "$bundle/proofs/zip-checksum-block-check/prepare-math.py" "$source" \
     "$source/rattle/tools/arm64-asm/proofs/zip-checksum-math"
@@ -123,7 +127,7 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-growth-alloc-check zip-growth-map-body-check zip-nonnull-keep-check zip-large-cache-take-check \
     zip-decoder-native-alloc-check zip-decoder-stored-setup-check zip-growth-prefix-copy-check \
     zip-decoder-stored-resume-check zip-decoder-stored-append-check \
-    zip-decoder-stored-backedge-check zip-checksum-block-check; do
+    zip-decoder-stored-backedge-check zip-checksum-block-check zip-symbols-mir-check; do
     (
         cd "rattle/tools/arm64-asm/proofs/$project"
         antt check -j "$jobs" src
@@ -848,6 +852,28 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedSymbolsConsume.consumes_fixed_root_bits \
     --show ZipGraceChecksumBlock.FixedDecoderWideConsume.decoder_consumes_first_wide_fixed_symbol \
     --show ZipGraceChecksumBlock.FixedDecoderWideConsume.process_consumes_first_wide_fixed_symbol \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.reads_literal_root_slot \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.reads_packed_entry \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.selects_direct_entry \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.admits_available_bits \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.consumes_seven_bits \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.computes_root_index \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.count_guard_values \
+    --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.consumes_word_count \
+    --show ZipGraceChecksumBlock.StoredRefillContract.preserves_bit_reader_at \
+    --show ZipGraceChecksumBlock.FixedDecoderWideStream.fixed_wide_consumption_matches_stream \
+    --show ZipGraceChecksumBlock.FixedDecoderWideStream.first_fixed_code_decodes \
+    --show ZipGraceChecksumBlock.FixedDecoderWideStream.decoder_consumes_first_symbol_of_stream \
+    --show ZipGraceChecksumBlock.FixedSymbolsDispatch.dispatches_fixed_symbol \
+    --show ZipGraceChecksumBlock.FixedSymbolsLiteralStore.stores_first_fixed_literal \
+    --show ZipGraceChecksumBlock.FixedDecoderFirstLiteral.stream_takes_literal \
+    --show ZipGraceChecksumBlock.FixedDecoderFirstLiteral.decoder_stores_first_fixed_literal \
+    --show ZipGraceChecksumBlock.FixedSymbolsBases.launch_has_fixed_bases \
+    --show ZipGraceChecksumBlock.FixedSymbolsBases.keeps_fixed_bases \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchLength.match_length_field \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchLength.computes_match_length \
+    --show ZipGraceChecksumBlock.FixedSymbolsDistanceSymbol.tests_distance_symbol \
+    --show ZipGraceChecksumBlock.FixedSymbolsDistanceCount.tests_distance_count \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \
