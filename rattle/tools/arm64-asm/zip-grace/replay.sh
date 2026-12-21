@@ -75,7 +75,8 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-exit.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-syscall-requests.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-empty-request-thread-exclusion.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-long-distance-all-symbols.patch"
-printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-distance-row-reuse-and-svc-opcode.patch"
+printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1013,6 +1014,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LongDistanceExtrasCheck.checked_long_distance_symbol \
     --show ZipGraceChecksumBlock.LongDistanceExtrasRun.loads_long_distance_extra \
     --show ZipGraceChecksumBlock.LongFillFreshDistanceInsert.allocates_then_inserts_valid_long_distance \
+    --show GraceZipWholeSvc.Classify.all_svc_words_use_zero_immediate \
+    --show ZipGraceChecksumBlock.LongDistanceReuseEntry.existing_codec_row_is_readable \
+    --show ZipGraceChecksumBlock.LongDistanceReuseEntry.keeps_codec_table_below_stack \
+    --show ZipGraceChecksumBlock.ResolvedLongDistanceInsert.inserts_resolved_long_distance_row \
+    --show ZipGraceChecksumBlock.LongDistanceReuseRun.reuses_then_inserts_valid_long_distance \
     --show ZipGraceChecksumBlock.LongDistanceFixtureExtras.loads_fixture_long_distance_extra \
     --show ZipGraceChecksumBlock.LongFillReplicaRun.finishes_after_first_long_replica \
     --show ZipGraceChecksumBlock.LongDistanceFullReplicas.fixture_neighbor_lanes_distinct \

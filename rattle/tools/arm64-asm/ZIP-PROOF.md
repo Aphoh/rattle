@@ -2171,6 +2171,14 @@ canonical prefix, the empty root slot, and the stated memory backing
 as premises. The two-symbol fixture uses the same lookup proof.
 [Long-distance insertion replay](zip-grace/replay.log)
 
+The native fresh and existing-subtable branches share the proof from
+the resolved row pointer at `0x42009c` through insertion and advance
+to the next rank at `0x41feb4`. The existing-row proof derives its
+readable pointer from the codec ownership invariant and preserves the
+other rows. The general long-width loop still needs to supply each
+next rank and join the finished table to the decoder.
+[Existing-row replay](zip-grace/replay.log)
+
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
 `rt_sigaction` instruction and immutable SIGPIPE action bytes, then

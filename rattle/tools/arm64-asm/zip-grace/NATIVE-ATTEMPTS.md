@@ -26,6 +26,12 @@ trace and its alternate startup trap. The immediate-EOF proof applies
 it from the reached anonymous input mmap request to process exit. These proofs retain the
 respective fixture premises and cover the constructed traces.
 
+The raw encoding scan covers all 49,152 aligned words of the
+page-rounded executable mapping. Every word matching the SVC opcode
+mask is exactly the encoding with immediate zero.
+`GraceZipWholeSvc.Classify.all_svc_words_use_zero_immediate` checks
+this without relying on the model's SVC classifier.
+
 ## Open acceptance test
 
 For every accepted launch of the pinned ELF, derive a single shared initial state, host and convention, configuration, and mapping budget with both properties below, then instantiate the theorem on arbitrary `ProcSteps`. Check the resulting theorem with both kernels and no axiom whitelist. Its premises must no longer mention source safety, matching, thread numbers, return slots or trace purity.
