@@ -346,8 +346,14 @@ byte-specific proofs and rerun the native tests on the new file.
    explicit stack, alignment, extent, and disjointness premises. The modeled
    retry accepts an admitted fresh placement or reports ENOMEM. Successful
    placement also checks the linked return to `0x42d464`.
-   Segment installation and allocation return, table population, and
-   Huffman decoding remain open.
+   From the aligned branch at `0x42d510`, the linked mapper installs
+   the original mapping address at offset 56, its requested length
+   at offset 4,224, and flag 1 at offset 4,232. It restores the saved
+   registers and returns the segment pointer to `rt_f54` at `0x42cd60`.
+   This proof assumes an aligned writable segment, a disjoint stack,
+   and the matching saved caller registers. Continuing from `rt_f54`
+   to the allocated page and table, and composing Huffman decoding,
+   remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
