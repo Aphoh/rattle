@@ -192,11 +192,12 @@ byte-specific proofs and rerun the native tests on the new file.
    admitted stored-block cursors and branches on the final bit. A separate
    native path covers final-block cleanup up to trailer handling.
    For an arbitrary input cursor with at least eight bytes left, the
-   native refill guard checks the fast path and reads the exact first
-   byte from the supplied input buffer. A second proof starts with
-   the assembled word and the empty reservoir and checks the exact
-   reservoir, bit count and cursor stored at refill completion. The
-   eight-byte assembly still needs to be connected. For zero to seven
+   native refill proof checks the fast branch for eight available bytes,
+   reads all eight bytes from the supplied input buffer, and assembles
+   them in little-endian order. With an empty reservoir, the same proof
+   reaches refill completion with the packed word, 56 available bits,
+   and a cursor advanced by seven bytes. The proof assumes the input
+   permissions and a separate stack frame. For zero to seven
    remaining bytes, the linked branch builds the three-word reader on
    the stack and calls `rt_f14` with the captured source, input limit,
    and return buffer. The helper execution and return still need to be
