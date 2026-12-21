@@ -67,7 +67,16 @@ byte-specific proofs and rerun the native tests on the new file.
    Runner correspondence for retries and per-step ownership remain open.
    The Linux process proof begins at `startProcess`, preserves the
    sanitized launch signal mask, records the SIGPIPE installation,
-   and reaches `__rt_main` or the linked `SIGTRAP`. Given stack
+   and reaches `__rt_main` or the linked `SIGTRAP`. The shared process
+   proof follows the same ELF launch to the first allocator syscall and
+   derives its frame, text, and register premises from that path. At
+   the linked `svc #0` at `0x410b50`, it matches either a successful
+   anonymous mapping at any admitted free address or a modeled `ENOMEM`
+   reply to the shared process. The theorem takes the existing launch
+   conditions, 64 KiB mapping geometry, stack headroom, modeled
+   `sysinfo` bytes, and a caller-supplied choice of admitted reply.
+   The stack-overflow alternative still reaches the linked `SIGTRAP`.
+   Given stack
    headroom, the successful path continues through the first allocator's
    empty-cache scan and return, completes the null `heap::alloc::kept::keep`
    path, and reaches the exact first `mmap` instruction. The captured

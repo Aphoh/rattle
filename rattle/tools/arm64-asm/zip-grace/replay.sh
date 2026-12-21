@@ -1624,6 +1624,15 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.sigpipe_matches \
     --show ZipGraceExit.LinkedLaunch.projects_main_entry \
     --show ZipGraceExit.LinkedLaunch.projects_launch_to_main \
+    --show ZipGraceAfterFirstAllocator.pure_main_first_keep \
+    --show ZipGraceEarlyPrefix.pure_main_first_call \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_first_mmap \
+    --show ZipGraceExit.LinkedLaunch.has_first_mmap_svc \
+    --show ZipGraceExit.LinkedLaunch.projects_mmap_reply \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_mmap_reply \
+    --show ZipGraceHeapMapFrame.LaunchPath.prepare_reached_request \
+    --show ZipGraceFirstHeapMap.pure_main_first_mmap \
+    --show ZipGraceNullKeep.pure_main_first_map \
     --show ZipGraceProcessMainTail.prepared_main_tail \
     --show Arm64Refinement.A64Plain.setup_sim_at \
     --show ZipGraceExit.LinkedLaunch.projects_restored_startup \
