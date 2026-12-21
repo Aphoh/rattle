@@ -42,6 +42,7 @@ python3 -B "$bundle/quote-mir-spawn.py" "$bundle/decoder/fixture" \
 python3 -B "$bundle/complete-mir/prepare.py" "$source"
 python3 -B "$bundle/optimizer/prepare.py" "$source"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-optimizer-mapping.patch"
+python3 -B "$bundle/optimizer/issuer.py" "$source"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-request.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-reply.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-rematch.patch"
@@ -56,6 +57,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-refill-call.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-passes.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-predecessor.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-callee.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-postguard.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -972,6 +974,17 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LongDistancePairFixture.fixture_second_reuses_first_subtable \
     --show ZipGraceChecksumBlock.LongDistanceFixtureExtras.loads_fixture_long_distance_extra \
     --show ZipGraceChecksumBlock.LongDistanceFixtureChain.fixture_reuses_then_writes_second_distance \
+    --show ZipGraceChecksumBlock.LongFillReplicaGate.exits_empty_long_replica_loop \
+    --show ZipGraceChecksumBlock.LongFillReplicaGate.advances_long_rank_after_replicas \
+    --show ZipGraceChecksumBlock.LongFillReplicaRun.writes_all_long_replicas \
+    --show ZipGraceChecksumBlock.LongFillReplicaRun.keeps_other_long_subtable_slot \
+    --show ZipGraceChecksumBlock.LongFillReplicaRun.replica_lanes_fit \
+    --show ZipGraceChecksumBlock.LongFillReplicaRun.packs_and_writes_all_long_replicas \
+    --show ZipGraceChecksumBlock.LongFillReplicaRun.finishes_after_first_long_replica \
+    --show ZipGraceChecksumBlock.LongDistanceFullReplicas.fixture_neighbor_lanes_distinct \
+    --show ZipGraceChecksumBlock.LongDistanceFullReplicas.fixture_writes_all_neighbor_replicas \
+    --show ZipGraceChecksumBlock.LongDistanceFullReplicas.fixture_reuses_then_writes_all_second_replicas \
+    --show ZipGraceChecksumBlock.LongDistanceFullReplicas.fixture_finishes_after_second_first_write \
     --show ZipGraceChecksumBlock.FixedTableFillFrame.enters_fixed_fill_frame \
     --show ZipGraceChecksumBlock.FixedTableFillEntry.prepares_fixed_table_fill \
     --show ZipGraceChecksumBlock.FixedFillWidenCall.calls_fixed_fill_widen_copy \
@@ -1467,6 +1480,21 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceOptimizer.Result.size_buckets \
     --show ZipGraceOptimizer.Single.drop_preserves_at \
     --show ZipGraceOptimizer.Single.drop_preserves_64k \
+    --show ZipGraceOptimizer.CopyRows.certify_copy \
+    --show ZipGraceOptimizer.CopyRows.replacement \
+    --show ZipGraceOptimizer.Issued.row_266 \
+    --show ZipGraceOptimizer.Issued.row_267 \
+    --show ZipGraceOptimizer.Issued.row_403 \
+    --show ZipGraceOptimizer.Issued.row_404 \
+    --show ZipGraceOptimizer.Issued.row_405 \
+    --show ZipGraceOptimizer.Issued.row_446 \
+    --show ZipGraceOptimizer.Issued.certificate \
+    --show ZipGraceOptimizer.Batch.only_issued_derived \
+    --show ZipGraceOptimizer.Batch.only_issued_preserves_at \
+    --show ZipGraceOptimizer.Batch.pending_count \
+    --show ZipGraceOptimizer.Batch.supplies_remaining \
+    --show ZipGraceOptimizer.Batch.batch_preserves_at \
+    --show ZipGraceOptimizer.Batch.batch_preserves_64k \
     --show ZipGraceNativeAttempts.Numbers.thread_number_served \
     --show ZipGraceNativeAttempts.Admission.ready_svc_excludes_thread_number \
     --show ZipGraceNativeAttempts.Admission.matched_svc_excludes_thread_number \
@@ -1516,6 +1544,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceArgStores.stores_argv_envp \
     --show ZipGraceExit.LinkedLaunch.projects_argv_envp_stores \
     --show ZipGraceExit.LinkedLaunch.projects_initial_tls \
+    --show ZipGraceExit.LinkedLaunch.second_limit_answer \
+    --show ZipGraceExit.LinkedLaunch.second_limit_reply_matches \
+    --show ZipGraceExit.LinkedLaunch.projects_second_limit_reply \
     --show ZipGraceExit.LinkedLaunch.projects_second_limit_query \
     --show ZipGraceMainLimit.enters_main_limit_with \
     --show ZipGraceTlsConnect.follows_headers_with \
@@ -1536,6 +1567,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show RattleFunction.Proofs.OrdinaryCall.resumes_caller \
     --show Arm64Refinement.DirectCall.direct_bl \
     --show Arm64Refinement.LinkedOrdinaryCall.linked_ordinary_call \
+    --show ZipGraceChecksumBlock.FillLastPostGuardRepeat.short_helper_zeroes_after_guard \
+    --show ZipGraceChecksumBlock.FillLastPostGuardInit.initialize \
+    --show ZipGraceChecksumBlock.FillLastPostGuard.fill_last \
+    --show ZipGraceChecksumBlock.FillLastSharedReturn.fill_last_returns_shared \
+    --show ZipGraceChecksumBlock.FillLastSharedReturn.fill_last_eof_returns_shared \
+    --show ZipGraceChecksumBlock.FillLastResultAbi.fill_last_return_holds \
     --show ZipGraceChecksumBlock.GraceRefillCall.linked_refill_word \
     --show ZipGraceChecksumBlock.GraceRefillCall.refill_call \
     --show ZipGraceChecksumBlock.StoredRefillShort.prepares_short_refill \

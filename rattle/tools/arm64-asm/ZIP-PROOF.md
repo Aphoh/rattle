@@ -1943,9 +1943,43 @@ services still need to be connected here.
 [Argument bound join replay](zip-grace/fixture/grace-argument-bound-join-replay.log) ·
 [TLS and query replay](zip-grace/fixture/grace-tls-second-limit-replay.log)
 
-The integrated replay checked 143,655 items in both AnTT kernels and
-reported no axioms for 11 new named declarations. The separate
-mixed-input replay checked 112,218 items and audited 105 declarations
+The optimizer replay now checks 78 of the 635 changed or added MIR
+rows. The issuer derives certificates from both captured tables for
+identical bodies and local renaming, then the kernel checks each
+certificate against the existing optimizer rules. Applying only those
+78 changes preserves the behavior contract. Whole-table preservation
+still needs 368 replacement proofs, 189 added-function proofs, and the
+instance relation. The row ledger covers all 792 optimized functions.
+[Row ledger](zip-grace/optimizer/ledger.tsv) ·
+[Optimizer replay](zip-grace/fixture/grace-optimizer-row-batch-replay.log)
+
+The linked short refill now runs from the successful guard to the
+actual caller return for all zero-to-seven-byte cases under the supplied
+argument and frame conditions. The projection returns to the shared
+process relation and the ABI lemma establishes the typed 24-byte reader
+result from the native loads. At EOF the reader is unchanged. This
+checks the short path at this call layout. It still needs the live MIR
+steps, ownership transport, and the shared function return rule.
+[Refill replay](zip-grace/fixture/grace-refill-postguard-replay.log)
+
+The long dynamic Huffman table proof now covers every replica in the
+linked loop for widths 12 through 15. It states exactly which lanes are
+written and preserves every cell outside their footprints. For the two
+width-12 fixture codes, all eight writes for each parity are checked
+and the opposite parity is preserved. The proof also checks the native
+advance to the next rank. Full table ownership and composition with the
+general decoder remain open.
+[Replica loop replay](zip-grace/fixture/grace-long-replica-loop-replay.log)
+
+The second stack-limit reply reuses the same shared size-service proof
+as the first. The native main frame establishes that the 16-byte output
+buffer retains the loader's permissions. The simulation matches the
+write to that buffer and resumes at the next linked instruction.
+[Second stack-limit reply replay](zip-grace/fixture/grace-second-limit-reply-replay.log)
+
+Both AnTT kernels accepted 144,284 items in the integrated replay and
+all 35 newly audited declarations reported no axioms. The separate
+mixed-input replay checked 112,218 items and 105 named declarations
 with no axioms.
 [Integrated replay](zip-grace/replay.log) ·
 [Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)
