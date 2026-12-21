@@ -66,6 +66,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-sigpipe-at.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-read.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-eof.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-first-input.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-launch-reads-through-eof.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1660,6 +1661,18 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.projects_mapped_read_keeps_pages \
     --show ZipGraceExit.LinkedLaunch.projects_launch_owned_read \
     --show ZipGraceExit.LinkedLaunch.projects_launch_first_input \
+    --show Arm64Refinement.A64Plain.read_back_keeps_pages_at \
+    --show Arm64Refinement.A64Plain.read_return_keeps_pages_at \
+    --show ZipGraceHeapMapFrame.SharedFirstRead.grace_read_keeps_pages \
+    --show ZipGraceReadArgs.ReadReply.resume_input_pure \
+    --show ZipGraceReadArgs.ReadReply.resume_read_with_vector_pure \
+    --show ZipGraceReadArgs.ReadReply.next_read_from_vector_pure \
+    --show ZipGraceHeapMapFrame.RepeatPath.accumulates_one_read_pure \
+    --show ZipGraceHeapMapFrame.RepeatPath.prefix_enters_decoder_pure \
+    --show ZipGraceExit.LinkedLaunch.projects_accumulates_one_read \
+    --show ZipGraceExit.LinkedLaunch.projects_pending_eof \
+    --show ZipGraceExit.LinkedLaunch.projects_pending_reads \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_reads_to_eof \
     --show ZipGraceHeapMapFrame.LaunchPath.prepare_reached_request \
     --show ZipGraceFirstHeapMap.pure_main_first_mmap \
     --show ZipGraceNullKeep.pure_main_first_map \

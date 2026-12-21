@@ -138,7 +138,14 @@ byte-specific proofs and rerun the native tests on the new file.
    theorem covers any modeled data, EOF, or error reply and the linked
    main continuation. The proof recovers the actual bytes in the
    reached input buffer on success and the kernel error code on failure.
-   The rest of the input loop and decoder need separate composition.
+   The shared input-loop proof handles a sequence of positive replies
+   totaling at most 256 KiB, followed by EOF. It reuses the native
+   loop invariant for the used length, rebased pointer and prefix
+   bytes. Each reply and the next blocking request preserve ownership
+   of the initial buffer. The resulting matched execution enters the
+   decoder with the accumulated input bytes. This result takes an
+   admitted first allocation and the modeled reply sequence. Larger
+   input needs the shared growth, copy and cleanup cases.
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.
