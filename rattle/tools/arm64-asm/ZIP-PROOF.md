@@ -2232,6 +2232,17 @@ same reached dynamic header and carry both returned tables into
 the decoder.
 [Dynamic table return replay](zip-grace/replay.log)
 
+The accepted dynamic-table path now completes the distance fill and
+the literal/length fill in succession. Each fill preserves the other
+table's storage. The checked `Tables::set` return carries the two
+codec tables, restored frame, and saved decoder words through the
+linked call to the symbol decoder at `0x41e3e0`. The theorem begins
+with the table guard accepted and requires the measured and sorted
+code fields, backed caller frame, and bit-reader words. The dynamic
+header must still establish those premises, and the symbol loop
+must consume the returned tables for arbitrary admitted input.
+[Dynamic symbol entry replay](zip-grace/replay.log)
+
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
 `rt_sigaction` instruction and immutable SIGPIPE action bytes, then
