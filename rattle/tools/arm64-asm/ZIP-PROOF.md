@@ -388,8 +388,14 @@ byte-specific proofs and rerun the native tests on the new file.
    header writes. It follows that flag to the first free-page
    selection at `0x42cf94`, checks the two ownership flags become
    one, and checks the segment use count becomes one at
-   `0x42cff4`. Completing the attachment, returning the
-   allocation, and composing Huffman decoding remain open.
+   `0x42cff4`. For a retry mapping below the active stack, the
+   composed process then checks the page-to-segment address mask,
+   reloads the initialized shift of 19, and derives and spills the
+   512 KiB page stride by `0x42d054`. The arithmetic model proves
+   that the initialized first-page offset and size class give nine
+   blocks. The linked payload-span calculation and subsequent
+   capacity store, queue insertion, allocation return, and Huffman
+   composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
