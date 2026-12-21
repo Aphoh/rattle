@@ -190,7 +190,13 @@ byte-specific proofs and rerun the native tests on the new file.
    store also has a byte-for-byte comparison with the linked native copy
    on the same received input. The native backedge advances arbitrary
    admitted stored-block cursors and branches on the final bit. A separate
-   native path covers final-block cleanup up to trailer handling. The
+   native path covers final-block cleanup up to trailer handling.
+   For an arbitrary input cursor with at least eight bytes left, the
+   native refill guard checks the fast path and reads the exact first
+   byte from the supplied input buffer. A second proof starts with
+   the assembled word and the empty reservoir and checks the exact
+   reservoir, bit count and cursor stored at refill completion. The
+   byte assembly and shorter input path still need to be connected. The
    linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
