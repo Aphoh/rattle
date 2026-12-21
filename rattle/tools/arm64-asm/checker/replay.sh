@@ -550,6 +550,10 @@ ANTT
             mv "$work/output-page-origin/MixedColdExitFromReturnSource.antt" "$project/src/"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedColdExitFromReturnSource use cold_output_exits_with_native_output_page' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedColdExitFromReturnSource.cold_output_exits_with_native_output_page
+            mkdir "$work/output-page-tpidr"
+            cp "$project/src/MixedColdExitFromReturnSource.antt" "$work/output-page-tpidr/"
+            patch --batch --forward -F0 -p0 -d "$work/output-page-tpidr" < "$checker/mixed-output-tpidr.patch"
+            mv "$work/output-page-tpidr/MixedColdExitFromReturnSource.antt" "$project/src/"
         fi
         ;;
     table:0:0)

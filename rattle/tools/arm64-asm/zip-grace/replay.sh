@@ -32,6 +32,9 @@ cp -R "$bundle/proofs/." rattle/tools/arm64-asm/proofs/
 patch --batch --forward --fuzz=0 -p1 < "$bundle/spanning-probe.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/extended-register-symbolic-proof.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/allocator-symbolic-arithmetic.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-transfer-page-geometry.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-transfer-host-only.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-thread-service.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -784,6 +787,16 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicCodeHistogramStart.reaches_dynamic_histogram_start \
     --show ZipGraceChecksumBlock.DynamicCodeHistogramStart.starts_dynamic_histogram_after_listing \
     --show ZipGraceChecksumBlock.DynamicCodeHistogramStart.dynamic_code_set_reaches_histogram_start \
+    --show ZipGraceChecksumBlock.DecodedCodeListingNative.writes_decoded_listing_symbol \
+    --show ZipGraceChecksumBlock.DecodedCodeListingNative.reads_decoded_listing_length \
+    --show ZipGraceChecksumBlock.DynamicCodeListingCount.advances_decoded_listing_after_length_load \
+    --show ZipGraceChecksumBlock.DecodedCodeListingStep.advances_decoded_code_listing \
+    --show ZipGraceChecksumBlock.DecodedCodeListingLoop.lists_decoded_symbols_up_to \
+    --show ZipGraceChecksumBlock.DecodedCodeHistogramStart.reaches_decoded_histogram_start \
+    --show ZipGraceChecksumBlock.DecodedCodeListingEntry.decoded_literal_frame_address \
+    --show ZipGraceChecksumBlock.DecodedCodeListingEntry.decoded_distance_frame_address \
+    --show ZipGraceChecksumBlock.DecodedCodeListingEntry.copy_preserves_decoded_listing_source \
+    --show ZipGraceChecksumBlock.DecodedCodeListingEntry.reaches_decoded_histogram_from_copied_slice \
     --show ZipGraceChecksumBlock.DynamicHistogramGuard.tests_dynamic_histogram_guard \
     --show ZipGraceChecksumBlock.DynamicHistogramRead.reads_dynamic_histogram_length \
     --show ZipGraceChecksumBlock.DynamicHistogramIncrement.increments_dynamic_bucket \
@@ -792,6 +805,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHistogramCounts.dynamic_bins_match_bl_count \
     --show ZipGraceChecksumBlock.DynamicHistogramCounts.dynamic_unlisted_are_zero_lengths \
     --show ZipGraceChecksumBlock.DynamicHistogramCounts.dynamic_code_set_finishes_histogram \
+    --show ZipGraceChecksumBlock.DecodedHistogramGuard.tests_decoded_histogram_guard \
+    --show ZipGraceChecksumBlock.DecodedHistogramRead.reads_decoded_histogram_length \
+    --show ZipGraceChecksumBlock.DynamicHistogramIncrement.increments_decoded_bucket \
+    --show ZipGraceChecksumBlock.DecodedHistogramLoop.counts_decoded_histogram_prefix \
+    --show ZipGraceChecksumBlock.DecodedHistogramLoop.finishes_decoded_histogram \
+    --show ZipGraceChecksumBlock.DynamicHistogramCounts.decoded_bins_match_bl_count \
+    --show ZipGraceChecksumBlock.DynamicHistogramCounts.decoded_unlisted_are_zero_lengths \
+    --show ZipGraceChecksumBlock.DecodedHistogramCounts.counts_copied_decoded_code_lengths \
     --show ZipGraceChecksumBlock.FixedCodeSumInit.enters_code_sum \
     --show ZipGraceChecksumBlock.DynamicCanonicalSeed.seeds_dynamic_canonical_counts \
     --show ZipGraceChecksumBlock.FixedCodeSumRead.loads_histogram_bin_for_sum \
@@ -960,6 +981,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenMixedLengthLoop.runs_framed_mixed_hclen_length_loop \
     --show ZipGraceChecksumBlock.DynamicHclenMixedExit.framed_dynamic_lengths_call_literal_code_with_initial_backing \
     --show ZipGraceChecksumBlock.DynamicHclenSourceHandoff.runs_dynamic_hclen_from_fill_to_literal_code \
+    --show ZipGraceChecksumBlock.DynamicLiteralCodeCopy.copies_decoded_literal_code_lengths \
+    --show ZipGraceChecksumBlock.FixedDistanceCodeCall.tables_set_calls_distance_slice_code_set \
+    --show ZipGraceChecksumBlock.FixedTablesSetReturn.returns_true_after_table_fills \
+    --show ZipGraceChecksumBlock.DynamicSymbolsCall.calls_dynamic_symbols_after_tables_success \
+    --show ZipGraceChecksumBlock.DynamicTablesToSymbols.returns_dynamic_tables_to_symbols \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.successful_codec_admits_hclen_symbol \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.hands_off_short_hclen_length_iteration \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.finishes_hclen_length_loop \
@@ -1315,6 +1341,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedReservedLaunch.launch_cold_output_no_attempts \
     --show ZipGraceChecksumBlock.MixedReservedLaunch.launch_warm_entry_no_attempts \
     --show ZipGraceChecksumBlock.MixedWarmLaunchResources.cold_output_saved_main_link \
+    --show ZipGraceChecksumBlock.MixedWarmLaunchResources.cold_output_saved_input_words \
+    --show Arm64Refinement.A64Plain.call_out_at \
+    --show Arm64Refinement.A64Bridge.ask_steps_at \
+    --show Arm64Refinement.A64Bridge.thread_put_at \
+    --show RattleThreads.Runs.admitted_thread_service_requires_spawn \
     --show ZipGraceHeapMapFrame.DecoderBudget.from_main_reserving_in_stack \
     --show ZipGraceHeapMapAny.Path.arbitrary_map_body_returns_stack_outside_scratch \
     --show ZipGraceReadArgs.Decode.enters_decoder_with_saved_input \

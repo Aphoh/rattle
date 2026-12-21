@@ -1631,37 +1631,57 @@ axiom-free audits. Both checked the same fixed ELF used for the native
 Grace fixtures. Whole-program thread exclusion and the full
 decompression contract remain open.
 
-## Native cold mapping and warm entry
+## Reusing the executable proof across architectures
 
-The checked startup and input path now carries its event proof through
-the original input mmap, the short read and EOF, and decoder entry.
-The cold path then accounts for both direct and adjusted arena and
-output mappings, including the unmaps on the adjusted route. Both
-successful and refused clone attempts are excluded through the reached
-warm allocator entry at `0x4221a0`, or through the earlier startup trap.
-This result covers the execution constructed under the launch, stack,
-and placement premises.
+The portability target is one proof for a Rattle program. The backend
+checks the emitted code against `RattleFunction.Implements` and supplies
+the call and runtime facts used by the shared process proof. Custom
+assembly supplies its own proof of the same function contract.
 
-The optional mixed proof derives the main caller link from the actual
-linked stack stores and preserves it through the cold allocation. It
-also derives output-page fields from the cold allocation and transports
-them through the warm allocation, first literal, and stored copy.
-The callback for the final output cleanup supplies only thread-pointer
-preservation there. The pre-copy allocator facts and other caller
-facts remain explicit.
+| Boundary | Shared proof | Target obligation |
+| --- | --- | --- |
+| Functions and calls | MIR contracts, `Processor`, `Implements`, and call composition | Relate decoded instructions, ABI arguments, results, and the frame to MIR |
+| Heap | `rattle/library/heap` ownership and allocation proofs | Check the emitted heap functions and provide the map, unmap, and memory-effect contracts |
+| Linux services | `RattleThreads.Stubs.Does`, the shared Linux call table, and `FollowsSourceAt` | Classify the native request and prove the accepted or refused reply and its memory effects |
+| Executable | Shared process simulation and the existing CLI I/O contract | Check ELF loading and link the actual entry, calls, and runtime stubs to the process |
+| Thread exclusion | `IsNeeded starts_thread` requires a reachable MIR spawn | Show every native clone request enters that shared service before the kernel replies |
 
-The dynamic length driver now derives the native source array and
-short-reader backing from the checked `Table::fill` handoff, under the
-readable payload and separation premises. It reaches the linked
-literal `Code::set` call.
+The first integration cut is the actual fixed ELF's stdin request and
+reply. Use the checked native trap arguments and the shared `read` row
+to produce a process transition at 64 KiB. Keep the host, matched state,
+and executable placement premises explicit. The existing 4 KiB caller
+continues through the same parameterized adapter. Next use the same
+construction at the first mmap and at a linked heap-function call. Its
+`Implements` result should let the existing heap proof replace the
+corresponding state-specific caller premise.
 
-The main replay accepted 125,533 items and 1,284 named axiom-free audits.
-The optional replay on the GCP AMD64 worker accepted 111,532 items and
-104 named axiom-free audits. Both used the same pinned ELF as the native
-Grace fixtures.
+The acceptance check has two targets and two native layouts. Replay the
+same program proof on x86-64 and AArch64. Rebuild the AArch64 fixture with
+different register allocation or stack placement and replay it without
+editing program lemmas. Keep the exact Grace ELF, its fixture results,
+and both-kernel replay as a separate, fixed regression.
 
-Both kernels accepted the named audit. AnTT reported that several
-auxiliary proof terms exceeded its display limit and emitted their
-hashes. A second replay of the exact same object cache with term
-display disabled passed with exit status zero. Use `--kernel-only`
-for the replay without term display.
+## Shared transfer adapter and decoder state
+
+The ARM64 blocking-transfer entry uses the shared request sequence
+at the host's page geometry. Its existing 4 KiB entry points use the
+same implementation. The shared process proof also exposes that a
+thread-creation service needs a reachable MIR spawn before Linux
+answers the request.
+
+The mixed proof now obtains the main caller's input pointer, input
+capacity, and saved link from the actual ELF's writes and proves
+their preservation through cold allocation. The footer and stdout
+route preserve the thread pointer, removing the remaining output
+cleanup callback. The caller's frame-pointer relation and the
+pre-copy allocator and input-release facts remain explicit.
+
+The dynamic builder scans the actual decoded literal and distance
+length arrays and matches all 16 native histogram bins to the
+codec's counts. A separate proof checks the linked table return
+through the symbol decoder entry, given the populated tables.
+Connecting every table build to that return remains open.
+
+Both kernels accepted all 125,912 items in the integrated check and
+28 named axiom-free audits of the changed roots. The optional mixed
+execution accepted 111,660 items and 104 named axiom-free audits.
