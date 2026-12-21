@@ -535,7 +535,12 @@ byte-specific proofs and rerun the native tests on the new file.
    listing loop header at `0x41f650` with both counters zero. It
    preserves the input slots and copied length bytes. Its premises
    include the backed frame and a separate writable `Code` object.
-   The remaining parts of `Code::set` compute the length counts,
+   The native loop proof checks each of the 288 literal/length and
+   32 distance iterations at its fixed index. At the loop exit
+   `0x41f6e4`, the scratch list contains every input symbol in order
+   and the count equals the input length. The proof assumes the
+   readable fixed length bytes at the loop entry. The remaining parts
+   of `Code::set` compute the length counts,
    canonical ranks, and words. Carrying startup state through input
    handling, linking the return proof to this continuation, computing
    the populated tables, other allocator paths, and the full decoder
