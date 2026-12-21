@@ -1,0 +1,127 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Carry a selected short stdin reply through EOF into the original decoder.
+from AArch64.Linux.Abi use PageSize, k4, k16, k64, pageBytes, sysinfo_size
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Free, LinuxState, LinuxSvc, maxReadCount, read_stdin, readBytes, ret, x
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, startProcess
+from AArch64.Linux.ReadBuffer use read_back
+from AArch64.Linux.ReadEvents use read_result, wrapped_read_memory
+from AArch64.Memory use Mem-allPerm, Mem-canWrite, Mem-perm, Option-w, Option-x, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use allPerm_of
+from AArch64.Proofs.Mem use add_zero
+from AArch64.Semantics use evalSvcRel, wrapSvcState
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ◌^◌
+from X86.Base.Bits use Bits, toNat
+use X86.Std.BitVec
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+from native.List use length
+from std.Bool use not, true, ◌&&◌
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceFirstHeapMap use MapHeadroom, request_bytes
+from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap
+from ZipGraceHeapMapFrame.ReadPath use WaitingInput, launch_requests_read_at
+from ZipGraceHeapMapFrame.RepeatPath use accumulates_one_read, accumulated_prefix_enters_decoder, begins_prefix, begins_prefix_empty
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use launch_mask
+from ZipGraceReadArgs.Decode use DecoderEntry
+from ZipGraceReadCall use ReadTrap
+
+abbrev pub FirstExactRead : Launch → List (Bits 8) → Type 0
+FirstExactRead l bytes = (trap : LinuxState) → (base : Bits 64) → WaitingInput l trap base →
+    (toNat base + 524288 ≤ 2 ^ 64) ×
+    ((reply : LinuxState) × evalSvcRel LinuxSvc trap reply × (x reply 0 ≡ length bytes # 64) ×
+        (readBytes reply.mem base (length bytes) ≡ bytes))
+
+minimum_read_cap : (page : PageSize) → 262144 ≤ maxReadCount page
+unfolding pageBytes
+minimum_read_cap k4 = omega
+minimum_read_cap k16 = omega
+minimum_read_cap k64 = omega
+
+pub modeled_short_stdin_reply :
+    (l : Launch) → (trap : LinuxState) → (base : Bits 64) → WaitingInput l trap base →
+    (bytes : List (Bits 8)) → length bytes ≤ 262144 → toNat base + 524288 ≤ 2 ^ 64 →
+    (reply : LinuxState) × evalSvcRel LinuxSvc trap reply × (x reply 0 ≡ length bytes # 64) ×
+    (readBytes reply.mem base (length bytes) ≡ bytes)
+unfolding AArch64.Unfold.all wrapSvcState ret x Mem-canWrite Mem-allPerm Option-w Option-x Perm-rw
+modeled_short_stdin_reply l trap base waiting bytes fits roof =
+    let asked = waiting.read in
+    let permit : Mem-canWrite trap.mem (x trap 1) (length bytes) ≡ true =
+        allPerm_of trap.mem (λ p. Option-w p && not (Option-x p)) (x trap 1) (length bytes) (λ i small.
+            let at = ap (λ address. Mem-perm trap.mem (address + i # 64)) asked.buffer in
+            rw (at, waiting.writable i (omega (small, fits))) refl) in
+    let answer = read_stdin bytes asked.number asked.fd (omega (fits, ap toNat asked.length))
+        (omega (fits, minimum_read_cap trap.os.page)) (omega (roof, fits, ap toNat asked.buffer)) permit in
+    let raw = read_result trap bytes in
+    let reply = wrapSvcState trap raw in
+    let found = ap (λ a. readBytes reply.mem a (length bytes)) (sym asked.buffer) ∙
+        ap (λ mem. readBytes mem (x trap 1) (length bytes)) (wrapped_read_memory trap bytes permit) ∙
+        read_back trap.mem (x trap 1) bytes (omega fits) in
+    (reply, (raw, answer, refl), refl, found)
+
+pub modeled_stdin_eof :
+    (call trap : LinuxState) → (base count : Bits 64) → ReadTrap call trap base count →
+    (reply : LinuxState) × evalSvcRel LinuxSvc trap reply × (x reply 0 ≡ 0 # 64)
+unfolding AArch64.Unfold.all wrapSvcState ret x Mem-canWrite Mem-allPerm
+modeled_stdin_eof call trap base count asked =
+    let answer = read_stdin [] asked.number asked.fd omega omega (omega (BitVec.toNat_lt (x trap 1))) refl in
+    let raw = read_result trap [] in
+    (wrapSvcState trap raw, (raw, answer, refl), refl)
+
+pub launch_with_exact_short_input :
+    (l : Launch) → launchOk k64 image l ≡ true →
+    (sysinfo bytes : List (Bits 8)) → length sysinfo ≡ sysinfo_size → 0 < length bytes → length bytes ≤ 262144 →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → (addr : Bits 64) × Free s addr request_bytes) →
+    FirstExactRead l bytes →
+    (out : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+    (((entry : LinuxState) × (base : Bits 64) × DecoderEntry entry out base (length bytes # 64) ×
+        (readBytes out.mem base (length bytes) ≡ bytes) × TextIntact l out) ⊎ StartupTrap out)
+launch_with_exact_short_input l ok sysinfo bytes size nonempty fits room place read =
+    let mask = launch_mask l in
+    let n = length bytes in
+    let count_identity : 0 + n ≡ n = omega in
+    let (p, before, path, result) = launch_requests_read_at l ok sysinfo size room place in
+    elim result [
+      inr trapped ↦ (trapped.0, before, subst (ProcSteps (startProcess k64 image l) before) trapped.1 path, inr trapped.2)
+    | inl first ↦
+        let (trap, region, group, waiting) = first in
+        let base = region + 64 # 64 in
+        let (width, answer) = read trap base waiting in
+        let (reply, reply_step, count, data_) = answer in
+        let pending = begins_prefix l trap base waiting width in
+        let (call2, trap2, first_events, first_path, next, received, _, appended, payload) =
+            accumulates_one_read l ok mask waiting.call trap reply base 0 n pending reply_step nonempty (omega fits) count in
+        let (reply2, reply2_step, end) = modeled_stdin_eof call2 trap2 _ _ next.ready in
+        let (entry, out, last_events, last_path, frame, contents, text) =
+            accumulated_prefix_enters_decoder l ok mask call2 trap2 reply2 base (0 + n) next reply2_step end in
+        let prefix = subst (ProcSteps (startProcess k64 image l) before) group path in
+        let stored = sym payload ∙ ap (λ addr. readBytes reply.mem addr n) (add_zero base) ∙ data_ in
+        let first_bytes = begins_prefix_empty l trap base waiting width in
+        let no_prefix = ap (λ prefix. prefix ++ received) first_bytes in
+        let exact = ap (readBytes out.mem base) (sym count_identity) ∙ contents ∙ appended ∙ no_prefix ∙ stored in
+        (out, before ++ (first_events ++ last_events), procSteps_trans prefix (procSteps_trans first_path last_path),
+            inl (entry, base, subst (λ m. DecoderEntry entry out base (m # 64)) count_identity frame, exact, text))
+    ]
+
+-- The data reply is selected in the Linux relation, succeeding under the
+-- admitted mapping and placement bounds. The second modeled read returns EOF.
+pub launch_reads_selected_short_input :
+    (l : Launch) → launchOk k64 image l ≡ true →
+    (sysinfo bytes : List (Bits 8)) → length sysinfo ≡ sysinfo_size → 0 < length bytes → length bytes ≤ 262144 →
+    ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe) →
+    ((s : LinuxState) → PreparedRequest l s → (addr : Bits 64) × Free s addr request_bytes) →
+    (out : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+    (((entry : LinuxState) × (base : Bits 64) × DecoderEntry entry out base (length bytes # 64) ×
+        (readBytes out.mem base (length bytes) ≡ bytes) × TextIntact l out) ⊎ StartupTrap out)
+launch_reads_selected_short_input l ok sysinfo bytes size nonempty fits room place =
+    launch_with_exact_short_input l ok sysinfo bytes size nonempty fits room place
+        (λ trap base pending.
+            let width = pending.width in
+            (width, modeled_short_stdin_reply l trap base pending bytes fits width))

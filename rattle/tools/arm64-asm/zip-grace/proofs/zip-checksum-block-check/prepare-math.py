@@ -42,7 +42,7 @@ for name in ("LENGTH_BASES", "LENGTH_EXTRAS", "DISTANCE_BASES", "DISTANCE_EXTRAS
     table_source.extend((f"unfoldable pub tables-{name} : List ℕ",
                          f"tables-{name} = {' ∷ '.join(map(str, values))} ∷ []", ""))
 project("format-types", "Rattle.format.types", {}, format_root, [], "\n".join(table_source))
-format_files = ["Adler32", "Parser", "Bits", "Bytes", "Deflate", "Huffman", "Tables"]
+format_files = ["Adler32", "Parser", "Bits", "Bytes", "Deflate", "Huffman", "Tables", "Zlib"]
 project(
     "format", "Rattle.format.specs", {"Rattle.format.types": "../format-types"}, format_root / "specs",
     [name + ".antt" for name in format_files], "".join(f"pub mod {name}\n" for name in format_files),
@@ -53,8 +53,8 @@ project(
     rattle / "third_party/adler2/checksum/specs", ["Lib.antt", "Labels.antt"],
 )
 lemma_modules = ["Base", "Buffer", "Num", "BitLaws", "LittleEndian", "Chained", "Words",
-                 "Stored", "Readers", "HuffmanLaws", "Paste", "Turn", "Counts", "Limits", "Look", "TableLaws"]
-chained = ["Bits", "Deflate", "Huffman"]
+                 "Stored", "Readers", "HuffmanLaws", "Paste", "Turn", "Counts", "Limits", "Look", "TableLaws", "Same", "SameFrames", "Monad", "Kraft"]
+chained = ["Bits", "Deflate", "Huffman", "Frames"]
 project(
     "lemmas", "Rattle.lemmas.specs", format_mount | {"Rattle.format.types": "../format-types"}, rattle / "examples/zlib/lemmas/specs",
     [name + ".antt" for name in lemma_modules if name != "Chained"]

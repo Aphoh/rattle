@@ -1,0 +1,211 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Close a deterministic, syscall-free CPU trace under every modeled finite
+-- process schedule through its endpoint, including ignored and fatal signals.
+from AArch64.Eval use execInstPure
+from AArch64.Linux.Process use LinuxState, Proc
+from AArch64.Linux.Threads use KernelEvent, ProcStep, ProcSteps, ProcessState, Ready, ThreadState, applyCpu,
+    ev_none, ev_signal, ev_spawn, ev_spawn_refused, fromCpu, isBrk0, mainThreadWith, nthThread, setThread, singleProcWith, threadAt, threadCpu,
+    p_brk0, p_clone, p_clone_refused, p_exec, p_exit_group, p_exit_thread, p_futex_again,
+    p_futex_eintr, p_futex_fault, p_futex_invalid, p_futex_timeout, p_futex_wait, p_futex_wake,
+    p_halt_unmapped, p_signal_fatal, p_signal_ignore, p_signal_kill, p_sigprocmask, p_stack_probe,
+    p_stay, p_step, p_svc_call, p_svc_plain, p_svc_return, p_svc_unmodelled
+from AArch64.Memory use vmMetaUnit
+from AArch64.Semantics use fetchMem, isSvc0
+from AArch64.State use Running
+from AArch64.Syntax use Instr
+from Prim.Native.Nat use ℕ, suc, zero
+from X86.Base.Bits use Bits
+use X86.Std.BitVec
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.MixedThreadHistory use SerialTrace, serial_trace
+from ZipGraceChecksumBlock.MixedThreadNative use Ordinary, cpu, done
+
+abbrev pub allowed : KernelEvent → Bool
+allowed ev_none = true
+allowed (ev_signal _ _) = true
+allowed _ = false
+
+pub data OnlyCpuOrSignal : List KernelEvent → Type 0 where
+    empty : OnlyCpuOrSignal []
+    prepend : {e : KernelEvent} {events : List KernelEvent} →
+        allowed e ≡ true → OnlyCpuOrSignal events → OnlyCpuOrSignal (e ∷ events)
+
+pub data Pending (mask : Bits 64) (q : LinuxState) (p : ProcessState) : Type 0 where
+    along : {s : LinuxState} {events : List KernelEvent} →
+        p ≡ singleProcWith mask s → Ordinary s events q → Pending mask q p
+    stopped : p.status ≢ Running → Pending mask q p
+
+selected : (mask : Bits 64) → (s : LinuxState) → {p : ProcessState} → p ≡ singleProcWith mask s →
+    (i : ℕ) → (t : ThreadState) → threadAt p i ≡ some t → (i ≡ 0) × (t ≡ mainThreadWith mask s)
+unfolding threadAt nthThread
+selected mask s {p} source zero t found =
+    let at_main : threadAt p 0 ≡ some (mainThreadWith mask s) = rw source refl in
+    (refl, cc (sym found ∙ at_main))
+selected mask s {p} source (suc i) t found =
+    let nil : nthThread [] i ≡ some t = rw source at found in absurd (cc nil)
+
+same_fetch : (mask : Bits 64) → (s : LinuxState) → {p : ProcessState} → p ≡ singleProcWith mask s →
+    {i : ℕ} → {t : ThreadState} → threadAt p i ≡ some t →
+    {inst actual : Instr} → fetchMem {OsExt = Proc} s.mem s.pc ≡ some inst →
+    fetchMem {OsExt = Proc} p.mem t.pc ≡ some actual → inst ≡ actual
+same_fetch mask s {p} source {i} {t} found {inst} {actual} fetch here =
+    let equal : fetchMem {OsExt = Proc} s.mem s.pc ≡ some actual =
+        rw ((selected mask s source i t found).1, source) at here in
+    cc (sym fetch ∙ equal)
+
+not_svc : (mask : Bits 64) → (s : LinuxState) → {p : ProcessState} → p ≡ singleProcWith mask s →
+    {i : ℕ} → {t : ThreadState} → threadAt p i ≡ some t →
+    {inst actual : Instr} → fetchMem {OsExt = Proc} s.mem s.pc ≡ some inst →
+    fetchMem {OsExt = Proc} p.mem t.pc ≡ some actual → isSvc0 inst ≡ false → isSvc0 actual ≡ true → ⊥
+not_svc mask s source found fetch here ordinary svc =
+    absurd (cc (sym ordinary ∙ ap isSvc0 (same_fetch mask s source found fetch here) ∙ svc))
+
+active : {p r : ProcessState} → {e : KernelEvent} → ProcStep p e r → p.status ≡ Running
+active (p_exec _ live _ _ _ _ _) = live
+active (p_brk0 _ live _ _ _) = live
+active (p_halt_unmapped _ live _ _ _) = live
+active (p_svc_plain _ live _ _ _ _ _ _) = live
+active (p_stack_probe _ live _ _ _ _ _) = live
+active (p_svc_call _ live _ _ _ _ _) = live
+active (p_svc_return _ live _ _ _) = live
+active (p_exit_group _ live _ _ _ _) = live
+active (p_exit_thread _ live _ _ _ _) = live
+active (p_clone _ live _ _ _ _ _ _) = live
+active (p_clone_refused _ _ live _ _ _ _ _ _) = live
+active (p_futex_wait _ live _ _ _ _ _ _ _ _ _) = live
+active (p_futex_again _ live _ _ _ _ _ _ _ _) = live
+active (p_futex_fault _ live _ _ _ _ _ _ _) = live
+active (p_futex_invalid _ live _ _ _ _ _ _) = live
+active (p_futex_wake _ _ live _ _ _ _ _ _ _) = live
+active (p_futex_timeout _ live _ _) = live
+active (p_futex_eintr _ live _ _) = live
+active (p_sigprocmask _ _ live _ _ _ _ _ _ _) = live
+active (p_svc_unmodelled _ live _ _ _ _) = live
+active (p_signal_kill live) = live
+active (p_signal_ignore _ live _ _) = live
+active (p_signal_fatal _ live _ _ _ _) = live
+
+advances : (mask : Bits 64) → (s : LinuxState) → {inst : Instr} → {q : LinuxState} →
+    {events : List KernelEvent} → Ordinary (execInstPure inst s) events q →
+    fetchMem {OsExt = Proc} s.mem s.pc ≡ some inst → isSvc0 inst ≡ false → isBrk0 inst ≡ false →
+    {p r : ProcessState} → {e : KernelEvent} → p ≡ singleProcWith mask s → ProcStep p e r →
+    (allowed e ≡ true) × (p.nextTid ≡ r.nextTid) × Pending mask q r
+unfolding isSvc0 threadCpu applyCpu setThread fromCpu BitVec.ofNat BitVec.toNat
+advances mask s tail fetch ordinary regular source (p_exec i {t} {inst = actual} _ found _ here _ _) =
+    let same = selected mask s source i t found in
+    let inst_eq = same_fetch mask s source found fetch here in
+    (refl, refl, along (rw (same.0, same.1, sym inst_eq, source) refl) tail)
+advances mask s tail fetch ordinary regular source (p_brk0 i {t} _ found _ here) =
+    let bad = sym regular ∙ ap isBrk0 (same_fetch mask s source found fetch here) in
+    absurd (cc bad)
+advances mask s tail fetch ordinary regular source (p_halt_unmapped i {t} _ found _ here) =
+    let missing = rw ((selected mask s source i t found).1, source) at here in
+    absurd (cc (sym fetch ∙ missing))
+advances mask s tail fetch ordinary regular source (p_svc_plain i {t} _ found _ here _ _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_stack_probe i {t} _ found _ here _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_svc_call i {t} _ found _ here _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_svc_return i {t} _ found wait _) =
+    let ready : t.wait ≡ Ready = rw (selected mask s source i t found).1 refl in
+    absurd (cc (sym ready ∙ wait))
+advances mask s tail fetch ordinary regular source (p_exit_group i {t} _ found _ here _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_exit_thread i {t} _ found _ here _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_clone i {t} _ found _ here _ _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_clone_refused i {t} _ _ found _ here _ _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_futex_wait i {t} _ found _ here _ _ _ _ _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_futex_again i {t} _ found _ here _ _ _ _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_futex_fault i {t} _ found _ here _ _ _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_futex_invalid i {t} _ found _ here _ _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_futex_wake i {t} _ _ found _ here _ _ _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_futex_timeout i {t} _ found wait) =
+    let ready : t.wait ≡ Ready = rw (selected mask s source i t found).1 refl in
+    absurd (cc (sym ready ∙ wait))
+advances mask s tail fetch ordinary regular source (p_futex_eintr i {t} _ found wait) =
+    let ready : t.wait ≡ Ready = rw (selected mask s source i t found).1 refl in
+    absurd (cc (sym ready ∙ wait))
+advances mask s tail fetch ordinary regular source (p_sigprocmask i {t} _ _ found _ here _ _ _ _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_svc_unmodelled i {t} _ found _ here _) =
+    absurd (not_svc mask s source found fetch here ordinary refl)
+advances mask s tail fetch ordinary regular source (p_signal_kill _) = (refl, refl, stopped (λ bad. absurd (cc bad)))
+advances mask s tail fetch ordinary regular source (p_signal_ignore _ live _ _) = (refl, refl, along source (cpu (rw source at live) fetch ordinary regular tail))
+advances mask s tail fetch ordinary regular source (p_signal_fatal _ _ _ _ _ _) = (refl, refl, stopped (λ bad. absurd (cc bad)))
+
+turn : (mask : Bits 64) → {s q : LinuxState} → {events : List KernelEvent} → Ordinary s events q →
+    {p r : ProcessState} → {e : KernelEvent} → p ≡ singleProcWith mask s → ProcStep p e r →
+    (p ≡ singleProcWith mask q) ⊎ ((allowed e ≡ true) × (p.nextTid ≡ r.nextTid) × Pending mask q r)
+turn mask (done _) source _ = inl source
+turn mask (cpu {s} _ fetch ordinary regular tail) source edge =
+    inr (advances mask s tail fetch ordinary regular source edge)
+
+schedule : (mask : Bits 64) → {q : LinuxState} → {p r : ProcessState} → {e : KernelEvent} →
+    Pending mask q p → ProcStep p e r →
+    (p ≡ singleProcWith mask q) ⊎ ((allowed e ≡ true) × (p.nextTid ≡ r.nextTid) × Pending mask q r)
+schedule mask (along source trace) edge = turn mask trace source edge
+schedule mask (stopped fatal) edge = absurd (fatal (active edge))
+
+abbrev Span : Bits 64 → LinuxState → ProcessState → List KernelEvent → ProcessState → Type 0
+Span mask q p events r =
+    ((p.nextTid ≡ r.nextTid) × OnlyCpuOrSignal events × Pending mask q r)
+    ⊎ ((prefix suffix : List KernelEvent) × (events ≡ prefix ++ suffix) × OnlyCpuOrSignal prefix ×
+        ProcSteps p prefix (singleProcWith mask q) × ProcSteps (singleProcWith mask q) suffix r)
+
+span : (mask : Bits 64) → {q : LinuxState} → {p r : ProcessState} → {events : List KernelEvent} →
+    Pending mask q p → ProcSteps p events r → Span mask q p events r
+span mask pending (p_stay _) = inl (refl, empty, pending)
+span mask {q} {p} {r} pending (p_step {ev = e} {evs = es} edge rest) =
+    elim (schedule mask pending edge) [
+        inl arrived ↦ inr ([], e ∷ es, refl, empty, subst (ProcSteps p []) arrived (p_stay p),
+            subst (λ a. ProcSteps a (e ∷ es) r) arrived (p_step edge rest))
+      | inr advances_once ↦ elim (span mask advances_once.2 rest) [
+            inl short ↦ inl (advances_once.1 ∙ short.0, prepend advances_once.0 short.1, short.2)
+          | inr cut ↦ inr (e ∷ cut.0, cut.1, ap (λ xs. e ∷ xs) cut.2, prepend advances_once.0 cut.3,
+                p_step edge cut.4, cut.5)
+        ]
+    ]
+
+-- Any later steps after reaching q are intentionally unconstrained.
+abbrev pub Through : Bits 64 → LinuxState → LinuxState → List KernelEvent → ProcessState → Type 0
+Through mask s q events r =
+    (SerialTrace (singleProcWith mask s) events r × OnlyCpuOrSignal events × Pending mask q r)
+    ⊎ ((prefix suffix : List KernelEvent) × (events ≡ prefix ++ suffix) × OnlyCpuOrSignal prefix ×
+        SerialTrace (singleProcWith mask s) prefix (singleProcWith mask q) × ProcSteps (singleProcWith mask q) suffix r)
+
+pub universal_prefix : (mask : Bits 64) → {s q : LinuxState} → {native : List KernelEvent} →
+    Ordinary s native q → (events : List KernelEvent) → (r : ProcessState) →
+    ProcSteps (singleProcWith mask s) events r → Through mask s q events r
+universal_prefix mask trace events r path =
+    elim (span mask (along refl trace) path) [
+        inl short ↦ inl (serial_trace path refl short.0, short.1, short.2)
+      | inr cut ↦ inr (cut.0, cut.1, cut.2, cut.3, serial_trace cut.4 refl refl, cut.5)
+    ]
+
+allowed_at : {events : List KernelEvent} → OnlyCpuOrSignal events → (prefix suffix : List KernelEvent) →
+    (e : KernelEvent) → events ≡ prefix ++ (e ∷ suffix) → allowed e ≡ true
+allowed_at empty [] suffix e split = absurd (cc split)
+allowed_at empty (_ ∷ prefix) suffix e split = absurd (cc split)
+allowed_at (prepend accepted _) [] suffix e split = cc (accepted, split)
+allowed_at (prepend _ tail) (_ ∷ prefix) suffix e split = allowed_at tail prefix suffix e (cc split)
+
+pub excludes_clone_labels : {events : List KernelEvent} → OnlyCpuOrSignal events →
+    (prefix suffix : List KernelEvent) → (parent child : ℕ) →
+    (events ≢ prefix ++ (ev_spawn parent child ∷ suffix)) ×
+    (events ≢ prefix ++ (ev_spawn_refused parent ∷ suffix))
+excludes_clone_labels all prefix suffix parent child =
+    (λ eq. absurd (cc (allowed_at all prefix suffix (ev_spawn parent child) eq)),
+     λ eq. absurd (cc (allowed_at all prefix suffix (ev_spawn_refused parent) eq)))

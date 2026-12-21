@@ -1300,3 +1300,31 @@ Both kernels checked 104,598 items with 49 axiom-free audits in this mode.
 The dynamic code-length constructor now reaches `0x41f8a8` and checks all
 15 cumulative bins against the pinned reference first-code and occupancy
 calculations. The next checks are the code-space decision and canonical sort.
+
+For the 17-byte mixed input, the reference proof evaluates the fixed
+literal and end-of-block words with the codec's Huffman theorem. It
+evaluates the stored block and applies the upstream parser equivalence
+to show that the original `Zlib.decode` returns the five zero bytes.
+Under the stated launch and host placement premises, the native startup
+and read loop reach the decoder with those exact 17 bytes after an
+explicit modeled EOF. With the decoder stack range and separation
+premises, the path continues to the linked allocator call for 17,544
+bytes. A separate source theorem from the successful allocator return
+establishes the first fixed header and exact initial reader state
+(count 53 and cursor 7 at bit 3), then reaches `0x41972c`.
+
+A native trace of the unchanged image shows that the initial 17,544-byte
+allocation initializes the TLS arena, and the fixed table later uses
+another page of that same segment. The proof gaps include establishing
+that warm allocation and returning from the allocator on the same
+process trace. In particular, the earlier theorem for a fresh fixed-table
+mapping has different entry premises and page geometry.
+
+The finite-prefix thread theorem proves that any continuation from the
+admitted first-symbol state, up to its exact native footer, emits no
+successful or refused thread creation. It covers finite traces that stop
+or are interrupted by signals within that segment, as well as traces that
+cross the footer. Further runtime activity is covered by separate
+contracts. The dynamic constructor also checks the final first-code entry
+and the native branch for a code space that exceeds the representable
+limit. The native sort body remains downstream.

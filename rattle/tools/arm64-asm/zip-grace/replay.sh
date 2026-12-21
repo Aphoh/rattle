@@ -791,6 +791,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicCumulativePrefix.extends_dynamic_cumulative_prefix \
     --show ZipGraceChecksumBlock.DynamicCumulativePrefix.counts_dynamic_cumulative_prefix \
     --show ZipGraceChecksumBlock.DynamicCumulativeRun.finishes_dynamic_cumulative_scan \
+    --show ZipGraceChecksumBlock.FixedCodeSumExit.stores_last_range \
+    --show ZipGraceChecksumBlock.DynamicSortSpaceGuard.tests_dynamic_code_space \
+    --show ZipGraceChecksumBlock.DynamicSortBoundary.prepares_dynamic_sort_boundary \
     --show ZipGraceChecksumBlock.FixedCodedScratch.code_set_prepares_fixed_symbol_listing \
     --show ZipGraceChecksumBlock.FixedCodeListIteration.lists_one_fixed_symbol \
     --show ZipGraceChecksumBlock.FixedCodeListing.extends_fixed_symbol_list \
@@ -1086,6 +1089,18 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedExitFrameTransport.transports_mixed_exit_frame \
     --show ZipGraceChecksumBlock.MixedExitFromStored.exits_from_mixed_stored_source \
     --show ZipGraceChecksumBlock.MixedExitFromStored.mixed_exit_result \
+    --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_literal_word \
+    --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_end_word \
+    --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_reference_stream \
+    --show ZipGraceChecksumBlock.MixedFixtureContract.mixed_fixture_matches_zlib_contract \
+    --show ZipGraceHeapMapFrame.ShortInputLaunch.modeled_short_stdin_reply \
+    --show ZipGraceHeapMapFrame.ShortInputLaunch.modeled_stdin_eof \
+    --show ZipGraceHeapMapFrame.ShortInputLaunch.launch_reads_selected_short_input \
+    --show ZipGraceChecksumBlock.MixedInputLaunch.launch_places_mixed_input_at_decoder \
+    --show ZipGraceChecksumBlock.MixedInputAllocation.launch_mixed_calls_decoder_allocator \
+    --show ZipGraceChecksumBlock.MixedFirstHeader.mixed_initial_reads_first_fixed_header \
+    --show ZipGraceChecksumBlock.MixedDecoderSetup.mixed_decoder_calls_input_sized_allocator \
+    --show ZipGraceChecksumBlock.MixedDecoderSetup.mixed_decoder_enters_first_fixed_constructor \
     --show ZipGraceChecksumBlock.FixedFallbackFlow.first_fallback_returns_allocated_block \
     --show ZipGraceChecksumBlock.FixedFirstLiveTable.returned_heap_table_is_live \
     --show ZipGraceChecksumBlock.FixedFirstLiveTable.symbols_entry_keeps_live_table \

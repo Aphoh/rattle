@@ -329,6 +329,13 @@ ANTT
             printf '\npub mod MixedThreadNative\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedThreadNative use ordinary_trace' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedThreadNative.ordinary_trace
+            printf '\npub mod MixedThreadUniversal\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedThreadUniversal use universal_prefix, excludes_clone_labels' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadUniversal.universal_prefix
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadUniversal.excludes_clone_labels
+            printf '\npub mod MixedThreadUniversalFooter\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedThreadUniversalFooter use universal_mixed_footer' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedThreadUniversalFooter.universal_mixed_footer
             printf '\npub mod MixedThreadJoin\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedThreadJoin use serial_launch, serial_mixed_exit' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedThreadJoin.serial_launch
