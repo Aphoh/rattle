@@ -39,6 +39,16 @@ pub record DecoderCaller (s : LinuxState) (addr count : Bits 64) : Type 0 where
     pub below : (i : ℕ) → i < 16 → Mem-perm s.mem (caller_top s - 16 # 64 + i # 64) ≡ some Perm-rw
     pub data_away : (i : ℕ) → i < toNat count → Outside (caller_top s - 16 # 64) 1744 (addr + i # 64)
 
+pub record DecodedCleanup (l : Launch) (s q : LinuxState) (pointer capacity : Bits 64) : Type 0 where
+    pub text : TextIntact l q
+    pub sp : q.sp ≡ caller_top s
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub owned_pointer : Mem-read64 q.mem (q.sp + 1632 # 64) ≡ pointer
+    pub owned_capacity : Mem-read64 q.mem (q.sp + 1640 # 64) ≡ capacity
+    pub input_words : (i : ℕ) → i < 1552 → q.mem.cells (caller_top s + i # 64) ≡ s.mem.cells (caller_top s + i # 64)
+    pub saved_frame : (i : ℕ) → 1728 ≤ i → toNat (caller_top s) + i < 2 ^ 64 →
+        q.mem.cells (caller_top s + i # 64) ≡ s.mem.cells (caller_top s + i # 64)
+
 pub drains_decoded_output :
     (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → StdoutHost → (s : LinuxState) → TextIntact l s →
     s.pc ≡ 0x41bd18 # 64 → s.status ≡ Running →
@@ -58,7 +68,7 @@ pub drains_decoded_output :
     s.os.handlers SIGPIPE ≡ SIG_IGN → DecoderCaller s output produced →
     (q : LinuxState) × (events : List KernelEvent) ×
     ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
-    DrainResult s q (map (λ b. b # 8) bytes)
+    DecodedCleanup l s q output capacity × DrainResult s q (map (λ b. b # 8) bytes)
 unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
 drains_decoded_output mask l ok host s text pc running consumed produced output capacity result previous bytes words
     reservoir cursor count stack access slice frame span within prior good free_stack free_result
@@ -89,12 +99,31 @@ drains_decoded_output mask l ok host s text pc running consumed produced output 
         below = λ i small. done.all_permissions (t.sp - 16 # 64 + i # 64) ∙ (rw sp (caller.below i small));
         disjoint = λ i small. rw sp (caller.data_away i small);
     } in
-    let (q, output_events, drained_steps, drained) = drains_returned_vector mask l ok host t text_t
+    let (q, output_events, drained_steps, clean, drained) = drains_returned_vector mask l ok host t text_t
         (done.pc ∙ link) done.running output capacity produced nonnull small rf geometry in
     let (decoder_events, decoder_trace) = lift_pure_running mask decoder_steps done.running in
     let byte_list : readBytes t.mem output (toNat produced) ≡ map (λ b. b # 8) bytes =
         ap (readBytes t.mem output) span ∙ read_decoded t.mem output bytes done.contents in
-    (q, decoder_events ++ output_events, procSteps_trans decoder_trace drained_steps, record {
+    let saves : DecodedCleanup l s q output capacity = record {
+        text = clean.text; sp = clean.sp ∙ sp;
+        permissions = λ a. clean.permissions a ∙ done.all_permissions a;
+        owned_pointer = clean.owned_pointer; owned_capacity = clean.owned_capacity;
+        input_words = λ i small.
+            let a = base + i # 64 in
+            let transport = ap (λ top. top + i # 64) sp in
+            let stable = ap q.mem.cells (sym transport) ∙ clean.lower i (omega small) ∙ ap t.mem.cells transport in
+            stable ∙ done.cells a
+                (grind only (frame.room, frame.roof, small))
+                (grind only (output_slot, caller.roof, small));
+        saved_frame = λ i high bound.
+            let a = base + i # 64 in
+            let transport = ap (λ top. top + i # 64) sp in
+            let stable = ap q.mem.cells (sym transport) ∙ clean.upper i high (rw sp bound) ∙ ap t.mem.cells transport in
+            stable ∙ done.cells a
+                (grind only (frame.room, frame.roof, bound))
+                (grind only (output_slot, caller.roof, high, bound));
+    } in
+    (q, decoder_events ++ output_events, procSteps_trans decoder_trace drained_steps, saves, record {
         chunks = drained.chunks; remaining = drained.remaining; running = drained.running;
         output = drained.output ∙ ap (λ env. env.out ++ map (λ chunk. (1 # 64, chunk)) drained.chunks) os;
         exact = sym byte_list ∙ drained.exact; cleanup = drained.cleanup;

@@ -248,10 +248,17 @@ byte-specific proofs and rerun the native tests on the new file.
    setup, and all stdout writes to cleanup. On a write failure, the
    concatenated chunks and the remaining suffix still equal the decoded
    list. The composition keeps the trailer, caller-frame, readable
-   output, and host-reply premises. Local cleanup proofs cover both
-   vector destructor call sites. Each skips a zero capacity or enters
+   output, and host-reply premises. The composition also passes the
+   address and capacity of the owned output vector, the unchanged
+   input-vector slots, and the unchanged saved caller frame to the
+   cleanup entry. Local cleanup proofs cover both vector destructor
+   call sites. Each skips a zero capacity or enters
    the same linked deallocator with the saved pointer, capacity and
-   byte alignment. A separate process proof follows the saved status
+   byte alignment. For capacities above 0x3f000 the checked
+   deallocator prefix calls `rt_f3` with that exact pointer and
+   capacity. Its checked epilogue restores the saved registers and
+   returns to the original caller once `rt_f3` returns. A separate
+   process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
    the cleanup calls have returned with the saved main frame intact.

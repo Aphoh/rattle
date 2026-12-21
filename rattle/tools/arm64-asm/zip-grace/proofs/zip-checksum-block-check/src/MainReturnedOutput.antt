@@ -1,11 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Connect the returned decoder vector to the native stdout loop.
 from AArch64.Eval use execInstPure
+from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Abi use SIGPIPE, SIG_IGN, k64
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use LinuxState, readBytes
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
-from AArch64.Memory use Mem-perm, Perm-rw, vmMetaUnit
+from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, vmMetaUnit
 from AArch64.Proofs.Area use Area, Each
 from AArch64.Proofs.FootExec use exec_reads
 from AArch64.Proofs.Footprint use footprint, reframe
@@ -16,14 +17,14 @@ from AArch64.Syntax use Instr
 from GraceZipElf.Fresh use image
 from Prim.Native.Nat use ℕ, ◌^◌
 from X86.Base.Bits use Bits, toNat
-from X86.Init use addBits, addNat, eqBits, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌
+from X86.Init use addBits, addNat, eqBits, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
 use X86.Std.BitVec
 from std.Bool use false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some
-from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 from ZipGraceChecksumBlock.MainDecoderResult use ResultFrame, prepares_main_output_slice
-from ZipGraceChecksumBlock.MainStdoutIteration use LoopFrame
+from ZipGraceChecksumBlock.MainStdoutIteration use AwayFromStdout, LoopFrame
 from ZipGraceChecksumBlock.MainStdoutLoop use DrainResult, StdoutHost, drains_stdout
 from ZipGraceMainEntry use TextIntact
 from ZipGraceProcessStartup use NoSvc, lift_pure_running
@@ -56,13 +57,23 @@ pub record ReturnedLayout (s : LinuxState) (base count : Bits 64) : Type 0 where
     pub disjoint : (i : ℕ) → i < toNat count → Outside (s.sp - 16 # 64) 1744 (base + i # 64)
     pub ignored : s.os.handlers SIGPIPE ≡ SIG_IGN
 
+pub record CleanupWords (l : Launch) (s q : LinuxState) (pointer capacity : Bits 64) : Type 0 where
+    pub text : TextIntact l q
+    pub sp : q.sp ≡ s.sp
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub owned_pointer : Mem-read64 q.mem (q.sp + 1632 # 64) ≡ pointer
+    pub owned_capacity : Mem-read64 q.mem (q.sp + 1640 # 64) ≡ capacity
+    pub lower : (i : ℕ) → i < 1584 → q.mem.cells (s.sp + i # 64) ≡ s.mem.cells (s.sp + i # 64)
+    pub upper : (i : ℕ) → 1728 ≤ i → toNat s.sp + i < 2 ^ 64 →
+        q.mem.cells (s.sp + i # 64) ≡ s.mem.cells (s.sp + i # 64)
+
 pub drains_returned_vector :
     (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → StdoutHost → (s : LinuxState) →
     TextIntact l s → s.pc ≡ 0x412a7c # 64 → s.status ≡ Running →
     (base capacity count : Bits 64) → (base == 0 # 64) ≡ false →
     toNat count < 2 ^ 63 → ResultFrame s base capacity count → ReturnedLayout s base count →
     (q : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
-    DrainResult s q (readBytes s.mem base (toNat count))
+    CleanupWords l s q base capacity × DrainResult s q (readBytes s.mem base (toNat count))
 unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
 drains_returned_vector mask l ok host s text pc running base capacity count nonnull small result layout =
     let (loop, setup, ready) = prepares_main_output_slice {svc = NoSvc} l ok s text pc running base capacity count nonnull result in
@@ -81,11 +92,42 @@ drains_returned_vector mask l ok host s text pc running base capacity count nonn
         let a = base + i # 64 in
         let away : Outside (s.sp + 1584 # 64) 96 a =
             grind only (apart, layout.high, layout.roof, BitVec.toNat_lt a) in
-        std.Path.sym (ready.cells a away)) in
+        sym (ready.cells a away)) in
     let (prefix, before) = lift_pure_running mask setup ready.running in
-    let (q, suffix, after, drain) = drains_stdout mask l ok host (toNat count)
+    let (q, suffix, after, stable, drain) = drains_stdout mask l ok host (toNat count)
         loop text_loop ready.pc ready.running base count frame omega small in
-    (q, prefix ++ suffix, procSteps_trans before after, record {
+    let word : (offset : ℕ) → offset + 8 ≤ 1656 →
+        Mem-read64 q.mem (q.sp + offset # 64) ≡ Mem-read64 loop.mem (loop.sp + offset # 64) =
+        λ offset fits.
+            ap (λ at. Mem-read64 q.mem (at + offset # 64)) stable.sp ∙
+            read64_agree q.mem loop.mem (loop.sp + offset # 64) (λ i bounded.
+                let a = loop.sp + offset # 64 + i # 64 in
+                let safe : AwayFromStdout loop a =
+                    (grind only (frame.high, frame.roof, fits, bounded),
+                        grind only (frame.roof, fits, bounded)) in
+                stable.cells a safe) in
+    let preserved : CleanupWords l s q base capacity = record {
+        text = λ a lo hi.
+            stable.cells a (grind only (hi, frame.high, frame.aligned, frame.roof),
+                grind only (hi, frame.high, frame.roof)) ∙ text_loop a lo hi;
+        sp = stable.sp ∙ ready.sp;
+        permissions = λ a. stable.permissions a ∙ ready.permissions a;
+        owned_pointer = word 1632 omega ∙ ready.owned_pointer;
+        owned_capacity = word 1640 omega ∙ ready.owned_capacity;
+        lower = λ i bounded.
+            let a = s.sp + i # 64 in
+            let safe : AwayFromStdout loop a =
+                (grind only (ap toNat ready.sp, layout.high, layout.roof, bounded),
+                    grind only (ap toNat ready.sp, layout.roof, bounded)) in
+            stable.cells a safe ∙ ready.low_slots i bounded;
+        upper = λ i above bounded.
+            let a = s.sp + i # 64 in
+            let safe : AwayFromStdout loop a =
+                (grind only (ap toNat ready.sp, layout.high, layout.roof, above, bounded),
+                    grind only (ap toNat ready.sp, layout.roof, above, bounded)) in
+            stable.cells a safe ∙ ready.cells a (grind only (layout.roof, above, bounded));
+    } in
+    (q, prefix ++ suffix, procSteps_trans before after, preserved, record {
         chunks = drain.chunks; remaining = drain.remaining; running = drain.running;
         output = drain.output ∙ ap (λ env. env.out ++ std.List.map (λ chunk. (1 # 64, chunk)) drain.chunks) os;
         exact = slice ∙ drain.exact; cleanup = drain.cleanup;
