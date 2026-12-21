@@ -1,0 +1,92 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Join the native cache scan to disposal of the pointer that remains.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use app_assoc
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState, pages
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, ev_munmap, procSteps_trans, singleProcWith
+from AArch64.Memory use Mem-perm, vmMetaUnit
+from AArch64.Proofs.Mem use Outside
+from AArch64.Proofs.Sym use steps_app
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, eqBits, ◌#◌, ◌+◌, ◌<◌, ◌≤◌, ◌==◌
+from std.Bool use false, true
+from std.List use List, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.KeepEviction use selects_eviction
+from ZipGraceChecksumBlock.KeepLoop use CacheRights, cache_scan, cache_scan_preserves, runs_cache_scan
+from ZipGraceChecksumBlock.KeepUnmapHeader use AccessStack
+from ZipGraceChecksumBlock.KeepUnmapMetadata use MappingExtent, ReadableHeader, mapping_base, mapping_size, unmaps_displaced_allocation
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+
+abbrev pub after_scan : LinuxState → ℕ → ℕ → Bits 64 → Bits 64 → LinuxState
+after_scan s fuel i limit incoming = record s { mem = (cache_scan fuel s.mem i limit incoming).0 }
+
+pub disposes_cache_displacement :
+    (mask : Bits 64) → (l : Launch) → launchOk k64 image l ≡ true → (fuel : ℕ) →
+    (s : LinuxState) → TextIntact l s → CacheRights s.mem → AccessStack s →
+    s.pc ≡ 0x413e28 # 64 → s.status ≡ Running → (i : ℕ) → i < 2 ^ 64 →
+    (limit incoming : Bits 64) → toNat limit ≤ i + fuel →
+    s.regs (19 # 5) ≡ i # 64 → s.regs (23 # 5) ≡ limit → s.regs (20 # 5) ≡ incoming →
+    let pointer = (cache_scan fuel s.mem i limit incoming).1 in
+    let expected = after_scan s fuel i limit incoming in
+    (pointer == 0 # 64) ≡ false → ReadableHeader expected pointer → MappingExtent expected pointer →
+    let base = mapping_base expected pointer in let extent = pages k64 (toNat (mapping_size expected pointer)) in
+    (q : LinuxState) × (lead tail : List KernelEvent) ×
+    ProcSteps (singleProcWith mask s) (lead ++ (ev_munmap 1 base extent ∷ tail)) (singleProcWith mask q) ×
+    (q.pc ≡ 0x413fc0 # 64) × (q.status ≡ Running) × (q.sp ≡ s.sp) ×
+    (q.regs (28 # 5) ≡ s.regs (28 # 5)) × (q.regs (29 # 5) ≡ s.regs (29 # 5)) × (q.os ≡ s.os) ×
+    ((a : Bits 64) → Outside base extent a → Outside (s.sp + 80 # 64) 48 a →
+        Outside (0x47c7f0 # 64) 680 a → q.mem.cells a ≡ s.mem.cells a)
+unfolding AArch64.Linux.Process.aligned
+disposes_cache_displacement mask l ok fuel s text rights frame pc live i in_range limit incoming enough cursor end carry
+    nonzero readable extent =
+    let effect = cache_scan fuel s.mem i limit incoming in
+    let pointer = effect.1 in
+    let (t, scan, result) = runs_cache_scan {svc = NoSvc} l ok fuel s text rights frame.aligned
+        pc live i in_range limit incoming enough cursor end carry in
+    let (u, choose, ready) = selects_eviction {svc = NoSvc} l ok t result.text result.pc result.running
+        (rw result.sp frame.aligned) pointer result.pointer in
+    let mem = ready.mem ∙ result.mem in
+    let sp = ready.sp ∙ result.sp in
+    let os = ready.os ∙ result.os in
+    let stable = cache_scan_preserves fuel s.mem i in_range limit incoming in
+    let intact : TextIntact l u = λ a lo hi. ap (λ m. m.cells a) ready.mem ∙ result.text a lo hi in
+    let stack_u : AccessStack u = record {
+        aligned = rw sp frame.aligned; room = rw sp frame.room; roof = rw sp frame.roof;
+        writable = λ j short. ap (λ m. Mem-perm m (u.sp + j # 64)) mem ∙ stable.0 (u.sp + j # 64)
+            ∙ (rw sp (frame.writable j short));
+    } in
+    let header_u : ReadableHeader u pointer = record {
+        rights = λ end. rw mem (readable.rights end);
+        separate = λ end j short. rw sp (readable.separate end j short);
+    } in
+    let mapping_u : MappingExtent u pointer = record {
+        page = rw os extent.page;
+        alignment = rw (os, mem) extent.alignment;
+        positive = rw mem extent.positive; roof = rw mem extent.roof;
+        text_away = λ a lo hi. rw mem (extent.text_away a lo hi);
+    } in
+    let (q, body, before, tail, trace, reached, running, final_sp, guard, fp, final_os, preserved) =
+        unmaps_displaced_allocation mask l ok u intact (ready.pc ∙ (rw nonzero refl)) ready.running stack_u pointer
+            ready.pointer_word header_u mapping_u in
+    let (prefix, native) = lift_pure_running mask (steps_app scan choose) ready.running in
+    let events = body ++ (before ++ (ev_munmap 1 (mapping_base u pointer) (pages k64 (toNat (mapping_size u pointer))) ∷ tail)) in
+    let chosen : events ≡ (body ++ before) ++ (ev_munmap 1 (mapping_base (after_scan s fuel i limit incoming) pointer)
+        (pages k64 (toNat (mapping_size (after_scan s fuel i limit incoming) pointer))) ∷ tail) =
+        sym (app_assoc body before
+            (ev_munmap 1 (mapping_base u pointer) (pages k64 (toNat (mapping_size u pointer))) ∷ tail)) ∙
+        ap (λ m. (body ++ before) ++ (ev_munmap 1 (mapping_base (record u { mem = m }) pointer)
+            (pages k64 (toNat (mapping_size (record u { mem = m }) pointer))) ∷ tail)) mem in
+    let all_events = prefix ++ (body ++ before) in
+    let assocs = sym (app_assoc prefix (body ++ before) _ ) in
+    let path = subst (λ events. ProcSteps (singleProcWith mask s) events (singleProcWith mask q))
+        (ap (λ more. prefix ++ more) chosen ∙ assocs) (procSteps_trans native trace) in
+    (q, all_events, tail, path, reached, running, final_sp ∙ sp,
+        guard ∙ ready.guard ∙ result.guard, fp ∙ ready.fp ∙ result.fp, final_os ∙ os,
+        (λ a outside temporary cache_away.
+            preserved a (rw mem outside) (rw sp temporary) ∙ ap (λ m. m.cells a) mem ∙ stable.1 a cache_away))

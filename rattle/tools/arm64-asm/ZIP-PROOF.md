@@ -270,8 +270,12 @@ byte-specific proofs and rerun the native tests on the new file.
    load the selected start index at the scan head. A separate process
    proof follows the linked unmap stub through Linux `munmap` and
    returns to its caller with cells outside the unmapped page range
-   unchanged. The band classifiers and the connection from the
-   displaced allocation's header to the unmap arguments remain open.
+   unchanged. The nonempty cache displacement now follows both
+   native header loads and the address and length calculations through
+   this syscall and back to the keep epilogue. This assumes readable
+   header words and the mapped allocation geometry at the end of the
+   scan. The band classifiers and preservation of the complete saved
+   frame across the unmap for the final keep return remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes

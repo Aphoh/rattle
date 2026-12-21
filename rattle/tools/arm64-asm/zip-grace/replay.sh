@@ -288,4 +288,11 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.KeepUnmapStub.unmaps_pages \
     --show ZipGraceChecksumBlock.KeepUnmapStub.returns_from_munmap \
     --show ZipGraceChecksumBlock.KeepUnmapStub.process_unmaps_and_returns \
+    --show ZipGraceChecksumBlock.KeepUnmapHeader.addresses_first_header_word \
+    --show ZipGraceChecksumBlock.KeepUnmapHeader.addresses_second_header_word \
+    --show ZipGraceChecksumBlock.KeepUnmapLoad.loads_header_word \
+    --show ZipGraceChecksumBlock.KeepUnmapArgs.calls_unmap_with_header \
+    --show ZipGraceChecksumBlock.KeepUnmapMetadata.prepares_metadata_unmap \
+    --show ZipGraceChecksumBlock.KeepUnmapMetadata.unmaps_displaced_allocation \
+    --show ZipGraceChecksumBlock.KeepDisplaced.disposes_cache_displacement \
     "$ANTT_CACHE_DIR"
