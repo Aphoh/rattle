@@ -327,9 +327,15 @@ byte-specific proofs and rerun the native tests on the new file.
    nonzero, the proof restores the caller registers and returns to
    the original saved link with exactly those three memory writes.
    The bin fields and block must be readable and writable, and the
-   writes must spare the executable and the saved frame. Computing
-   the bin from metadata, proving the local owner and flag checks,
-   and completing the three callee bodies remain open.
+   writes must spare the executable and the saved frame. A linked
+   theorem now starts before the owner load, checks the acquire load,
+   compares the owner with the expected identity, and tests the flag
+   if the owner matches. When both checks select the local branch
+   and the live count stays nonzero, it composes with the free-list
+   updates and returns to the original caller. It assumes the bin
+   address, block address, and owner and flag memory are valid.
+   Computing the bin from metadata and completing the three callee
+   bodies remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
