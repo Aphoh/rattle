@@ -24,6 +24,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/auxv.patch"
 cp -R "$bundle/elf-raw" elf-raw
 cp -R "$bundle/proofs/." rattle/tools/arm64-asm/proofs/
 patch --batch --forward --fuzz=0 -p1 < "$bundle/spanning-probe.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/extended-register-symbolic-proof.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -467,4 +468,13 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.TableStepRepeatCall.calls_step_repeat \
     --show ZipGraceChecksumBlock.TableStepRepeatRun.initializes_steps \
     --show ZipGraceChecksumBlock.TableStepRepeatRun.first_step_array \
+    --show ZipGraceChecksumBlock.TablePatternFill.repeats_step_pattern \
+    --show ZipGraceChecksumBlock.TableInnerStepSeed.builds_inner_step_seed \
+    --show ZipGraceChecksumBlock.TableInnerStepRepeat.initializes_inner_step_array \
+    --show ZipGraceChecksumBlock.TableOuterStepSeed.copies_outer_step_seed \
+    --show ZipGraceChecksumBlock.TableOuterStepRepeat.calls_outer_step_repeat \
+    --show ZipGraceChecksumBlock.TableOuterStepRepeat.initializes_outer_step_array \
+    --show ZipGraceChecksumBlock.TableStepArrays.builds_step_tables \
+    --show ZipGraceChecksumBlock.TableObjectCopies.calls_table_object_copy \
+    --show ZipGraceChecksumBlock.TableObjectCopies.copies_table_object \
     "$ANTT_CACHE_DIR"

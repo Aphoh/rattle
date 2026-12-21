@@ -33,6 +33,9 @@ The Linux x86-64 replay tools came from `rattle-3237c1496`.
 - `stack-probe.patch` adds the native process step for the single-threaded
   64 KiB stack probe and checks its simulation. The simulation has explicit
   premises for the native stack layout and the shared stack claim.
+- `extended-register-symbolic-proof.patch` checks the accumulator and
+  memory effects of the AArch64 extended-register add and subtract
+  forms used for stack offsets in the table constructor.
 - `spanning-probe.patch` admits a 64 KiB probe whose eight-byte read crosses
   a page boundary if the full read succeeds after growth. It checks the
   executable runner and the process relation, and preserves the 4 KiB rule.
@@ -266,8 +269,9 @@ theorems and assumes mapped writable stack space below both new frames.
 The replay re-quotes the optimized `Table::new` MIR and checks each native
 scratch byte against the denoted value of the corresponding MIR array.
 It also checks the five packed arrays and zero symbols field in the stack
-`Code` object and independently follows the first native `Step` array
-from its seed to all 2,048 entries. The outer `Table` result and decoding
+`Code` object and the native root table and subtables from their seeds to every
+entry. The replay includes proofs for the three copies assembling the
+outer stack object. The final result copy, function return and decoding
 table population remain open.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and
