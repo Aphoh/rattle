@@ -8,6 +8,7 @@ fixture=table
 caller=0
 header=0
 mixed=0
+footer=0
 symbols=0
 hit=0
 consume=0
@@ -17,6 +18,11 @@ iteration=0
 terminal=0
 short_run=0
 dynamic=0
+if [ "${1:-}" = --fill-last-mixed-footer ]; then
+    footer=1
+    shift
+    set -- --fill-last-mixed-header "$@"
+fi
 if [ "${1:-}" = --fill-last-mixed-header ]; then
     mixed=1
     shift
@@ -66,7 +72,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-header | --fill-last-mixed-header | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-symbols-run | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-header | --fill-last-mixed-header | --fill-last-mixed-footer | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-symbols-run | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -282,6 +288,20 @@ ANTT
                 --show ZipGraceChecksumBlock.FixedSymbolsFastShortExample.commits_first_nonfinal_block_with_reader \
                 --show ZipGraceChecksumBlock.FixedSymbolsFastShortExample.commits_mixed_header
         fi
+        if [ "$footer" -eq 1 ]; then
+            cp "$checker/fill-last/MixedFixtureProcessExit.antt" "$project/src/"
+            printf '\npub mod MixedFixtureProcessExit\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedFixtureProcessExit use mixed_footer_checksum, exits_from_first_mixed_symbol' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedFixtureProcessExit.mixed_footer_checksum \
+                --show ZipGraceChecksumBlock.MixedFixtureProcessExit.exits_from_first_mixed_symbol
+            printf '\npub mod MixedStoredJoin\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedStoredJoin use mixed_access, mixed_words, mixed_footer_frame, mixed_release_decided, reaches_mixed_footer' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedStoredJoin.mixed_access \
+                --show ZipGraceChecksumBlock.MixedStoredJoin.mixed_words \
+                --show ZipGraceChecksumBlock.MixedStoredJoin.mixed_footer_frame \
+                --show ZipGraceChecksumBlock.MixedStoredJoin.mixed_release_decided \
+                --show ZipGraceChecksumBlock.MixedStoredJoin.reaches_mixed_footer
+        fi
         ;;
     table:0:0)
         python3 -B "$checker/frame-profile.py" "$work/input.elf" 0x4219b4 > "$project/src/TableFrameData.antt.new"
@@ -373,6 +393,7 @@ if [ -n "${ANTT_CACHE_DIR:-}" ]; then
     if [ "$short_run" -eq 1 ]; then fixture=fill-last-symbols-run; fi
     if [ "$header" -eq 1 ]; then fixture=fill-last-header; fi
     if [ "$mixed" -eq 1 ]; then fixture=fill-last-mixed-header; fi
+    if [ "$footer" -eq 1 ]; then fixture=fill-last-mixed-footer; fi
     ANTT_CACHE_DIR="$ANTT_CACHE_DIR/$fixture/$hash"
     mkdir -p "$ANTT_CACHE_DIR"
     ANTT_CACHE_DIR=$(realpath "$ANTT_CACHE_DIR")

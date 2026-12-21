@@ -1277,3 +1277,21 @@ Its premises specify the local allocator state, memory disjointness, the
 return frame, host stdout replies and releases of the input and output
 buffers. Fresh allocator metadata proofs check the original owner, page
 and empty-list writes and the preservation needed at the first pop.
+
+`checker/replay.sh --fill-last-mixed-footer` now checks a continuous
+process path from `0x41e490`, the first fixed-symbol state, through both
+blocks, quiet table release, checksum validation, stdout and exit.
+The original input bytes discharge the Adler-32 comparison at the footer.
+The exit theorem takes explicit source symbol, memory and cache-slot premises,
+and a proof of the remaining allocator and caller resources at the footer.
+Its result records the stdout bytes or prefix and the corresponding native
+exit branch for the modeled host replies. It preserves the original quoted
+MIR reader certificate on the path into the stored block. The receipt for
+this mode records 104,314 items checked in both kernels.
+
+The native first allocation proof now carries the exact live count of one,
+canonical segment and page geometry, and the stored TLS arena pointer
+through the fallback constructor and return into the initial symbol loop.
+The shared dynamic constructor has also reached the native histogram exit
+at `0x41f7b8`, with all 16 halfword buckets checked against the upstream
+code-length histogram. Dynamic canonical sorting and decode remain open.

@@ -775,6 +775,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicCodeHistogramStart.reaches_dynamic_histogram_start \
     --show ZipGraceChecksumBlock.DynamicCodeHistogramStart.starts_dynamic_histogram_after_listing \
     --show ZipGraceChecksumBlock.DynamicCodeHistogramStart.dynamic_code_set_reaches_histogram_start \
+    --show ZipGraceChecksumBlock.DynamicHistogramGuard.tests_dynamic_histogram_guard \
+    --show ZipGraceChecksumBlock.DynamicHistogramRead.reads_dynamic_histogram_length \
+    --show ZipGraceChecksumBlock.DynamicHistogramIncrement.increments_dynamic_bucket \
+    --show ZipGraceChecksumBlock.DynamicHistogramLoop.counts_dynamic_histogram_prefix \
+    --show ZipGraceChecksumBlock.DynamicHistogramLoop.finishes_dynamic_histogram \
+    --show ZipGraceChecksumBlock.DynamicHistogramCounts.dynamic_bins_match_bl_count \
+    --show ZipGraceChecksumBlock.DynamicHistogramCounts.dynamic_unlisted_are_zero_lengths \
+    --show ZipGraceChecksumBlock.DynamicHistogramCounts.dynamic_code_set_finishes_histogram \
     --show ZipGraceChecksumBlock.FixedCodedScratch.code_set_prepares_fixed_symbol_listing \
     --show ZipGraceChecksumBlock.FixedCodeListIteration.lists_one_fixed_symbol \
     --show ZipGraceChecksumBlock.FixedCodeListing.extends_fixed_symbol_list \
@@ -1059,6 +1067,16 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.process_releases_quiet_fixed_table \
     --show ZipGraceChecksumBlock.QuietCodedDecoderExit.exits_after_quiet_fixed_release \
     --show ZipGraceChecksumBlock.MixedStoredFixture.copies_mixed_stored_fixture \
+    --show ZipGraceChecksumBlock.MixedStoredReleaseFacts.stored_mixed_cache_remains_decided \
+    --show ZipGraceChecksumBlock.MixedStoredReleaseFacts.checks_mixed_trailer_word \
+    --show ZipGraceChecksumBlock.MixedStoredReleaseFacts.stored_mixed_keeps_valid_trailer \
+    --show ZipGraceChecksumBlock.StoredCallerFrames.transports_stored_caller_frames \
+    --show ZipGraceChecksumBlock.MixedStoredExit.exits_from_mixed_footer \
+    --show ZipGraceChecksumBlock.MixedStoredExit.exits_after_mixed_stored_fixture \
+    --show ZipGraceChecksumBlock.FixedFallbackFlow.first_fallback_returns_allocated_block \
+    --show ZipGraceChecksumBlock.FixedFirstLiveTable.returned_heap_table_is_live \
+    --show ZipGraceChecksumBlock.FixedFirstLiveTable.symbols_entry_keeps_live_table \
+    --show ZipGraceChecksumBlock.FixedDecoderHandoff.enters_first_live_symbol_loop \
     --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.first_fixed_release_geometry \
     --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.initialized_release_fields \
     --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.activated_first_page_owner \
