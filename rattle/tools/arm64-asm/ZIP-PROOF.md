@@ -473,9 +473,17 @@ byte-specific proofs and rerun the native tests on the new file.
    and argument. This trace requires the backed 208-byte frame with
    the actual saved slots, the saved result, and writable TLS with
    initial state, old flags, and list head all zero. The fallback
-   prologue derives its save slots from the real instructions.
-   Those slots and TLS facts still need to be carried through the
-   intervening allocation trace.
+   prologue derives its save slots from the real instructions. From
+   the local-arena call, the checked allocation trace preserves those
+   slots, the frame pointer and caller frame permissions. It also
+   preserves the 70 bytes at the fixed startup TLS address
+   `0x47eff0`. The proof derives separation from the admitted free
+   mapping range and checks the allocator's intervening writes. A
+   launch proof derives the initial zero TLS fields from loaded BSS
+   and the actual TLS initializer. The allocator-to-return handoff
+   preserves the returned block's write permissions. Connecting the
+   launch-established TLS state to the allocation and proving the
+   thread pointer stays at that address across the allocation are open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
