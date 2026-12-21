@@ -529,7 +529,13 @@ byte-specific proofs and rerun the native tests on the new file.
    to establish all 288 or 32 bytes at offset 1,216 in the destination
    `Code` object. It requires the guarded frame, readable source,
    writable allocation, nonoverlapping ranges, and intact source
-   bytes. The remaining parts of `Code::set` compute the length counts,
+   bytes. The checked continuation stores the symbol count in the
+   `Code` object, initializes all 578 bytes of the coded-symbol scratch
+   array using the native repeat and copy routines, and reaches the
+   listing loop header at `0x41f650` with both counters zero. It
+   preserves the input slots and copied length bytes. Its premises
+   include the backed frame and a separate writable `Code` object.
+   The remaining parts of `Code::set` compute the length counts,
    canonical ranks, and words. Carrying startup state through input
    handling, linking the return proof to this continuation, computing
    the populated tables, other allocator paths, and the full decoder
