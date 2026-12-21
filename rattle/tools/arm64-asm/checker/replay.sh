@@ -1,0 +1,121 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+ulimit -s "$(ulimit -Hs)"
+
+fixture=table
+if [ "${1:-}" = --fill-last-prefix ]; then
+    fixture=fill-last
+    shift
+fi
+if [ "$#" -ne 2 ]; then
+    echo "usage: $0 [--fill-last-prefix] PREPARED_PR30_SOURCE ELF" >&2
+    exit 2
+fi
+
+checker=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+baseline=$(realpath "$1")
+elf=$(realpath "$2")
+if [ ! -d "$baseline/zip-growth-copy/projects/check-bindings" ]; then
+    echo "prepare the inputs with the fixed Grace replay before running this check" >&2
+    exit 1
+fi
+
+work=$(mktemp -d "$(dirname "$baseline")/.rattle-checker.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+cp "$elf" "$work/input.elf"
+hash=$(sha256sum < "$work/input.elf")
+hash=${hash%% *}
+cp -al "$baseline" "$work/source"
+source_tree="$work/source"
+ln -sfn "$source_tree" "$source_tree/zip-growth-copy/proof-base"
+python3 -B - "$baseline" "$source_tree" <<'PYPROJECT'
+from pathlib import Path
+import sys
+
+baseline, source_tree = sys.argv[1:]
+math = Path(source_tree) / "rattle/tools/arm64-asm/proofs/zip-checksum-math"
+for project in math.glob("*/antt-project.json"):
+    text = project.read_text(encoding="utf-8")
+    replacement = project.with_suffix(".new")
+    replacement.write_text(text.replace(baseline, source_tree), encoding="utf-8")
+    replacement.replace(project)
+PYPROJECT
+
+project="$source_tree/rattle/tools/arm64-asm/proofs/zip-checksum-block-check"
+for proof in "$checker"/shared/*.antt "$checker/$fixture"/*.antt; do
+    name=$(basename "$proof")
+    cp "$proof" "$project/src/$name.new"
+    mv "$project/src/$name.new" "$project/src/$name"
+done
+
+python3 -B "$checker/../zip-grace/pack-elf.py" "$work/input.elf" > "$source_tree/elf-raw/src/Raw.antt.new"
+mv "$source_tree/elf-raw/src/Raw.antt.new" "$source_tree/elf-raw/src/Raw.antt"
+
+cp "$project/src/Lib.antt" "$project/src/Lib.antt.new"
+printf '\nmod ResultSpans\n' >> "$project/src/Lib.antt.new"
+case "$fixture" in
+    table)
+        python3 -B "$checker/frame-profile.py" "$work/input.elf" 0x4219b4 > "$project/src/TableFrameData.antt.new"
+        mv "$project/src/TableFrameData.antt.new" "$project/src/TableFrameData.antt"
+        for module in TableFrameData TableReturnSpans; do
+            printf '\nmod %s\n' "$module" >> "$project/src/Lib.antt.new"
+        done
+        printf '\npub mod TableReturnEncoding\n' >> "$project/src/Lib.antt.new"
+        cat > "$project/src/CheckerAudit.antt" <<'ANTT'
+from ZipGraceChecksumBlock.TableFunctionRefinement use linked_table_builder_refines_mir
+from ZipGraceChecksumBlock.TableNewMirResult use mir_returns_table
+from ZipGraceChecksumBlock.TableReturnEncoding use return_ranges_refine_mir
+ANTT
+        set -- --show ZipGraceChecksumBlock.TableFunctionRefinement.linked_table_builder_refines_mir \
+            --show ZipGraceChecksumBlock.TableNewMirResult.mir_returns_table \
+            --show ZipGraceChecksumBlock.TableReturnEncoding.return_ranges_refine_mir
+        ;;
+    fill-last)
+        python3 -B "$checker/quote-fill-last.py" "$checker/../zip-grace/decoder/fixture/decompress.mir.gz" \
+            --check "$checker/fill-last/FillLastMir.antt"
+        for module in FillLastBranch FillLastPrefix FillLastSetup LinkedPrefixCopy; do
+            printf '\nmod %s\n' "$module" >> "$project/src/Lib.antt.new"
+        done
+        printf '\npub mod FillLastInit\npub mod FillLastMir\npub mod FillLastTaken\n' >> "$project/src/Lib.antt.new"
+        cat > "$project/src/CheckerAudit.antt" <<'ANTT'
+from ZipGraceChecksumBlock.FillLastInit use initialize
+from ZipGraceChecksumBlock.FillLastMir use fill_last
+from ZipGraceChecksumBlock.FillLastTaken use fill_last_taken
+ANTT
+        set -- --show ZipGraceChecksumBlock.FillLastInit.initialize \
+            --show ZipGraceChecksumBlock.FillLastTaken.fill_last_taken
+        ;;
+esac
+printf '\nmod CheckerAudit\n' >> "$project/src/Lib.antt.new"
+mv "$project/src/Lib.antt.new" "$project/src/Lib.antt"
+
+if [ -n "${ANTT_CACHE_DIR:-}" ]; then
+    ANTT_CACHE_DIR="$ANTT_CACHE_DIR/$fixture/$hash"
+    mkdir -p "$ANTT_CACHE_DIR"
+    ANTT_CACHE_DIR=$(realpath "$ANTT_CACHE_DIR")
+else
+    ANTT_CACHE_DIR="$work/cache"
+fi
+export ANTT_CACHE_DIR
+cd "$project"
+jobs=${ANTT_JOBS:-4}
+# AnTT does not store the single target file in the cache. Import the checked
+# modules from a separate target so that the kernel replay can find them.
+antt check -j "$jobs" src/CheckerAudit.antt
+if ! antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string "$@" \
+    "$ANTT_CACHE_DIR" > "$work/audit"; then
+    tail -30 "$work/audit"
+    exit 1
+fi
+printf 'Named audits\n'
+printf '%s\n' "$@" | grep -v '^--show$'
+grep -E '^(kernel:|checked:|native extensions enabled:|-- it rests on .*axioms:|passed$)' "$work/audit"
+test "$(grep -c 'axioms: none$' "$work/audit")" -eq "$(($# / 2))"
+if grep '^-- it rests on .*axioms: ' "$work/audit" | grep -qv 'axioms: none$'; then
+    exit 1
+fi
+grep -q '^kernel: new$' "$work/audit"
+grep -q '^kernel: proved$' "$work/audit"
+printf '%s  %s\n' "$hash" "$elf"

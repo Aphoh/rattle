@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 
+prepare_only=0
+if [ "${1:-}" = --prepare-only ]; then
+    prepare_only=1
+    shift
+fi
 if [ "$#" -ne 2 ]; then
-    echo "Usage: sh $0 PR30_SOURCE_DIRECTORY DECOMPRESS_ELF" >&2
+    echo "Usage: sh $0 [--prepare-only] PR30_SOURCE_DIRECTORY DECOMPRESS_ELF" >&2
     exit 2
 fi
 
@@ -93,6 +98,10 @@ sed -i 's@"../lowering"@"../check-lowering"@' "$copy_projects/check-bindings/ant
 for project in copy fill check-bindings; do
     sed -i 's@"../../elf"@"../../proof-base/elf-raw"@' "$copy_projects/$project/antt-project.json"
 done
+
+if [ "$prepare_only" -eq 1 ]; then
+    exit 0
+fi
 
 cache=$(mktemp -d)
 trap 'rm -rf "$cache"' EXIT

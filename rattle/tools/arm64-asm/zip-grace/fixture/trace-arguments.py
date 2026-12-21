@@ -259,4 +259,5 @@ def trace(exe, stream, output, populated, trace_vm=False):
             raise ValueError(f"unexpected syscall trace operation {op}")
 
 
-sys.exit(trace(*sys.argv[1:4], sys.argv[4] == "populated", trace_vm="--vm" in sys.argv[5:]))
+if __name__ == "__main__":
+    sys.exit(trace(*sys.argv[1:4], sys.argv[4] == "populated", trace_vm="--vm" in sys.argv[5:]))

@@ -627,6 +627,10 @@ and the successful SIGPIPE syscall.
 
 ## Proof artifacts
 
+The [fixed ELF track](https://github.com/Aphoh/rattle/issues/94) records
+process composition and thread exclusion. The [MIR-to-ELF checker](checker/)
+reuses this bundle for individual functions and tracks coverage separately.
+
 The [replay bundle](zip-grace/) contains the ELF packer, loader and startup
 proofs, the combined stdin and mapping patches, and native test scripts.
 The [decoder replay](zip-grace/decoder/) checks the captured optimized MIR
