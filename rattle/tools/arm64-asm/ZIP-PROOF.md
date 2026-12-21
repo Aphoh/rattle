@@ -400,9 +400,15 @@ byte-specific proofs and rerun the native tests on the new file.
    original constructor and checks every linked `page::init`
    store through `0x42d178`. Those stores clear the initial
    queues and flags, set block size 57,344 and bin 87, and store
-   nine in the reserved-block field. The later segment owner
-   release store, queue insertion, allocation return, and
-   Huffman composition remain open.
+   nine in the reserved-block field. For the admitted arena above
+   the initial spare slot and below the active stack, the process
+   proof preserves the arena ID through allocation and page
+   initialization. It checks the real `STLR` at `0x42d1a0`
+   stores that ID in the aligned segment-owner word. This proof
+   uses the single CPU instruction semantics for the release
+   store. The remaining queue insertion, allocation return,
+   whole-process thread exclusion and Huffman composition remain
+   open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
