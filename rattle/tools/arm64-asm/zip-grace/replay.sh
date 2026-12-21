@@ -637,6 +637,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedFirstMediumRetryFlow.first_page_returns_segment_ready_for_attach \
     --show ZipGraceChecksumBlock.FixedFirstMediumRetryFlow.first_page_calls_attach_after_retry \
     --show ZipGraceChecksumBlock.FixedMediumFreePage.selects_first_free_medium_page \
+    --show ZipGraceChecksumBlock.FixedMediumActivatePage.marks_first_medium_page_in_use_and_held \
+    --show ZipGraceChecksumBlock.FixedMediumActivatePage.records_first_used_medium_page \
+    --show ZipGraceChecksumBlock.FixedMediumTakeBlank.takes_first_blank_medium_page \
+    --show ZipGraceChecksumBlock.FixedFirstMediumRetryFlow.first_page_enters_attach_with_frame \
+    --show ZipGraceChecksumBlock.FixedFirstMediumRetryFlow.first_page_takes_blank_after_retry \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \

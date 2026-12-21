@@ -382,12 +382,14 @@ byte-specific proofs and rerun the native tests on the new file.
    one checked epilogue proof. The linked process proof carries
    the restored arena, size class and bin into `rt_f55` at
    `0x42cf24`. It also checks that the first page's `in_use` flag
-   is still zero at the call. A separate native theorem checks
-   `rt_f55`'s guarded prologue and follows that zero byte to the
-   first free-page selection at `0x42cf94`, given its guarded
-   writable frame and the readable disjoint flag. Completing the
-   attachment, returning the allocation, and composing Huffman
-   decoding remain open.
+   is still zero at the call. The composed proof derives the
+   callee's guarded writable frame, readable disjoint flag, and
+   zero segment use count from the checked caller, mappings and
+   header writes. It follows that flag to the first free-page
+   selection at `0x42cf94`, checks the two ownership flags become
+   one, and checks the segment use count becomes one at
+   `0x42cff4`. Completing the attachment, returning the
+   allocation, and composing Huffman decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
