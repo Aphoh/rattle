@@ -194,9 +194,19 @@ byte-specific proofs and rerun the native tests on the new file.
    come from that same stack reserve. A separate shared refinement
    follows the absorbed-input cleanup and `exit_group(2)` with
    stdout unchanged, using the existing shared exit service.
-   Connecting the two results still requires the reached main frame
-   pointer, allocator control words, and cache access premises.
-   [Cleanup and shared exit replay](zip-grace/fixture/grace-empty-cleanup-replay.log)
+   On immediate EOF, the fixed ELF now reaches `exit_group(2)` from
+   the loader when startup reaches main with the 7,328-byte stack
+   allowance and the first input mapping is admitted. This theorem
+   also projects the execution into the shared process model. It
+   recovers main's saved frame pointer from the native mmap and read
+   calls, proves the allocator control words and all 85 cache slots
+   are accessible, and establishes that slot 16 absorbs the original
+   buffer using the native mapping header. Release and exit preserve
+   the OS state from the decoder's return to main. The startup trap
+   remains a separate possible outcome. The theorem handles the
+   modeled zero-byte read, and the general decoder and whole-program
+   thread-exclusion obligations remain open.
+   [Immediate-EOF status-2 proof replay](zip-grace/replay.log)
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.
