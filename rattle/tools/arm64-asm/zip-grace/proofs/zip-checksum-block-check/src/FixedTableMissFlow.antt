@@ -5,7 +5,7 @@ from AArch64.Linux.Facts use read8_agree, read64_agree
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use Free, LinuxState, pages
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith
-from AArch64.Memory use Mem-perm, Mem-read8
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read64, Mem-readSized
 from AArch64.Proofs.Mem use add_add
 from AArch64.State use Running
 from GraceZipElf.Fresh use image
@@ -31,7 +31,11 @@ from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
 from ZipGraceChecksumBlock.FixedPairAllocationEntry use stages_tables_and_routes_allocation
 from ZipGraceChecksumBlock.FixedTableAllocationRoute use Routed, destination
 from ZipGraceChecksumBlock.FixedTableEpilogue use TableCaller, TableSaveSlots, first_fallback_entry_to_decoder_with_heap_tables, table_return, transfer_table_slots
-from ZipGraceChecksumBlock.FixedTablePair use TablePairResult
+from ZipGraceChecksumBlock.FixedTableEpilogue.TableCaller use first as first_caller
+from ZipGraceChecksumBlock.FixedTablePair use TablePairResult, fixed_branch_builds_tables_with_frame
+from ZipGraceChecksumBlock.FixedTableConstructor use ConstructorStack
+from ZipGraceChecksumBlock.FixedTableInitialization use NestedStack
+from ZipGraceChecksumBlock.FixedTablesEntry use FixedStack
 from ZipGraceChecksumBlock.SmallCache use TLSCache
 from ZipGraceChecksumBlock.TableArrayZero use InitStack
 from ZipGraceChecksumBlock.TableFunctionRefinement use EncodesAt
@@ -114,6 +118,33 @@ pub record EncodedHeapTables (q : LinuxState) (caller : TableCaller) (block : Bi
     pub literal : EncodesAt q block pair.literal_table.bytes
     pub distance : EncodesAt q (block + 28176 # 64) pair.distance_table.bytes
 
+
+transfer_initial_tls :
+    (s q : LinuxState) → InitialStartupTls s →
+    ((addr : Bits 64) → Mem-perm q.mem addr ≡ Mem-perm s.mem addr) →
+    ((addr : Bits 64) → toNat addr < 0x490000 → q.mem.cells addr ≡ s.mem.cells addr) → InitialStartupTls q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+transfer_initial_tls s q tls permissions low = record {
+    writable = λ i small. permissions (0x47eff0 # 64 + i # 64) ∙ tls.writable i small;
+    head_empty = read64_agree q.mem s.mem (0x47f000 # 64)
+        (λ i small. low (0x47f000 # 64 + i # 64) (grind only small)) ∙ tls.head_empty;
+    state_zero = read32_cells_agree q.mem s.mem (0x47f030 # 64)
+        (λ i small. low (0x47f030 # 64 + i # 64) (grind only small)) ∙ tls.state_zero;
+    flags_zero = read16_cells_agree q.mem s.mem (0x47f034 # 64)
+        (λ i small. low (0x47f034 # 64 + i # 64) (grind only small)) ∙ tls.flags_zero;
+}
+
+transfer_allocator_word :
+    (s q : LinuxState) → (addr value : Bits 64) → toNat addr + 8 ≤ 0x490000 → AllocatorWord s addr value →
+    ((b : Bits 64) → Mem-perm q.mem b ≡ Mem-perm s.mem b) →
+    ((b : Bits 64) → toNat b < 0x490000 → q.mem.cells b ≡ s.mem.cells b) → AllocatorWord q addr value
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+transfer_allocator_word s q addr value below_stack old permissions low = record {
+    writable = λ i small. permissions (addr + i # 64) ∙ old.writable i small;
+    word = read64_agree q.mem s.mem addr (λ i small. low (addr + i # 64)
+        (grind only (below_stack, small))) ∙ old.word;
+}
+
 pub table_pair_returns_mir_tables_after_first_retry :
     (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
     (b a c s : LinuxState) → TextIntact l s → (d : Declarations) → (before : Locals) →
@@ -139,21 +170,9 @@ table_pair_returns_mir_tables_after_first_retry l ok mask b a c s text d before 
     local_spare identifier page_spare retry_spare =
     let (mid, entry, events, prefix, miss, code, literal, distance) =
         table_pair_calls_first_fallback l ok mask b a c s text d before pair frame below caller saved (rw tp omega) cache in
-    let entry_tls : InitialStartupTls entry = record {
-        writable = λ i small. miss.permissions (0x47eff0 # 64 + i # 64) ∙ tls.writable i small;
-        head_empty = read64_agree entry.mem s.mem (0x47f000 # 64)
-            (λ i small. miss.low_cells (0x47f000 # 64 + i # 64) (grind only small)) ∙ tls.head_empty;
-        state_zero = read32_cells_agree entry.mem s.mem (0x47f030 # 64)
-            (λ i small. miss.low_cells (0x47f030 # 64 + i # 64) (grind only small)) ∙ tls.state_zero;
-        flags_zero = read16_cells_agree entry.mem s.mem (0x47f034 # 64)
-            (λ i small. miss.low_cells (0x47f034 # 64 + i # 64) (grind only small)) ∙ tls.flags_zero;
-    } in
-    let word = λ (addr value : Bits 64) (below_stack : toNat addr + 8 ≤ 0x490000) (old : AllocatorWord s addr value).
-        let updated : AllocatorWord entry addr value = record {
-            writable = λ i small. miss.permissions (addr + i # 64) ∙ old.writable i small;
-            word = read64_agree entry.mem s.mem addr (λ i small. miss.low_cells (addr + i # 64)
-                (grind only (below_stack, small))) ∙ old.word;
-        } in updated in
+    let entry_tls = transfer_initial_tls s entry tls miss.permissions miss.low_cells in
+    let word = λ (addr value : Bits 64) (bound : toNat addr + 8 ≤ 0x490000) (old : AllocatorWord s addr value).
+        transfer_allocator_word s entry addr value bound old miss.permissions miss.low_cells in
     (mid, entry, miss, λ arena above below admits.
         let (t, request, take_first) = first_fallback_entry_to_decoder_with_heap_tables
             l ok mask entry code miss.route.pc miss.route.running (ap (λ os. os.page) miss.page ∙ page)
@@ -176,3 +195,54 @@ table_pair_returns_mir_tables_after_first_retry l ok mask b a c s text d before 
                     stack = heap.stack ∙ ap (λ ptr. ptr + 112816 # 64) miss.stack;
                     literal = lit; distance = dist;
                 }, q_text))))
+
+pub fixed_branch_returns_mir_heap_tables :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x41972c # 64 → s.status ≡ Running →
+    FixedStack s → ConstructorStack s → NestedStack s → (d : Declarations) → (before : Locals) →
+    s.tpidrEl0 ≡ 0x47eff0 # 64 → s.os.page ≡ k64 → TLSCache s (0 # 64) → InitialStartupTls s →
+    AllocatorWord s spare_slot (0 # 64) → AllocatorWord s id_slot (1 # 64) →
+    AllocatorWord s spare_page (0 # 64) → AllocatorWord s medium_spare (0 # 64) →
+    (b a c pair_state mid entry : LinuxState) × (pair : TablePairResult b a c pair_state d before) ×
+    FirstTableMiss pair_state mid entry first_caller ×
+    ((arena : Bits 64) → 0x460000 ≤ toNat arena → toNat arena + 2104 ≤ toNat (entry.sp - 5632 # 64) →
+        ((t : LinuxState) → LocalMmap t → Free t arena arena_bytes) →
+        (t : LinuxState) × MediumMmap t ×
+        ((first : Bits 64) → Free t first segment_bytes → 0 < toNat first → 0 < remainder first →
+            (retry : LinuxState) ×
+            ((second : Bits 64) → Free retry second (pages k64 (request_bytes + remainder first)) →
+                0x4383f0 ≤ toNat second → remainder second ≡ 0 →
+                toNat second + 640 ≤ toNat (entry.sp - 880 # 64) →
+                (q : LinuxState) × (events : List KernelEvent) ×
+                ProcSteps (singleProcWith mask s) events (singleProcWith mask q) × q.sp ≡ s.sp ×
+                EncodedHeapTables q first_caller (second + 4608 # 64) b a c pair_state d before pair × TextIntact l q)))
+unfolding Mem-readSized BitVec.toNat BitVec.ofNat BitVec.add
+fixed_branch_returns_mir_heap_tables l ok mask s text pc live fixed constructor nested d before tp page cache tls
+    local_spare identifier page_spare retry_spare =
+    let (b, a, c, p, native, pair, env, code) = fixed_branch_builds_tables_with_frame {svc = NoSvc}
+        l ok s text pc live fixed constructor nested d before in
+    let p_tp = env.tp ∙ tp in
+    let p_cache : TLSCache p (0 # 64) = record {
+        aligned = env.frame.aligned; base = rw p_tp (omega env.frame.room);
+        stack = λ i small. env.permissions (p.tpidrEl0 + i # 64) ∙
+            ap (λ ptr. Mem-perm s.mem (ptr + i # 64)) env.tp ∙ cache.stack i small;
+        word = ap (λ ptr. Mem-read64 p.mem (ptr + 24 # 64)) p_tp ∙
+            read64_agree p.mem s.mem (0x47f008 # 64) (λ i small. env.low (0x47f008 # 64 + i # 64) (grind only small)) ∙
+            ap (λ ptr. Mem-read64 s.mem (ptr + 24 # 64)) (sym tp) ∙ cache.word;
+    } in
+    let p_tls = transfer_initial_tls s p tls env.permissions env.low in
+    let word = λ (addr value : Bits 64) (bound : toNat addr + 8 ≤ 0x490000) (old : AllocatorWord s addr value).
+        transfer_allocator_word s p addr value bound old env.permissions env.low in
+    let (mid, entry, miss, admit_arena) = table_pair_returns_mir_tables_after_first_retry
+        l ok mask b a c p code d before pair env.frame env.fallback first_caller env.saved p_tp
+        (ap (λ os. os.page) env.os ∙ page) p_cache p_tls
+        (word spare_slot (0 # 64) omega local_spare) (word id_slot (1 # 64) omega identifier)
+        (word spare_page (0 # 64) omega page_spare) (word medium_spare (0 # 64) omega retry_spare) in
+    let entry_process = (lift_pure_running mask native pair.distance_table.live).1 in
+    (b, a, c, p, mid, entry, pair, miss, λ arena above below admits.
+        let (t, request, take_first) = admit_arena arena above below admits in
+        (t, request, λ first first_free positive misaligned.
+            let (retry, take_second) = take_first first first_free positive misaligned in
+            (retry, λ second admitted high aligned lower.
+                let (q, _, tail, heap, q_text) = take_second second admitted high aligned lower in
+                (q, _, procSteps_trans entry_process tail, heap.stack ∙ env.stack, heap, q_text))))

@@ -507,10 +507,19 @@ byte-specific proofs and rerun the native tests on the new file.
    TLS cache branch into the allocator and back to the decoder. This
    transports the saved slots, TLS fields and allocator words from the
    pair-result point and relates the returned heap regions to the
-   captured MIR encodings of both tables. It assumes initialized
-   runtime state and the saved slots at that point. The connection
-   from prologue and launch, other allocation outcomes, and the full
-   decoder contract remain open.
+   captured MIR encodings of both tables. The composed fixed-Huffman
+   branch proof starts at the decoder's native `0x41972c` call path and
+   returns at `0x419798`. It derives the constructor save slots from
+   the prologue, carries memory, page size and thread pointer through
+   the linked table builders, and returns both heap objects with the
+   captured `Table::new` encodings and the original decoder stack pointer.
+   Its premises include the backed guarded stack, initial allocator words
+   and empty TLS cache at branch entry, and the same specific mapping
+   replies. Startup now also establishes the zero-valued cache word
+   at the limit setup. Carrying startup state through input handling
+   to decoder entry, building the Huffman entries from code lengths
+   in `Tables::set`, other allocation outcomes, and the full decoder
+   contract remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
