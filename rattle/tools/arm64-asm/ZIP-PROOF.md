@@ -888,10 +888,23 @@ The fixed calls return to `0x41e068` and `0x41e0a0` with the caller's
 original SP, FP, and saved general-purpose registers. The proof derives the
 11 saved words from the native prologue, carries them through construction,
 and checks their loads and the actual return. The theorem requires the exact
-return address set by the corresponding caller. The second `Tables::set`
-call is checked separately from its saved distance arguments. Composition
-across both calls, `Table::fill`, decoder execution from launch, and
-whole-program thread exclusion remain open.
+return address set by the corresponding caller. The linked pair proof composes both calls and the whole-code and end-of-block
+guards through `0x41e29c`, the first fill setup, from the first fixed
+`Code::set` entry and the caller's saved arguments. It shows that the
+second constructor preserves the first Code object. The arithmetic bridge
+uses the existing codec specifications for lengths, ranks, and words and provides
+the upstream `At` witness for every populated sorted slot.
+`Table::fill`, decoder execution from launch, and whole-program thread
+exclusion remain open.
+
+## Saved return addresses and thread exclusion
+
+The single-thread trace proof derives the live return-address and TLS invariants
+from launch when successful paired restores load one of 391 allowed normal
+call continuations. The static checks cover 76 paired restores. The theorem
+excludes the two inner TLS continuations from stack restore targets, where the
+required x7 value need not be available. Establishing membership of the saved
+return slot at every reachable paired restore remains open.
 
 ## Proof artifacts
 

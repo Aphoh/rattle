@@ -53,7 +53,7 @@ project(
     rattle / "third_party/adler2/checksum/specs", ["Lib.antt", "Labels.antt"],
 )
 lemma_modules = ["Base", "Buffer", "Num", "BitLaws", "LittleEndian", "Chained", "Words",
-                 "Stored", "Readers", "HuffmanLaws", "Paste", "Turn"]
+                 "Stored", "Readers", "HuffmanLaws", "Paste", "Turn", "Counts", "Limits", "Look"]
 chained = ["Bits", "Deflate", "Huffman"]
 project(
     "lemmas", "Rattle.lemmas.specs", format_mount, rattle / "examples/zlib/lemmas/specs",

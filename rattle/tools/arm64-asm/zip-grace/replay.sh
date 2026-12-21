@@ -118,7 +118,7 @@ for project in refinement zip-argv-memory-check zip-launch-first-call-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
     zip-null-keep-check zip-keep-bridge-check zip-map-success-bridge-check zip-map-full-mir-check \
     zip-heap-map-frame-check zip-map-live-gate-check zip-deterministic-prefix-check \
-    zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-read-args-check \
+    zip-exit-check zip-svc-check zip-return-slot-syscalls-check zip-link-register-check zip-read-args-check \
     zip-write-call-check zip-heap-map-refusal-scan-check zip-main-read-mir-check \
     zip-growth-alloc-check zip-growth-map-body-check zip-nonnull-keep-check zip-large-cache-take-check \
     zip-decoder-native-alloc-check zip-decoder-stored-setup-check zip-growth-prefix-copy-check \
@@ -787,6 +787,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodeEntry.fixed_code_set_builds_tables \
     --show ZipGraceChecksumBlock.FixedCodeFramePreserved.fixed_frame_slots \
     --show ZipGraceChecksumBlock.FixedCodeEndToEnd.fixed_code_set_returns \
+    --show ZipGraceChecksumBlock.FixedCodePairCalls.computes_fixed_pair_codes \
+    --show ZipGraceChecksumBlock.FixedTableFillGuards.passes_fixed_table_guards \
+    --show ZipGraceChecksumBlock.FixedCodePairGuards.reaches_fixed_table_fill_setup \
+    --show ZipGraceChecksumBlock.FixedCodeSpecMath.spec_code \
+    --show ZipGraceChecksumBlock.FixedCodeSpecMath.spec_listed_symbol \
+    --show GraceZipLinkRegister.Slots.from_launch \
+    --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \
     --show ZipGraceChecksumBlock.FixedDistanceCodeCall.tables_set_calls_distance_code_set \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
