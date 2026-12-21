@@ -269,3 +269,25 @@ dynamic layout (SP + 3583).
 The dynamic HCLEN mode also checks the mixed refill adapter and
 the initializer-to-array-exit theorem, under the per-reachable-state
 `TripleWireAdmission` premises.
+
+## Dynamic symbols after a short refill
+
+The checked call returns from `Bits::fill_last` with the reservoir, bit
+count, and cursor expected by the shared dynamic literal/length step.
+`follows_first_short_dynamic_literal` checks the actual short callsite
+through direct or linked table selection and reaches either the
+insufficient-bits branch or the consumed symbol dispatch. It takes the
+entered decoder frame, the helper's backed stack, the unread bytes and
+permissions, and the two initialized tables as premises.
+
+Run the main bundle's `--prepare-only` mode against a fresh pinned PR 30
+source tree and the fixed ELF. Run the checker with the same source tree
+and executable.
+
+```sh
+sh rattle/tools/arm64-asm/zip-grace/replay.sh --prepare-only "$PR30_SOURCE" "$DECOMPRESS_ELF"
+sh rattle/tools/arm64-asm/checker/replay.sh --fill-last-dynamic-symbols-root "$PR30_SOURCE" "$DECOMPRESS_ELF"
+```
+
+Both kernels checked 95,822 items and eight named results with no axioms.
+[Short refill receipt](../zip-grace/fixture/dynamic-symbols-short-replay.log)

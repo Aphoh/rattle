@@ -96,13 +96,18 @@ def quote(path, helpers):
         "root_load": root[2:],
         "root_lookup": root,
         "direct_and_link_selection": select,
+        "linked_after_row": on_link[2:],
+        "linked_after_cast": on_link[3:],
+        "linked_after_div": on_link[4:],
+        "linked_after_rem": on_link[5:],
+        "linked_entry_load": on_link[-1:],
         "count_guard": guard,
         "consume_selected": consume,
         "through_first_consume": prefix,
     }
     output = f"""-- SPDX-License-Identifier: Apache-2.0
 -- Generated from pinned optimized rt_f20 by quote-symbols-first.py.
-from RattleLanguage.Syntax use Body, Generics, Statement, Ty, array, assign, binary, block,
+from RattleLanguage.Syntax use Body, Generics, Rvalue, Statement, Ty, array, assign, binary, block,
     cast, constant, copy, deref, div, element_of, exit, extract, field_of, generic, gt, int,
     load, lt, named_term, non_null, operand, raw_pointer, rem, shr, skip, strict, sub,
     type_term, u8, u16, u32, u64, usize, with_storage, ◌⨾◌
@@ -123,6 +128,11 @@ variables = {variables}
 abbrev pub locals : List Ty
 locals = parameters ++ variables
 """
+    assign_linked_entry = "assign 70 "
+    if not on_link[-1].startswith(assign_linked_entry):
+        raise ValueError("unexpected linked entry destination")
+    linked_entry_value = on_link[-1][len(assign_linked_entry):]
+    output += f"\nabbrev pub linked_entry_value : Rvalue\nlinked_entry_value = {linked_entry_value}\n"
     for name, statements in fragments.items():
         output += f"\nabbrev pub {name} : Body\n{name} = {sequence(statements)}\n"
     return output

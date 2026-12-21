@@ -1,0 +1,153 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Recover the native entry fields from Finds and check the dynamic literal/length count guard.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read16, Mem-read64, vmMetaUnit
+from AArch64.Proofs.Mem use add_add
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps, stay
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from Rattle.format.specs.Tables use length_extras
+from Rattle.lean_inflate.specs.Entries use Finds, empty
+from Rattle.lean_inflate.types use table-Entry as Entry, table-Table as Table, tables-Tables as Tables
+from X86.Base.Bits use Bits, slice, toNat, zext
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.DynamicLiteralLookup use DynamicLiteralSelected, literal_table_entry
+from ZipGraceChecksumBlock.FixedDecoderLookupSelect use low_halfword
+from ZipGraceChecksumBlock.FixedFallbackTls use read16_cells_agree
+from ZipGraceChecksumBlock.FixedMatchEntryFields use byte_three
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.FixedSymbolsConsume use SymbolsBitsConsumed, consumes_symbols_entry_bits
+from ZipGraceChecksumBlock.FixedSymbolsCountGuard use CountGuardCase, SymbolsCountChecked, byte_two, tests_symbols_selected_count
+from ZipGraceChecksumBlock.FixedSymbolsDispatch use SymbolsDispatched, dispatches_symbols_entry
+from ZipGraceChecksumBlock.LongFillCodecOwnership use encode_table_entry
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceMainEntry use TextIntact
+
+pub record LiteralEntryFields (s : LinuxState) (e : Entry) : Type 0 where
+    pub symbol : Mem-read16 s.mem (s.sp + 224 # 64) ≡ e.symbol # 16
+    pub total : Mem-read8 s.mem (s.sp + 226 # 64) ≡ e.total # 8
+    pub before : Mem-read8 s.mem (s.sp + 227 # 64) ≡ e.before # 8
+    pub bits : e.total < 64
+
+entry_field_bounds :
+    (table : Table) → (x : ℕ) → (e : Entry) → Finds table 257 length_extras x e →
+    (e.symbol < 512) × (e.before ≤ 15) × (e.total < 64)
+entry_field_bounds table x e found =
+    elim found [
+        inl missing ↦ rw missing.0 (omega, omega, omega)
+      | inr present ↦ (omega present.2, present.1.few.0, omega (present.1.few.0, present.1.few.1))
+    ]
+
+pub reads_dynamic_literal_entry_fields :
+    (s q : LinuxState) → (pair word : Bits 64) → (tables : Tables) → (ls ds : List ℕ) →
+    DynamicLiteralSelected s q pair word tables ls ds →
+    LiteralEntryFields q (literal_table_entry tables (toNat word))
+unfolding slice zext BitVec.ofNat BitVec.toNat BitVec.setWidth BitVec.◌>>>◌
+reads_dynamic_literal_entry_fields s q pair word tables ls ds result =
+    let entry = literal_table_entry tables (toNat word) in
+    let (symbol_small, before_small, count_small) = entry_field_bounds tables.main (toNat word) entry result.finds in
+    let a = q.sp + 224 # 64 in
+    let wire = result.selected.entry in
+    record {
+        symbol = sym (low_halfword q.mem a) ∙ ap (zext 16) wire ∙
+            BitVec.ext _ _ (grind only (symbol_small, before_small, count_small));
+        total = ap (Mem-read8 q.mem) (sym (add_add q.sp 224 2)) ∙ sym (byte_two q.mem a) ∙
+            ap (λ w. slice w 16 8) wire ∙ BitVec.ext _ _ (grind only (symbol_small, before_small, count_small));
+        before = ap (Mem-read8 q.mem) (sym (add_add q.sp 224 3)) ∙ sym (byte_three q.mem a) ∙
+            ap (λ w. slice w 24 8) wire ∙ BitVec.ext _ _ (grind only (symbol_small, before_small, count_small));
+        bits = count_small;
+    }
+
+pub tests_dynamic_literal_count :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s t : LinuxState) → TextIntact l t → InitStack t 232 →
+    (pair word available : Bits 64) → (tables : Tables) → (ls ds : List ℕ) →
+    DynamicLiteralSelected s t pair word tables ls ds → Mem-read64 t.mem (t.sp + 128 # 64) ≡ available →
+    let total = (literal_table_entry tables (toNat word)).total in
+    (short : Bool) × (q : LinuxState) × Steps svc t q × CountGuardCase short total available ×
+    SymbolsCountChecked t q short × TextIntact l q
+tests_dynamic_literal_count {svc} l ok s t text frame pair word available tables ls ds result count_at =
+    let total = (literal_table_entry tables (toNat word)).total in
+    let fields = reads_dynamic_literal_entry_fields s t pair word tables ls ds result in
+    let go :
+        (short : Bool) → CountGuardCase short total available →
+        (tag : Bool) × (q : LinuxState) × Steps svc t q × CountGuardCase tag total available ×
+        SymbolsCountChecked t q tag × TextIntact l q = λ short side.
+        let (q, path, checked, q_text) = tests_symbols_selected_count {svc = svc}
+            l ok t text result.selected.pc result.selected.running frame short total available
+            fields.bits side fields.total count_at in
+        (short, q, path, side, checked, q_text) in
+    let enough : (total ≤ toNat available) ⊎ (toNat available < total) = omega in
+    elim enough [ inl enough_bits ↦ go false enough_bits | inr needs_more ↦ go true needs_more ]
+
+abbrev pub ConsumesOrStops :
+    Bool → LinuxState → LinuxState → ℕ → Bits 64 → Bits 64 → Type 0
+ConsumesOrStops false t q n word available = SymbolsBitsConsumed t q n word available
+ConsumesOrStops true t q n word available = t ≡ q
+
+pub takes_dynamic_literal_bits :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s t : LinuxState) → TextIntact l t → InitStack t 248 →
+    (pair word available : Bits 64) → (tables : Tables) → (ls ds : List ℕ) →
+    DynamicLiteralSelected s t pair word tables ls ds → Mem-read64 t.mem (t.sp + 120 # 64) ≡ word →
+    Mem-read64 t.mem (t.sp + 128 # 64) ≡ available →
+    let total = (literal_table_entry tables (toNat word)).total in
+    (short : Bool) × (guarded q : LinuxState) × Steps svc t q × CountGuardCase short total available ×
+    SymbolsCountChecked t guarded short × ConsumesOrStops short guarded q total word available × TextIntact l q
+takes_dynamic_literal_bits {svc} l ok s t text frame pair word available tables ls ds result word_at count_at =
+    let total = (literal_table_entry tables (toNat word)).total in
+    let fields = reads_dynamic_literal_entry_fields s t pair word tables ls ds result in
+    let small = transfer_stack_size t t 248 232 omega frame refl (λ _. refl) in
+    let (short, guarded, path, allowed, checked, guarded_text) =
+        tests_dynamic_literal_count {svc = svc} l ok s t text small pair word available tables ls ds result count_at in
+    let next : (b : Bool) → CountGuardCase b total available → SymbolsCountChecked t guarded b →
+        (q : LinuxState) × Steps svc guarded q × ConsumesOrStops b guarded q total word available × TextIntact l q =
+        λ b. elim b as (λ flag. CountGuardCase flag total available → SymbolsCountChecked t guarded flag →
+            (q : LinuxState) × Steps svc guarded q × ConsumesOrStops flag guarded q total word available × TextIntact l q) [
+            true ↦ λ _ test. (guarded, stay guarded, refl, guarded_text)
+          | false ↦ λ enough test.
+                let stack = transfer_stack_size t guarded 248 248 omega frame test.sp (λ a. ap (λ m. Mem-perm m a) test.mem) in
+                let slot = λ (off : ℕ). ap (λ p. Mem-read64 guarded.mem (p + off # 64)) test.sp ∙
+                    ap (λ m. Mem-read64 m (t.sp + off # 64)) test.mem in
+                let width = ap (λ p. Mem-read8 guarded.mem (p + 226 # 64)) test.sp ∙
+                    ap (λ m. Mem-read8 m (t.sp + 226 # 64)) test.mem ∙ fields.total in
+                consumes_symbols_entry_bits {svc = svc} l ok guarded guarded_text test.pc test.running stack
+                    total word available fields.bits enough width (slot 120 ∙ word_at) (slot 128 ∙ count_at)
+        ] in
+    let (q, suffix, taken, q_text) = next short allowed checked in
+    (short, guarded, q, steps_app path suffix, allowed, checked, taken, q_text)
+
+pub dispatches_consumed_dynamic_literal :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s t guarded ready : LinuxState) → TextIntact l ready → InitStack t 248 →
+    (pair word available : Bits 64) → (tables : Tables) → (ls ds : List ℕ) →
+    DynamicLiteralSelected s t pair word tables ls ds → SymbolsCountChecked t guarded false →
+    let e = literal_table_entry tables (toNat word) in
+    SymbolsBitsConsumed guarded ready e.total word available →
+    (q : LinuxState) × Steps svc ready q × SymbolsDispatched ready q e.symbol × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+dispatches_consumed_dynamic_literal {svc} l ok s t guarded ready text frame pair word available tables ls ds result checked consumed =
+    let entry = literal_table_entry tables (toNat word) in
+    let legal : (entry.symbol < 288) ⊎ (entry.symbol ≡ 511) = elim result.finds [
+        inl missing ↦ inr (ap (λ e. e.symbol) missing.0)
+      | inr found ↦ inl found.2
+    ] in
+    let fields = reads_dynamic_literal_entry_fields s t pair word tables ls ds result in
+    let g_permissions = λ (a : Bits 64). ap (λ m. Mem-perm m a) checked.mem in
+    let g_frame = transfer_stack_size t guarded 248 248 omega frame checked.sp g_permissions in
+    let ready_frame = transfer_stack_size guarded ready 248 232 omega g_frame consumed.sp consumed.permissions in
+    let at = guarded.sp + 224 # 64 in
+    let ready_field = ap (λ sp. Mem-read16 ready.mem (sp + 224 # 64)) consumed.sp ∙
+        read16_cells_agree ready.mem guarded.mem at (λ i byte.
+            consumed.outside (at + i # 64) (grind only (byte, g_frame.roof, BitVec.toNat_lt guarded.sp))) ∙
+        ap (λ sp. Mem-read16 guarded.mem (sp + 224 # 64)) checked.sp ∙
+        ap (λ m. Mem-read16 m (t.sp + 224 # 64)) checked.mem ∙ fields.symbol in
+    dispatches_symbols_entry {svc = svc} l ok ready text consumed.pc consumed.running ready_frame entry.symbol legal ready_field

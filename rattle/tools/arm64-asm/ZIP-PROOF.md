@@ -2279,6 +2279,21 @@ in-range bit-reader cursor. The actual wide and short reads, symbol
 loop, output, and complete-header join remain open on this path.
 [Shared symbol ABI and dynamic refill replay](zip-grace/replay.log)
 
+With eight readable input bytes at the selected wide refill, the
+shared decoder reads and commits the new bit-reader words, then reads
+the literal root from the dynamic table. The native lookup returns
+the codec's encoded `root_at` entry for the reached reservoir. Both
+table representations and permissions are preserved.
+
+The linked entry test reads the symbol's low halfword. When the
+symbol is below 512 it copies the entry to the common decoder path at
+`0x41e768`. Otherwise it enters the subtable branch at `0x41e70c`.
+The proof matches both exits to the codec's direct-or-linked test
+and preserves the two native tables. The caller must supply the
+loaded root and backed frame. The subtable read and the subsequent
+symbol semantics remain to be joined.
+[Dynamic literal root and selector replay](zip-grace/replay.log)
+
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
 `rt_sigaction` instruction and immutable SIGPIPE action bytes, then
@@ -2294,3 +2309,31 @@ specialized rows are unchanged. The ledger covers 110 of the 635
 changed or added rows, with 351 replacement and 174 fresh derivations
 still open.
 [Optimizer ledger](zip-grace/optimizer/ledger.tsv)
+
+## Dynamic linked literal/length loads and symbol dispatch
+
+The pinned executable's dynamic literal/length lookup checks both direct
+root entries and linked subtables. The proof selects the codec entry,
+checks its bit count, and follows the native insufficient-bits path or
+consumes and dispatches the symbol. It preserves both native Huffman
+tables under the stated frame and backing-memory premises. The wide
+refill establishes those root-entry facts through `DynamicRootReady`.
+
+The captured optimized MIR requests the same four bytes at
+`8192 + (link - 512) * 64 + ((word / 2048) % 16) * 4` from the table base,
+with alignment two. `pairs_linked_literal_value` checks the effective
+address and the response against the actual starting memory of native
+steps at `0x41e70c` through `0x41e768`. The captured assignment writes the
+same entry into MIR local 70, and the native load stores the packed entry
+at `sp + 224`. The theorem takes the guarded frame, mapped table extent,
+word and descriptor slots, and packed row bytes as premises. Existing
+lookup composition establishes the native row bytes from the table's
+codec contract. The MIR and native count and consumption theorems also
+check the associated arithmetic under their documented premises.
+
+The optional short-refill checker establishes the same root-entry facts
+through the actual `Bits::fill_last` call and composes the symbol step.
+Both kernels replayed 95,822 items and eight named results with no axioms.
+The full symbol loop, source and process composition, and universal
+thread exclusion remain open.
+[Short refill proof](checker/README.md#dynamic-symbols-after-a-short-refill)

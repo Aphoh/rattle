@@ -19,6 +19,7 @@ iteration=0
 terminal=0
 short_run=0
 dynamic=0
+dynamic_root=0
 if [ "${1:-}" = --fill-last-mixed-thread ]; then
     thread=1
     shift
@@ -50,6 +51,13 @@ case "${1:-}" in
         caller=1
         shift
         ;;
+    --fill-last-dynamic-symbols-root)
+        fixture=fill-last
+        symbols=1
+        caller=1
+        dynamic_root=1
+        shift
+        ;;
     --fill-last-symbols-hit|--fill-last-symbols-consume|--fill-last-symbols-stream|--fill-last-symbols-end|--fill-last-symbols-iteration|--fill-last-symbols-terminal|--fill-last-symbols-run)
         if [ "$1" != --fill-last-symbols-hit ]; then consume=1; fi
         if [ "$1" = --fill-last-symbols-stream ]; then stream=1; fi
@@ -78,7 +86,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-header | --fill-last-mixed-header | --fill-last-mixed-footer | --fill-last-mixed-thread | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-symbols-run | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-header | --fill-last-mixed-header | --fill-last-mixed-footer | --fill-last-mixed-thread | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-dynamic-symbols-root | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-symbols-run | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -199,6 +207,13 @@ ANTT
             printf '\npub mod SymbolsFillLastCallsite\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFillLastCallsite use process_symbols_short_refill' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.SymbolsFillLastCallsite.process_symbols_short_refill
+        fi
+        if [ "$dynamic_root" -eq 1 ]; then
+            printf '\npub mod DynamicSymbolsShortRoot\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.DynamicSymbolsShortRoot use loads_first_short_dynamic_root, reaches_first_short_dynamic_root, follows_first_short_dynamic_literal' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.DynamicSymbolsShortRoot.loads_first_short_dynamic_root \
+                --show ZipGraceChecksumBlock.DynamicSymbolsShortRoot.reaches_first_short_dynamic_root \
+                --show ZipGraceChecksumBlock.DynamicSymbolsShortRoot.follows_first_short_dynamic_literal
         fi
         if [ "$hit" -eq 1 ]; then
             printf '\npub mod SymbolsFirstShortHit\n' >> "$project/src/Lib.antt.new"
