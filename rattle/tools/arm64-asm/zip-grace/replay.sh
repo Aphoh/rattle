@@ -894,6 +894,15 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedFillSymbolGate.tests_hclen_fill_symbol_gate \
     --show ZipGraceChecksumBlock.DynamicHclenFillLevel.guards_dynamic_hclen_fill_cursor \
     --show ZipGraceChecksumBlock.DynamicHclenFillLevel.hclen_fill_symbol_at_cursor \
+    --show ZipGraceChecksumBlock.FixedFillExtraExec.loads_hclen_extra_bits \
+    --show ZipGraceChecksumBlock.DynamicHclenSymbol.writes_one_hclen_fill_symbol \
+    --show ZipGraceChecksumBlock.DynamicHclenSymbolRun.fills_hclen_symbol_range \
+    --show ZipGraceChecksumBlock.DynamicHclenShortFill.fills_one_hclen_short_level \
+    --show ZipGraceChecksumBlock.DynamicHclenShortFill.fills_hclen_short_levels \
+    --show ZipGraceChecksumBlock.DynamicHclenShortFill.fills_dynamic_hclen_root \
+    --show ZipGraceChecksumBlock.FixedTableFillLongTail.finishes_empty_fill_long_tail \
+    --show ZipGraceChecksumBlock.FixedTableFillEpilogue.returns_from_linked_table_fill \
+    --show ZipGraceChecksumBlock.DynamicHclenFillReturn.returns_dynamic_hclen_root \
     --show ZipGraceChecksumBlock.DynamicHclenRows.widening_preserves_hclen_rows \
     --show ZipGraceChecksumBlock.DynamicHclenRows.writing_hclen_symbol_extends_rows \
     --show ZipGraceChecksumBlock.DynamicHclenRows.hclen_ranges_empty_after_seven \
@@ -1202,6 +1211,29 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedWarmAllocatorEpilogue.returns_to_warm_table_allocator \
     --show ZipGraceChecksumBlock.MixedWarmTableBlockReturn.warm_table_block_returns_and_is_saved \
     --show ZipGraceChecksumBlock.MixedWarmSecondTableFlow.returns_warm_second_table \
+    --show ZipGraceChecksumBlock.MixedWarmAttachHandoff.warm_queue_handoff_preserves_constructor \
+    --show ZipGraceChecksumBlock.MixedWarmUnlinkToTable.warm_unlink_returns_owned_table \
+    --show ZipGraceChecksumBlock.MixedColdPrefix.cold_decoder_allocation_enters_arena \
+    --show ZipGraceChecksumBlock.MixedColdArenaJoin.cold_decoder_allocation_calls_page_allocator \
+    --show ZipGraceChecksumBlock.FixedPageSweepFlow.allocator_sweeps_first_arena_at \
+    --show ZipGraceChecksumBlock.FixedFirstAllocatorFlow.enters_first_constructor_from_allocator_at \
+    --show ZipGraceChecksumBlock.MixedColdSweepsArena.refills_first_cold_arena \
+    --show ZipGraceChecksumBlock.MixedColdSweepsArena.cold_decoder_calls_medium_constructor \
+    --show ZipGraceChecksumBlock.MixedColdBudget.cold_stack_at_allocator \
+    --show ZipGraceChecksumBlock.MixedColdBudget.launch_cold_mixed_allocator \
+    --show ZipGraceChecksumBlock.MixedColdBudget.classify_launch \
+    --show ZipGraceChecksumBlock.MixedColdBudget.launch_classifies_cold_budget \
+    --show ZipGraceChecksumBlock.MixedColdBudget.launch_classifies_decoder_budget \
+    --show ZipGraceChecksumBlock.MixedDecoderBudget.backed_request_enters_mixed_decoder_stack \
+    --show ZipGraceHeapMapFrame.DecoderBudget.from_main_reserving \
+    --show ZipGraceHeapMapFrame.DecoderBudget.launch_prepares_reserved_request \
+    --show ZipGraceHeapMapFrame.DecoderBudget.free_reserved_placement \
+    --show ZipGraceHeapMapFrame.DecoderBudget.decoder_from_reserve \
+    --show ZipGraceReadArgs.DecodeSizing.stores_first_decoder_size_stack \
+    --show ZipGraceReadArgs.DecodeStart.decoder_first_allocation \
+    --show ZipGraceReadArgs.DecodeAlloc.decoder_calls_first_allocator \
+    --show ZipGraceChecksumBlock.MixedWarmTableCopyReturn.warm_table_copy_and_return \
+    --show ZipGraceChecksumBlock.MixedWarmTableOwnership.keeps_warm_table_owner_and_use \
     --show ZipGraceChecksumBlock.MixedInputBacking.mapped_allocator_from_input \
     --show ZipGraceChecksumBlock.MixedInputBacking.launch_mixed_allocator_continuation \
     --show ZipGraceChecksumBlock.MixedDecoderBudget.backed_request_enters_mixed_decoder \

@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Compose the exact decoder-output fallback and the local arena entry.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, singleProcWith
+from AArch64.Memory use Mem-perm, Mem-read64, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_add
+from AArch64.Proofs.Sym use steps_app
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use true
+from std.List use List
+from std.Option use some
+from std.Path use ap, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedArenaEntry use ArenaFrame
+from ZipGraceChecksumBlock.FixedArenaLocalOpen use LocalArenaFrame, spare_slot
+from ZipGraceChecksumBlock.MixedColdArenaEntry use MixedCallsArena, mixed_fallback_calls_arena
+from ZipGraceChecksumBlock.MixedColdOutputCall use MixedColdOutputCall, calls_cold_local_allocator_for_mixed_output
+from ZipGraceChecksumBlock.MixedFirstHeader use mixed_first_capacity
+from ZipGraceChecksumBlock.SmallCache use TLSCache
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceDecoderNativeAlloc.Entry use Frame, rt_f11
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use NoSvc, lift_pure_running
+
+pub record ColdPrefixResources (s : LinuxState) : Type 0 where
+    pub aligned : toNat s.sp % 16 ≡ 0
+    pub room : 0x490000 + 6128 ≤ toNat s.sp
+    pub guard : toNat (s.regs (28 # 5)) ≤ toNat (s.sp - 6128 # 64)
+    pub writable : (i : ℕ) → i < 6128 → Mem-perm s.mem (s.sp - 6128 # 64 + i # 64) ≡ some Perm-rw
+    pub tls_below : toNat s.tpidrEl0 + 32 ≤ 0x490000
+    pub tls_cache : TLSCache s (0 # 64)
+    pub spare_access : (i : ℕ) → i < 8 → Mem-perm s.mem (spare_slot + i # 64) ≡ some Perm-rw
+    pub spare_empty : Mem-read64 s.mem spare_slot ≡ 0 # 64
+
+pub record ColdArenaReady (l : Launch) (s q : LinuxState) : Type 0 where
+    pub fallback : LinuxState
+    pub called : MixedColdOutputCall s fallback
+    pub entry : MixedCallsArena fallback q
+    pub text : TextIntact l q
+    pub arena_stack : LocalArenaFrame q (0 # 64)
+    pub saved_stack : InitStack q 16
+    pub sp : q.sp ≡ s.sp - 704 # 64
+    pub root_room : 0x490000 + 6128 ≤ toNat s.sp
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub tp : q.tpidrEl0 ≡ s.tpidrEl0
+    pub os : q.os ≡ s.os
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → Outside (s.sp - 704 # 64) 704 a → q.mem.cells a ≡ s.mem.cells a
+
+pub cold_decoder_allocation_enters_arena :
+    (l : Launch) → launchOk k64 image l ≡ true → (mask : Bits 64) →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ rt_f11 → s.status ≡ Running →
+    s.regs (0 # 5) ≡ mixed_first_capacity → s.regs (1 # 5) ≡ 1 # 64 → ColdPrefixResources s →
+    (q : LinuxState) × (events : List KernelEvent) × ProcSteps (singleProcWith mask s) events (singleProcWith mask q) ×
+    ColdArenaReady l s q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+cold_decoder_allocation_enters_arena l ok mask s text pc live bytes align resources =
+    let lower = resources.room in
+    let upper = BitVec.toNat_lt s.sp in
+    let x0 = s.sp - 6128 # 64 in
+    let input_frame : Frame s = record {
+        aligned = resources.aligned; room = omega lower;
+        limit = grind only (resources.guard, lower, upper);
+        writable = λ i small.
+            let base : s.sp - 960 # 64 ≡ x0 + 5168 # 64 = BitVec.ext _ _ (grind only (lower, upper)) in
+            ap (λ b. Mem-perm s.mem (b + i # 64)) base ∙
+                ap (Mem-perm s.mem) (add_add x0 5168 i) ∙ resources.writable (5168 + i) (omega small);
+    } in
+    let (fallback, prefix, cold) = calls_cold_local_allocator_for_mixed_output {svc = NoSvc} l ok s text pc live input_frame
+        bytes align resources.tls_below resources.tls_cache in
+    let fp = ap toNat cold.sp in
+    let fbase : fallback.sp - 208 # 64 ≡ x0 + 5424 # 64 = BitVec.ext _ _ (grind only (fp, lower, upper)) in
+    let caller : ArenaFrame fallback = record {
+        aligned = grind only (fp, lower, upper, resources.aligned);
+        room = grind only (fp, lower, upper);
+        guard = grind only (ap toNat fbase, ap toNat cold.guard, resources.guard, lower, upper);
+        writable = λ i small. cold.permissions (fallback.sp - 208 # 64 + i # 64) ∙
+            ap (λ b. Mem-perm s.mem (b + i # 64)) fbase ∙ ap (Mem-perm s.mem) (add_add x0 5424 i) ∙
+            resources.writable (5424 + i) (omega small);
+    } in
+    let ftext : TextIntact l fallback = λ a lo hi.
+        cold.cells a (grind only (lo, hi, lower, upper, BitVec.toNat_lt a)) ∙ text a lo hi in
+    let (q, tail, entered) = mixed_fallback_calls_arena {svc = NoSvc} l ok fallback ftext cold.pc cold.running
+        cold.bytes cold.alignment caller in
+    let sp = entered.stack ∙ ap (λ b. b - 208 # 64) cold.sp ∙ BitVec.ext _ _ (grind only (lower, upper)) in
+    let below : q.sp - 5424 # 64 ≡ x0 = BitVec.ext _ _ (grind only (ap toNat sp, lower, upper)) in
+    let guard = entered.stack_limit ∙ cold.guard in
+    let permissions = λ (a : Bits 64). entered.permissions a ∙ cold.permissions a in
+    let cells = λ (a : Bits 64) (safe : Outside (s.sp - 704 # 64) 704 a).
+        entered.outside a (grind only (safe, ap toNat sp, ap toNat entered.stack, fp, lower, upper, BitVec.toNat_lt a)) ∙
+            cold.cells a (grind only (safe, lower, upper, BitVec.toNat_lt a)) in
+    let qtext : TextIntact l q = λ a lo hi.
+        cells a (grind only (hi, lower, upper, BitVec.toNat_lt a)) ∙ text a lo hi in
+    let local : LocalArenaFrame q (0 # 64) = record {
+        aligned = grind only (ap toNat sp, lower, upper, resources.aligned);
+        room = grind only (ap toNat sp, lower, upper);
+        guard = omega (ap toNat guard, ap toNat below, resources.guard);
+        writable = λ i small. permissions (q.sp - 5424 # 64 + i # 64) ∙
+            ap (λ b. Mem-perm s.mem (b + i # 64)) below ∙ resources.writable i (omega small);
+        spare_access = λ i small. permissions (spare_slot + i # 64) ∙ resources.spare_access i small;
+        spare_word = read64_agree q.mem s.mem spare_slot (λ i small. cells (spare_slot + i # 64)
+            (grind only (small, lower, upper))) ∙ resources.spare_empty;
+    } in
+    let saved_at : q.sp ≡ x0 + 5424 # 64 = sp ∙ BitVec.ext _ _ (grind only (lower, upper)) in
+    let saved_stack : InitStack q 16 = record {
+        aligned = local.aligned; room = omega local.room;
+        roof = grind only (ap toNat sp, lower, upper);
+        writable = λ i small. permissions (q.sp + i # 64) ∙
+            ap (λ b. Mem-perm s.mem (b + i # 64)) saved_at ∙
+            ap (Mem-perm s.mem) (add_add x0 5424 i) ∙ resources.writable (5424 + i) (omega small);
+    } in
+    let (events, path) = lift_pure_running mask (steps_app prefix tail) entered.running in
+    (q, events, path, record {
+        fallback = fallback; called = cold; entry = entered; text = qtext;
+        arena_stack = local; saved_stack = saved_stack; sp = sp; root_room = resources.room; guard = guard;
+        tp = entered.tp ∙ cold.tls; os = entered.os ∙ cold.os; permissions = permissions; cells = cells;
+    })

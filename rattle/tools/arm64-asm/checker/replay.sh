@@ -372,6 +372,11 @@ ANTT
             printf '\npub mod MixedLaunchSerial\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedLaunchSerial use serial_mixed_launch_through_input' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedLaunchSerial.serial_mixed_launch_through_input
+            cp "$checker/fill-last/MixedWarmConstructorAdapter.antt" "$project/src/"
+            printf '\npub mod MixedWarmConstructorAdapter\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmConstructorAdapter use warm_saved_table_enters_first_mixed_symbols, warm_saved_table_commits_first_literal' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedWarmConstructorAdapter.warm_saved_table_enters_first_mixed_symbols
+            set -- "$@" --show ZipGraceChecksumBlock.MixedWarmConstructorAdapter.warm_saved_table_commits_first_literal
         fi
         ;;
     table:0:0)

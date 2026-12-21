@@ -1450,3 +1450,31 @@ Both kernels passed 121,839 items and 1,147 named axiom-free audits in
 the integrated replay. The optional mixed-thread replay passed 106,005
 items and 61 named axiom-free audits. The independent native Grace
 receipts and the ELF hash are unchanged.
+
+The cold launch proof now derives another 6,128 bytes of writable stack
+below the reached output allocator entry from a total 12,496-byte guard
+budget at the reached main state. It carries the 17-byte stream and its
+header through that derivation. A short budget and the startup trap each
+have a separate outcome in the statement. With a zero TLS cache and
+allocator globals and a successful admissible arena mapping, the proof
+follows allocator entry through arena initialization, searches bins 65
+through 97, and reaches the linked bin-81 medium constructor. The TLS and
+global state at allocator entry and the return of the first cold block
+are separate obligations.
+
+The warm proof checks unlinking the second page and restoring the three
+allocator frames. Its return witness records the exact pointer, bin
+geometry and page owner, with used=1 and the free, remote and neighbor
+links clear. The optional replay joins the pointer save at 0x41de9c
+through constructor return to the first fixed literal in the mixed
+stream. This cut uses the live saved decoder operands and frame at entry.
+
+The dynamic HCLEN builder proves physical coverage of all 2,048 root
+rows at width 11 and checks four empty native long levels through the
+actual return at 0x41a89c. The caller-to-reader join and the short-reader
+stream relation remain open in this checkpoint.
+
+Both pinned kernels checked 122,189 items and 1,179 named axiom-free
+audits in the integrated replay. The optional mixed-thread replay
+checked 106,143 items with 63 named axiom-free audits. Both replays
+used the same fixed ELF as the Grace fixture receipt.

@@ -1,0 +1,161 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Transport the pre-existing writable launch interval to the cold allocator.
+from AArch64.Linux.Abi use k64, sysinfo_size
+from AArch64.Linux.Load use Launch, launchOk, spAt
+from AArch64.Linux.Process use Free, LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, startProcess
+from AArch64.Memory use Mem-perm, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌%◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from native.Bool use leb
+from native.List use length
+from std.Bool use true
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.MixedDecoderBudget use BackedDecoder, backed_request_enters_mixed_decoder_stack, launch_backed_mixed_allocator
+from ZipGraceChecksumBlock.MixedInputBacking use MappedAllocatorCall, mapped_allocator_from_input
+from ZipGraceEarlyPrefix use process_launch_reaches_main_or_traps
+from ZipGraceFirstHeapMap use frame_size, request_bytes
+from ZipGraceHeapMapAny.Success use input_end
+from ZipGraceHeapMapFrame.DecoderBudget use LaunchAllowance, ReservedCaller, decoder_from_reserve, free_reserved_placement, launch_prepares_reserved_request
+from ZipGraceHeapMapFrame.LaunchPath use PreparedRequest, StartupTrap
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceProcessStartup use launch_mask
+
+pub record ColdCallerStack (call : LinuxState) : Type 0 where
+    pub aligned : toNat call.sp % 16 ≡ 0
+    pub room : 0x490000 + 6128 ≤ toNat call.sp
+    pub guard : toNat (call.regs (28 # 5)) ≤ toNat (call.sp - 6128 # 64)
+    pub writable : (i : ℕ) → i < 6128 → Mem-perm call.mem (call.sp - 6128 # 64 + i # 64) ≡ some Perm-rw
+
+pub record ColdAllocatorAt (l : Launch) (entry input before call : LinuxState) (base : Bits 64) : Type 0 where
+    pub backed : BackedDecoder l entry input base
+    pub mapped : MappedAllocatorCall l input before call base
+    pub stack : ColdCallerStack call
+    pub separate : (i : ℕ) → i < 17 → Outside (call.sp - 6128 # 64) 6128 (base + i # 64)
+    pub header : (i : ℕ) → i < 8 → Outside (call.sp - 6128 # 64) 6128 (input_end base + i # 64)
+
+pub cold_stack_at_allocator :
+    (l : Launch) → (s entry input before call : LinuxState) → (top a : Bits 64) →
+    ReservedCaller 6128 s top → Free s a request_bytes →
+    BackedDecoder l entry input (a + 64 # 64) → MappedAllocatorCall l input before call (a + 64 # 64) →
+    input.sp ≡ top → input.regs (28 # 5) ≡ s.regs (28 # 5) →
+    ((p : Bits 64) → Mem-perm s.mem p ≡ some Perm-rw → Mem-perm input.mem p ≡ some Perm-rw) →
+    ColdAllocatorAt l entry input before call (a + 64 # 64)
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+cold_stack_at_allocator l s entry input before call top a stack free backed done sp guard kept =
+    let base = a + 64 # 64 in
+    let addr = done.saved.stack ∙ ap (λ p. p - 3968 # 64) sp in
+    let bound = BitVec.toNat_lt top in
+    let same : call.sp - 6128 # 64 ≡ top - (3968 + 6128) # 64 =
+        BitVec.ext _ _ (grind only (ap toNat addr, stack.room, bound)) in
+    let apart = free_reserved_placement 6128 omega s top a stack free in
+    let h = done.header.mapped in
+    record {
+        backed = backed; mapped = done;
+        stack = record {
+            aligned = grind only (ap toNat addr, stack.room, stack.aligned, bound);
+            room = grind only (ap toNat addr, stack.room, bound);
+            guard = grind only (ap toNat (done.saved.guard ∙ guard), ap toNat same, stack.guard, stack.room, bound);
+            writable = λ i small. done.saved.permissions _ ∙ kept _
+                (ap (λ p. Mem-perm s.mem (p + i # 64)) same ∙ stack.writable i (omega small));
+        };
+        separate = λ i small. elim apart [
+            inl below ↦ grind only (ap toNat same, below, h.roof, small, stack.room, bound)
+          | inr above ↦ grind only (ap toNat same, above, h.roof, small, stack.room, bound)
+        ];
+        header = λ i small. elim apart [
+            inl below ↦ grind only (ap toNat same, below, h.room, h.roof, small, stack.room, bound)
+          | inr above ↦ grind only (ap toNat same, above, h.room, h.roof, small, stack.room, bound)
+        ];
+    }
+
+abbrev pub ColdBudget : (l : Launch) → launchOk k64 image l ≡ true →
+    (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size → Type 0
+ColdBudget = LaunchAllowance 6128
+
+abbrev pub Placement : Launch → Type 0
+Placement l = (s : LinuxState) → PreparedRequest l s → (a : Bits 64) × Free s a request_bytes
+
+abbrev pub ColdReached : Launch → LinuxState → Type 0
+ColdReached l out = (entry input before : LinuxState) × (base : Bits 64) × ColdAllocatorAt l entry input before out base
+
+pub launch_cold_mixed_allocator :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
+    ColdBudget l ok sysinfo size → Placement l →
+    (out : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+    (ColdReached l out ⊎ StartupTrap out)
+launch_cold_mixed_allocator l ok sysinfo size budget place =
+    let (s, events, prefix, expected) = launch_prepares_reserved_request 6128 omega l ok sysinfo size budget in
+    elim expected [
+      inr trapped ↦ (s, events, prefix, inr trapped)
+    | inl ready ↦
+        let (a, free) = place s ready.0 in
+        let top = s.sp + frame_size # 64 in
+        let decoder = decoder_from_reserve 6128 s top ready.1 in
+        let (entry, input, middle, path, backed, sp, limit, kept) =
+            backed_request_enters_mixed_decoder_stack l ok s a ready.0 decoder free in
+        let base = a + 64 # 64 in
+        let (before, out, suffix, tail, call) =
+            mapped_allocator_from_input l ok entry input base backed.at backed.bytes backed.text backed.header
+                backed.permissions backed.stack backed.placement in
+        let cold = cold_stack_at_allocator l s entry input before out top a ready.1 free backed call sp limit kept in
+        (out, events ++ (middle ++ suffix), procSteps_trans prefix (procSteps_trans path tail),
+            inl (entry, input, before, base, cold))
+    ]
+
+-- This alternative stops at the reached main state. It does not claim
+-- which native guard would fail when the sufficient budget is absent.
+abbrev pub ShortBudget : ℕ → Launch → LinuxState → Type 0
+ShortBudget extra l out = (probe : LinuxState) × LaunchMainReady l probe out ×
+    (spAt k64 image l < toNat (out.regs (28 # 5)) + (6368 + extra))
+
+abbrev pub Reaches : Launch → (LinuxState → Type 0) → Type 0
+Reaches l result = (out : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) × result out
+
+pub classify_launch :
+    (extra : ℕ) → (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) → (result : LinuxState → Type 0) →
+    (LaunchAllowance extra l ok sysinfo size → Reaches l (λ out. result out ⊎ StartupTrap out)) →
+    Reaches l (λ out. (result out ⊎ StartupTrap out) ⊎ ShortBudget extra l out)
+classify_launch extra l ok sysinfo size result proceed =
+    let prefix = process_launch_reaches_main_or_traps l ok sysinfo size in
+    let main = prefix.0 in
+    by_cases (leb (toNat (main.regs (28 # 5)) + (6368 + extra)) (spAt k64 image l))
+        (λ enough.
+            let (out, events, path, done) = proceed (λ _. grind only enough) in
+            (out, events, path, inl done))
+        (λ short.
+            (main, prefix.1, prefix.2, elim prefix.5 [
+                inr trapped ↦ inl (inr trapped)
+              | inl ready ↦ inr (ready.0, ready.1, grind only short)
+            ]))
+
+pub launch_classifies_cold_budget :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) → Placement l →
+    Reaches l (λ out. (ColdReached l out ⊎ StartupTrap out) ⊎ ShortBudget 6128 l out)
+launch_classifies_cold_budget l ok sysinfo size place =
+    classify_launch 6128 l ok sysinfo size (ColdReached l) (λ budget. launch_cold_mixed_allocator l ok sysinfo size budget place)
+
+abbrev pub MappedReached : Launch → LinuxState → Type 0
+MappedReached l out = (entry input before : LinuxState) × (base : Bits 64) × BackedDecoder l entry input base ×
+        MappedAllocatorCall l input before out base
+
+pub launch_classifies_decoder_budget :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) →
+    (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) → Placement l →
+    Reaches l (λ out. (MappedReached l out ⊎ StartupTrap out) ⊎ ShortBudget 0 l out)
+launch_classifies_decoder_budget l ok sysinfo size place =
+    classify_launch 0 l ok sysinfo size (MappedReached l) (λ budget.
+        let (out, events, steps, result, decoded) = launch_backed_mixed_allocator l ok sysinfo size budget place in
+        (out, events, steps, result))
