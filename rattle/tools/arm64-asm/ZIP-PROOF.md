@@ -338,10 +338,15 @@ byte-specific proofs and rerun the native tests on the new file.
    pointer, reads the shift metadata at slab base + 24, and computes
    the bin address and block pointer for byte alignment. It uses
    the linked AArch64 variable shift and assumes the metadata is
-   readable and disjoint from the current frame writes. Composing
-   this result with the owner and flag checks, establishing the
-   allocator invariants, and completing the three callee bodies
-   remain open.
+   readable and disjoint from the current frame writes. These proofs
+   compose from rt_f7 entry through TLS dispatch, bin selection, the
+   owner and flag checks, all local release writes, restoration of
+   the saved frame, and return to the original link. This path assumes
+   a nonzero TLS cache, a matching owner, a clear flag, and a count
+   that stays nonzero. It also requires the stated metadata, stack,
+   and nonoverlap premises at the reached states. Establishing those
+   premises from real allocation history and verifying the other
+   small-release outcomes remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes

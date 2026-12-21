@@ -344,4 +344,6 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.SmallBinAddress.prepares_slab_lookup \
     --show ZipGraceChecksumBlock.SmallBinAddress.calculates_small_bin \
     --show ZipGraceChecksumBlock.SmallBinAddress.finds_small_bin \
+    --show ZipGraceChecksumBlock.SmallAllocationRoute.reaches_initialized_bin \
+    --show ZipGraceChecksumBlock.SmallLocalRelease.returns_from_small_local_release \
     "$ANTT_CACHE_DIR"
