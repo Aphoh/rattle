@@ -589,6 +589,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedMediumRetry.calls_medium_unmap \
     --show ZipGraceChecksumBlock.FixedMediumRetry.keeps_aligned_medium_mapping \
     --show ZipGraceChecksumBlock.FixedFirstMediumRetry.process_first_unaligned_mapping \
+    --show ZipGraceChecksumBlock.FixedMediumMmap.reaches_map_trap \
+    --show ZipGraceChecksumBlock.KeepUnmapStub.process_unmaps_preserving_retry_registers \
+    --show ZipGraceChecksumBlock.FixedMediumRetryCall.retries_medium_mmap \
+    --show ZipGraceChecksumBlock.FixedMediumRetryProcess.process_discards_and_retries_medium \
+    --show ZipGraceChecksumBlock.FixedMediumRetryProcess.retry_extent_for_grace \
+    --show ZipGraceChecksumBlock.FixedMediumRetryProcess.retry_map_success \
+    --show ZipGraceChecksumBlock.FixedMediumRetryProcess.retry_map_refused \
+    --show ZipGraceChecksumBlock.FixedMediumRetryProcess.retry_map_returns \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \

@@ -337,8 +337,16 @@ byte-specific proofs and rerun the native tests on the new file.
    segment mapper computes its remainder modulo 2 MiB. The aligned
    path keeps the mapping. For a misaligned first placement, the
    composed process proof reaches the linked unmap wrapper with the
-   original address and the `0x1ffff0`-byte request. The unmap and
-   retry, installation and allocation return, table population, and
+   original address and the `0x1ffff0`-byte request. The next process
+   theorem checks the linked `munmap` and preserves the alignment remainder
+   in the stack word outside the unmapped range. It follows the actual retry
+   to `0x410b50`, where the requested length is `0x1ffff0` plus that
+   remainder. On Grace an admitted first base is 64 KiB aligned, so Linux
+   rounds this request to 2 MiB plus the remainder. The retry proof takes
+   explicit stack, alignment, extent, and disjointness premises. The modeled
+   retry accepts an admitted fresh placement or reports ENOMEM. Successful
+   placement also checks the linked return to `0x42d464`.
+   Segment installation and allocation return, table population, and
    Huffman decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
