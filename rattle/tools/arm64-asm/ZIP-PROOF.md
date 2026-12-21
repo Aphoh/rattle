@@ -430,11 +430,15 @@ byte-specific proofs and rerun the native tests on the new file.
    restored. A separate caller theorem starts at that return PC,
    checks the nonnull page and empty free-list branches, and follows
    the native geometry loads, division and remainder to the choice
-   of one initial block at `0x422948`. It requires the recorded page
-   fields and writable spill frame explicitly. Linking those memory
-   facts from the constructor and delivering the block are open,
-   along with other allocation outcomes, whole-process thread
-   exclusion and Huffman composition.
+   of one initial block at `0x422948`. It then checks the capacity
+   update, null next-pointer write and free-list insertion. It pops
+   that same block, clears the head, advances the used count to one,
+   and places the payload address in `x0` at the real epilogue entry
+   `0x422a9c`. The theorem takes the initialized page fields, writable
+   payload word, and writable caller frame as premises. Linking those
+   facts from the constructor, restoring the allocator's caller frame,
+   other allocation outcomes, whole-process thread exclusion, and
+   Huffman composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

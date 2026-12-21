@@ -695,6 +695,18 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedMediumBlockRefill.computes_payload_offset_in_4k \
     --show ZipGraceChecksumBlock.FixedMediumBlockRefill.computes_one_block_for_first_refill \
     --show ZipGraceChecksumBlock.FixedMediumBlockRefill.picks_one_block_on_first_refill \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.admits_the_first_block_within_reserved_capacity \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.stores_first_refill_word \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.prepares_first_block_link \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.prepares_first_free_head_install \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.ends_first_block_extension \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.initializes_first_free_block \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.saves_nonnull_first_free_block \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.loads_first_block_next_pointer \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.prepares_first_used_increment \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.puts_first_block_in_return_register \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.pops_first_free_block \
+    --show ZipGraceChecksumBlock.FixedMediumBlockRefill.allocates_first_block_from_constructed_page \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \
