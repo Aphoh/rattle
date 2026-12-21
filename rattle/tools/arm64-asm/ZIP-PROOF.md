@@ -334,8 +334,14 @@ byte-specific proofs and rerun the native tests on the new file.
    and the live count stays nonzero, it composes with the free-list
    updates and returns to the original caller. It assumes the bin
    address, block address, and owner and flag memory are valid.
-   Computing the bin from metadata and completing the three callee
-   bodies remain open.
+   A separate native proof computes the slab base from the released
+   pointer, reads the shift metadata at slab base + 24, and computes
+   the bin address and block pointer for byte alignment. It uses
+   the linked AArch64 variable shift and assumes the metadata is
+   readable and disjoint from the current frame writes. Composing
+   this result with the owner and flag checks, establishing the
+   allocator invariants, and completing the three callee bodies
+   remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes
