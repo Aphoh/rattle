@@ -2163,12 +2163,13 @@ entry-to-return function composition remains open.
 The linked fresh-allocation branch now installs the root pointer,
 initializes all 16 cells of the new subtable, updates the allocation
 count, and applies the pinned codec's `linked` proof. For a long
-distance code with symbol 0 or 1, it also follows the exact native
-lookup and replica writes and applies `put_long`. The composed proof
-returns at the next rank, with the other subtables preserved. The
-allocation proof applies to any valid linked prefix, and the insertion
-proof uses the checked Numbers cases for those two symbols.
-[Fresh-link replay](zip-grace/fixture/grace-fresh-link-replay.log)
+distance symbol in 0 through 29, it also follows the exact native
+Numbers lookup, reads the extra-bit count from the linked table, and
+applies `put_long` after the replica writes. The composed proof returns
+at the next rank with the other subtables preserved. It takes the
+canonical prefix, the empty root slot, and the stated memory backing
+as premises. The two-symbol fixture uses the same lookup proof.
+[Long-distance insertion replay](zip-grace/replay.log)
 
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
