@@ -410,6 +410,35 @@ ANTT
             printf '%s\n' "pub mod MixedWarmUnlinkExit" >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmUnlinkExit use warm_unlink_exits_mixed_fixture' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedWarmUnlinkExit.warm_unlink_exits_mixed_fixture
+            cp "$checker/fill-last/MixedReachedWarmCaller.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedReachedWarmCaller" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedWarmCaller use reached_warm_caller' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedWarmCaller.reached_warm_caller
+            cp "$checker/fill-last/MixedReachedWarmExit.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedReachedWarmExit" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedWarmExit use ready_warm_arena, cold_output_runs_mixed_exit' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedWarmExit.ready_warm_arena
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedWarmExit.cold_output_runs_mixed_exit
+            cp "$checker/fill-last/MixedReachedRetire.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedReachedRetire" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedRetire use warm_reserve_backs_decoder_retire' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedRetire.warm_reserve_backs_decoder_retire
+            cp "$checker/fill-last/MixedOutputCloseFront.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedOutputCloseFront" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedOutputCloseFront use prepares_quiet_output_front, transports_quiet_output_front_memory' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedOutputCloseFront.prepares_quiet_output_front
+            set -- "$@" --show ZipGraceChecksumBlock.MixedOutputCloseFront.transports_quiet_output_front_memory
+            cp "$checker/fill-last/MixedReachedSavedAbi.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedReachedSavedAbi" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedSavedAbi use reads_preserved_precopy_abi, transports_precopy_caller_saved' >> "$project/src/CheckerAudit.antt"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReachedWarmExit use cold_output_runs_mixed_exit_with_abi' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedSavedAbi.reads_preserved_precopy_abi
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedSavedAbi.transports_precopy_caller_saved
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReachedWarmExit.cold_output_runs_mixed_exit_with_abi
+            cp "$checker/fill-last/MixedReservedLayout.antt" "$project/src/"
+            printf '%s\n' 'pub mod MixedReservedLayout' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedReservedLayout use cold_mappings_give_warm_layout' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedReservedLayout.cold_mappings_give_warm_layout
             cp "$checker/fill-last/MixedLaunchSerial.antt" "$project/src/"
             printf '\npub mod MixedLaunchSerial\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedLaunchSerial use serial_mixed_launch_through_input' >> "$project/src/CheckerAudit.antt"

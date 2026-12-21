@@ -1,0 +1,107 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Use the reservation from the same launch that performs the cold allocation.
+from AArch64.Linux.Abi use k64, sysinfo_size
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, startProcess
+from GraceZipElf.Fresh use image
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Types use Declarations
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌≤◌
+from native.List use length
+from std.Bool use true
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌
+from ZipGraceChecksumBlock.FixedMediumMmap use mapped_bytes
+from ZipGraceChecksumBlock.MixedColdBudget use Reaches
+from ZipGraceChecksumBlock.MixedColdFullOutput use ColdOutputAtDecoder
+from ZipGraceChecksumBlock.MixedColdInitial use ColdRootReserve, InitialPlacement
+from ZipGraceChecksumBlock.MixedColdLaunch use ArenaPlacement, MediumEntry, launch_calls_cold_medium_reserving
+from ZipGraceChecksumBlock.MixedColdOrigin use medium_entry_reaches_cold_output_with
+from ZipGraceChecksumBlock.MixedColdPageLaunch use OutputPlacement
+from ZipGraceChecksumBlock.MixedDecoderSetup use MixedDecoderPrepared
+from ZipGraceChecksumBlock.MixedFirstHeader use MixedFirstFixed
+from ZipGraceChecksumBlock.MixedWarmDecoderEntry use MixedWarmRuntimeEntry, warm_builder_floor
+from ZipGraceChecksumBlock.MixedWarmLaunchResources use reserved_cold_output_enters_warm_unlink
+from ZipGraceHeapMapFrame.DecoderBudget use LaunchAllowance, LaunchStackExtent
+from ZipGraceHeapMapFrame.LaunchPath use StartupTrap
+from ZipGraceMainEntry use TextIntact
+from ZipGraceProcessStartup use launch_mask
+
+-- Linux chooses the input mapping. This premise selects a placement below
+-- the stack and refers only to an allocator entry reached from this ELF.
+abbrev pub BelowStackInput : Launch → Type 0
+BelowStackInput l = (s : LinuxState) → (entry : MediumEntry l s) → (events : List KernelEvent) →
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) s) →
+    toNat entry.at.0.0.3 + 17 ≤ toNat entry.root.sp
+
+pub record ReservedColdResult (l : Launch) (q : LinuxState) : Type 0 where
+    pub segment : Bits 64
+    pub cold : ColdOutputAtDecoder l q segment
+    pub reserve : ColdRootReserve 170816 cold.refill.context.root cold.refill.context.at.0.0.3
+    pub input_below : toNat cold.refill.context.at.0.0.3 + 17 ≤ toNat q.sp
+
+pub launch_reaches_reserved_cold_output :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
+    LaunchStackExtent l 170816 → LaunchAllowance 170816 l ok sysinfo size →
+    InitialPlacement l → BelowStackInput l → ArenaPlacement l → OutputPlacement l →
+    Reaches l (λ q. ReservedColdResult l q ⊎ StartupTrap q)
+launch_reaches_reserved_cold_output l ok sysinfo size extent budget place below arena output =
+    let (s, events, prefix, entered) =
+        launch_calls_cold_medium_reserving 170816 omega omega l ok sysinfo size extent budget place arena in
+    elim entered [
+      inr trapped ↦ (s, events, prefix, inr trapped)
+    | inl (entry, reserve) ↦
+        let (decoder, middle, to_decoder, result) =
+            medium_entry_reaches_cold_output_with l ok
+                (λ root input. ColdRootReserve 170816 root input × (toNat input + 17 ≤ toNat root.sp))
+                s entry events prefix (reserve, below s entry events prefix) output in
+        let (base, cold, grounded) = result in
+        let (backed, input_below) = grounded in
+        (decoder, middle, to_decoder, inl (record {
+            segment = base; cold = cold; reserve = backed;
+            input_below = rw cold.decoder.same input_below;
+        }))
+    ]
+
+pub record ReservedWarmEntry (l : Launch) (q : LinuxState) : Type 0 where
+    pub decoder : LinuxState
+    pub segment : Bits 64
+    pub cold : ColdOutputAtDecoder l decoder segment
+    pub reserve : ColdRootReserve 170816 cold.refill.context.root cold.refill.context.at.0.0.3
+    pub entry : LinuxState
+    pub header : LinuxState
+    pub allocator : LinuxState
+    pub prepared : MixedDecoderPrepared decoder entry cold.refill.context.at.0.0.3 (segment + 4608 # 64)
+    pub fixed_header : MixedFirstFixed entry header cold.refill.context.at.0.0.3 (segment + 4608 # 64)
+    pub warm : MixedWarmRuntimeEntry decoder header allocator q cold.refill.context.arena cold.refill.context.at.0.0.3
+    pub text : TextIntact l q
+    pub input_below : toNat cold.refill.context.at.0.0.3 + 17 ≤ toNat (warm_builder_floor decoder)
+    pub segment_below : toNat segment + mapped_bytes ≤ toNat (warm_builder_floor decoder)
+
+pub launch_reaches_reserved_warm_entry :
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (sysinfo : List (Bits 8)) → (size : length sysinfo ≡ sysinfo_size) →
+    LaunchStackExtent l 170816 → LaunchAllowance 170816 l ok sysinfo size →
+    InitialPlacement l → BelowStackInput l → ArenaPlacement l → OutputPlacement l →
+    Declarations → Locals → Reaches l (λ q. ReservedWarmEntry l q ⊎ StartupTrap q)
+launch_reaches_reserved_warm_entry l ok sysinfo size extent budget place below arena output d before =
+    let (decoder, middle, to_decoder, entered) =
+        launch_reaches_reserved_cold_output l ok sysinfo size extent budget place below arena output in
+    elim entered [
+      inr trapped ↦ (decoder, middle, to_decoder, inr trapped)
+    | inl reached ↦
+        let base = reached.segment in
+        let cold = reached.cold in
+        let backed = reached.reserve in
+        let (h, header, alloc, q, tail_events, tail, prepared, fixed_header, warm, text, input_floor, segment_floor) =
+            reserved_cold_output_enters_warm_unlink (launch_mask l) l ok decoder base cold backed
+                reached.input_below d before in
+        (q, middle ++ tail_events, procSteps_trans to_decoder tail, inl (record {
+            decoder = decoder; segment = base; cold = cold; reserve = backed;
+            entry = h; header = header; allocator = alloc; prepared = prepared;
+            fixed_header = fixed_header; warm = warm; text = text;
+            input_below = input_floor; segment_below = segment_floor;
+        }))
+    ]

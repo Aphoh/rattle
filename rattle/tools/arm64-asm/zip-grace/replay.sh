@@ -930,7 +930,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicLengthShortRoot.reads_hclen_short_root \
     --show ZipGraceChecksumBlock.DynamicHclenRunGuard.rejects_hclen_run_without_bits \
     --show ZipGraceChecksumBlock.DynamicLengthShortExhaustion.rejects_exhausted_hclen_short_run \
+    --show ZipGraceChecksumBlock.DynamicHclenRunGuard.rejects_hclen_run_without_previous_or_room \
+    --show ZipGraceChecksumBlock.DynamicLengthShortInvalid.rejects_invalid_hclen_short_run \
     --show ZipGraceChecksumBlock.DynamicHclenShortLengthLoop.advances_short_hclen_length_iteration \
+    --show ZipGraceChecksumBlock.DynamicHclenMixedLengthLoop.runs_mixed_hclen_length_loop_with_fuel \
+    --show ZipGraceChecksumBlock.DynamicHclenMixedLengthLoop.runs_mixed_hclen_length_loop \
+    --show ZipGraceChecksumBlock.DynamicHclenLengthsCall.calls_tables_set_after_hclen_lengths \
+    --show ZipGraceChecksumBlock.DynamicHclenMixedExit.completed_dynamic_lengths_call_literal_code \
+    --show ZipGraceChecksumBlock.DynamicHclenMixedExit.mixed_dynamic_lengths_call_literal_code_or_reject \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.successful_codec_admits_hclen_symbol \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.hands_off_short_hclen_length_iteration \
     --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.finishes_hclen_length_loop \
@@ -1279,7 +1286,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedColdFullMetadata.cold_metadata_at_decoder \
     --show ZipGraceChecksumBlock.MixedColdInitial.launch_positions_cold_allocator_reserving \
     --show ZipGraceChecksumBlock.MixedColdFullRights.cold_output_preserves_rw \
+    --show ZipGraceChecksumBlock.FixedMediumEpilogue.guarded_medium_epilogue \
     --show ZipGraceChecksumBlock.MixedColdFullRights.cold_heap_below_reserve \
+    --show ZipGraceChecksumBlock.MixedColdLaunch.launch_calls_cold_medium_reserving \
+    --show ZipGraceChecksumBlock.MixedColdOrigin.medium_entry_reaches_cold_output_with \
+    --show ZipGraceChecksumBlock.MixedReservedLaunch.launch_reaches_reserved_cold_output \
+    --show ZipGraceChecksumBlock.MixedColdSeparation.cold_output_mapping_order \
+    --show ZipGraceChecksumBlock.MixedReservedLaunch.launch_reaches_reserved_warm_entry \
+    --show ZipGraceChecksumBlock.MixedReservedSerial.launch_reaches_reserved_warm_entry_serially \
     --show ZipGraceChecksumBlock.MixedWarmLaunchResources.reserved_cold_output_enters_warm_unlink \
     --show ZipGraceChecksumBlock.MixedColdWarmEntry.cold_output_enters_warm_unlink \
     --show ZipGraceChecksumBlock.MixedColdFullOutput.launch_reaches_decoder_with_cold_output \

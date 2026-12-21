@@ -1565,38 +1565,38 @@ audits in both pinned kernels. The optional replay accepted 108,757
 items and 77 named axiom-free audits. Both used the same fixed ELF as
 the native Grace receipt.
 
-## Cold allocation metadata and dynamic short refill
+## One launch through warm queue entry
 
-The mixed input proof derives the arena, queue and both page records at
-the native output return at `0x4189a4`. It also preserves every writable
-byte address from the original cold-decoder state. The successful arena
-and segment mappings fall below the supplied writable stack reservation
-for both the direct and adjusted mmap choices.
+The launch's 170,816-byte decoder reservation now follows the same
+native cold allocation through both mmap choices into the warm queue
+unlink. The launch tree proves the stack's address ceiling, derives
+the disjoint mapping order, and checks that each split of the reached
+process history has one registered actor and an unchanged next TID.
+The model still needs a proof ruling out refused clone attempts and
+all executions outside this traced prefix.
 
-The warm entry needs 170,816 writable bytes below the decoder stack
-pointer, including the nested fixed-table builders, with the guard at or
-below the bottom of that interval. The loader proof now derives this
-reservation when the mapped launch stack has 177,184 bytes below its
-initial stack pointer and the runtime guard admits the same depth.
-A separate checked theorem carries the supplied reserve and real
-allocator metadata from the cold return through the first fixed header
-and reaches the warm queue unlink at `0x425c44`. The input must be
-mapped below the decoder stack. The next composition carries the
-reservation from the same launch through the cold allocation before
-applying this theorem.
+The optional mixed proof carries the native decoder and main ABI
+save words and memory permissions from the cold return to the
+pre-copy state at `0x4193e4`. It derives the reached caller's saved
+frame and several destructor resources from the established backing.
+The remaining return-frame and allocator cleanup obligations are
+explicit assumptions at the reached states.
 
-The dynamic HCLEN length reader now checks the linked short refill
-return for 0–7 unread bytes, including padding, the root lookup, and
-the symbol width and extra bits check. A successful iteration restores
-the loop invariant under the run-admission premise. Exhaustion
-reaches `0x41b000` and agrees with the codec's failed length decode.
-The theorem uses intact linked text, guarded writable stack frames,
-a populated root table, and readable input bytes that match the
-logical input and lie outside the refill helper's write ranges.
+The dynamic HCLEN driver proves progress through both wide and short
+length readers, reaching completion or the short rejection branch.
+The completion proof checks the arguments to the linked
+`Tables::set` and then the first literal `Code::set` call. Reachable
+short-reader backing, wide run admission, and the final frame/count
+premises remain in the theorem.
 
-The integrated replay checked 124,662 items and 1,237 named axiom-free
-audits in both kernels. It used the fixed ELF from the native Grace
-receipt.
+The medium allocator also checks seven linked paired-restore sites,
+covering ten caller variants. Each checked epilogue supplies the
+saved return target and its `ReturnsInTrace` witness under the
+corresponding frame assumptions. Together with the earlier wrappers,
+this covers nine of the ELF's 74 paired 16-byte restore sites. Coverage
+counts static sites with conditional wrappers.
 
-The optional mixed and thread replay checked 108,887 items and 77 named
-axiom-free audits against the same ELF.
+Both kernels accepted 124,923 items and 1,251 named axiom-free audits
+in the main replay. The optional mixed and thread replay accepted
+110,922 items and 87 named axiom-free audits. Both used the fixed ELF
+from the native Grace receipt.
