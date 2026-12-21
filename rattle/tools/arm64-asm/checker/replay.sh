@@ -309,7 +309,15 @@ ANTT
                 --show ZipGraceChecksumBlock.MixedStoredJoin.reaches_mixed_footer
         fi
         if [ "$thread" -eq 1 ]; then
-            mkdir "$work/thread"
+            mkdir "$work/thread" "$work/pre"
+            for module in FixedDecoderHandoff FixedTablesEntry FixedTablePair FixedTableMissFlow FixedDecoderCacheHandoff FixedDecoderSymbolsCall FixedDecoderFirstCall FixedDecoderLiteralBlock; do
+                cp "$project/src/$module.antt" "$work/pre/"
+            done
+            patch --batch --forward -F0 -p0 -d "$work/pre" < "$checker/mixed-pre.patch"
+            patch --batch --forward -F0 -p0 -d "$work/pre" < "$checker/mixed-warm.patch"
+            for proof in "$work/pre"/*.antt; do
+                mv "$proof" "$project/src/$(basename "$proof")"
+            done
             for module in FixedDecoderBlockDecision FixedSymbolsWideFastStep FixedSymbolsShortRun \
                 FixedSymbolsFastShortExample MixedStoredFixture MixedStoredJoin; do
                 cp "$project/src/$module.antt" "$work/thread/"
@@ -336,10 +344,34 @@ ANTT
             printf '\npub mod MixedThreadUniversalFooter\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedThreadUniversalFooter use universal_mixed_footer' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedThreadUniversalFooter.universal_mixed_footer
+            printf '\npub mod MixedFastBacking\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedFastBacking use fast_backing_after_retry, fast_stack_at_first_symbol' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedFastBacking.fast_backing_after_retry
+            set -- "$@" --show ZipGraceChecksumBlock.MixedFastBacking.fast_stack_at_first_symbol
+            printf '\npub mod MixedConstructorFooter\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedConstructorFooter use universal_constructor_footer' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedConstructorFooter.universal_constructor_footer
+            printf '\npub mod MixedRetryFooter\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedRetryFooter use universal_after_retry' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedRetryFooter.universal_after_retry
+            printf '\npub mod MixedConstructorState\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedConstructorState use enters_mixed_symbols, mixed_cache_at_symbols' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedConstructorState.enters_mixed_symbols
+            set -- "$@" --show ZipGraceChecksumBlock.MixedConstructorState.mixed_cache_at_symbols
+            printf '\npub mod MixedStateFooter\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedStateFooter use universal_mixed_state_footer' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedStateFooter.universal_mixed_state_footer
             printf '\npub mod MixedThreadJoin\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedThreadJoin use serial_launch, serial_mixed_exit' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedThreadJoin.serial_launch
             set -- "$@" --show ZipGraceChecksumBlock.MixedThreadJoin.serial_mixed_exit
+            printf '\npub mod MixedStateExit\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedStateExit use serial_mixed_state_exit' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedStateExit.serial_mixed_state_exit
+            cp "$checker/fill-last/MixedLaunchSerial.antt" "$project/src/"
+            printf '\npub mod MixedLaunchSerial\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedLaunchSerial use serial_mixed_launch_through_input' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedLaunchSerial.serial_mixed_launch_through_input
         fi
         ;;
     table:0:0)

@@ -1,0 +1,139 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Link the native zero live-count transition, page retirement, and small-release return.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree, read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-allPerm, Mem-perm, Mem-read8, Mem-read64, Mem-readSized, Mem-write64, Option-r, vmMetaUnit
+from AArch64.Ops use MemWidth-isAligned, X64
+from AArch64.Proofs.Area use allPerm_same
+from AArch64.Proofs.Mem use Apart, Outside, add_add, add_zero, perm_write64, read64_write64, read64_write64_apart
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from X86.Base.Bits use Bits
+from X86.Init use addBits, addNat, subBits, eqBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
+use X86.Std.BitVec
+from std.Bool use false, true
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedRetireFrame use FixedRetireStack, retire_base
+from ZipGraceChecksumBlock.FixedRetireQuiet use QuietPageRead, QuietRetireMetadata
+from ZipGraceChecksumBlock.ReturnBlock use CallWords
+from ZipGraceChecksumBlock.SmallReleaseCount use count_address
+from ZipGraceChecksumBlock.SmallReleaseList use LocalReturnFrame, head_address, updates_local_bin
+from ZipGraceChecksumBlock.SmallRetireReturn use finishes_small_release_after_quiet_retire
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceFirstAllocator.CallerFrame use cell_outside_write
+from ZipGraceMainEntry use TextIntact
+from ZipGraceChecksumBlock.GiveBackExit use DropRestored, SavedGiveBack
+
+abbrev pub QuietBinWriteExclusion : Bits 64 → Bits 64 → Bits 64 → Type 0
+QuietBinWriteExclusion page pointer addr =
+    Outside (head_address page) 8 addr × Outside pointer 8 addr × Outside (count_address page) 8 addr
+
+pub record QuietBinReader (s : LinuxState) (page pointer address : Bits 64) (size : ℕ) : Type 0 where
+    pub access : QuietPageRead s (retire_base s) address size
+    pub unmodified : (i : ℕ) → i < size → QuietBinWriteExclusion page pointer (address + i # 64)
+
+pub record SmallQuietBin (s : LinuxState) (page pointer : Bits 64) : Type 0 where
+    pub block_nonzero : (pointer == 0 # 64) ≡ false
+    pub flag : QuietBinReader s page pointer (page + 112 # 64) 1
+    pub flag_zero : Mem-read8 s.mem (page + 112 # 64) ≡ 0 # 8
+    pub remote : QuietBinReader s page pointer (page + 72 # 64) 8
+    pub remote_aligned : MemWidth-isAligned X64 (page + 72 # 64) ≡ true
+    pub remote_zero : Mem-read64 s.mem (page + 72 # 64) ≡ 0 # 64
+    pub next : QuietBinReader s page pointer (page + 0 # 64) 8
+    pub next_zero : Mem-read64 s.mem (page + 0 # 64) ≡ 0 # 64
+    pub prev : QuietBinReader s page pointer (page + 8 # 64) 8
+    pub prev_zero : Mem-read64 s.mem (page + 8 # 64) ≡ 0 # 64
+    pub head : QuietPageRead s (retire_base s) (head_address page) 8
+    pub used : QuietPageRead s (retire_base s) (count_address page) 8
+    pub count_head_apart : Apart (count_address page) 8 (head_address page) 8
+
+pub record QuietBinReturned (s q : LinuxState) (page pointer : Bits 64) (words : CallWords) : Type 0 where
+    pub pc : q.pc ≡ words.x30
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ s.sp + 128 # 64
+    pub restored : DropRestored q words
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → Outside (retire_base s) 272 a → QuietBinWriteExclusion page pointer a →
+        q.mem.cells a ≡ s.mem.cells a
+
+pub releases_last_small_bin_block :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x41507c # 64 → s.status ≡ Running →
+    (cache page pointer head : Bits 64) → s.regs (22 # 5) ≡ cache → s.regs (19 # 5) ≡ page → s.regs (24 # 5) ≡ pointer →
+    (words : CallWords) → LocalReturnFrame s page pointer head (1 # 64) words → FixedRetireStack s → SmallQuietBin s page pointer →
+    (q : LinuxState) × Steps svc s q × QuietBinReturned s q page pointer words × TextIntact l q
+unfolding Mem-readSized BitVec.toNat BitVec.ofNat BitVec.sub
+releases_last_small_bin_block {svc} l ok s text pc running cache page pointer head cache_reg page_reg pointer_reg words frame retire quiet =
+    let (t, updates, updated) =
+        updates_local_bin {svc = svc} l ok s text pc running page pointer head (1 # 64) page_reg pointer_reg frame.state in
+    let first = Mem-write64 s.mem pointer head in
+    let linked = Mem-write64 first (head_address page) pointer in
+    let count = count_address page in
+    let keeps = λ (a : Bits 64) (safe : QuietBinWriteExclusion page pointer a).
+        ap (λ m. m.cells a) updated.mem ∙ cell_outside_write linked count (0 # 64) a safe.2 ∙
+        cell_outside_write first (head_address page) pointer a safe.0 ∙ cell_outside_write s.mem pointer head a safe.1 in
+    let perms = λ (a : Bits 64).
+        ap (λ m. Mem-perm m a) updated.mem ∙ perm_write64 linked count a (0 # 64) ∙
+        perm_write64 first (head_address page) a pointer ∙ perm_write64 s.mem pointer a head in
+    let text_t : TextIntact l t = λ a lo hi. keeps a (frame.state.code_separate a lo hi) ∙ text a lo hi in
+    let carry = λ (a : Bits 64) (size : ℕ) (access : QuietPageRead s (retire_base s) a size).
+        let ready : QuietPageRead t (retire_base t) a size = record {
+            readable = allPerm_same t.mem s.mem Option-r a size
+                (λ i _. ap Option-r (perms (a + i # 64))) ∙ access.readable;
+            outside = λ i bound. rw updated.sp (access.outside i bound);
+        } in ready in
+    let unchanged = λ (a : Bits 64) (r : QuietBinReader s page pointer a 8).
+        read64_agree t.mem s.mem a (λ i bound. keeps (a + i # 64) (r.unmodified i bound)) in
+    let head_at = ap (λ m. Mem-read64 m (head_address page)) updated.mem ∙
+        read64_write64_apart linked count (head_address page) (0 # 64) quiet.count_head_apart ∙
+        read64_write64 first (head_address page) pointer in
+    let t_meta : QuietRetireMetadata t (retire_base t) page pointer = record {
+        is_full_access = carry _ _ quiet.flag.access;
+        is_full = let a = page + 112 # 64 in
+            let same = add_zero a in
+            read8_agree t.mem s.mem a (ap t.mem.cells (sym same) ∙ keeps _ (quiet.flag.unmodified 0 omega) ∙ ap s.mem.cells same) ∙ quiet.flag_zero;
+        remote_access = carry _ _ quiet.remote.access; remote_align = quiet.remote_aligned;
+        remote_empty = unchanged _ quiet.remote ∙ quiet.remote_zero;
+        head_access = carry _ _ quiet.head; head_at = head_at; head_nonzero = quiet.block_nonzero;
+        used_access = carry _ _ quiet.used; used_empty = ap (λ m. Mem-read64 m count) updated.mem ∙ read64_write64 linked count (0 # 64);
+        next_access = carry _ _ quiet.next.access; next_empty = unchanged _ quiet.next ∙ quiet.next_zero;
+        prev_access = carry _ _ quiet.prev.access; prev_empty = unchanged _ quiet.prev ∙ quiet.prev_zero;
+    } in
+    let backing : FixedRetireStack t = record {
+        aligned = rw updated.sp retire.aligned; room = rw updated.sp retire.room;
+        guard = rw (updated.sp, updated.limit) retire.guard;
+        writable = λ i bound. perms (retire_base t + i # 64) ∙ rw updated.sp (retire.writable i bound);
+    } in
+    let stack : InitStack t 128 = record {
+        aligned = rw updated.sp frame.aligned; room = rw updated.sp frame.room; roof = rw updated.sp frame.roof;
+        writable = λ i bound. perms (t.sp + i # 64) ∙ rw updated.sp (frame.stack i bound);
+    } in
+    let save = λ (off : ℕ) (fits : off + 8 ≤ 128).
+        ap (λ p. Mem-read64 t.mem (p + off # 64)) updated.sp ∙
+        read64_agree t.mem s.mem (s.sp + off # 64) (λ i small.
+            let assoc = add_add s.sp off i in
+            ap t.mem.cells assoc ∙ keeps (s.sp + (off + i) # 64) (frame.saved_disjoint (off + i) (omega (fits, small))) ∙
+                ap s.mem.cells (sym assoc)) in
+    let saved : SavedGiveBack t words = record {
+        x19 = save 96 omega ∙ frame.saved.x19; x20 = save 104 omega ∙ frame.saved.x20;
+        x21 = save 80 omega ∙ frame.saved.x21; x22 = save 88 omega ∙ frame.saved.x22;
+        x23 = save 64 omega ∙ frame.saved.x23; x24 = save 72 omega ∙ frame.saved.x24;
+        x29 = save 112 omega ∙ frame.saved.x29; x30 = save 120 omega ∙ frame.saved.x30;
+    } in
+    let (q, retire_path, returned, text_q) = finishes_small_release_after_quiet_retire {svc = svc} l ok t text_t updated.pc updated.running
+        cache page pointer (updated.cache_reg ∙ cache_reg) updated.bin_reg backing t_meta stack
+        (updated.fp ∙ frame.fp ∙ ap (λ p. p + 112 # 64) (sym updated.sp)) words saved in
+    let state : QuietBinReturned s q page pointer words = record {
+        pc = returned.pc; running = returned.running;
+        stack = returned.stack ∙ ap (λ p. p + 128 # 64) updated.sp;
+        restored = returned.restored; guard = returned.guard ∙ updated.limit;
+        permissions = λ a. returned.permissions a ∙ perms a;
+        cells = λ a away disjoint. returned.cells a (rw updated.sp away) ∙ keeps a disjoint;
+    } in
+    (q, steps_app updates retire_path, state, text_q)

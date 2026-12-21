@@ -1328,3 +1328,28 @@ cross the footer. Further runtime activity is covered by separate
 contracts. The dynamic constructor also checks the final first-code entry
 and the native branch for a code space that exceeds the representable
 limit. The native sort body remains downstream.
+
+The integrated replay checks the dynamic canonical sort from the accepted
+code-space decision at 0x41f8ec to the exhausted guard at 0x41faa0. It proves
+the writes to the sorted symbol and wire-word slots for all 19 input
+positions, and preserves the first-code and occupancy arrays. The function
+return and caller's complete-tree check follow this boundary.
+
+The quiet retirement proof now uses the same linked rt_f32 body for the
+fixed-table caller and the main output-buffer caller. With explicit frame
+and local allocator premises, the latter decrements the last live block,
+retires the page, and returns to main with the expected cleanup frame.
+The fixed-table retirement and stored-copy write exclusions account for
+the table and output buffer occupying separate pages in the same segment.
+The native warm-allocation route and both return addresses are recorded in
+zip-grace/fixture/mixed-native-warm-release.log.
+
+The optional mixed-thread replay derives the first symbol state from the
+fixed constructor return at 0x419798. It covers a warm allocation when
+given its constructor-state certificate and explicit heap and stack
+premises. It also checks a serial launch through the output allocator call
+with the selected stdin bytes and modeled EOF. The allocator return
+connections and the final input-buffer release remain separate proof
+obligations. The optional replay passed 105,730 items and 61 axiom-free
+audits in both kernels. The integrated replay passed 119,992 items and
+1,009 axiom-free audits in both kernels.

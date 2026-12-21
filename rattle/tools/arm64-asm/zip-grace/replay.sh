@@ -794,6 +794,19 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodeSumExit.stores_last_range \
     --show ZipGraceChecksumBlock.DynamicSortSpaceGuard.tests_dynamic_code_space \
     --show ZipGraceChecksumBlock.DynamicSortBoundary.prepares_dynamic_sort_boundary \
+    --show ZipGraceChecksumBlock.DynamicSortGuard.tests_dynamic_sort_guard \
+    --show ZipGraceChecksumBlock.DynamicSortRead.reads_dynamic_sort_symbol \
+    --show ZipGraceChecksumBlock.FixedCodeSortPosition.loads_sort_position \
+    --show ZipGraceChecksumBlock.DynamicSortPrefix.writes_dynamic_sort_symbol \
+    --show ZipGraceChecksumBlock.DynamicSortScaled.computes_dynamic_scaled_code \
+    --show ZipGraceChecksumBlock.DynamicSortReverse.reverses_dynamic_scaled_word \
+    --show ZipGraceChecksumBlock.DynamicSortMath.dynamic_sort_values \
+    --show ZipGraceChecksumBlock.FixedCodeSortAdvance.advances_sort_cursor \
+    --show ZipGraceChecksumBlock.DynamicSortIteration.sorts_one_dynamic_symbol \
+    --show ZipGraceChecksumBlock.DynamicSortLoop.extends_dynamic_sort_nonzero \
+    --show ZipGraceChecksumBlock.DynamicSortLoop.sorts_dynamic_prefix \
+    --show ZipGraceChecksumBlock.DynamicSortLoop.finishes_dynamic_sort \
+    --show ZipGraceChecksumBlock.DynamicSortLoop.canonical_sort_from_dynamic_boundary \
     --show ZipGraceChecksumBlock.FixedCodedScratch.code_set_prepares_fixed_symbol_listing \
     --show ZipGraceChecksumBlock.FixedCodeListIteration.lists_one_fixed_symbol \
     --show ZipGraceChecksumBlock.FixedCodeListing.extends_fixed_symbol_list \
@@ -1089,6 +1102,16 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedExitFrameTransport.transports_mixed_exit_frame \
     --show ZipGraceChecksumBlock.MixedExitFromStored.exits_from_mixed_stored_source \
     --show ZipGraceChecksumBlock.MixedExitFromStored.mixed_exit_result \
+    --show ZipGraceChecksumBlock.FixedRetireEpilogue.returns_from_retire_frame_at \
+    --show ZipGraceChecksumBlock.FixedRetireQuiet.returns_after_quiet_retire_at \
+    --show ZipGraceChecksumBlock.MixedWarmTableGeometry.mixed_warm_second_page_geometry \
+    --show ZipGraceChecksumBlock.MixedWarmReleaseSeparation.warm_release_keeps_allocated_output \
+    --show ZipGraceChecksumBlock.MixedWarmReleaseSeparation.warm_release_reads_avoid_stored_copy \
+    --show ZipGraceChecksumBlock.MixedInputBytes.mixed_launch_input_is_decoder_wire \
+    --show ZipGraceChecksumBlock.SmallRetireReturn.finishes_small_release_after_quiet_retire \
+    --show ZipGraceChecksumBlock.SmallQuietBinRelease.releases_last_small_bin_block \
+    --show ZipGraceChecksumBlock.SmallQuietRelease.returns_from_small_quiet_release \
+    --show ZipGraceChecksumBlock.MainDropQuietSmall.quiet_small_main_release \
     --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_literal_word \
     --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_end_word \
     --show ZipGraceChecksumBlock.MixedReferenceBlocks.mixed_reference_stream \
