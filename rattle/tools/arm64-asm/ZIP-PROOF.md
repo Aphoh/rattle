@@ -884,14 +884,14 @@ symbol count, the first and used ranges, and every sorted symbol and wire word.
 The premises include backed and separated frame and Code memory, the exact
 input lengths, and the intact reversal table.
 
-The shared epilogue theorem checks both fixed return addresses when supplied
-with the live saved-register slots. The prologue and native length-copy
-proofs establish those slots at the start of construction. Their preservation
-through the rest of construction remains open, so the current theorem for
-returning a populated Code object takes the slots as a premise. The second
-`Tables::set` call is checked separately from its saved distance arguments.
-`Table::fill`, decoder execution from launch, and whole-program thread
-exclusion remain open.
+The fixed calls return to `0x41e068` and `0x41e0a0` with the caller's
+original SP, FP, and saved general-purpose registers. The proof derives the
+11 saved words from the native prologue, carries them through construction,
+and checks their loads and the actual return. The theorem requires the exact
+return address set by the corresponding caller. The second `Tables::set`
+call is checked separately from its saved distance arguments. Composition
+across both calls, `Table::fill`, decoder execution from launch, and
+whole-program thread exclusion remain open.
 
 ## Proof artifacts
 

@@ -785,6 +785,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodeLengthCopyCall.transfer_code_saved_slots \
     --show ZipGraceChecksumBlock.FixedCodeMetadata.preserves_code_metadata \
     --show ZipGraceChecksumBlock.FixedCodeEntry.fixed_code_set_builds_tables \
+    --show ZipGraceChecksumBlock.FixedCodeFramePreserved.fixed_frame_slots \
+    --show ZipGraceChecksumBlock.FixedCodeEndToEnd.fixed_code_set_returns \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \
     --show ZipGraceChecksumBlock.FixedDistanceCodeCall.tables_set_calls_distance_code_set \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
