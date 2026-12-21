@@ -149,6 +149,16 @@ It derives the short branch, refill, join and literal/length root hit
 at `0x41e768`, retaining the refilled Bits and capacity. This lookup
 selects a symbol before checking whether enough bits remain to consume it.
 
+Run `sh replay.sh --fill-last-symbols-consume "$PR30_SOURCE" "$OUT/baseline.elf"`
+to check `SymbolsFirstShortConsume.first_short_consume` under the same
+premises. It compares the actual refilled count with the selected
+literal/length code width plus extra bits. With enough bits, execution
+reaches `0x41e7cc` with the shifted word at SP+232 and reduced count at
+SP+240. Otherwise it reaches `0x41ef38` with memory unchanged since
+the root hit. Both paths retain the packed entry, capacity and updated
+cursor. The proof ends before dispatch or error handling and makes no
+assumption about which branch is taken.
+
 For a branch register change, run the rebuild with `--fill-last` before
 its three arguments and pass its new `variant.elf` to the same replay.
 This build uses x10 in place of x9 for the two conditional branch tests.

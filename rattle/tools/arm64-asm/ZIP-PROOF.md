@@ -972,7 +972,26 @@ The [short root replay](zip-grace/fill-last-caller/symbols-hit-replay.log)
 also composes the short helper with the constructor, refilled Bits and
 first root lookup at `0x41e768`. The proof requires readable input suffix
 bytes and 176 additional writable bytes below the existing 1,776-byte stack
-region. Its count check and consumption are open at this checkpoint.
+region. The [short count replay](zip-grace/fill-last-caller/symbols-consume-replay.log)
+also checks the branch to `0x41ef38` when bits are insufficient and the
+shifted word and reduced count at `0x41e7cc` otherwise.
+
+On the wide first end-of-block symbol, the proof derives the caller's saved
+registers and result pointer from the actual prologue and caller. It follows
+both result-tag branches, copies the returned bit words and output end, and
+restores the frame to return at `0x419b8c`. The stream lemma gives the
+codec's end-of-block result with the same remaining bits. As before, the
+constructor, stack, memory permissions and stream premises are explicit.
+
+The fixed-match adapter connects the native run and distance to the codec's
+`copy_back` step under valid history. The output checks cover invalid
+history, distance-bit consumption, the next literal entry preload and
+both capacity outcomes. A separate native trace uses the generic repeat
+proof through the real call at `0x41ecfc` and joins at `0x41eedc` when
+distance is 1–31 and the available slack is at least 64 bytes. That trace
+starts after the copy admission checks, with the repeat routine's buffer
+and window premises. The other copying paths, the loop and the full
+decompressor remain open.
 
 ## Saved return addresses and thread exclusion
 

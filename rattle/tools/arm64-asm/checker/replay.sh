@@ -8,6 +8,7 @@ fixture=table
 caller=0
 symbols=0
 hit=0
+consume=0
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
         fixture=fill-last
@@ -24,7 +25,8 @@ case "${1:-}" in
         caller=1
         shift
         ;;
-    --fill-last-symbols-hit)
+    --fill-last-symbols-hit|--fill-last-symbols-consume)
+        if [ "$1" = --fill-last-symbols-consume ]; then consume=1; fi
         fixture=fill-last
         symbols=1
         caller=1
@@ -38,7 +40,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -109,6 +111,11 @@ ANTT
             printf '\npub mod SymbolsFirstShortHit\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFirstShortHit use first_short_hit' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.SymbolsFirstShortHit.first_short_hit
+        fi
+        if [ "$consume" -eq 1 ]; then
+            printf '\npub mod SymbolsFirstShortConsume\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFirstShortConsume use first_short_consume' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.SymbolsFirstShortConsume.first_short_consume
         fi
         ;;
     table:0)

@@ -87,7 +87,7 @@ python3 -B "$bundle/proofs/zip-checksum-block-check/prepare-math.py" "$source" \
 copy_projects="$source/zip-growth-copy/projects"
 mkdir -p "$copy_projects"
 ln -s "$source" "$source/zip-growth-copy/proof-base"
-for project in copy fill lowering bindings; do
+for project in copy fill lowering bindings near one repeat sites; do
     cp -R "$bundle/decoder/projects/$project" "$copy_projects/$project"
 done
 mv "$copy_projects/lowering" "$copy_projects/check-lowering"
@@ -99,7 +99,7 @@ sed -i -e 's@"../../../../../arm64-model/@"../../proof-base/arm64-model/@g' \
     -e 's@"../mir"@"../../proof-base/rattle/tools/arm64-asm/proofs/mir"@' \
     "$copy_projects/check-lowering/antt-project.json"
 sed -i 's@"../lowering"@"../check-lowering"@' "$copy_projects/check-bindings/antt-project.json"
-for project in copy fill check-bindings; do
+for project in copy fill check-bindings near one repeat sites; do
     sed -i 's@"../../elf"@"../../proof-base/elf-raw"@' "$copy_projects/$project/antt-project.json"
 done
 
@@ -889,6 +889,34 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedDecoderMatchValues.distance_entry_total \
     --show ZipGraceChecksumBlock.FixedDecoderMatchValues.computes_first_fixed_match_values \
     --show ZipGraceChecksumBlock.FixedDecoderFirstMatchProcess.process_computes_first_wide_fixed_match \
+    --show ZipGraceChecksumBlock.FixedMatchSpec.length_from_buffer \
+    --show ZipGraceChecksumBlock.FixedMatchSpec.distance_from_buffer \
+    --show ZipGraceChecksumBlock.FixedMatchSpec.fixed_match_of_buffered \
+    --show ZipGraceChecksumBlock.FixedMatchSpec.fixed_decode_one_from_stream \
+    --show ZipGraceChecksumBlock.FixedDecoderMatchSpec.first_fixed_match_decodes \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndBlock.packages_symbols_end_of_block \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndDispatch.dispatches_symbols_end_payload \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndDispatch.selects_symbols_end_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndResult.builds_symbols_end_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndCopy.copies_symbols_end_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsReturn.returns_to_fixed_symbols_caller \
+    --show ZipGraceChecksumBlock.FixedSymbolsReturnContext.symbols_refill_return_context \
+    --show ZipGraceChecksumBlock.FixedSymbolsReturnContext.keeps_symbols_return_context \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndToCaller.returns_symbols_end_to_caller \
+    --show ZipGraceChecksumBlock.FixedDecoderFirstEnd.stream_takes_fixed_end \
+    --show ZipGraceChecksumBlock.FixedDecoderFirstEnd.returns_first_fixed_end \
+    --show ZipGraceChecksumBlock.FixedDecoderFirstEnd.process_returns_first_wide_fixed_end \
+    --show ZipGraceChecksumBlock.FixedSymbolsDistanceConsume.consumes_distance_bits \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchOutputGuards.checks_match_history \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchOutputGuards.checks_match_capacity \
+    --show ZipGraceChecksumBlock.FixedSymbolsNextMatchRoot.preloads_next_match_root \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchOutput.prepares_fixed_match_output \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchCopyDispatch.dispatches_match_slack \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchCopyDispatch.dispatches_match_bulk \
+    --show ZipGraceChecksumBlock.FixedSymbolsRepeatCall.calls_symbols_repeat \
+    --show ZipGraceChecksumBlock.FixedSymbolsRepeatResume.resumes_symbols_repeat \
+    --show ZipGraceChecksumBlock.FixedSymbolsRepeatLeaf.runs_symbols_repeat_leaf \
+    --show ZipGraceChecksumBlock.FixedSymbolsRepeatLeaf.dispatches_and_runs_symbols_repeat \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \
