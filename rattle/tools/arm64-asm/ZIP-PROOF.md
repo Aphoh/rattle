@@ -263,9 +263,15 @@ byte-specific proofs and rerun the native tests on the new file.
    carries the exact displaced pointer to the next iteration. The
    proof preserves all permissions and every cell outside the cache
    table. When the final carried pointer is zero, the native keep
-   return restores the saved registers without a syscall. Establishing
-   the initial scan indices from allocation metadata and following a
-   remaining displaced pointer through unmapping are separate steps.
+   return restores the saved registers without a syscall. The linked
+   sizing instructions choose between the requested capacity and the
+   remaining allocation extent less one sixty-fourth. The next
+   checked instructions derive the inputs to both band selectors and
+   load the selected start index at the scan head. A separate process
+   proof follows the linked unmap stub through Linux `munmap` and
+   returns to its caller with cells outside the unmapped page range
+   unchanged. The band classifiers and the connection from the
+   displaced allocation's header to the unmap arguments remain open.
    A separate process proof follows the saved status
    byte from `0x412d14` through register restoration, the native return
    to `_start`, and Linux `exit_group` with that exact byte. It assumes

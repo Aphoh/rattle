@@ -282,4 +282,10 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.KeepEviction.selects_eviction \
     --show ZipGraceChecksumBlock.KeepExit.returns_from_keep \
     --show ZipGraceChecksumBlock.KeepNoEviction.returns_after_cache_insert \
+    --show ZipGraceChecksumBlock.KeepSize.selects_cache_size \
+    --show ZipGraceChecksumBlock.KeepBandInputs.prepares_band_input \
+    --show ZipGraceChecksumBlock.KeepUnmapStub.reaches_munmap \
+    --show ZipGraceChecksumBlock.KeepUnmapStub.unmaps_pages \
+    --show ZipGraceChecksumBlock.KeepUnmapStub.returns_from_munmap \
+    --show ZipGraceChecksumBlock.KeepUnmapStub.process_unmaps_and_returns \
     "$ANTT_CACHE_DIR"
