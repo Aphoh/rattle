@@ -85,6 +85,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-literal-table-retu
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-tables-to-symbols.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-decoded-table-guards-match-codec.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-table-rejection.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-symbols-abi-and-dynamic-refill.patch"
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongRankGate\npub mod LongRankWord\npub mod LongWidthAdvance\npub mod LongRankControl\npub mod LongRootChoice\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceRankStep\npub mod LongDistanceWidthLoop\npub mod LongDistanceAllWidths\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -95,6 +96,7 @@ printf 'pub mod DecodedCodecFillReturn\npub mod DecodedLiteralComplete\n' >> rat
 printf 'pub mod DecodedFillPair\npub mod DecodedPairToSymbols\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedTableGuardContract\npub mod DecodedTablesFromReturn\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicTablesRejected\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicSymbolsRefillEntry\npub mod DecodedTablesToRefill\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1228,6 +1230,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedDecoderSymbolsCall.calls_fixed_symbols \
     --show ZipGraceChecksumBlock.FixedDecoderFirstCall.decoder_enters_first_fixed_symbols \
     --show ZipGraceChecksumBlock.FixedSymbolsRefillEntry.prepares_first_symbols_refill \
+    --show ZipGraceChecksumBlock.FixedSymbolsAbi.initializes_symbols_abi_at \
+    --show ZipGraceChecksumBlock.FixedSymbolsRefillEntry.prepares_first_symbols_refill_at \
+    --show ZipGraceChecksumBlock.DynamicSymbolsRefillEntry.keeps_dynamic_native_tables \
+    --show ZipGraceChecksumBlock.DynamicSymbolsRefillEntry.follows_dynamic_symbols_to_refill_choice \
+    --show ZipGraceChecksumBlock.DecodedTablesToRefill.follows_decoded_pair_to_first_symbols_refill \
+    --show ZipGraceChecksumBlock.DecodedTablesToRefill.follows_returned_codes_to_first_symbols_refill \
     --show ZipGraceChecksumBlock.FixedDecoderIntoRefill.decoder_prepares_first_fixed_refill \
     --show ZipGraceChecksumBlock.FixedDecoderLookupLoad.loads_fixed_decoder_root \
     --show ZipGraceChecksumBlock.FixedDecoderLookupSelect.selects_fixed_root_hit \

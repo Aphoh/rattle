@@ -2264,6 +2264,21 @@ under the same guard-read and frame premises. The external error return
 and cleanup still need to be joined.
 [Dynamic table rejection replay](zip-grace/replay.log)
 
+The fixed and dynamic callers now share the checked native symbol
+setup. Its certificate checks the incoming bit-reader slot for
+the fixed caller at callee SP + 2120 and the dynamic caller at
+callee SP + 3888. The common ABI proof checks the actual frame,
+saved words, incoming arguments, bit-reader snapshot, and footprint.
+The accepted path from the distance `Code::set` return now reaches
+the actual first symbol refill choice at `0x41e490` and proves
+which branch is selected by the available input bytes. It carries
+both native codec tables into either continuation, including their
+write permissions. The theorem requires the returned literal fields,
+the table and caller frame bounds, the saved input slots, and an
+in-range bit-reader cursor. The actual wide and short reads, symbol
+loop, output, and complete-header join remain open on this path.
+[Shared symbol ABI and dynamic refill replay](zip-grace/replay.log)
+
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
 `rt_sigaction` instruction and immutable SIGPIPE action bytes, then
