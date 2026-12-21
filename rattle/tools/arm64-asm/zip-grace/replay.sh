@@ -1057,6 +1057,15 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTableReleaseFooter.finishes_pushed_quiet_retire \
     --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.releases_quiet_fixed_table \
     --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.process_releases_quiet_fixed_table \
+    --show ZipGraceChecksumBlock.QuietCodedDecoderExit.exits_after_quiet_fixed_release \
+    --show ZipGraceChecksumBlock.MixedStoredFixture.copies_mixed_stored_fixture \
+    --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.first_fixed_release_geometry \
+    --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.initialized_release_fields \
+    --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.activated_first_page_owner \
+    --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.empty_bin_sets_first_page_neighbors \
+    --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.first_pop_keeps_release_words \
+    --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.cache_handoff_keeps_first_page_release_words \
+    --show ZipGraceChecksumBlock.FixedFirstReleaseFacts.first_release_keeps_separate_byte \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \

@@ -6,6 +6,8 @@ ulimit -s "$(ulimit -Hs)"
 
 fixture=table
 caller=0
+header=0
+mixed=0
 symbols=0
 hit=0
 consume=0
@@ -15,6 +17,11 @@ iteration=0
 terminal=0
 short_run=0
 dynamic=0
+if [ "${1:-}" = --fill-last-mixed-header ]; then
+    mixed=1
+    shift
+    set -- --fill-last-symbols-run "$@"
+fi
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
         fixture=fill-last
@@ -51,14 +58,15 @@ case "${1:-}" in
         dynamic=1
         shift
         ;;
-    --fill-last-caller)
+    --fill-last-caller|--fill-last-header)
+        if [ "$1" = --fill-last-header ]; then header=1; fi
         fixture=fill-last
         caller=1
         shift
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-symbols-run | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-header | --fill-last-mixed-header | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end | --fill-last-symbols-iteration | --fill-last-symbols-terminal | --fill-last-symbols-run | --fill-last-dynamic-triples] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -132,6 +140,9 @@ ANTT
             cp "$checker"/fill-last/*.antt "$project/src/ShortRefillHelper.antt" \
                 "$project/src/FixedSymbolsShortCall.antt" "$work/end/"
             patch --batch --forward -F0 -p0 -d "$work/end" < "$checker/fill-last-end.patch"
+            if [ "$mixed" -eq 1 ]; then
+                patch --batch --forward -F0 -p0 -d "$work/end" < "$checker/fill-last-both-registers.patch"
+            fi
             for proof in "$work/end"/*.antt; do
                 mv "$proof" "$project/src/$(basename "$proof")"
             done
@@ -236,6 +247,41 @@ ANTT
                 --show ZipGraceChecksumBlock.FixedSymbolsFastShortExample.fixture_codes \
                 --show ZipGraceChecksumBlock.FixedSymbolsFastShortExample.commits_first_nonfinal_block
         fi
+        if [ "$mixed" -eq 1 ]; then
+            fixed="$checker/../zip-grace"
+            python3 -B "$checker/quote-fill-last.py" "$fixed/decoder/fixture/decompress.mir.gz" \
+                --check "$checker/fill-last/FillLastMir.antt"
+            mkdir "$work/mixed"
+            cp "$fixed"/fill-last-caller/FillLastProcess.antt "$fixed"/fill-last-caller/FillLastCallsite.antt "$work/mixed/"
+            cp "$fixed/proofs/zip-checksum-block-check/src/StoredRefillShort.antt" "$work/mixed/"
+            sed -n '/^--- StoredRefillShort.antt$/,$p' "$checker/fill-last-header.patch" |
+                patch --batch --forward -F0 -p0 -d "$work/mixed"
+            for module in FixedSymbolsEndToCaller FixedDecoderBlockDecision FixedSymbolsShortTerminal \
+                FixedSymbolsShortRun FixedSymbolsFastShortExample; do
+                cp "$project/src/$module.antt" "$work/mixed/"
+            done
+            patch --batch --forward -F0 -p0 -d "$work/mixed" < "$checker/fill-last-mixed.patch"
+            for module in FixedSymbolsWideFastStep FixedSymbolsWideLiteral FixedSymbolsFastSkip FillLastHeader; do
+                cp "$project/src/$module.antt" "$work/mixed/"
+            done
+            patch --batch --forward -F0 -p0 -d "$work/mixed" < "$checker/mixed-stored-ready.patch"
+            for proof in "$work/mixed"/*.antt; do
+                mv "$proof" "$project/src/$(basename "$proof")"
+            done
+            for module in FillLastContext FillLastScript FillLastCopy FillLastStorage FillLastScalar \
+                FillLastLoad FillLastCompute FillLastMirResult FillLastAgreement FillLastMemory FillLastMemoryTrace \
+                FillLastDenotation FillLastMir FillLastResult FillLastCertificate FillLastChecked FillLastFunction \
+                FillLastEncoding FillLastRefinement DynamicTripleShortMath FillLastProcess FillLastCallsite FillLastHeader; do
+                printf '\npub mod %s\n' "$module" >> "$project/src/Lib.antt.new"
+            done
+            printf '%s\n' 'from ZipGraceChecksumBlock.FillLastHeader use dispatches_mixed_stored_header' >> "$project/src/CheckerAudit.antt"
+            printf '%s\n' 'from ZipGraceChecksumBlock.FixedSymbolsFastShortExample use commits_mixed_header' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.FillLastHeader.dispatches_mixed_stored_header \
+                --show ZipGraceChecksumBlock.FixedSymbolsShortRun.return_short_literal_end_with_frame \
+                --show ZipGraceChecksumBlock.FixedSymbolsFastShortExample.mixed_word_at_18 \
+                --show ZipGraceChecksumBlock.FixedSymbolsFastShortExample.commits_first_nonfinal_block_with_reader \
+                --show ZipGraceChecksumBlock.FixedSymbolsFastShortExample.commits_mixed_header
+        fi
         ;;
     table:0:0)
         python3 -B "$checker/frame-profile.py" "$work/input.elf" 0x4219b4 > "$project/src/TableFrameData.antt.new"
@@ -298,6 +344,25 @@ ANTT
             set -- "$@" --show ZipGraceChecksumBlock.FillLastProcess.copy_refill_result \
                 --show ZipGraceChecksumBlock.FillLastProcess.process_short_refill_result \
                 --show ZipGraceChecksumBlock.FillLastCallsite.process_short_refill_callsite
+            if [ "$header" -eq 1 ]; then
+                mkdir "$work/header"
+                for module in FillLastBranch FillLastPrefix FillLastSetup FillLastInit FillLastTaken FillLastWord \
+                    FillLastUpdate FillLastReturn FillLastFull ShortRefillHelper ShortRefillRepeat \
+                    StoredRefillShort FillLastProcess FillLastCallsite; do
+                    cp "$project/src/$module.antt" "$work/header/"
+                done
+                patch --batch --forward -F0 -p0 -d "$work/header" < "$checker/fill-last-header.patch"
+                cp "$checker/fill-last/FillLastHeader.antt" "$work/header/"
+                for proof in "$work/header"/*.antt; do
+                    mv "$proof" "$project/src/$(basename "$proof")"
+                done
+                printf '\npub mod DynamicTripleShortMath\npub mod FillLastHeader\n' >> "$project/src/Lib.antt.new"
+                printf '%s\n' 'from ZipGraceChecksumBlock.FillLastHeader use short_refill_dispatches, short_refill_reads_codec_header, mixed_reader, dispatches_mixed_stored_header' >> "$project/src/CheckerAudit.antt"
+                set -- "$@" --show ZipGraceChecksumBlock.FillLastHeader.short_refill_dispatches \
+                    --show ZipGraceChecksumBlock.FillLastHeader.short_refill_reads_codec_header \
+                    --show ZipGraceChecksumBlock.FillLastHeader.mixed_reader \
+                    --show ZipGraceChecksumBlock.FillLastHeader.dispatches_mixed_stored_header
+            fi
         fi
         ;;
 esac
@@ -306,6 +371,8 @@ mv "$project/src/Lib.antt.new" "$project/src/Lib.antt"
 
 if [ -n "${ANTT_CACHE_DIR:-}" ]; then
     if [ "$short_run" -eq 1 ]; then fixture=fill-last-symbols-run; fi
+    if [ "$header" -eq 1 ]; then fixture=fill-last-header; fi
+    if [ "$mixed" -eq 1 ]; then fixture=fill-last-mixed-header; fi
     ANTT_CACHE_DIR="$ANTT_CACHE_DIR/$fixture/$hash"
     mkdir -p "$ANTT_CACHE_DIR"
     ANTT_CACHE_DIR=$(realpath "$ANTT_CACHE_DIR")

@@ -1249,3 +1249,31 @@ the linked `Code::set` loop and its exit to the histogram start
 at `0x41f720`. The proof gives the ordered nonzero prefix, every
 occupied slot, exact count and all 16 initially zero histogram
 buckets, under the documented caller frame and length premises.
+
+The mixed fixed-then-stored regression uses zlib input
+`78016200040400fbff0000000000050001`. A native ARM64 Linux run
+with 4 KiB pages compared the unchanged ELF against Python zlib and obtained
+five zero bytes and exit status 0. The separate Grace receipt above covers
+the same ELF hash with its own fixtures on 64 KiB pages.
+
+`checker/replay.sh --fill-last-mixed-header` checks the concrete mixed
+input from the first coded-symbol state at `0x41e490` through the linked
+reader, first block commit, and second header to stored dispatch at
+`0x4193e4`. The initial symbol state, reader bytes, stack, and distinct
+buffers are explicit premises. The first block emits one zero and
+takes the fast no-work branch. The second header sets the final bit and
+supplies the stored count and cursor. The proof preserves the prior output
+and the relevant decoder frame words. Its audit also reaches the quoted
+`Bits::fill_last` MIR.
+
+The integrated replay checks the separate concrete stored tail at
+`0x4193e4`. With the exact second-header inputs, source bytes and memory
+access premises, the native LEN/NLEN checks and copy append four zero bytes
+to the first byte. AnTT checks the stored-block contract, the resulting
+five-byte output slice, and the reader footer at `0x41b28c`. A generic
+exit theorem starts at that cleanup gate and connects the actual quiet
+fixed-table release, Adler-32, vector return, stdout drain, and process exit.
+Its premises specify the local allocator state, memory disjointness, the
+return frame, host stdout replies and releases of the input and output
+buffers. Fresh allocator metadata proofs check the original owner, page
+and empty-list writes and the preservation needed at the first pop.
