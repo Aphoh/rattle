@@ -282,7 +282,10 @@ The encoding theorem relates every defined byte of the returned
 `Table` to the captured MIR result. Both fixed-Huffman calls are
 checked in one single-threaded process path without syscalls. The second
 call preserves the first result, and two linked copies stage the pair on
-the stack. Allocation, table population and decoding remain open.
+the stack. The allocation dispatch reads the actual TLS cache pointer
+and preserves the staged pair. On the empty-cache path the linked check
+continues through the call that initializes the allocator's local arena.
+The rest of allocation, table population and decoding remain open.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and
 syscall relations, and the standard AnTT native extensions. The Python packer

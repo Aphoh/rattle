@@ -274,8 +274,12 @@ byte-specific proofs and rerun the native tests on the new file.
    The second call preserves the first result. A separate checked
    continuation preserves both result relations as it copies the
    tables into the caller's paired stack object, assuming writable
-   stack space for both copies. Allocating and populating the tables
-   and checking decoding remain open.
+   stack space for both copies. The next native path reads the allocator
+   cache pointer through TLS. It preserves the staged tables on both
+   branches. The empty-cache branch checks the stack guard and reaches
+   the call that initializes a thread-local arena, with the requested
+   56,352-byte size and 8-byte alignment accounted for. The remainder
+   of allocation, table population and decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and

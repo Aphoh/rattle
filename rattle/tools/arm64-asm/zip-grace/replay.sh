@@ -503,4 +503,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTablePair.fixed_branch_builds_tables \
     --show ZipGraceChecksumBlock.FixedTablePair.process_fixed_branch_builds_tables \
     --show ZipGraceChecksumBlock.FixedTableStackPair.stages_fixed_tables \
+    --show ZipGraceChecksumBlock.FixedTableAllocationRoute.routes_table_allocation \
+    --show ZipGraceChecksumBlock.FixedArenaEntry.fallback_calls_arena \
+    --show ZipGraceChecksumBlock.FixedPairAllocationEntry.stages_tables_and_routes_allocation \
+    --show ZipGraceChecksumBlock.FixedPairAllocationEntry.table_miss_calls_arena \
     "$ANTT_CACHE_DIR"
