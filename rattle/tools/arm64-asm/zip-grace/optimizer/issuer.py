@@ -69,11 +69,23 @@ def expr(e):
         typed = ("atomic_store","atomic_load","wide","repeat")
         name = f"(same_{e[1][0]} refl)" if e[1][0] in typed else "(untyped refl)"
         return f"(same_intrinsic {name} {operands(e[2])})"
-    if e[0] in ["load","address_of"]:
+    if e[0] in ["load","address_of","variant_at"]:
         return f"(same_{e[0]} {place(e[1])})"
     raise ValueError(e)
 
+def arms(a):
+    if a[0] == "arm":
+        return f"(copy_arm {body(a[2])} {arms(a[3])})"
+    if a[0] == "otherwise":
+        return f"(copy_otherwise {body(a[1])})"
+    raise ValueError(a)
+
+
 def statement(s):
+    if s[0] == "switch":
+        return f"(copy_switch {operand(s[1])} {arms(s[2])})"
+    if s[0] == "unreachable":
+        return "copy_unreachable"
     if s[0] == "exit":
         return "(copy_exit grind)"
     if s[0] == "block":
@@ -118,7 +130,7 @@ def listing(mapping):
 def product(checks):
     return "".join(f"({p}, " for p in checks)+"tt"+")"*len(checks)
 
-def issue(s,t,old,new,out):
+def issue(s,t,old,new,out,special=False):
     proofs = []
     imports = set()
     for k,v in t.items():
@@ -137,11 +149,16 @@ def issue(s,t,old,new,out):
         if len(set(renaming)) != len(forward) or len(forward) != len(backward):
             raise ValueError(f"ambiguous local numbering at {k}")
         types = product(["(refl, refl)" if x in forward else "tt" for x in range(max(forward,default=-1)+1)])
+        kind, lemma, rule = "Checked", "replacement", "certify_copy"
+        args = ""
+        if special:
+            kind, lemma, rule = "Specialized", "specialization", "certify_instance"
+            args = f" (source_callee {k}).generic_args"
         proofs.append((k, f"""
-pub row_{b} : Checked {k}
+pub row_{b} : {kind} {k}
 row_{b} =
-    replacement {k} old_{b} new_{b} refl refl λ instances.
-      certify_copy old_{b} new_{b} instances
+    {lemma} {k} old_{b} new_{b} refl refl λ instances.
+      {rule} old_{b} new_{b}{args} instances
         {listing(forward)} {listing(backward)}
         (record {{ has_terms = refl; has_layouts = refl }})
         (record {{ has_terms = refl; has_layouts = refl }})
@@ -161,14 +178,59 @@ from std.List use List, [], ◌∷◌
 from std.Option use some
 from std.Path use refl
 """
+    cert = "Certified"
+    if special:
+        cert = "Specializations"
+        header = """-- SPDX-License-Identifier: Apache-2.0
+-- Generated from the two listings and the producer's instance descriptors.
+from RattleMirOptimizer.Copying use copy_next, copy_nothing, copy_return, copy_assign, copy_switch,
+    copy_arm, copy_otherwise, copy_unreachable
+from RattleMirOptimizer.Matching use no_pairs, next_pair, same_operand, same_extract,
+    same_construct, same_deref, same_variant_at
+from RattleMirOptimizer.Renaming use same_constant, same_copy
+from ZipGraceOptimizer.CopyRows use certify_instance
+from ZipGraceOptimizer.Origins use source_callee, Specialized, specialization, Specializations
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl
+"""
     if any(" none" in p for _,p in proofs):
         header = header.replace("from std.Option use some", "from std.Option use none, some")
     text = header+"\n".join(sorted(imports))+"\n"+"".join(p for _,p in proofs)
     text += "\nabbrev pub issued : List ℕ\nissued = [ " + ", ".join(str(k) for k,_ in proofs) + " ]\n"
-    text += "\npub certificate : Certified issued\ncertificate = " + "".join(
+    text += "\npub certificate : " + cert + " issued\ncertificate = " + "".join(
         f"(row_{new[k][1]}, " for k,_ in proofs) + "tt" + ")"*len(proofs) + "\n"
     out.write_text(text)
     return proofs
+
+def quote_origins(root,src):
+    from prepare import HERE, tables, verified
+    import os
+    import subprocess
+    import tempfile
+
+    terms = verified(HERE / "origins.terms.gz",
+                     "8ac285f49cf8531148d1b41b78feec84df82c1714458ddb954777ebfa7526d5e")
+    (descriptions, declarations), = tables(terms)
+    if declarations:
+        raise ValueError("unexpected declarations in the instance descriptors")
+    with tempfile.TemporaryDirectory() as temp:
+        q = Path(temp)/"src"
+        q.mkdir()
+        (q/"Lib.antt").touch()
+        quote = root / "rattle/bootstrap/recheck/quote.awk"
+        subprocess.run(["awk", "-v", "crates=Quoted-0.code", "-v", "terms=RattleGenerated.Terms",
+                        "-f", str(quote)], cwd=temp, input=terms, check=True, env=dict(os.environ, LC_ALL="C"))
+        if [f.name for f in q.glob("Mir*.antt")] != ["Mir1.antt"]:
+            raise ValueError("unexpected instance module count")
+        for filename in ("Mir1.antt", "Crates.antt"):
+            module = (q/filename).read_text().replace("Build.", "ZipGraceOptimizer.").replace("Mir1", "OriginMir1")
+            (src/("Origin"+filename)).write_text(module)
+    # This only proposes the source function to instantiate. The kernel
+    # obtains the callee ID and generic arguments from the descriptor's call.
+    return {k:int(re.search(r'\.function" (\d+)', v)[1]) for k,v in descriptions.items()}
+
 
 def run(root):
     from prepare import HERE, tables
@@ -181,7 +243,16 @@ def run(root):
     proofs = issue(s,t,old,new,src/"Issued.antt")
     if len(proofs) != 78:
         raise ValueError(f"wrong copy certificate count: {len(proofs)}")
-    print(f"Generated {len(proofs)} copy proofs, {len(t)-len(proofs)} row obligations remain.")
+    origins = quote_origins(root,src)
+    if origins.keys() != t.keys()-s.keys() or not set(origins.values()) <= s.keys():
+        raise ValueError("instance descriptors differ from fresh IDs or refer outside source")
+    specialized = issue({k:s[before] for k,before in origins.items()},t,
+                        {k:old[before] for k,before in origins.items()},new,src/"SpecializedRows.antt",special=True)
+    if len(specialized) != 15:
+        raise ValueError(f"wrong specialization count: {len(specialized)}")
+    remaining = len(t) - len(proofs) - len(specialized)
+    print(f"Generated {len(proofs)} replacements and {len(specialized)} specializations from "
+          f"{len(origins)} descriptors, {remaining} row obligations remain.")
 
 
 if __name__ == "__main__":

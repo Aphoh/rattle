@@ -1992,8 +1992,48 @@ and the bound on the top slot. The next composition must follow stack
 growth and refusal paths in the shared process model.
 [Stack-loop entry replay](zip-grace/fixture/grace-stack-loop-ready-replay.log)
 
-The integrated replay checked 144,381 items in both AnTT kernels and
-all five newly audited declarations reported no axioms. The mixed-input
-replay checked 112,248 items with 105 axiom-free named declarations.
+The optimizer's fresh-function descriptors now identify the exact
+source callee and generic arguments for all 189 fresh IDs. The replay
+checks the source lookup, instantiation and layouts for each start
+and uses this concrete instance map for whole-table composition.
+Fifteen new rows pass the generic-copy derivation, for 93 of 635
+changed or added rows checked. The open set contains 368 replacements
+and 174 fresh derivations. Producing the descriptors with the pinned
+compiler reproduced all eight recorded artifacts, including the
+assembly, byte for byte. A descriptor redirected to a different source
+function with the same generic arity was rejected.
+[Row ledger](zip-grace/optimizer/ledger.tsv) ·
+[Origins](zip-grace/optimizer/origins.tsv) ·
+[Producer replay](zip-grace/fixture/grace-optimizer-origins-producer.log) ·
+[Kernel replay](zip-grace/fixture/grace-optimizer-origins-replay.log)
+
+For an arbitrary linked canonical prefix with an already allocated
+long-code subtable, the native replica loop now establishes the codec's
+`Owns` predicate for the selected row. It reuses the pinned codec's
+`put_long` to advance `Linked` to rank `k + 1`, following the native
+rank advance through `0x41feb4`. The proof preserves every root word
+and every word in the untouched subtable rows. It assumes the exact
+native packing inputs and the incoming `Linked` invariant. The
+fresh-link allocation case remains open.
+[Codec ownership replay](zip-grace/fixture/grace-long-codec-ownership-replay.log)
+
+The short refill proof now reaches the first real MIR scratch
+reservation at SP−136 under the shared function rule, including
+arbitrary skipped allocation IDs. At return, a separate adapter
+establishes `IsExit` from the typed native reader result, restored
+SP and LR, and the shared frame with all temporary slots freed. The
+intervening memory schedule and the composed function proof remain open.
+[Refill frame replay](zip-grace/fixture/grace-refill-live-frame-replay.log)
+
+One full stack-probe retry now follows the linked native instructions
+to the `rt_sigprocmask` trap, matches its `EFAULT` reply in the shared
+kernel, and follows the actual halving path back to the loop head.
+The returned state satisfies `StackLoopReady` and the checked retry
+size equation, so later iterations can reuse the same proof.
+[Stack retry replay](zip-grace/fixture/grace-stack-retry-shared-replay.log)
+
+Both AnTT kernels accepted 144,924 items in the integrated replay
+and 33 newly audited declarations reported no axioms. The mixed-input
+replay checked 112,254 items with 105 axiom-free named declarations.
 [Integrated replay](zip-grace/replay.log) ·
 [Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)

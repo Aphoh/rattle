@@ -1,0 +1,281 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Transport one linked native long insert into the pinned codec's Linked invariant.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read32, Perm-rw, vmMetaUnit
+from AArch64.Proofs.Mem use Outside
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌/◌, ◌%◌, ◌^◌
+from Rattle.common.specs.Codes use Canonical, Listed, lengths_of
+from Rattle.common.types use code-Code as Code
+from Rattle.lean_inflate.proofs.Lemmas.Table use put_long
+from Rattle.lean_inflate.specs.Entries use Linked, Owns, Totals, empty, entry_at, root_at
+from Rattle.lean_inflate.types use table-Entry as Entry
+from Rattle.lemmas.specs.Base use get_or_past, get_or-set_other, get_or-set_same, length-set
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, mulNat, subNat, ◌#◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or, length, set
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.DecodedCodeReturn use DecodedCodeMeasured, DecodedCodeSorted
+from ZipGraceChecksumBlock.DecodedDistanceFillStart use keeps_decoded_fill_code
+from ZipGraceChecksumBlock.FixedFallbackTls use read32_cells_agree
+from ZipGraceChecksumBlock.FixedFillCodeLayout use fill_code
+from ZipGraceChecksumBlock.FixedFillRootStore use root_slot
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.FixedTableFillLongTail use EmptyLongLevel, long_level
+from ZipGraceChecksumBlock.FixedTableFillLongTail.EmptyLongLevel use twelve, thirteen, fourteen, fifteen
+from ZipGraceChecksumBlock.LongFillReplicaGate use advances_long_rank_after_replicas
+from ZipGraceChecksumBlock.LongFillReplicaRun use keeps_other_long_subtable_slot, packs_and_writes_all_long_replicas,
+    replica_lane, replica_lanes_fit
+from ZipGraceChecksumBlock.LongFillReplicaSetup use LongPackInputs, replica_count, replica_stride
+from ZipGraceChecksumBlock.LongFillSubtableStore use LongSubtableBacking, long_slot, long_subtable, long_subtable_backing
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceMainEntry use TextIntact
+
+abbrev pub encode_table_entry : Entry → Bits 32
+encode_table_entry e = (e.symbol + e.total * 65536 + e.before * 16777216) # 32
+
+abbrev pub packed_codec_entry : EmptyLongLevel → ℕ → ℕ → Entry
+packed_codec_entry b symbol extra = record { symbol = symbol; before = long_level b; total = long_level b + extra }
+
+pub record NativeCodecTable (s : LinuxState) (table : Bits 64) (c : Code)
+    (first : ℕ) (extras : List ℕ) (k used : ℕ) (root : List Entry) (subs : List (List Entry)) : Type 0 where
+    pub root_size : length root ≡ 2048
+    pub sub_count : length subs ≡ 288
+    pub sub_size : (id : ℕ) → id < 288 → length (get_or subs id []) ≡ 16
+    pub capacity : used ≤ 288
+    pub linked : Linked (lengths_of c) first extras k used root subs
+    pub measured : DecodedCodeMeasured s (fill_code table) (lengths_of c)
+    pub sorted_code : DecodedCodeSorted s (fill_code table) (lengths_of c)
+    pub root_words : (j : ℕ) → j < 2048 → Mem-read32 s.mem (root_slot table j) ≡ encode_table_entry (entry_at root j)
+    pub sub_words : (id j : ℕ) → id < 288 → j < 16 →
+        Mem-read32 s.mem (long_slot (long_subtable table id) j) ≡ encode_table_entry (entry_at (get_or subs id []) j)
+
+indexed_entries : ℕ → ℕ → (ℕ → Entry) → List Entry
+indexed_entries zero off at = []
+indexed_entries (suc n) off at = at off ∷ indexed_entries n (suc off) at
+
+indexed_length : (n off : ℕ) → (at : ℕ → Entry) → length (indexed_entries n off at) ≡ n
+unfolding indexed_entries
+indexed_length zero off at = refl
+indexed_length (suc n) off at = ap suc (indexed_length n (suc off) at)
+
+indexed_read :
+    (n off : ℕ) → (at : ℕ → Entry) → (j : ℕ) → j < n → entry_at (indexed_entries n off at) j ≡ at (off + j)
+unfolding indexed_entries
+indexed_read zero off at j inside = absurd (omega inside)
+indexed_read (suc n) off at zero inside = ap at omega
+indexed_read (suc n) off at (suc j) inside =
+    indexed_read n (suc off) at j (omega inside) ∙ ap at omega
+
+abbrev slot_value : Entry → EmptyLongLevel → ℕ → List Entry → ℕ → Entry
+slot_value e b wire old j =
+    cond (eqb (j % replica_stride b) (wire / 2048)) e (entry_at old j)
+
+pub inserted_long_row : Entry → EmptyLongLevel → ℕ → List Entry → List Entry
+inserted_long_row e b wire old = indexed_entries 16 0 (slot_value e b wire old)
+
+pub inserted_long_row_length : (e : Entry) → (b : EmptyLongLevel) → (wire : ℕ) → (old : List Entry) →
+    length (inserted_long_row e b wire old) ≡ 16
+unfolding inserted_long_row
+inserted_long_row_length e b wire old = indexed_length 16 0 (slot_value e b wire old)
+
+inserted_slot :
+    (e : Entry) → (b : EmptyLongLevel) → (wire : ℕ) → (old : List Entry) → (j : ℕ) → j < 16 →
+    entry_at (inserted_long_row e b wire old) j ≡ slot_value e b wire old j
+unfolding inserted_long_row
+inserted_slot e b wire old j small =
+    indexed_read 16 0 (slot_value e b wire old) j small ∙ ap (slot_value e b wire old) omega
+
+pub inserted_long_row_owned :
+    (e : Entry) → (b : EmptyLongLevel) → (wire : ℕ) → (old : List Entry) → length old ≡ 16 →
+    Owns e (wire / 2048) (replica_stride b) 16 old (inserted_long_row e b wire old)
+inserted_long_row_owned e b wire old size = record {
+    taken = λ j small hit. inserted_slot e b wire old j small ∙
+        (rw ((eqb-eq-true_iff _ _).1 hit) refl);
+    left = λ j miss. by_cases (ltb j 16)
+        (λ yes. inserted_slot e b wire old j ((ltb-eq-true_iff _ _).0 yes) ∙
+            by_cases (eqb (j % replica_stride b) (wire / 2048))
+                (λ hit. absurd (miss ((eqb-eq-true_iff _ _).0 hit)))
+                (λ outside. rw outside refl))
+        (λ no. get_or_past (inserted_long_row e b wire old) j empty
+            (grind only (no, inserted_long_row_length e b wire old)) ∙
+            sym (get_or_past old j empty (grind only (no, size))));
+}
+
+replica_index :
+    (b : EmptyLongLevel) → (wire j : ℕ) → j < 16 → j % replica_stride b ≡ wire / 2048 →
+    (j / replica_stride b < replica_count b) ×
+    (replica_lane (wire / 2048) (replica_stride b) (j / replica_stride b) ≡ j)
+replica_index twelve wire j within remainder = (omega within, omega remainder)
+replica_index thirteen wire j within remainder = (omega within, omega remainder)
+replica_index fourteen wire j within remainder = (omega within, omega remainder)
+replica_index fifteen wire j within remainder = (omega within, omega remainder)
+
+replica_not_other :
+    (b : EmptyLongLevel) → (wire j k : ℕ) → wire < 2 ^ long_level b →
+    j % replica_stride b ≢ wire / 2048 → j ≢ replica_lane (wire / 2048) (replica_stride b) k
+replica_not_other twelve wire j k within miss equal = omega (within, miss, equal)
+replica_not_other thirteen wire j k within miss equal = omega (within, miss, equal)
+replica_not_other fourteen wire j k within miss equal = omega (within, miss, equal)
+replica_not_other fifteen wire j k within miss equal = omega (within, miss, equal)
+
+long_bounds : (b : EmptyLongLevel) → (12 ≤ long_level b) × (long_level b ≤ 15)
+long_bounds twelve = (omega, omega)
+long_bounds thirteen = (omega, omega)
+long_bounds fourteen = (omega, omega)
+long_bounds fifteen = (omega, omega)
+
+pub record NativeLongInsertDone (s q : LinuxState) (table : Bits 64) (c : Code)
+    (first : ℕ) (extras : List ℕ) (k used id : ℕ) (root : List Entry) (subs : List (List Entry)) : Type 0 where
+    pub pc : q.pc ≡ 0x41feb4 # 64
+    pub running : q.status ≡ Running
+    pub stack : q.sp ≡ s.sp
+    pub rank : q.regs (26 # 5) ≡ (k + 1) # 64
+    pub table_reg : q.regs (21 # 5) ≡ table
+    pub count : q.regs (27 # 5) ≡ used # 64
+    pub width : q.regs (24 # 5) ≡ s.regs (24 # 5)
+    pub guard : q.regs (28 # 5) ≡ s.regs (28 # 5)
+    pub fp : q.regs (29 # 5) ≡ s.regs (29 # 5)
+    pub ownership : NativeCodecTable q table c first extras (k + 1) used root subs
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub outside : (a : Bits 64) → Outside (s.sp + 416 # 64) 4 a →
+        Outside (long_subtable table id) 64 a → q.mem.cells a ≡ s.mem.cells a
+    pub untouched_subtables : (i j : ℕ) → i < 288 → j < 16 → i ≢ id →
+        Mem-read32 q.mem (long_slot (long_subtable table i) j) ≡ Mem-read32 s.mem (long_slot (long_subtable table i) j)
+
+pub inserts_long_entry_into_linked_codec_table :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x42019c # 64 → s.status ≡ Running → InitStack s 640 →
+    (table : Bits 64) → (c : Code) → Canonical c → (first : ℕ) → (extras : List ℕ) →
+    (k used id : ℕ) → (b : EmptyLongLevel) → (extra : ℕ) → (root : List Entry) → (subs : List (List Entry)) →
+    Listed c (long_level b) k → NativeCodecTable s table c first extras k used root subs →
+    (root_at root (get_or c.words k 0)).symbol ≡ 512 + id →
+    Totals first extras (packed_codec_entry b (get_or c.sorted k 0) extra) →
+    LongPackInputs s table id b (get_or c.words k 0) (get_or c.sorted k 0) extra →
+    s.regs (26 # 5) ≡ k # 64 → s.regs (27 # 5) ≡ used # 64 →
+    0x441d84 ≤ toNat table → toNat table + 28176 ≤ toNat s.sp →
+    ((j : ℕ) → j < 28176 → Mem-perm s.mem (table + j # 64) ≡ some Perm-rw) →
+    let row = inserted_long_row (packed_codec_entry b (get_or c.sorted k 0) extra) b
+        (get_or c.words k 0) (get_or subs id []) in
+    (q : LinuxState) × Steps svc s q × NativeLongInsertDone s q table c first extras k used id root (set subs id row) × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+inserts_long_entry_into_linked_codec_table {svc} l ok s text pc running frame table c canonical first extras k used id b extra root subs
+    listed native pointer totals input rank allocations high below writable =
+    let symbol = get_or c.sorted k 0 in
+    let wire = get_or c.words k 0 in
+    let width = long_level b in
+    let stride = replica_stride b in
+    let lane = wire / 2048 in
+    let count = replica_count b in
+    let entry = packed_codec_entry b symbol extra in
+    let packed = encode_table_entry entry in
+    let sub = long_subtable table id in
+    let old = get_or subs id [] in
+    let new = inserted_long_row entry b wire old in
+    let id_bound = input.id_bound in
+    let rank_bound = listed.inside in
+    let old_size = native.sub_size id id_bound in
+    let owns = inserted_long_row_owned entry b wire old old_size in
+    let address : (root_at root wire).symbol - 512 ≡ id = omega pointer in
+    let linked = put_long {c = c} {l = width} {k = k} {first = first} {extras = extras} canonical listed wire refl
+        entry (refl, refl) totals (long_bounds b) native.linked
+        (omega pointer, omega (address, native.sub_count, id_bound))
+        (subst (λ i. Owns entry lane stride 16 (get_or subs i []) new) (sym address) owns) in
+    let backing = long_subtable_backing s table id id_bound high below writable in
+    let (prep, end, inserts, setup, stores, end_text) = packs_and_writes_all_long_replicas {svc = svc} l ok s text pc running frame
+        table id b wire symbol extra input backing in
+    let after_stack = stores.stack ∙ setup.stack in
+    let after_perms = λ (a : Bits 64). stores.permissions a ∙ setup.permissions a in
+    let end_frame = transfer_stack_size s end 640 640 omega frame after_stack after_perms in
+    let (q, advance, next, q_text) = advances_long_rank_after_replicas {svc = svc} l ok end end_text stores.pc stores.running
+        end_frame k rank_bound (stores.rank ∙ setup.cursor ∙ rank) in
+    let stack = next.stack ∙ after_stack in
+    let next_rank : suc k ≡ k + 1 = omega in
+    let footprint = replica_lanes_fit b wire listed.fits in
+    let sproof : 8192 + 64 * id + 64 ≤ 28176 = omega id_bound in
+    let limit = BitVec.toNat_lt s.sp in
+    let outside = λ (a : Bits 64) (stack_clear : Outside (s.sp + 416 # 64) 4 a) (sub_clear : Outside sub 64 a).
+        ap (λ m. m.cells a) next.mem ∙ stores.outside a (λ j inside.
+            grind only (sub_clear, footprint j inside, sproof, below, limit, BitVec.toNat_lt a)) ∙
+        setup.outside a stack_clear in
+    let permissions = λ (a : Bits 64). ap (λ m. Mem-perm m a) next.mem ∙ after_perms a in
+    let sub_clear_other = λ (i j : ℕ) (inside : i < 288) (j_bound : j < 16) (different : i ≢ id) (a : ℕ) (byte : a < 4).
+        let at = long_slot (long_subtable table i) j + a # 64 in
+        outside at (grind only (inside, j_bound, byte, below, frame.roof, limit))
+            (grind only (inside, j_bound, byte, different, sproof, below, limit)) in
+    let untouched = λ (i j : ℕ) (inside : i < 288) (j_bound : j < 16) (different : i ≢ id).
+        read32_cells_agree q.mem s.mem (long_slot (long_subtable table i) j)
+            (λ a byte. sub_clear_other i j inside j_bound different a byte) in
+    let prep_backing : LongSubtableBacking prep sub = record {
+        high = backing.high; below = omega (backing.below, ap toNat setup.stack);
+        writable = λ j bound. setup.permissions (sub + j # 64) ∙ backing.writable j bound;
+    } in
+    let selected_row : (j : ℕ) → j < 16 → Mem-read32 q.mem (long_slot sub j) ≡ encode_table_entry (entry_at new j) =
+        λ j inside. by_cases (eqb (j % stride) lane)
+            (λ yes.
+                let residue = (eqb-eq-true_iff _ _).0 yes in
+                let (visit, position) = replica_index b wire j inside residue in
+                ap (λ m. Mem-read32 m (long_slot sub j)) next.mem ∙
+                ap (λ n. Mem-read32 end.mem (long_slot sub n)) (sym position) ∙ stores.words (j / stride) visit ∙
+                ap encode_table_entry (sym (owns.taken j inside residue)))
+            (λ no.
+                let miss : j % stride ≢ lane = λ eq. std.Bool.false≢true (sym no ∙ (eqb-eq-true_iff _ _).1 eq) in
+                let unvisited = λ (i : ℕ) (_ : i < count). replica_not_other b wire j i listed.fits miss in
+                ap (λ m. Mem-read32 m (long_slot sub j)) next.mem ∙
+                keeps_other_long_subtable_slot prep end sub lane stride count packed prep_backing footprint stores j inside unvisited ∙
+                read32_cells_agree prep.mem s.mem (long_slot sub j) (λ a byte.
+                    setup.outside (long_slot sub j + a # 64)
+                        (grind only (inside, byte, sproof, below, frame.roof))) ∙
+                native.sub_words id j id_bound inside ∙ ap encode_table_entry (sym (owns.left j miss))) in
+    let (measured, sorted_kept) = keeps_decoded_fill_code s q table (lengths_of c) canonical.few (omega (below, limit))
+        (λ a lo hi. outside a (grind only (lo, hi, below, frame.roof, BitVec.toNat_lt a))
+            (grind only (lo, hi, sproof, id_bound, below, limit, BitVec.toNat_lt a))) native.measured native.sorted_code in
+    let sub_at_same : get_or (set subs id new) id [] ≡ new =
+        get_or-set_same subs id new [] (omega (native.sub_count, id_bound)) in
+    (q, steps_app inserts advance, record {
+        pc = next.pc; running = next.running; stack = stack;
+        rank = next.rank ∙ ap (λ n. n # 64) next_rank; table_reg = next.table ∙ stores.table ∙ setup.table_reg;
+        count = next.count ∙ stores.count_reg ∙ setup.count ∙ allocations;
+        width = next.width ∙ stores.width ∙ setup.width ∙ sym input.width_reg;
+        guard = next.guard ∙ stores.guard ∙ setup.guard; fp = next.fp ∙ stores.fp ∙ setup.fp;
+        permissions = permissions; outside = outside; untouched_subtables = untouched;
+        ownership = record {
+            root_size = native.root_size; sub_count = length-set subs id new ∙ native.sub_count;
+            sub_size = λ i inside. by_cases (eqb i id)
+                (λ yes.
+                    let same = (eqb-eq-true_iff _ _).0 yes in
+                    ap (λ j. length (get_or (set subs id new) j [])) same ∙ ap length sub_at_same ∙
+                    inserted_long_row_length entry b wire old)
+                (λ no. ap length (get_or-set_other subs id i new [] (λ eq. std.Bool.false≢true (sym no ∙ (eqb-eq-true_iff _ _).1 eq))) ∙
+                    native.sub_size i inside);
+            capacity = native.capacity;
+            linked = subst (λ i. Linked (lengths_of c) first extras (k + 1) used root (set subs i new)) address linked;
+            measured = measured; sorted_code = sorted_kept;
+            root_words = λ j inside. read32_cells_agree q.mem s.mem (root_slot table j) (λ a byte.
+                outside (root_slot table j + a # 64)
+                    (grind only (inside, byte, below, frame.roof))
+                    (grind only (inside, byte, sproof, below, limit))) ∙ native.root_words j inside;
+            sub_words = λ i j inside small. by_cases (eqb i id)
+                (λ yes.
+                    let equal = (eqb-eq-true_iff _ _).0 yes in
+                    ap (λ k. Mem-read32 q.mem (long_slot (long_subtable table k) j)) equal ∙ selected_row j small ∙
+                    ap (λ row. encode_table_entry (entry_at row j))
+                        (sym (ap (λ k. get_or (set subs id new) k []) equal ∙ sub_at_same)))
+                (λ no.
+                    let unequal : i ≢ id = λ eq. std.Bool.false≢true (sym no ∙ (eqb-eq-true_iff _ _).1 eq) in
+                    untouched i j inside small unequal ∙ native.sub_words i j inside small ∙
+                    ap (λ row. encode_table_entry (entry_at row j)) (sym (get_or-set_other subs id i new [] unequal)));
+        };
+    }, q_text)

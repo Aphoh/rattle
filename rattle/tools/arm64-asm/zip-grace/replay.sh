@@ -58,6 +58,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-passes.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-predecessor.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-callee.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-postguard.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-frame-exit.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -107,6 +108,8 @@ cmp "$bundle/proofs/zip-checksum-block-check/src/TableNewTypes.antt" \
     "$bundle/proofs/zip-symbols-mir-check/src/TableNewTypes.antt"
 bash rattle/bootstrap/mounts/generate.sh
 python3 -B "$bundle/proofs/zip-checksum-block-check/prepare-math.py" "$source" \
+    "$source/rattle/tools/arm64-asm/proofs/zip-checksum-math"
+python3 -B "$bundle/proofs/zip-checksum-block-check/prepare-long-ownership.py" "$source" \
     "$source/rattle/tools/arm64-asm/proofs/zip-checksum-math"
 
 # Make the decoder's existing copy proof available against the same ELF
@@ -980,6 +983,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LongFillReplicaRun.keeps_other_long_subtable_slot \
     --show ZipGraceChecksumBlock.LongFillReplicaRun.replica_lanes_fit \
     --show ZipGraceChecksumBlock.LongFillReplicaRun.packs_and_writes_all_long_replicas \
+    --show ZipGraceChecksumBlock.FillLastFrameSimulation.call_opens_frame \
+    --show ZipGraceChecksumBlock.FillLastFrameSimulation.by_frame_allocation \
+    --show ZipGraceChecksumBlock.FillLastFrameSimulation.returns_from_frame \
+    --show ZipGraceChecksumBlock.FillLastLiveAllocation.first_scratch \
+    --show ZipGraceChecksumBlock.FillLastLiveAllocation.allocates_first_scratch \
+    --show ZipGraceChecksumBlock.FillLastReachedExit.native_reader_exit \
+    --show ZipGraceChecksumBlock.LongFillCodecOwnership.inserted_long_row_owned \
+    --show ZipGraceChecksumBlock.LongFillCodecOwnership.inserts_long_entry_into_linked_codec_table \
     --show ZipGraceChecksumBlock.LongFillReplicaRun.finishes_after_first_long_replica \
     --show ZipGraceChecksumBlock.LongDistanceFullReplicas.fixture_neighbor_lanes_distinct \
     --show ZipGraceChecksumBlock.LongDistanceFullReplicas.fixture_writes_all_neighbor_replicas \
@@ -1495,6 +1506,21 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceOptimizer.Batch.supplies_remaining \
     --show ZipGraceOptimizer.Batch.batch_preserves_at \
     --show ZipGraceOptimizer.Batch.batch_preserves_64k \
+    --show ZipGraceOptimizer.CopyRows.certify_instance \
+    --show ZipGraceOptimizer.Origins.all_instances_checked \
+    --show ZipGraceOptimizer.Origins.fresh_starts \
+    --show ZipGraceOptimizer.Origins.specialization \
+    --show ZipGraceOptimizer.SpecializedRows.row_481 \
+    --show ZipGraceOptimizer.SpecializedRows.row_484 \
+    --show ZipGraceOptimizer.SpecializedRows.row_542 \
+    --show ZipGraceOptimizer.SpecializedRows.certificate \
+    --show ZipGraceOptimizer.WithOrigins.combined \
+    --show ZipGraceOptimizer.WithOrigins.proved_derived \
+    --show ZipGraceOptimizer.WithOrigins.only_proved_preserves_at \
+    --show ZipGraceOptimizer.WithOrigins.counts \
+    --show ZipGraceOptimizer.WithOrigins.supplies_pending \
+    --show ZipGraceOptimizer.WithOrigins.with_origins_preserves_at \
+    --show ZipGraceOptimizer.WithOrigins.with_origins_preserves_64k \
     --show ZipGraceNativeAttempts.Numbers.thread_number_served \
     --show ZipGraceNativeAttempts.Admission.ready_svc_excludes_thread_number \
     --show ZipGraceNativeAttempts.Admission.matched_svc_excludes_thread_number \
@@ -1555,6 +1581,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.projects_sysinfo_query \
     --show ZipGraceMainLimit.main_buffer_writable \
     --show ZipGraceMainLimit.prepares_sysinfo_with \
+    --show ZipGraceExit.LinkedLaunch.admits_stack_probe \
+    --show ZipGraceExit.LinkedLaunch.stack_refusal_matches \
+    --show ZipGraceExit.LinkedLaunch.projects_retry_iteration \
+    --show ZipGraceProcessStartup.pure_reaches_probe \
+    --show ZipGraceProcessStartup.pure_retry_after_refusal \
     --show ZipGraceExit.LinkedLaunch.projects_stack_loop \
     --show ZipGraceMainLimit.relocated_clamp_with \
     --show ZipGraceMainLimit.stack_loop_ready \
