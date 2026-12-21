@@ -66,6 +66,8 @@ python3 -B "$bundle/decoder/fixture/quote-all-stored.py" "$bundle/decoder/fixtur
     --check "$bundle/proofs/zip-main-read-mir-check/src/DecoderAllStored/Quote.antt"
 python3 -B "$bundle/decoder/fixture/quote-table-new.py" "$bundle/decoder/fixture/decompress.mir.gz" \
     --check "$bundle/proofs/zip-checksum-block-check/src/TableNewMir.antt"
+python3 -B "$bundle/decoder/fixture/quote-table-layout.py" "$bundle/decoder/fixture/table-layout.txt" \
+    --check "$bundle/proofs/zip-checksum-block-check/src/TableNewTypes.antt"
 bash rattle/bootstrap/mounts/generate.sh
 python3 -B "$bundle/proofs/zip-checksum-block-check/prepare-math.py" "$source" \
     "$source/rattle/tools/arm64-asm/proofs/zip-checksum-math"
@@ -483,4 +485,8 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.TableReturn.returns_built_table \
     --show ZipGraceChecksumBlock.TableAssemble.assembles_table \
     --show ZipGraceChecksumBlock.TableResult.assembles_and_returns_table \
+    --show ZipGraceChecksumBlock.TableBuilder.table_builder_body \
+    --show ZipGraceChecksumBlock.TableBuilder.table_builder_returns \
+    --show ZipGraceChecksumBlock.TableNewMirResult.checks_compiler_layouts \
+    --show ZipGraceChecksumBlock.TableNewMirResult.mir_returns_table \
     "$ANTT_CACHE_DIR"

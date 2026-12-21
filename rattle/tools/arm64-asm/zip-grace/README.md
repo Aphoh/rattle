@@ -271,9 +271,14 @@ scratch byte against the denoted value of the corresponding MIR array.
 It also checks the five packed arrays and zero symbols field in the stack
 `Code` object and the native root table and subtables from their seeds to every
 entry. The replay checks the three copies assembling the outer stack
-object, the full result copy and the native epilogue. Those return
-theorems take the saved frame words and writable result slot as
-premises. The complete MIR result relation and decoding table
+object, the full result copy and the native epilogue. The composed
+native theorem accounts for the saved words from function entry under
+the caller's stack and result-slot premises. The replay executes the
+complete captured MIR and checks the recorded compiler layouts.
+The assembly reproduction hash and commands are in
+[`decoder/fixture/table-layout.txt`](decoder/fixture/table-layout.txt) and
+[`decoder/fixture/reproduce-table-layout.sh`](decoder/fixture/reproduce-table-layout.sh).
+Byte agreement for the complete returned value and decoding table
 population remain open.
 
 The proofs use the existing sequential AArch64 model, its Linux launch and

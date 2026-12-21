@@ -261,10 +261,14 @@ byte-specific proofs and rerun the native tests on the new file.
    theorem checks a 28,176-byte copy into the caller's result slot,
    preservation of the root and subtable bytes, and restoration of
    the frame and return address at both call sites. It starts with
-   initialized arrays and assumes the saved frame words, the saved
-   result pointer and mapped writable stack. The chain from entry
-   that discharges those premises, the MIR relation for the complete
-   aggregate, and table population and decoding remain open.
+   initialized arrays. The composed native proof starts at the
+   actual function entry and accounts for the saved words and result
+   pointer through the return. It takes the caller's argument and
+   mapped writable stack as premises. A separate MIR proof executes
+   the complete captured function and checks the concrete layout
+   against the compiler report from an assembly-identical build.
+   The byte agreement for the complete result and the caller's table
+   population and decoding remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
