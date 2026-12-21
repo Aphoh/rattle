@@ -1677,6 +1677,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceReadArgs.DecodeSizeMir.mir_first_decoder_size \
     --show ZipGraceExit.LinkedLaunch.projects_decoder_allocation_call \
     --show ZipGraceExit.LinkedLaunch.projects_launch_decoder_allocation \
+    --show ZipGraceHeapMapFrame.DecoderBudget.free_reserved_placement_for_span \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_mmap_from_entry \
+    --show ZipGraceExit.LinkedLaunch.projects_owned_read_from_request \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_backed_mmap \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_backed_decoder_entry \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_calls_backed_allocator \
     --show ZipGraceHeapMapFrame.LaunchPath.prepare_reached_request \
     --show ZipGraceFirstHeapMap.pure_main_first_mmap \
     --show ZipGraceNullKeep.pure_main_first_map \

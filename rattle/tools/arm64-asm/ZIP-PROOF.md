@@ -150,8 +150,13 @@ byte-specific proofs and rerun the native tests on the new file.
    advances to the first zeroed allocation call. It checks the
    linked call target, computes the size from the actual accumulated
    length, and passes alignment one. The shared sizing lemmas check
-   the same saturating arithmetic as the captured MIR. The backed
-   decoder stack and the allocator reply remain separate obligations.
+   the same saturating arithmetic as the captured MIR. With a
+   6,368-byte guard budget at the reached main entry, the proof derives
+   decoder frame backing from the original stack and preserves it
+   through the input allocation and the read loop. The free input
+   mapping also keeps the received bytes outside the decoder frame,
+   so the new call preserves those bytes. The decoder allocator's
+   reply and continuation remain separate obligations.
    The first-read theorem derives that disjointness from the admitted
    free mapping and the checked caller frame, and continues through
    the error, EOF, and positive-count branches.
