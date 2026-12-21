@@ -1,0 +1,76 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Apply the existing verified copy routine to each admitted stored payload.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-canRead, Mem-canWrite, Mem-perm, Mem-read8, Option-r, Option-w, Option-x, vmMetaUnit
+from AArch64.Proofs.Area use allPerm_same, canWrite_same
+from AArch64.Proofs.Mem use Outside, canRead_unit
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from AArch64.State use Running
+from GraceZipBindings use at_launch
+from GraceZipCopy use copy_forward
+from GraceZipCopy.Stream use Ready
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use not, true, ◌&&◌
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.StoredPayloadCall use CopyFrame, calls_stored_copy, payload_source
+from ZipGraceMainEntry use TextIntact
+
+pub record CopyAccess (s : LinuxState) (source dest : Bits 64) (n : ℕ) : Type 0 where
+    pub readable : Mem-canRead s.mem source n ≡ true
+    pub writable : Mem-canWrite s.mem dest n ≡ true
+    pub forward : n ≤ toNat (dest - source)
+    pub separated : (i : ℕ) → i < n → Outside (s.sp + 528 # 64) 48 (source + i # 64)
+
+pub record CopiedPayload (s q : LinuxState) (source dest : Bits 64) (n : ℕ) : Type 0 where
+    pub pc : q.pc ≡ 0x4196ac # 64
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub readback : (i : ℕ) → i < n → Mem-read8 q.mem (dest + i # 64) ≡ Mem-read8 s.mem (source + i # 64)
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → Outside dest n a → Outside (s.sp + 528 # 64) 48 a → q.mem.cells a ≡ s.mem.cells a
+    pub os : q.os ≡ s.os
+
+pub copies_stored_payload :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (s : LinuxState) → TextIntact l s → s.pc ≡ 0x4195ac # 64 → s.status ≡ Running →
+    (input cursor len output written : Bits 64) → s.regs (19 # 5) ≡ input → 0 < toNat len →
+    CopyFrame s cursor len output written →
+    let source = payload_source input cursor in let dest = output + written in
+    CopyAccess s source dest (toNat len) → (q : LinuxState) × Steps svc s q × CopiedPayload s q source dest (toNat len)
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+copies_stored_payload {svc} l ok s text pc live input cursor len output written base nonzero frame access =
+    let source = payload_source input cursor in let dest = output + written in let n = toNat len in
+    let (t, prefix, called) =
+        calls_stored_copy {svc = svc} l ok s text pc live input cursor len output written base nonzero frame in
+    let read_same = canRead_unit t.mem source n ∙
+        allPerm_same t.mem s.mem Option-r source n (λ i _. ap Option-r (called.permissions (source + i # 64))) ∙
+        sym (canRead_unit s.mem source n) in
+    let write_same = canWrite_same t.mem s.mem dest n (λ i _.
+        ap (λ p. Option-w p && not (Option-x p)) (called.permissions (dest + i # 64))) in
+    let h : Ready t = record {
+        running = called.running;
+        text = λ a lo hi. called.cells a (grind only (hi, frame.room, frame.roof, BitVec.toNat_lt a)) ∙
+            text a lo hi ∙ at_launch l ok a lo hi;
+        read = rw (called.source_reg, called.length) (read_same ∙ access.readable);
+        write = rw (called.destination, called.length) (write_same ∙ access.writable);
+    } in
+    let safe : GraceZipFill.State.size t ≤ GraceZipCopy.Dispatch.distance t = rw (called.source_reg, called.destination, called.length) access.forward in
+    let (q, tail, out, _, _) = copy_forward svc t h called.pc safe in
+    (q, steps_app prefix tail, record {
+        pc = out.pc ∙ called.link; running = out.running; sp = out.stack ∙ called.sp; os = out.os ∙ called.os;
+        readback = λ i small. ap (Mem-read8 q.mem) (ap (λ a. a + i # 64) (sym called.destination)) ∙
+            out.memory.inside i (rw called.length small) ∙
+            ap (Mem-read8 t.mem) (ap (λ a. a + i # 64) called.source_reg) ∙
+            read8_agree t.mem s.mem (source + i # 64) (called.cells (source + i # 64) (access.separated i small));
+        permissions = λ a. out.memory.rights a ∙ called.permissions a;
+        cells = λ a dest_out stack_out. out.memory.outside a (rw (called.destination, called.length) dest_out) ∙
+            called.cells a stack_out;
+    })

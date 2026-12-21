@@ -216,8 +216,14 @@ byte-specific proofs and rerun the native tests on the new file.
    input bytes available, the stored branch aligns the cursor, reads
    both little-endian length fields from the input, and takes the
    success or malformed-length continuation according to their sum.
-   The general stored payload bounds, copy, and loop backedge still
-   need to be connected. The linked `checksum::block` routine now has an entry-to-return proof for
+   Separate proofs check the general input and output capacity tests
+   and the linked copy dispatch for zero and positive lengths. For a
+   positive length, the linked copy and existing decoder backedge agree
+   on the bytes written and the updated reader and output cursors,
+   with admitted permissions, disjoint stack and output, and the
+   caller's block-ending flag. Connecting these premises across each
+   decoder iteration and through the final block remains open. The
+   linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
    stack pointer. The proof assumes a writable stack and an input slice
