@@ -528,4 +528,13 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedArenaArrays.zeroes_arena_array \
     --show ZipGraceChecksumBlock.FixedArenaCopies.copies_arena_array \
     --show ZipGraceChecksumBlock.FixedArenaRecentRoom.initializes_recent_room \
+    --show ZipGraceChecksumBlock.FixedArenaInline.packs_inline_lending_fields \
+    --show ZipGraceChecksumBlock.FixedArenaScratch.initializes_arena_scratch \
+    --show ZipGraceChecksumBlock.FixedArenaScalars.sets_arena_id \
+    --show ZipGraceChecksumBlock.FixedArenaScalars.sets_arena_run_words \
+    --show ZipGraceChecksumBlock.FixedArenaScalars.copies_lending_tail \
+    --show ZipGraceChecksumBlock.FixedArenaPacked.packs_native_arena \
+    --show ZipGraceChecksumBlock.FixedArenaHeapCopy.installs_native_arena \
+    --show ZipGraceChecksumBlock.FixedArenaReturn.returns_from_local_arena \
+    --show ZipGraceChecksumBlock.FixedArenaBody.builds_and_returns_native_arena \
     "$ANTT_CACHE_DIR"

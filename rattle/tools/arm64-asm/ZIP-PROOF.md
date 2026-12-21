@@ -297,10 +297,14 @@ byte-specific proofs and rerun the native tests on the new file.
    728. Separate local arena proofs reuse the native repeat and copy
    theorems to check four zero-filled arrays, the initial room counters,
    and five stack copies used to build the allocator object. They also
-   preserve the pending arena pointer in x24. These theorems take
-   writable frames and the required readable or writable allocator
-   slots as premises. Connecting these steps through the returned heap
-   pointer, populating the tables and decoding Huffman blocks remain open.
+   preserve the pending arena pointer in x24. The successful initialization
+   body brings those fills and copies together with the inlined scalar
+   stores, copies all 2,104 bytes from the assembled stack object to
+   the selected arena, and restores the caller's stack and saved
+   registers through the native return to `rt_f29`. It assumes the
+   caller's saved frame and a writable, disjoint target. Joining that
+   body to the mapping and ID proof, allocating the table pair from the
+   arena, populating the tables and decoding Huffman blocks remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
