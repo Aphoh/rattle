@@ -2032,8 +2032,27 @@ The returned state satisfies `StackLoopReady` and the checked retry
 size equation, so later iterations can reuse the same proof.
 [Stack retry replay](zip-grace/fixture/grace-stack-retry-shared-replay.log)
 
-Both AnTT kernels accepted 144,924 items in the integrated replay
-and 33 newly audited declarations reported no axioms. The mixed-input
-replay checked 112,254 items with 105 axiom-free named declarations.
+The shared launch trace now covers the complete stack-probe loop for
+the checked growth-or-refusal policy. It uses the seven-refusal bound,
+projects a successful growth with the shared stack-claim rule, and
+matches the pinned `brk` as the shared overflow outcome when space is
+insufficient. After growth the checked pure tail restores the caller
+at `0x41002c`. The theorem assumes admitted loader geometry, 64 KiB
+mapping accounting, a shared stack room within the original native
+stack boundary, and an arbitrary admitted `sysinfo` payload.
+[Stack-loop replay](zip-grace/fixture/grace-stack-loop-complete-replay.log) ·
+[Restored startup replay](zip-grace/fixture/grace-startup-restored-replay.log)
+
+The short-refill entry now shares the captured caller and callee type
+catalog. Adding the pinned string and never declarations makes the
+callee's actual start check pass. The proof composes the linked entry,
+both MIR reservations, and the first scratch allocation, and derives
+the return word equalities from one projected 24-byte result. The full
+entry-to-return function composition remains open.
+[Shared catalog replay](zip-grace/fixture/grace-refill-catalog-replay.log)
+
+Both AnTT kernels accepted 145,013 items in the integrated replay.
+All 18 newly audited declarations reported no axioms. The mixed-input
+replay checked 112,263 items and 105 named declarations with no axioms.
 [Integrated replay](zip-grace/replay.log) ·
 [Mixed-input replay](zip-grace/fixture/mixed-linux-audit.txt)

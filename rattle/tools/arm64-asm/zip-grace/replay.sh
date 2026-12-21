@@ -48,6 +48,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-reply.pa
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-rematch.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-anonymous-map-service.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-pure-resume.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-terminal-at.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/checked-function-body.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-exit-at.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/ordinary-call.patch"
@@ -59,6 +60,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-predecessor.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-callee.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-postguard.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-frame-exit.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-catalog.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1586,6 +1588,23 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceExit.LinkedLaunch.projects_retry_iteration \
     --show ZipGraceProcessStartup.pure_reaches_probe \
     --show ZipGraceProcessStartup.pure_retry_after_refusal \
+    --show ZipGraceExit.LinkedLaunch.stack_growth_matches \
+    --show ZipGraceExit.LinkedLaunch.projects_growth_iteration \
+    --show ZipGraceExit.LinkedLaunch.projects_probe_overflow \
+    --show ZipGraceExit.LinkedLaunch.projects_probe_loop \
+    --show ZipGraceExit.LinkedLaunch.projects_launch_probe_loop \
+    --show ZipGraceExit.LinkedLaunch.projects_restored_startup \
+    --show ZipGraceProcessMainTail.pure_restore_growth \
+    --show ZipGraceProcessStartup.probe_growth_reply \
+    --show Arm64Refinement.A64ExecStep.ends_steps_at \
+    --show ZipGraceChecksumBlock.FillLastCatalog.present_catalog_is_incomplete \
+    --show ZipGraceChecksumBlock.FillLastCatalog.expanded_catalog_is_ready \
+    --show ZipGraceChecksumBlock.FillLastCatalog.expanded_quoted_entry \
+    --show ZipGraceChecksumBlock.FillLastCatalog.reaches_live_refill_body \
+    --show ZipGraceChecksumBlock.FillLastCatalog.enters_first_scratch \
+    --show ZipGraceChecksumBlock.FillLastReplyBytes.load64_bytes \
+    --show ZipGraceChecksumBlock.FillLastReplyBytes.return_word_loads \
+    --show ZipGraceChecksumBlock.FillLastSharedCatalogPasses.refill_passes_with_callee_catalog \
     --show ZipGraceExit.LinkedLaunch.projects_stack_loop \
     --show ZipGraceMainLimit.relocated_clamp_with \
     --show ZipGraceMainLimit.stack_loop_ready \
