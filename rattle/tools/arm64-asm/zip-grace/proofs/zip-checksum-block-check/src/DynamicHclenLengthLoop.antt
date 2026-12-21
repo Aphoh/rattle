@@ -1,0 +1,541 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A native dynamic length-loop iteration, from its backedge through the wide reader and the codec run.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read8_agree, read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-allPerm, Mem-perm, Mem-read64, Mem-read32, Mem-read8, Option-r, vmMetaUnit
+from AArch64.Proofs.Mem use Outside
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps, stay
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, leb-eq-false_iff, ltb, ltb-eq-true_iff, ltb-eq-false_iff
+from native.Nat use div-le_self
+from native.List use drop, length, get_or, length-replicate, length-take_of_le, take, replicate
+from Prim.Native.Nat use ℕ, zero, suc, ◌^◌, ◌/◌
+from Rattle.format.specs.Deflate use length_code
+from Rattle.format.specs.Bytes use little_endian
+from Rattle.lemmas.specs.Base use get_or-append_right, get_or-replicate, length-append
+from Rattle.lemmas.specs.Buffer use Buffered
+from Rattle.inflate.proofs.Lemmas.Header use a_run
+from Rattle.lemmas.specs.Chained.Deflate use Decoded, run_value
+from Rattle.lemmas.specs.Chained.Huffman use words
+from Rattle.lemmas.specs.HuffmanLaws use Code
+from Rattle.lemmas.specs.Look use At
+from Rattle.lemmas.specs.Num use ahead, num
+from Rattle.lemmas.specs.Steps use if_within, lengths_after, lengths_done
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, mulNat, subNat, ◌#◌, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌, ◌|||◌
+use X86.Std.BitVec
+from std.Bool use true, false, ◌&&◌
+from std.List use List, ◌++◌, ◌++◌
+from std.Option use none, some, none-ne-some
+from std.Logic use ◌≢◌
+from X86.Proofs.Basics use by_cases
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.DynamicHclenLoopGate use checks_hclen_length_loop
+from ZipGraceChecksumBlock.DynamicHclenRunCodec use HclenLengthBytes, writes_codec_hclen_run
+from ZipGraceChecksumBlock.DynamicHclenRunConsume use run_length_value
+from ZipGraceChecksumBlock.DynamicHclenRunCommit use run_value_fits
+from ZipGraceChecksumBlock.DynamicHclenRunResolve use HclenBases, accepts_resolved_wide_hclen_run, keeps_hclen_bases,
+    hclen_input_run, hclen_run_matches_input
+from ZipGraceChecksumBlock.DynamicHclenRunFields use hclen_run, hclen_run_field
+from ZipGraceChecksumBlock.DynamicLengthRoot use PopulatedHclenRoot
+from ZipGraceChecksumBlock.DynamicLengthRootLoad use hclen_root_slot
+from ZipGraceChecksumBlock.DynamicLengthShortCall use HclenLengthShortCall, calls_hclen_length_short_refill
+from ZipGraceChecksumBlock.DynamicLengthShortEntry use selects_hclen_length_short_refill
+from ZipGraceChecksumBlock.DynamicLengthWideRead use reads_dynamic_hclen_wide_root_with_frame
+from ZipGraceChecksumBlock.DynamicLengthWideRoot use same_read_permissions
+from ZipGraceChecksumBlock.DynamicTripleWideEntry use triple_refill_address
+from ZipGraceChecksumBlock.FixedFallbackTls use read32_cells_agree
+from ZipGraceChecksumBlock.FixedFillExtraExec use hclen_extra
+from ZipGraceChecksumBlock.FixedFillSymbolStep use frame_word
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.StoredRefillContract use memory_bytes, memory_word
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceMainEntry use TextIntact
+
+pub record HclenInputMemory (s : LinuxState) (input : List ℕ) : Type 0 where
+    pub bytes : (cursor : Bits 64) → toNat cursor + 8 ≤ length input →
+        memory_bytes s (triple_refill_address (s.regs (19 # 5)) cursor) ≡ take 8 (drop (toNat cursor) input)
+    pub readable : (cursor : Bits 64) → toNat cursor + 8 ≤ length input → (i : ℕ) → i < 8 →
+        Mem-allPerm s.mem Option-r (triple_refill_address (s.regs (19 # 5)) cursor + i # 64) 1 ≡ true
+    pub separate : (cursor : Bits 64) → toNat cursor + 8 ≤ length input → (i : ℕ) → i < 8 →
+        Outside s.sp 3656 (triple_refill_address (s.regs (19 # 5)) cursor + i # 64)
+
+pub record HclenLengthLoop (s : LinuxState) (pc tables : Bits 64) (done input bytes : List ℕ)
+    (at index target previous : ℕ) (word cursor : Bits 64) (count : ℕ) : Type 0 where
+    pub location : s.pc ≡ pc
+    pub running : s.status ≡ Running
+    pub frame : InitStack s 3656
+    pub code : Code (length_code done)
+    pub roots : PopulatedHclenRoot s tables done hclen_extra
+    pub bases : HclenBases s
+    pub table_below : toNat tables + 36368 ≤ toNat s.sp
+    pub table_ptr : Mem-read64 s.mem (s.sp + 1136 # 64) ≡ tables
+    pub length_ptr : Mem-read64 s.mem (s.sp + 1152 # 64) ≡ s.sp + 3259 # 64
+    pub output : HclenLengthBytes s bytes
+    pub zero_tail : (i : ℕ) → index + 8 ≤ i → get_or bytes i 0 ≡ 0
+    pub index_reg : s.regs (23 # 5) ≡ index # 64
+    pub target_slot : Mem-read64 s.mem (s.sp + 1920 # 64) ≡ target # 64
+    pub index_inside : index ≤ target
+    pub target_bound : target ≤ 316
+    pub previous_slot : Mem-read64 s.mem (s.sp + 1936 # 64) ≡ previous # 64
+    pub previous_model : previous ≡ get_or (take index bytes) (length (take index bytes) - 1) 0
+    pub previous_bound : previous < 16
+    pub reservoir : Mem-read64 s.mem (s.sp + 1928 # 64) ≡ word
+    pub count_reg : s.regs (26 # 5) ≡ count # 64
+    pub cursor_reg : s.regs (21 # 5) ≡ cursor
+    pub input_limit : length input ≡ toNat (s.regs (22 # 5))
+    pub cursor_inside : toNat cursor ≤ length input
+    pub reader_position : at + count ≡ toNat cursor * 8
+    pub count_bound : count < 64
+    pub buffered : Buffered input at (toNat word) count
+    pub memory : HclenInputMemory s input
+
+abbrev pub loop_head : Bits 64
+loop_head = 0x41a8f8 # 64
+
+pub record AdmittedHclenWideSymbol (input : List ℕ) (at index target symbol width : ℕ) : Type 0 where
+    pub valid_repeat : symbol ≡ 16 → 0 < index
+    pub room : index + hclen_input_run input at symbol width ≤ target
+
+pub record HclenWideIteration (s q : LinuxState) (done input bytes newer : List ℕ)
+    (at index target symbol width : ℕ) : Type 0 where
+    pub symbol_bound : symbol < 19
+    pub width_bound : width < 8
+    pub stream_match : At (length_code done) symbol width (num input at)
+    pub nonempty : 1 ≤ hclen_input_run input at symbol width
+    pub decoder_step : lengths_after (words (length_code done)) target (take index bytes) (ahead input at) ≡
+        lengths_after (words (length_code done)) target (take (index + hclen_input_run input at symbol width) newer)
+            (ahead input (at + (width + hclen_extra symbol)))
+
+advance_input_memory :
+    (s q : LinuxState) → (input : List ℕ) → q.sp ≡ s.sp → q.regs (19 # 5) ≡ s.regs (19 # 5) →
+    ((a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a) →
+    ((a : Bits 64) → Outside s.sp 3656 a → q.mem.cells a ≡ s.mem.cells a) →
+    HclenInputMemory s input → HclenInputMemory q input
+advance_input_memory s q input stack base permissions outside memory = record {
+    bytes = λ cursor enough.
+        let a = triple_refill_address (s.regs (19 # 5)) cursor in
+        rw base (sym (memory_word q a) ∙ ap (λ val. little_endian 8 (toNat val))
+            (read64_agree q.mem s.mem a (λ i small. outside (a + i # 64) (memory.separate cursor enough i small))) ∙
+            memory_word s a ∙ memory.bytes cursor enough);
+    readable = λ cursor enough i small. rw base
+        (same_read_permissions s q permissions (triple_refill_address (s.regs (19 # 5)) cursor + i # 64) 1 ∙
+            memory.readable cursor enough i small);
+    separate = λ cursor enough i small. rw (base, stack) (memory.separate cursor enough i small);
+}
+
+run_value_matches_abstract : (v previous : ℕ) → (xs : List ℕ) →
+    previous ≡ get_or xs (length xs - 1) 0 → run_length_value v previous ≡ run_value v xs
+unfolding run_value Rattle.lemmas.specs.Chained.Bits.pick
+run_value_matches_abstract v previous xs equal = ap (run_length_value v) equal
+
+pub advances_wide_hclen_length_iteration :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (tables : Bits 64) → (done input bytes : List ℕ) → (at index target previous : ℕ) →
+    (word cursor : Bits 64) → (count : ℕ) → HclenLengthLoop s loop_head tables done input bytes at index target previous word cursor count →
+    index < target → toNat cursor + 8 ≤ length input →
+    ((v n spare : ℕ) → v < 19 → n < 8 → At (length_code done) v n (num input at) →
+        (w : Bits 64) → Buffered input at (toNat w) spare → 22 ≤ spare → n + hclen_extra v ≤ spare →
+        at + (n + hclen_extra v) ≤ length input * 8 → AdmittedHclenWideSymbol input at index target v n) →
+    (q : LinuxState) × Steps svc s q × (newer : List ℕ) × (symbol width : ℕ) ×
+    (next_word next_cursor : Bits 64) × (next_count : ℕ) ×
+    HclenLengthLoop q loop_head tables done input newer (at + (width + hclen_extra symbol))
+        (index + hclen_input_run input at symbol width) target (run_value symbol (take index bytes)) next_word next_cursor next_count ×
+    HclenWideIteration s q done input bytes newer at index target symbol width × TextIntact l q
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+advances_wide_hclen_length_iteration {svc} l ok s text tables done input bytes at index target previous word cursor count state
+    unfinished enough valid =
+    let frame = state.frame in
+    let little = transfer_stack_size s s 3656 1928 omega frame refl (λ _. refl) in
+    let (a, gate, entry, a_text) = checks_hclen_length_loop {svc = svc} l ok s text state.location state.running little index target
+        state.index_inside state.target_bound state.index_reg state.target_slot in
+    let start_pc : a.pc ≡ 0x41a924 # 64 = rw ((ltb-eq-true_iff index target).1 unfinished) at entry.pc in
+    let a_frame = transfer_stack_size s a 3656 2040 omega frame entry.stack (λ p. ap (λ m. Mem-perm m p) entry.mem) in
+    let a_roots : PopulatedHclenRoot a tables done hclen_extra = record {
+        row = λ i small. let row = state.roots.row i small in record {
+            v = row.v; width = row.width; symbol_bound = row.symbol_bound; width_bound = row.width_bound;
+            extra_bound = row.extra_bound; matches = row.matches; packed = rw entry.mem row.packed;
+        };
+        readable = λ i small. rw entry.mem (state.roots.readable i small);
+    } in
+    let count_value : toNat (count # 64) ≡ count = grind only state.count_bound in
+    let (join, hit, lookup, found, matched, wide, hit_text) = reads_dynamic_hclen_wide_root_with_frame {svc = svc}
+        l ok a a_text start_pc entry.running a_frame tables (rw entry.stack state.table_below) (rw (entry.stack, entry.mem) state.table_ptr)
+        done input at hclen_extra word (count # 64) cursor (rw (entry.stack, entry.mem) state.reservoir)
+        (entry.count ∙ state.count_reg) (entry.cursor ∙ state.cursor_reg) record {
+            limit_size = state.input_limit ∙ ap toNat (sym entry.limit);
+            remaining = rw entry.limit (omega (enough, state.input_limit)); position = rw count_value state.reader_position;
+            capacity = rw count_value state.count_bound; buffered = rw count_value state.buffered;
+            bytes = rw (entry.source, entry.mem) (state.memory.bytes cursor enough);
+        } a_roots (λ i small. rw (entry.source, entry.mem) (state.memory.readable cursor enough i small)) in
+    let hit_sp = wide.stack ∙ entry.stack in
+    let hit_perms = λ (addr : Bits 64). wide.permissions addr ∙ ap (λ m. Mem-perm m addr) entry.mem in
+    let hit_frame = transfer_stack_size s hit 3656 3656 omega frame hit_sp hit_perms in
+    let b = toNat ((count # 64) ||| (56 # 64)) in
+    let bits = found.width + hclen_extra found.found in
+    let run = hclen_input_run input at found.found found.width in
+    let h_word = hit.regs (24 # 5) in
+    let admissible = valid found.found found.width b found.symbol_bound found.width_bound matched h_word wide.buffered
+        (omega wide.full) (omega (wide.full, found.width_bound, found.extra_bound))
+        (omega (wide.position, wide.inside, wide.full, found.width_bound, found.extra_bound)) in
+    let run_eq = hclen_run_matches_input input at b found.found found.width h_word
+        (omega (wide.full, found.width_bound, found.extra_bound)) wide.buffered in
+    let pre_outside = λ (x : Bits 64) (first : Outside (s.sp + 1928 # 64) 32 x) (second : Outside (s.sp + 2024 # 64) 16 x).
+        wide.outside x (rw entry.stack first) (rw entry.stack second) ∙ ap (λ m. m.cells x) entry.mem in
+    let hit_limit = frame_word s hit 1920 hit_sp (λ i byte.
+        let addr = s.sp + 1920 # 64 + i # 64 in
+        pre_outside addr (grind only (byte, frame.roof)) (grind only (byte, frame.roof))) ∙ state.target_slot in
+    let hit_bases = keeps_hclen_bases s hit state.bases (λ addr lo. pre_outside addr
+        (grind only (lo, frame.room, frame.roof, BitVec.toNat_lt addr))
+        (grind only (lo, frame.room, frame.roof, BitVec.toNat_lt addr))) in
+    let (_, ready, guards, accepted, ready_text) = accepts_resolved_wide_hclen_run {svc = svc}
+        l ok join hit hit_text done input at b h_word found (transfer_stack_size hit hit 3656 2072 omega hit_frame refl (λ _. refl))
+        hit_bases refl (omega wide.full) wide.count_bound wide.count_slot index target (wide.index ∙ entry.index ∙ state.index_reg)
+        admissible.valid_repeat (rw run_eq admissible.room) state.target_bound hit_limit in
+    let ready_sp = accepted.stack ∙ hit_sp in
+    let ready_perms = λ (addr : Bits 64). accepted.permissions addr ∙ hit_perms addr in
+    let ready_frame = transfer_stack_size s ready 3656 3656 omega frame ready_sp ready_perms in
+    let keeps = λ (off : ℕ) (off_bound : off + 8 ≤ 2040).
+        frame_word hit ready off accepted.stack (λ i byte. accepted.outside (hit.sp + off # 64 + i # 64)
+            (grind only (off_bound, byte, hit_frame.roof))) in
+    let caller_word = λ (off : ℕ) (off_bound : off + 8 ≤ 1936) (gap : off + 8 ≤ 1928) .
+        keeps off (omega off_bound) ∙ frame_word s hit off hit_sp (λ i byte.
+            let addr = s.sp + off # 64 + i # 64 in
+            pre_outside addr (grind only (gap, byte, frame.roof)) (grind only (gap, byte, frame.roof))) in
+    let prev_slot = keeps 1936 omega ∙ wide.previous ∙ ap (λ m. Mem-read64 m (a.sp + 1936 # 64)) entry.mem ∙
+        ap (λ sp. Mem-read64 s.mem (sp + 1936 # 64)) entry.stack ∙ state.previous_slot in
+    let prepared : HclenLengthBytes ready bytes = record {
+        size = state.output.size;
+        memory = λ i small.
+            let addr = s.sp + (3259 + i) # 64 in
+            ap (λ sp. toNat (Mem-read8 ready.mem (sp + (3259 + i) # 64))) ready_sp ∙
+            ap toNat (read8_agree ready.mem s.mem addr
+                (accepted.outside addr (grind only (small, frame.roof, ap toNat hit_sp)) ∙
+                    pre_outside addr (grind only (small, frame.roof)) (grind only (small, frame.roof)))) ∙
+            state.output.memory i small;
+    } in
+    let bits_width : bits - hclen_extra found.found ≡ found.width = omega in
+    let (q, write, newer, wrote, q_text) = writes_codec_hclen_run {svc = svc} l ok ready ready_text (length_code done)
+        input bytes state.code h_word wide.next_cursor at bits b found.found index run previous target wide.buffered
+        (rw bits_width matched) (omega wide.full) wide.count_bound found.symbol_bound
+        (omega (wide.full, found.width_bound, found.extra_bound)) omega
+        (sym run_eq ∙ ap (λ n. hclen_run found.found bits n h_word) (sym bits_width))
+        state.previous_model state.previous_bound admissible.valid_repeat unfinished admissible.room state.target_bound
+        (omega (wide.position, wide.inside, wide.full, found.width_bound, found.extra_bound)) prepared state.zero_tail record {
+            pc = accepted.checked.pc; running = accepted.checked.running; frame = ready_frame;
+            word_reg = accepted.word; symbol_reg = accepted.symbol_reg; index_reg = accepted.filled;
+            total_bits = accepted.total; available = keeps 1944 omega ∙ wide.count_slot;
+            cursor_slot = keeps 1952 omega ∙ wide.cursor_slot; previous = prev_slot;
+            lengths = caller_word 1152 omega omega ∙ state.length_ptr ∙ ap (λ base. base + 3259 # 64) (sym ready_sp);
+            amount = accepted.amount ∙ ap (λ r. r # 64) run_eq;
+            limit = keeps 1920 omega ∙ hit_limit;
+        } in
+    let c = wrote.native in
+    let q_sp = c.stack ∙ ready_sp in
+    let rank = index + run in
+    let next_count = b - bits in
+    let next_word = (toNat h_word / 2 ^ bits) # 64 in
+    let word_exact : toNat next_word ≡ toNat h_word / 2 ^ bits =
+        grind only (BitVec.toNat_lt h_word, div-le_self (toNat h_word) (2 ^ bits)) in
+    let preserved = λ (addr : Bits 64) (away : Outside s.sp 3656 addr).
+        c.outside addr (grind only (away, ready_frame.roof, ap toNat ready_sp, BitVec.toNat_lt addr))
+            (grind only (away, ready_frame.roof, ap toNat ready_sp, BitVec.toNat_lt addr))
+            (grind only (away, ready_frame.roof, ap toNat ready_sp, state.target_bound, unfinished, BitVec.toNat_lt addr)) ∙
+        accepted.outside addr (grind only (away, hit_frame.roof, ap toNat hit_sp, BitVec.toNat_lt addr)) ∙
+        pre_outside addr (grind only (away, frame.roof, BitVec.toNat_lt addr)) (grind only (away, frame.roof, BitVec.toNat_lt addr)) in
+    let q_perms = λ (addr : Bits 64). c.permissions addr ∙ ready_perms addr in
+    let base = c.window ∙ accepted.checked.window ∙ accepted.setup.window ∙ wide.window ∙ entry.source in
+    let q_limit = c.input_limit ∙ accepted.checked.input_limit ∙ accepted.setup.input_limit ∙ wide.input_limit ∙ entry.limit in
+    let saved = take index bytes in
+    let value = run_value found.found saved in
+    let value_eq : run_length_value found.found previous ≡ value =
+        run_value_matches_abstract found.found previous saved state.previous_model in
+    let saved_count : length saved ≡ index = length-take_of_le index bytes (omega (state.output.size, state.target_bound, unfinished)) in
+    let repeated = replicate run value in
+    let size = length-append saved repeated ∙
+        ap (λ n. n + length repeated) saved_count ∙ ap (λ n. index + n) (length-replicate run value) in
+    let last_pos : length (take rank newer) - 1 ≡ index + (run - 1) =
+        ap (λ n. length n - 1) wrote.prefix ∙ ap (λ n. n - 1) size ∙ omega wrote.run_nonempty in
+    let previous_model : value ≡ get_or (take rank newer) (length (take rank newer) - 1) 0 =
+        sym (ap (λ j. get_or (take rank newer) j 0) last_pos ∙
+            ap (λ xs. get_or xs (index + (run - 1)) 0) wrote.prefix ∙
+            get_or-append_right saved repeated index (index + (run - 1)) 0 saved_count omega ∙
+            ap (λ j. get_or repeated j 0) omega ∙ get_or-replicate run (run - 1) value 0 (omega wrote.run_nonempty)) in
+    let q_roots : PopulatedHclenRoot q tables done hclen_extra = record {
+        row = λ i small. let row = state.roots.row i small in record {
+            v = row.v; width = row.width; symbol_bound = row.symbol_bound; width_bound = row.width_bound;
+            extra_bound = row.extra_bound; matches = row.matches;
+            packed = read32_cells_agree q.mem s.mem (hclen_root_slot tables i) (λ j byte.
+                preserved (hclen_root_slot tables i + j # 64)
+                    (grind only (small, byte, state.table_below, frame.roof, BitVec.toNat_lt tables))) ∙ row.packed;
+        };
+        readable = λ i small. same_read_permissions s q q_perms (hclen_root_slot tables i) 4 ∙ state.roots.readable i small;
+    } in
+    let table_slot = frame_word s q 1136 q_sp (λ i byte.
+        let x = s.sp + 1136 # 64 + i # 64 in
+        c.outside x (grind only (byte, ready_frame.roof, ap toNat ready_sp))
+            (grind only (byte, ready_frame.roof, ap toNat ready_sp))
+            (grind only (byte, ready_frame.roof, ap toNat ready_sp, unfinished, state.target_bound)) ∙
+        accepted.outside x (grind only (byte, hit_frame.roof, ap toNat hit_sp)) ∙
+        pre_outside x (grind only (byte, frame.roof)) (grind only (byte, frame.roof))) ∙ state.table_ptr in
+    (q, steps_app gate (steps_app lookup (steps_app guards write)), newer, found.found, found.width,
+    next_word, wide.next_cursor, next_count, record {
+        location = c.pc; running = c.running; frame = c.frame; code = state.code; roots = q_roots;
+        bases = keeps_hclen_bases s q state.bases (λ addr lo. preserved addr (grind only (lo, frame.room, frame.roof, BitVec.toNat_lt addr)));
+        table_below = rw q_sp state.table_below; table_ptr = table_slot; length_ptr = c.lengths;
+        output = wrote.bytes; zero_tail = wrote.zero_tail; index_reg = c.filled; target_slot = c.limit;
+        index_inside = admissible.room; target_bound = state.target_bound;
+        previous_slot = c.previous ∙ ap (λ x. x # 64) value_eq;
+        previous_model = previous_model;
+        previous_bound = rw (← value_eq) (run_value_fits found.found previous state.previous_bound);
+        reservoir = c.reservoir; count_reg = c.count_reg; cursor_reg = c.cursor_reg;
+        input_limit = state.input_limit ∙ ap toNat (sym q_limit); cursor_inside = wide.inside;
+        reader_position = omega (wide.position, wide.full, found.width_bound, found.extra_bound); count_bound = omega wide.count_bound;
+        buffered = rw word_exact wrote.buffered;
+        memory = advance_input_memory s q input q_sp base q_perms preserved state.memory;
+    }, record {
+        symbol_bound = found.symbol_bound; width_bound = found.width_bound; stream_match = matched;
+        nonempty = wrote.run_nonempty; decoder_step = wrote.decoder_step;
+    }, q_text)
+
+retarget_loop :
+    (s q : LinuxState) → (where' tables : Bits 64) → (done input bytes : List ℕ) → (at index target previous : ℕ) →
+    (word cursor : Bits 64) → (count : ℕ) → HclenLengthLoop s loop_head tables done input bytes at index target previous word cursor count →
+    q.pc ≡ where' → q.status ≡ Running → q.sp ≡ s.sp → q.mem ≡ s.mem →
+    q.regs (23 # 5) ≡ s.regs (23 # 5) → q.regs (26 # 5) ≡ s.regs (26 # 5) →
+    q.regs (21 # 5) ≡ s.regs (21 # 5) → q.regs (22 # 5) ≡ s.regs (22 # 5) →
+    q.regs (19 # 5) ≡ s.regs (19 # 5) →
+    HclenLengthLoop q where' tables done input bytes at index target previous word cursor count
+retarget_loop s q where' tables done input bytes at index target previous word cursor count state pc live sp mem filled available
+    next limit window =
+    let perms = λ (addr : Bits 64). ap (λ m. Mem-perm m addr) mem in
+    (record {
+        location = pc; running = live; frame = transfer_stack_size s q 3656 3656 omega state.frame sp perms;
+        code = state.code;
+        roots = record {
+            row = λ i small. let row = state.roots.row i small in record {
+                v = row.v; width = row.width; symbol_bound = row.symbol_bound; width_bound = row.width_bound;
+                extra_bound = row.extra_bound; matches = row.matches; packed = rw mem row.packed;
+            };
+            readable = λ i small. rw mem (state.roots.readable i small);
+        };
+        bases = keeps_hclen_bases s q state.bases (λ addr _. ap (λ m. m.cells addr) mem);
+        table_below = rw sp state.table_below; table_ptr = rw (sp, mem) state.table_ptr; length_ptr = rw (sp, mem) state.length_ptr;
+        output = record { size = state.output.size; memory = λ i small. rw (sp, mem) (state.output.memory i small); };
+        zero_tail = state.zero_tail; index_reg = filled ∙ state.index_reg; target_slot = rw (sp, mem) state.target_slot;
+        index_inside = state.index_inside; target_bound = state.target_bound; previous_slot = rw (sp, mem) state.previous_slot;
+        previous_model = state.previous_model; previous_bound = state.previous_bound;
+        reservoir = rw (sp, mem) state.reservoir; count_reg = available ∙ state.count_reg; cursor_reg = next ∙ state.cursor_reg;
+        input_limit = state.input_limit ∙ ap toNat (sym limit); cursor_inside = state.cursor_inside;
+        reader_position = state.reader_position; count_bound = state.count_bound; buffered = state.buffered;
+        memory = advance_input_memory s q input sp window perms (λ addr _. ap (λ m. m.cells addr) mem) state.memory;
+    })
+
+pub hands_off_short_hclen_length_iteration :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (tables : Bits 64) → (done input bytes : List ℕ) → (at index target previous : ℕ) → (word cursor : Bits 64) → (count : ℕ) →
+    HclenLengthLoop s loop_head tables done input bytes at index target previous word cursor count →
+    index < target → length input < toNat cursor + 8 →
+    (q : LinuxState) × Steps svc s q ×
+    HclenLengthLoop q (0x41aab0 # 64) tables done input bytes at index target previous word cursor count × TextIntact l q
+hands_off_short_hclen_length_iteration {svc} l ok s text tables done input bytes at index target previous word cursor count state
+    unfinished short =
+    let narrow = transfer_stack_size s s 3656 1928 omega state.frame refl (λ _. refl) in
+    let (a, branch, gate, a_text) = checks_hclen_length_loop {svc = svc} l ok s text state.location state.running narrow
+        index target state.index_inside state.target_bound state.index_reg state.target_slot in
+    let gate_pc : a.pc ≡ 0x41a924 # 64 = rw ((ltb-eq-true_iff index target).1 unfinished) at gate.pc in
+    let end = s.regs (22 # 5) in
+    let (q, tail, selected, q_text) = selects_hclen_length_short_refill {svc = svc} l ok a a_text gate_pc gate.running
+        (rw gate.stack state.frame.aligned) cursor end (gate.cursor ∙ state.cursor_reg) gate.limit
+        (omega (state.cursor_inside, state.input_limit)) (omega (short, state.input_limit)) in
+    (q, steps_app branch tail, retarget_loop s q (0x41aab0 # 64) tables done input bytes at index target previous word cursor count state
+        selected.pc selected.running (selected.stack ∙ gate.stack) (selected.mem ∙ gate.mem) (selected.index ∙ gate.index)
+        (selected.count ∙ gate.count) (selected.cursor ∙ gate.cursor) (selected.limit ∙ gate.limit) (selected.window ∙ gate.source), q_text)
+
+pub finishes_hclen_length_loop :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (tables : Bits 64) → (done input bytes : List ℕ) → (at index target previous : ℕ) → (word cursor : Bits 64) → (count : ℕ) →
+    HclenLengthLoop s loop_head tables done input bytes at index target previous word cursor count → index ≡ target →
+    (q : LinuxState) × Steps svc s q ×
+    HclenLengthLoop q (0x41af28 # 64) tables done input bytes at index target previous word cursor count × TextIntact l q
+finishes_hclen_length_loop {svc} l ok s text tables done input bytes at index target previous word cursor count state
+    complete =
+    let narrow = transfer_stack_size s s 3656 1928 omega state.frame refl (λ _. refl) in
+    let (q, branch, gate, q_text) = checks_hclen_length_loop {svc = svc} l ok s text state.location state.running narrow
+        index target state.index_inside state.target_bound state.index_reg state.target_slot in
+    let pc : q.pc ≡ 0x41af28 # 64 = rw ((ltb-eq-false_iff index target).1 (omega complete)) at gate.pc in
+    (q, branch, retarget_loop s q (0x41af28 # 64) tables done input bytes at index target previous word cursor count state
+        pc gate.running gate.stack gate.mem gate.index gate.count gate.cursor gate.limit gate.source, q_text)
+
+
+pub successful_codec_admits_hclen_symbol :
+    (ls input prior : List ℕ) → Code ls → (at index target : ℕ) → length prior ≡ index → index < target →
+    (answer : List ℕ × List ℕ) → lengths_after (words ls) target prior (ahead input at) ≡ some answer →
+    (symbol width count : ℕ) → symbol < 19 → At ls symbol width (num input at) →
+    (word : Bits 64) → Buffered input at (toNat word) count → 22 ≤ count → width + hclen_extra symbol ≤ count →
+    at + (width + hclen_extra symbol) ≤ length input * 8 →
+    AdmittedHclenWideSymbol input at index target symbol width
+unfolding Rattle.format.specs.Parser.if◌then◌else◌
+successful_codec_admits_hclen_symbol ls input prior code at index target prior_size unfinished answer success symbol width count
+    symbol_bound matched word buffered ample enough input_end =
+    let total = width + hclen_extra symbol in
+    let run = hclen_input_run input at symbol width in
+    let value = run_value symbol prior in
+    let extended = prior ++ replicate run value in
+    let run_eq = sym (hclen_run_matches_input input at count symbol width word enough buffered) ∙
+        hclen_run_field symbol width (hclen_extra symbol) word in
+    let model = a_run code input at target prior (omega (prior_size, unfinished))
+        symbol width total run buffered (ample, symbol_bound) matched refl run_eq in
+    let advance = model.read input_end in
+    let tag = eqb symbol 16 && eqb (length prior) 0 in
+    let valid_repeat : tag ≡ false =
+        by_cases tag (λ yes.
+            let reject : lengths_after (words ls) target prior (ahead input at) ≡ none = advance ∙ (rw yes refl) in
+            absurd (none-ne-some answer (sym reject ∙ success))) (λ no. no) in
+    let next : lengths_after (words ls) target prior (ahead input at) ≡ if_within (words ls) target extended (ahead input (at + total)) =
+        advance ∙ (rw valid_repeat refl) in
+    let room_ok = leb (length extended) target in
+    let fits : length extended ≤ target = by_cases room_ok
+        (λ yes. (leb-eq-true_iff (length extended) target).0 yes)
+        (λ no.
+            let reject : lengths_after (words ls) target prior (ahead input at) ≡ none = next ∙ (rw no refl) in
+            absurd (none-ne-some answer (sym reject ∙ success))) in
+    let grown = length-append prior (replicate run value) ∙
+        ap (λ n. n + length (replicate run value)) prior_size ∙ ap (λ n. index + n) (length-replicate run value) in
+    record {
+        valid_repeat = λ repeat_eq.
+            by_cases (eqb index 0)
+                (λ same.
+                    let yes_symbol = (eqb-eq-true_iff symbol 16).1 repeat_eq in
+                    let yes_index : eqb (length prior) 0 ≡ true = ap (λ n. eqb n 0) prior_size ∙ same in
+                    let impossible : tag ≡ true = rw (yes_symbol, yes_index) refl in
+                    absurd (std.Bool.false≢true (sym valid_repeat ∙ impossible)))
+                (λ nonzero. omega ((native.Bool.eqb-eq-false_iff index 0).0 nonzero));
+        room = omega (fits, grown);
+    }
+
+
+pub data HclenPrefixStop (cursor : Bits 64) (input_size index target : ℕ) : Bits 64 → Type 0 where
+    budget_stop : HclenPrefixStop cursor input_size index target loop_head
+    lengths_complete : index ≡ target → HclenPrefixStop cursor input_size index target (0x41af28 # 64)
+    short_window : index < target → input_size < toNat cursor + 8 →
+        HclenPrefixStop cursor input_size index target (0x41aab0 # 64)
+
+pub record WideHclenPrefix (q : LinuxState) (tables : Bits 64) (done input : List ℕ)
+    (initial_index fuel target : ℕ) (answer : List ℕ × List ℕ) : Type 0 where
+    pub pc : Bits 64
+    pub bytes : List ℕ
+    pub at : ℕ
+    pub filled : ℕ
+    pub previous : ℕ
+    pub word : Bits 64
+    pub cursor : Bits 64
+    pub count : ℕ
+    pub rounds : ℕ
+    pub budget_exhausted : pc ≡ loop_head → rounds ≡ fuel
+    pub rounds_bound : rounds ≤ fuel
+    pub advances : initial_index + rounds ≤ filled
+    pub stop : HclenPrefixStop cursor (length input) filled target pc
+    pub head : HclenLengthLoop q pc tables done input bytes at filled target previous word cursor count
+    pub codec : lengths_after (words (length_code done)) target (take filled bytes) (ahead input at) ≡ some answer
+
+
+pub runs_wide_hclen_length_prefix :
+    {svc : LinuxState → LinuxState → Type 0} → (fuel : ℕ) →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (tables : Bits 64) → (done input bytes : List ℕ) → (at index target previous : ℕ) →
+    (word cursor : Bits 64) → (count : ℕ) →
+    HclenLengthLoop s loop_head tables done input bytes at index target previous word cursor count →
+    (answer : List ℕ × List ℕ) → lengths_after (words (length_code done)) target (take index bytes) (ahead input at) ≡ some answer →
+    (q : LinuxState) × Steps svc s q × WideHclenPrefix q tables done input index fuel target answer × TextIntact l q
+unfolding BitVec.toNat BitVec.ofNat
+runs_wide_hclen_length_prefix {svc} zero l ok s text tables done input bytes at index target previous word cursor count head answer codec =
+    (s, stay s, record {
+        pc = loop_head; bytes = bytes; at = at; filled = index; previous = previous; word = word; cursor = cursor; count = count;
+        rounds = 0; budget_exhausted = λ _ . refl; rounds_bound = omega; advances = omega;
+        stop = HclenPrefixStop.budget_stop; head = head; codec = codec;
+    }, text)
+runs_wide_hclen_length_prefix {svc} (suc fuel) l ok s text tables done input bytes at index target previous word cursor count head answer codec =
+    by_cases (ltb index target)
+        (λ still.
+            let unfinished = (ltb-eq-true_iff index target).0 still in
+            by_cases (leb (toNat cursor + 8) (length input))
+                (λ wide.
+                    let enough = (leb-eq-true_iff (toNat cursor + 8) (length input)).0 wide in
+                    let prev = take index bytes in
+                    let prior_size = length-take_of_le index bytes (omega (head.output.size, head.target_bound, unfinished)) in
+                    let admits = λ (v n spare : ℕ) (valid : v < 19) (_ : n < 8) (hit : At (length_code done) v n (num input at))
+                        (w : Bits 64) (buffered : Buffered input at (toNat w) spare) (ample : 22 ≤ spare)
+                        (fits : n + hclen_extra v ≤ spare) (in_input : at + (n + hclen_extra v) ≤ length input * 8).
+                        successful_codec_admits_hclen_symbol (length_code done) input prev head.code at index target prior_size unfinished
+                            answer codec v n spare valid hit w buffered ample fits in_input in
+                    let (middle, step, newer, symbol, width, w, c, k, next, logical, m_text) =
+                        advances_wide_hclen_length_iteration {svc = svc} l ok s text tables done input bytes at index target previous
+                            word cursor count head unfinished enough admits in
+                    let n = width + hclen_extra symbol in
+                    let run = hclen_input_run input at symbol width in
+                    let (q, rest, result, q_text) = runs_wide_hclen_length_prefix {svc = svc} fuel l ok middle m_text tables done input newer
+                        (at + n) (index + run) target (run_value symbol prev) w c k next answer (sym logical.decoder_step ∙ codec) in
+                    (q, steps_app step rest, record {
+                        pc = result.pc; bytes = result.bytes; at = result.at; filled = result.filled;
+                        previous = result.previous; word = result.word; cursor = result.cursor; count = result.count;
+                        rounds = suc result.rounds; budget_exhausted = λ eq. ap suc (result.budget_exhausted eq); rounds_bound = omega result.rounds_bound;
+                        advances = omega (logical.nonempty, result.advances);
+                        stop = result.stop; head = result.head; codec = result.codec;
+                    }, q_text))
+                (λ short.
+                    let fits = (leb-eq-false_iff (toNat cursor + 8) (length input)).0 short in
+                    let (q, path, next, q_text) = hands_off_short_hclen_length_iteration {svc = svc} l ok s text tables done input bytes
+                        at index target previous word cursor count head unfinished fits in
+                    (q, path, record {
+                        pc = 0x41aab0 # 64; bytes = bytes; at = at; filled = index; previous = previous;
+                        word = word; cursor = cursor; count = count;
+                        rounds = 0; budget_exhausted = λ eq. absurd (omega (ap toNat eq)); rounds_bound = omega; advances = omega;
+                        stop = HclenPrefixStop.short_window unfinished fits; head = next; codec = codec;
+                    }, q_text)))
+        (λ complete.
+            let exact : index ≡ target = omega (head.index_inside, (ltb-eq-false_iff index target).0 complete) in
+            let (q, path, next, q_text) = finishes_hclen_length_loop {svc = svc} l ok s text tables done input bytes
+                at index target previous word cursor count head exact in
+            (q, path, record {
+                pc = 0x41af28 # 64; bytes = bytes; at = at; filled = index; previous = previous;
+                word = word; cursor = cursor; count = count;
+                rounds = 0; budget_exhausted = λ eq. absurd (omega (ap toNat eq)); rounds_bound = omega; advances = omega;
+                stop = HclenPrefixStop.lengths_complete exact; head = next; codec = codec;
+            }, q_text))
+
+
+pub runs_hclen_lengths_until_short_or_done :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (tables : Bits 64) → (done input bytes : List ℕ) → (at index target previous : ℕ) →
+    (word cursor : Bits 64) → (count : ℕ) →
+    HclenLengthLoop s loop_head tables done input bytes at index target previous word cursor count →
+    (answer : List ℕ × List ℕ) → lengths_after (words (length_code done)) target (take index bytes) (ahead input at) ≡ some answer →
+    (q : LinuxState) × Steps svc s q ×
+    (out : WideHclenPrefix q tables done input index (suc (target - index)) target answer) ×
+    (out.pc ≢ loop_head) × TextIntact l q
+runs_hclen_lengths_until_short_or_done {svc} l ok s text tables done input bytes at index target previous word cursor count range answer codec =
+    let (q, trace, out, q_text) = runs_wide_hclen_length_prefix {svc = svc}
+        (suc (target - index)) l ok s text tables done input bytes at index target previous word cursor count range answer codec in
+    (q, trace, out, λ eq. absurd (omega (out.budget_exhausted eq, out.advances, out.head.index_inside, range.index_inside)), q_text)
+
+pub enters_short_hclen_fill_last_from_loop :
+    {svc : LinuxState → LinuxState → Type 0} →
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (tables : Bits 64) → (done input bytes : List ℕ) → (at index target previous : ℕ) →
+    (word cursor source : Bits 64) → (count : ℕ) →
+    HclenLengthLoop s (0x41aab0 # 64) tables done input bytes at index target previous word cursor count →
+    Mem-read64 s.mem (s.sp + 136 # 64) ≡ source →
+    (q : LinuxState) × Steps svc s q × HclenLengthShortCall s q source (s.regs (22 # 5)) word (count # 64) cursor × TextIntact l q
+enters_short_hclen_fill_last_from_loop {svc} l ok s text tables done input bytes at index target previous word cursor source count state saved =
+    let frame = transfer_stack_size s s 3656 2000 omega state.frame refl (λ _. refl) in
+    calls_hclen_length_short_refill {svc = svc} l ok s text state.location state.running frame source (s.regs (22 # 5)) word
+        (count # 64) cursor saved refl state.reservoir state.count_reg state.cursor_reg

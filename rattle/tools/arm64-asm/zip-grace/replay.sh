@@ -914,6 +914,22 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenRunResolve.hclen_run_matches_input \
     --show ZipGraceChecksumBlock.DynamicHclenFirstWide.fills_and_reads_first_dynamic_hclen_wide_with_frame \
     --show ZipGraceChecksumBlock.DynamicHclenFirstWide.fills_and_checks_first_dynamic_hclen_wide_run \
+    --show ZipGraceChecksumBlock.DynamicHclenRunConsume.consumes_hclen_length_run \
+    --show ZipGraceChecksumBlock.DynamicHclenPatternInit.prepares_hclen_run_pattern \
+    --show ZipGraceChecksumBlock.DynamicHclenPatternTag.selects_hclen_run_pattern \
+    --show ZipGraceChecksumBlock.DynamicHclenRunWrite.writes_hclen_run_and_advances \
+    --show ZipGraceChecksumBlock.DynamicHclenRunCommit.commits_hclen_length_run \
+    --show ZipGraceChecksumBlock.DynamicHclenRunCodec.writes_codec_hclen_run \
+    --show ZipGraceChecksumBlock.DynamicHclenLoopGate.checks_hclen_length_loop \
+    --show ZipGraceChecksumBlock.DynamicHclenRunGuard.checks_later_hclen_run \
+    --show ZipGraceChecksumBlock.DynamicHclenRunResolve.accepts_resolved_wide_hclen_run \
+    --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.advances_wide_hclen_length_iteration \
+    --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.successful_codec_admits_hclen_symbol \
+    --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.hands_off_short_hclen_length_iteration \
+    --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.finishes_hclen_length_loop \
+    --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.runs_wide_hclen_length_prefix \
+    --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.runs_hclen_lengths_until_short_or_done \
+    --show ZipGraceChecksumBlock.DynamicHclenLengthLoop.enters_short_hclen_fill_last_from_loop \
     --show ZipGraceChecksumBlock.DynamicHclenRows.widening_preserves_hclen_rows \
     --show ZipGraceChecksumBlock.DynamicHclenRows.writing_hclen_symbol_extends_rows \
     --show ZipGraceChecksumBlock.DynamicHclenRows.hclen_ranges_empty_after_seven \
@@ -1252,6 +1268,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceTls.tls_bss_cells \
     --show ZipGraceChecksumBlock.MixedColdPageLaunch.reached_output_takes_page \
     --show ZipGraceChecksumBlock.MixedColdPageLaunch.launch_queues_cold_output \
+    --show ZipGraceChecksumBlock.MixedColdAllocatorReturn.cold_refill_returns_first_output \
+    --show ZipGraceChecksumBlock.MixedColdFullOutput.launch_reaches_decoder_with_cold_output \
+    --show ZipGraceChecksumBlock.MixedColdOutputReturn.returns_zeroed_cold_output \
+    --show ZipGraceChecksumBlock.MixedColdDecoderCaller.restores_cold_decoder_caller \
+    --show ZipGraceChecksumBlock.MixedColdFallbackWords.cold_refill_restores_output_fallback \
+    --show ZipGraceChecksumBlock.MixedColdTlsReturn.cold_tls_installs_arena_and_returns_output \
     --show ZipGraceChecksumBlock.MixedColdConstructorLaunch.launch_reaches_cold_refill \
     --show ZipGraceChecksumBlock.FixedMediumBlockRefill.allocates_first_block_from_constructed_page_for \
     --show ZipGraceChecksumBlock.MixedColdLaunch.launch_classifies_cold_output \

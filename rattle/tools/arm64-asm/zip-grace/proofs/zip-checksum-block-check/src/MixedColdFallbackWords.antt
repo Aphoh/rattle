@@ -1,0 +1,213 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Reconstruct fallback and output-caller slots from the actual cold launch.
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read16, Mem-read32, Mem-read64, Perm-rw, cellPerm, vmMetaUnit
+from AArch64.Proofs.Mem use Outside, add_add
+from Prim.Native.Nat use ℕ, ◌^◌, ◌%◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.FixedFallbackTls use WritableTls
+from ZipGraceChecksumBlock.FixedMediumEpilogue use SavedMediumRegs, fallback_to, output_allocation
+from ZipGraceChecksumBlock.FixedMediumMmap use mapped_bytes
+from ZipGraceChecksumBlock.FixedMediumInstall use transfer_stack_size
+from ZipGraceChecksumBlock.MixedColdAllocatorReturn use ColdAllocatedBlock
+from ZipGraceChecksumBlock.MixedColdLaunch use InputSpan, ProtectedInput, move_kept_input
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceChecksumBlock.MixedColdArenaEntry use OutputFallbackWords
+from ZipGraceChecksumBlock.MixedColdConstructorLaunch use ColdRefillAt
+from ZipGraceChecksumBlock.TableInlineCopies use zero_word
+from ZipGraceHeapMapAny.Placement use writable_was_used
+
+pub record OutputTlsCells (s : LinuxState) (base : Bits 64) : Type 0 where
+    pub tp : s.tpidrEl0 ≡ 0x47eff0 # 64
+    pub cells : (i : ℕ) → i < 70 → s.mem.cells (0x47eff0 # 64 + i # 64) ≡ some (some (Perm-rw, tt), 0 # 8)
+    pub apart : (i : ℕ) → i < 70 → Outside base mapped_bytes (0x47eff0 # 64 + i # 64)
+
+pub cold_refill_tls_cells :
+    (l : Launch) → (s : LinuxState) → (base : Bits 64) → ColdRefillAt l s base → OutputTlsCells s base
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-perm cellPerm
+cold_refill_tls_cells l s base r =
+    let context = r.context in
+    let first = context.first in
+    let words = context.at.0.1 in
+    let room = first.prefix.root_room in
+    let roof = BitVec.toNat_lt context.root.sp in
+    let pos = ap toNat (first.miss.stack ∙ first.class.stack ∙ first.initial.stack ∙ first.prefix.sp) in
+    let keep = λ (i : ℕ) (small : i < 70).
+        let b = 0x47eff0 # 64 + i # 64 in
+        let mapped = first.preserved b (grind only (small, room, roof)) (grind only small) (grind only small)
+            (ap cellPerm (words.tls i small)) in
+        let before = context.prepared.protected b (grind only (small, pos, room, roof)) mapped.1 ∙ mapped.0 ∙ words.tls i small in
+        let after = r.low_cells b (grind only small) mapped.1 (grind only small) (ap cellPerm before) in
+        let pair : (s.mem.cells b ≡ some (some (Perm-rw, tt), 0 # 8)) × Outside base mapped_bytes b =
+            (after.0 ∙ before, after.1) in pair in
+    record {
+        tp = r.returned.tp ∙ context.tp;
+        cells = λ i small. (keep i small).0;
+        apart = λ i small. (keep i small).1;
+    }
+
+pub output_tls_words :
+    (s : LinuxState) → (base : Bits 64) → OutputTlsCells s base →
+    WritableTls s 70 × (Mem-read64 s.mem (s.tpidrEl0 + 16 # 64) ≡ 0 # 64) ×
+    (Mem-read32 s.mem (s.tpidrEl0 + 64 # 64) ≡ 0 # 32) × (Mem-read16 s.mem (s.tpidrEl0 + 68 # 64) ≡ 0 # 16)
+unfolding Mem-perm cellPerm Mem-read8 Mem-read32 Mem-read16 BitVec.append BitVec.toNat BitVec.ofNat BitVec.add
+output_tls_words s base tls =
+    let byte : (off i : ℕ) → off + i < 70 → Mem-read8 s.mem (s.tpidrEl0 + off # 64 + i # 64) ≡ 0 # 8 =
+        λ off i small. rw (tls.tp, add_add (0x47eff0 # 64) off i, tls.cells (off + i) small) refl in
+    (record {
+        above = rw tls.tp omega; below = rw tls.tp omega;
+        writable = λ i small. rw tls.tp (ap cellPerm (tls.cells i small));
+    }, zero_word s (s.tpidrEl0 + 16 # 64) (λ i small. byte 16 i (omega small)),
+       rw (byte 64 0 omega, byte 64 1 omega, byte 64 2 omega, byte 64 3 omega) refl,
+       rw (byte 68 0 omega, byte 68 1 omega) refl)
+
+pub move_output_words :
+    (origin s q : LinuxState) → (frame : Bits 64) → OutputFallbackWords origin s frame →
+    ((i : ℕ) → 112 ≤ i → i < 208 → q.mem.cells (frame + i # 64) ≡ s.mem.cells (frame + i # 64)) →
+    OutputFallbackWords origin q frame
+move_output_words origin s q frame saved same =
+    let word = λ (off : ℕ) (lo : 112 ≤ off) (hi : off + 8 ≤ 208).
+        read64_agree q.mem s.mem (frame + off # 64) (λ i small.
+            ap q.mem.cells (add_add frame off i) ∙ same (off + i) (omega lo) (omega (hi, small)) ∙
+                ap s.mem.cells (sym (add_add frame off i))) in
+    record {
+        saves19 = word 176 omega omega ∙ saved.saves19; saves20 = word 184 omega omega ∙ saved.saves20;
+        saves21 = word 160 omega omega ∙ saved.saves21; saves22 = word 168 omega omega ∙ saved.saves22;
+        saves23 = word 144 omega omega ∙ saved.saves23; saves24 = word 152 omega omega ∙ saved.saves24;
+        saves25 = word 128 omega omega ∙ saved.saves25; saves26 = word 136 omega omega ∙ saved.saves26;
+        saves27 = word 112 omega omega ∙ saved.saves27; saves29 = word 192 omega omega ∙ saved.saves29;
+        link = word 200 omega omega ∙ saved.link;
+    }
+
+pub record OutputCallSaved (entry q : LinuxState) (saved : SavedMediumRegs (fallback_to output_allocation) q) : Type 0 where
+    pub x19 : saved.x19 ≡ entry.regs (19 # 5)
+    pub x20 : saved.x20 ≡ entry.regs (20 # 5)
+    pub x21 : saved.x21 ≡ entry.regs (21 # 5)
+    pub x22 : saved.x22 ≡ entry.regs (22 # 5)
+    pub x23 : saved.x23 ≡ entry.regs (23 # 5)
+    pub x24 : saved.x24 ≡ entry.regs (24 # 5)
+    pub x25 : saved.x25 ≡ entry.regs (25 # 5)
+    pub x26 : saved.x26 ≡ entry.regs (26 # 5)
+    pub x27 : saved.x27 ≡ entry.regs (27 # 5)
+    pub x29 : saved.x29 ≡ entry.regs (29 # 5)
+
+pub record RestoredOutputFallback (l : Launch) (s q : LinuxState) (base : Bits 64) (r : ColdRefillAt l s base) : Type 0 where
+    pub stack : InitStack q 208
+    pub extended : InitStack q 704
+    pub sp : q.sp ≡ r.context.first.mapper.sp
+    pub guard : q.regs (28 # 5) ≡ r.context.root.regs (28 # 5)
+    pub saved : SavedMediumRegs (fallback_to output_allocation) q
+    pub original : OutputCallSaved r.context.first.prefix.fallback q saved
+    pub x26 : q.regs (26 # 5) ≡ r.context.arena
+    pub tp : q.tpidrEl0 ≡ 0x47eff0 # 64
+    pub tls : WritableTls q 70
+    pub zero : OutputTlsCells q base
+    pub old_head : Mem-read64 q.mem (q.tpidrEl0 + 16 # 64) ≡ 0 # 64
+    pub registration : Mem-read32 q.mem (q.tpidrEl0 + 64 # 64) ≡ 0 # 32
+    pub flags : Mem-read16 q.mem (q.tpidrEl0 + 68 # 64) ≡ 0 # 16
+    pub caller : (i : ℕ) → 208 ≤ i → i < 704 →
+        q.mem.cells (q.sp + i # 64) ≡ r.context.first.prefix.fallback.mem.cells (q.sp + i # 64)
+    pub live : ProtectedInput r.context.root q r.context.at.0.0.3 r.context.arena
+    pub away : InputSpan r.context.at.0.0.3 (Outside base mapped_bytes)
+
+pub cold_refill_restores_output_fallback :
+    (l : Launch) → (s q : LinuxState) → (base : Bits 64) → (r : ColdRefillAt l s base) →
+    ColdAllocatedBlock s q base r.saved → RestoredOutputFallback l s q base r
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub Mem-perm cellPerm
+cold_refill_restores_output_fallback l s q base r done =
+    let context = r.context in
+    let root = context.root in
+    let first = context.first in
+    let prefix = first.prefix in
+    let u = first.mapper in
+    let entry = prefix.fallback in
+    let stack = context.at.0.0.4.stack in
+    let roof = BitVec.toNat_lt root.sp in
+    let room = prefix.root_room in
+    let position = ap toNat prefix.sp in
+    let after = first.miss.stack ∙ first.class.stack ∙ first.initial.stack in
+    let esp = ap toNat after in
+    let psp = ap toNat context.prepared.stack in
+    let ssp = ap toNat r.returned.stack in
+    let sp : q.sp ≡ u.sp = done.sp ∙ BitVec.ext _ _ (grind only (position, roof, room, esp, psp, ssp)) in
+    let qsp = ap toNat sp in
+    let x29 = done.fp ∙ sym r.saved.saves29 ∙ r.words.save29 ∙ first.miss.fp ∙ first.class.fp ∙ first.initial.fp in
+    let x26 = done.x26 ∙ sym r.saved.saves26 ∙ r.words.save26 ∙ first.miss.arena in
+    let backing = λ (i : ℕ) (small : i < 704).
+        let b = u.sp + i # 64 in
+        let address : b ≡ root.sp - 6128 # 64 + (5424 + i) # 64 =
+            BitVec.ext _ _ (grind only (small, position, room, roof)) in
+        let writable = prefix.permissions b ∙ ap (Mem-perm root.mem) address ∙ stack.writable (5424 + i) (omega small) in
+        let previous = first.initial.protected b
+            (grind only (small, position, room, roof)) (grind only (small, position, room, roof))
+            (grind only (small, position, room, roof)) (writable_was_used u b writable) in
+        let prior = context.prepared.caller_cells b (grind only (small, position, room, roof, esp)) ∙
+            ap (λ m. m.cells b) first.miss.mem in
+        let prior_rw = ap cellPerm prior ∙ first.class.permissions b ∙ ap cellPerm previous.0 ∙ writable in
+        let final = done.caller_cells b (grind only (small, position, room, roof, esp, psp, ssp)) ∙
+            r.cells b (grind only (small, position, room, roof, esp, psp)) prior_rw in
+        let result : (Mem-perm q.mem b ≡ some Perm-rw) × (16 ≤ i → q.mem.cells b ≡ u.mem.cells b) =
+            (ap cellPerm final ∙ prior_rw, λ lo. final ∙ prior ∙ first.class.outside b
+                (grind only (small, lo, position, room, roof, ap toNat first.initial.stack)) ∙ previous.0) in result in
+    let extended : InitStack q 704 = record {
+        aligned = rw sp prefix.saved_stack.aligned;
+        room = rw sp prefix.saved_stack.room;
+        roof = grind only (position, room, roof, qsp);
+        writable = λ i small. ap (λ a. Mem-perm q.mem (a + i # 64)) sp ∙ (backing i small).0;
+    } in
+    let words = move_output_words entry u q u.sp (prefix.entry.saved_regs prefix.called.link)
+        (λ i lo hi. (backing i (omega hi)).1 (omega lo)) in
+    let slot = λ (off : ℕ). ap (λ a. Mem-read64 q.mem (a + off # 64)) sp in
+    let saved : SavedMediumRegs (fallback_to output_allocation) q = record {
+        frame_pointer = x29 ∙ prefix.entry.frame_pointer ∙ ap (λ a. a + 192 # 64) (sym sp);
+        x19 = entry.regs (19 # 5); saves19 = slot 176 ∙ words.saves19;
+        x20 = entry.regs (20 # 5); saves20 = slot 184 ∙ words.saves20;
+        x21 = entry.regs (21 # 5); saves21 = slot 160 ∙ words.saves21;
+        x22 = entry.regs (22 # 5); saves22 = slot 168 ∙ words.saves22;
+        x23 = entry.regs (23 # 5); saves23 = slot 144 ∙ words.saves23;
+        x24 = entry.regs (24 # 5); saves24 = slot 152 ∙ words.saves24;
+        x25 = entry.regs (25 # 5); saves25 = slot 128 ∙ words.saves25;
+        x26 = entry.regs (26 # 5); saves26 = slot 136 ∙ words.saves26;
+        x27 = entry.regs (27 # 5); saves27 = slot 112 ∙ words.saves27;
+        x29 = entry.regs (29 # 5); saves29 = slot 192 ∙ words.saves29;
+        link = slot 200 ∙ words.link;
+    } in
+    let tls = cold_refill_tls_cells l s base r in
+    let outside = λ (b : Bits 64) (away : Outside (root.sp - 6128 # 64) 6128 b) (far : Outside base mapped_bytes b).
+        let bound = BitVec.toNat_lt b in
+        done.outside b (grind only (position, room, roof, esp, psp, ssp, bound, away))
+            (grind only (bound, r.high, far)) (grind only (bound, r.high, far)) in
+    let zero : OutputTlsCells q base = record {
+        tp = done.tp ∙ tls.tp;
+        cells = λ i small. outside (0x47eff0 # 64 + i # 64) (grind only (small, room, roof)) (tls.apart i small) ∙ tls.cells i small;
+        apart = tls.apart;
+    } in
+    let (tls_ready, head, registration, flags) = output_tls_words q base zero in
+    let away = r.live.away in
+    let input = move_kept_input s q context.at.0.0.3 r.live.live (record {
+        header = λ i small. outside _ (away.header i small).0 (r.away.header i small);
+        wire = λ i small. outside _ (away.wire i small).0 (r.away.wire i small);
+        kept = λ i small. outside _ (away.kept i small).0 (r.away.kept i small);
+    }) in
+    record {
+        stack = transfer_stack_size q q 704 208 omega extended refl (λ _. refl);
+        extended = extended; sp = sp;
+        guard = done.guard ∙ r.guard ∙ context.prepared.limit ∙ first.miss.guard ∙ first.class.guard ∙ first.initial.guard ∙ prefix.guard;
+        saved = saved; original = record {
+            x19 = refl; x20 = refl; x21 = refl; x22 = refl; x23 = refl; x24 = refl; x25 = refl; x26 = refl; x27 = refl; x29 = refl;
+        };
+        x26 = x26; tp = zero.tp; tls = tls_ready; zero = zero; old_head = head; registration = registration; flags = flags;
+        caller = λ i lo hi.
+            let b = u.sp + i # 64 in
+            let addr = ap (λ a. a + i # 64) sp in
+            ap q.mem.cells addr ∙ (backing i hi).1 (omega lo) ∙
+             prefix.entry.outside b (grind only (lo, hi, room, roof, position, ap toNat prefix.entry.stack, ap toNat prefix.called.sp)) ∙
+             ap entry.mem.cells (sym addr);
+        live = record { live = input; away = away; }; away = r.away;
+    }

@@ -378,14 +378,26 @@ ANTT
             printf '%s\n' "pub mod MixedOutputReleaseRoute" >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedOutputReleaseRoute use mixed_quiet_output_releases' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedOutputReleaseRoute.mixed_quiet_output_releases
+            cp "$checker/fill-last/MixedPreCopyExitGeometry.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedPreCopyExitGeometry" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedPreCopyExitGeometry use mixed_precopy_exit_state' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedPreCopyExitGeometry.mixed_precopy_exit_state
             cp "$checker/fill-last/MixedWarmToExit.antt" "$project/src/"
             printf '%s\n' "pub mod MixedWarmToExit" >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmToExit use warm_saved_table_exits_mixed_fixture' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedWarmToExit.warm_saved_table_exits_mixed_fixture
+            cp "$checker/fill-last/MixedWarmUnlinkExit.antt" "$project/src/"
+            printf '%s\n' "pub mod MixedWarmUnlinkExit" >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmUnlinkExit use warm_unlink_exits_mixed_fixture' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedWarmUnlinkExit.warm_unlink_exits_mixed_fixture
             cp "$checker/fill-last/MixedLaunchSerial.antt" "$project/src/"
             printf '\npub mod MixedLaunchSerial\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedLaunchSerial use serial_mixed_launch_through_input' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedLaunchSerial.serial_mixed_launch_through_input
+            cp "$checker/fill-last/MixedColdOutputSerial.antt" "$project/src/"
+            printf '\npub mod MixedColdOutputSerial\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedColdOutputSerial use serial_launch_reaches_decoder_with_cold_output' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedColdOutputSerial.serial_launch_reaches_decoder_with_cold_output
             cp "$checker/fill-last/MixedWarmConstructorAdapter.antt" "$project/src/"
             printf '\npub mod MixedWarmConstructorAdapter\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmConstructorAdapter use warm_saved_table_enters_first_mixed_symbols, warm_saved_table_commits_first_literal' >> "$project/src/CheckerAudit.antt"

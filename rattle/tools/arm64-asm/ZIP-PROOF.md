@@ -1533,3 +1533,34 @@ Both pinned kernels checked 122,933 items with 1,202 named axiom-free
 audits in the integrated replay. The optional replay checked 107,603
 items with 74 named axiom-free audits. Both replays used the fixed ELF
 from the Grace acceptance receipt.
+
+The launch proof for the mixed fixture now reaches the decoder at
+0x4189a4 with the actual successful output allocator result and the
+original pointer, 17-byte input and 17,544-byte capacity. It checks the
+first block pop, restored allocator ABI, initial TLS destructor
+registration and cached arena pointer, linked vector fill and rt_f11
+two-word return. The result carries the zeroed output, input header and
+held slot, exact guard and thread pointer, and memory preservation
+outside the explicit refill, stack, TLS and output writes. The optional
+replay derives one registered actor and excludes successful spawn along
+this launch-to-return witness, including its modeled startup-trap
+alternative.
+
+The optional warm suffix now starts from the actual queue unlink at
+0x425c44 and checks the first literal, stored block, trailer, stdout and
+all three releases. Its typed resource premises describe the actual
+reached frame and quiet page/output cleanup. Host stdout responses
+determine the final status. The launch proof and warm suffix meet
+through a separate warm entry proof and its backing obligations.
+
+The dynamic HCLEN proof now executes successive wide table lookups and
+length writes, preserving the upstream successful codec result, decoded
+prefix, zero tail, cursor and reservoir. It reaches either the lengths
+completion at 0x41af28 or the short-refill branch at 0x41aab0. The latter
+cut checks the linked call to fill_last. The short refill's native
+return-to-loop proof is separate.
+
+The integrated replay accepted 123,924 items and 1,224 named axiom-free
+audits in both pinned kernels. The optional replay accepted 108,757
+items and 77 named axiom-free audits. Both used the same fixed ELF as
+the native Grace receipt.

@@ -57,7 +57,8 @@ project(
     rattle / "third_party/adler2/checksum/specs", ["Lib.antt", "Labels.antt"],
 )
 lemma_modules = ["Base", "Buffer", "Num", "BitLaws", "LittleEndian", "Chained", "Words",
-                 "Stored", "Readers", "HuffmanLaws", "Paste", "Turn", "Counts", "Limits", "Look", "TableLaws", "Same", "SameFrames", "Monad", "Kraft"]
+                 "Stored", "Readers", "HuffmanLaws", "Paste", "Turn", "Counts", "Limits", "Look", "TableLaws", "Same", "SameFrames", "Monad", "Kraft",
+                 "Fuel", "HeaderLaws", "Steps", "Header"]
 chained = ["Bits", "Deflate", "Huffman", "Frames"]
 project(
     "lemmas", "Rattle.lemmas.specs", format_mount | {"Rattle.format.types": "../format-types"}, rattle / "examples/zlib/lemmas/specs",
@@ -81,9 +82,25 @@ for kind in ("length", "distance"):
     )
 table_laws.write_text(laws, encoding="utf-8")
 
+# The pinned header proof's ORDER is exposed by the generated format types.
+header = dest / "lemmas/src/Header.antt"
+header_source = header.read_text(encoding="utf-8")
+unfolding = "unfolding length_code\nlength_code-snoc"
+if header_source.count(unfolding) != 1:
+    raise ValueError("unrecognized upstream length_code unfolding")
+header.write_text(header_source.replace(
+    unfolding, "unfolding length_code Rattle.format.types.tables-LENGTH_CODE_ORDER\nlength_code-snoc"
+), encoding="utf-8")
+
 (dest / "lemmas/src/Chained.antt").write_text("".join(f"pub mod {name}\n" for name in chained), encoding="utf-8")
 project(
     "proofs", "Rattle.checksum.crate.proofs",
     format_mount | {"Rattle.checksum.specs": "../checksum", "Rattle.lemmas.specs": "../lemmas"},
     rattle / "third_party/adler2/checksum/proofs", ["Sums.antt"], "pub mod Sums\n",
+)
+
+project(
+    "inflate-header", "Rattle.inflate.proofs.Lemmas",
+    format_mount | {"Rattle.common.specs": "../common-runs", "Rattle.lemmas.specs": "../lemmas"},
+    rattle / "examples/zlib/inflate/proofs/Lemmas", ["Header.antt"], "pub mod Header\n",
 )
