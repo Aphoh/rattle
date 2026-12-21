@@ -1661,27 +1661,45 @@ different register allocation or stack placement and replay it without
 editing program lemmas. Keep the exact Grace ELF, its fixture results,
 and both-kernel replay as a separate, fixed regression.
 
-## Shared transfer adapter and decoder state
+## Shared stdin exchange and exact mixed trace
 
-The ARM64 blocking-transfer entry uses the shared request sequence
-at the host's page geometry. Its existing 4 KiB entry points use the
-same implementation. The shared process proof also exposes that a
-thread-creation service needs a reachable MIR spawn before Linux
-answers the request.
+The fixed ELF's first stdin request enters the existing shared Linux
+`read` service. The native and shared return paths write the same
+bytes for a selected successful reply of at most 262,144 bytes. The
+linked proof uses the incoming process match, the host's SVC bytes and
+service binding, and the shared Linux read row. Both kernels accepted
+83,636 items and three named axiom-free audits for this exchange.
+The return adapter also reestablishes the shared process match at
+`0x4383b8` with the incoming shared history and read-row binding.
+Its generic return proof handles successful and errno replies.
+Both kernels accepted 83,651 items and two named axiom-free audits
+for the return and linked match.
 
-The mixed proof now obtains the main caller's input pointer, input
-capacity, and saved link from the actual ELF's writes and proves
-their preservation through cold allocation. The footer and stdout
-route preserve the thread pointer, removing the remaining output
-cleanup callback. The caller's frame-pointer relation and the
-pre-copy allocator and input-release facts remain explicit.
+The selected mixed run now excludes both successful and refused clone
+events from original launch to process exit, including its modeled
+startup-trap branch. The proof checks the allocator system calls,
+blocked writes and their replies, and both buffer releases using the
+actual process trace. Both kernels accepted 111,830 items in the
+focused audit. The theorem retains the stack and mapping premises,
+stdout host, the saved main frame pointer, and reached pre-copy
+allocator and input-release facts. It covers this selected execution.
 
-The dynamic builder scans the actual decoded literal and distance
-length arrays and matches all 16 native histogram bins to the
-codec's counts. A separate proof checks the linked table return
-through the symbol decoder entry, given the populated tables.
-Connecting every table build to that return remains open.
+The native dynamic table proof checks the cumulative counts and
+`first[16]` store. It follows the real conditional branch to the
+sort entry at `0x41f8ec` or the overflow path at `0x41faa8`.
+The decoded and HCLEN paths share one cumulative invariant. Both
+kernels accepted the cumulative and branch audits.
 
-Both kernels accepted all 125,912 items in the integrated check and
-28 named axiom-free audits of the changed roots. The optional mixed
-execution accepted 111,660 items and 104 named axiom-free audits.
+The same frozen ELF passed another native Grace run on December 21,
+including 14 boundary and I/O cases, the mixed execution's input,
+and a 524,237-byte output. [Grace replay](zip-grace/fixture/grace-fixed-elf-20261221.log)
+
+The fixed ELF's first anonymous mapping now enters the shared Linux mmap
+service at 64 KiB. The adapter checks successful and refused replies
+against the same mapping contract used by the process proof. It starts
+from an incoming process match and assumes the host code map binds the
+linked SVC site. [First mmap replay](zip-grace/fixture/grace-first-mmap-shared-replay.log)
+
+The integrated replay checked 126,000 items in both kernels and audited
+16 changed proof roots with no axioms. The optional mixed-process
+replay checked 111,857 items and audited 105 roots with no axioms.

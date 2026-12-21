@@ -35,6 +35,10 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/allocator-symbolic-arithmetic.pa
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-transfer-page-geometry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-transfer-host-only.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-thread-service.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-request.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-shared-read-reply.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-read-rematch.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-anonymous-map-service.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -821,9 +825,18 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicCumulativePrefix.extends_dynamic_cumulative_prefix \
     --show ZipGraceChecksumBlock.DynamicCumulativePrefix.counts_dynamic_cumulative_prefix \
     --show ZipGraceChecksumBlock.DynamicCumulativeRun.finishes_dynamic_cumulative_scan \
+    --show ZipGraceChecksumBlock.DynamicCumulativeMath.canonical_limit_word_for_slice \
+    --show ZipGraceChecksumBlock.DynamicCanonicalSeed.seeds_canonical_counts \
+    --show ZipGraceChecksumBlock.DynamicCumulativePrefix.extends_cumulative_prefix \
+    --show ZipGraceChecksumBlock.DynamicCumulativePrefix.counts_cumulative_prefix \
+    --show ZipGraceChecksumBlock.DynamicCumulativeRun.completes_cumulative_prefix \
+    --show ZipGraceChecksumBlock.DecodedCumulativeRun.seeds_decoded_cumulative_prefix \
+    --show ZipGraceChecksumBlock.DecodedCumulativeRun.finishes_decoded_cumulative_scan \
     --show ZipGraceChecksumBlock.FixedCodeSumExit.stores_last_range \
     --show ZipGraceChecksumBlock.DynamicSortSpaceGuard.tests_dynamic_code_space \
     --show ZipGraceChecksumBlock.DynamicSortBoundary.prepares_dynamic_sort_boundary \
+    --show ZipGraceChecksumBlock.DynamicSortBoundary.prepares_sort_boundary \
+    --show ZipGraceChecksumBlock.DecodedCumulativeEndpoint.branches_after_decoded_cumulative_scan \
     --show ZipGraceChecksumBlock.DynamicSortGuard.tests_dynamic_sort_guard \
     --show ZipGraceChecksumBlock.DynamicSortRead.reads_dynamic_sort_symbol \
     --show ZipGraceChecksumBlock.FixedCodeSortPosition.loads_sort_position \
@@ -1346,6 +1359,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show Arm64Refinement.A64Bridge.ask_steps_at \
     --show Arm64Refinement.A64Bridge.thread_put_at \
     --show RattleThreads.Runs.admitted_thread_service_requires_spawn \
+    --show ZipGraceHeapMapFrame.SharedFirstRead.grace_first_read_shared_request \
+    --show ZipGraceHeapMapFrame.SharedFirstReadReply.grace_first_read_shared_exchange \
+    --show Arm64Refinement.A64Plain.read_return_at \
+    --show ZipGraceHeapMapFrame.SharedFirstReadMatched.grace_first_read_preserves_shared_match \
+    --show ZipGraceMapSuccessBridge.SharedMmap.first_mmap_admits_shared_service \
+    --show ZipGraceMapSuccessBridge.SharedMmap.first_mmap_shared_success \
+    --show ZipGraceMapSuccessBridge.SharedMmap.first_mmap_shared_refusal \
     --show ZipGraceHeapMapFrame.DecoderBudget.from_main_reserving_in_stack \
     --show ZipGraceHeapMapAny.Path.arbitrary_map_body_returns_stack_outside_scratch \
     --show ZipGraceReadArgs.Decode.enters_decoder_with_saved_input \

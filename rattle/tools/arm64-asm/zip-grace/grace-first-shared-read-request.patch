@@ -1,0 +1,150 @@
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/A64SysRead.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/A64SysRead.antt
+@@ -2,12 +2,13 @@
+ -- The shared Linux read row and its AArch64 register convention.
+ from native.Bool use eqb
+ from Prim.Native.Nat use ℕ, ◌*◌, ◌%◌, ◌<◌, ◌^◌
+-from Arm64Refinement.A64Kernel use checked_call, has_code, reg, service_at, x86_number
++from Arm64Refinement.A64Kernel use checked_call, has_code, reg, service_at, service_at_with_mapping, x86_number
+ from Arm64Refinement.A64SysWrite use cond_some
+ from Arm64Refinement.MultiLinux use read_request
+ from Arm64Refinement.Convention use in_register, narrowed, routine_registers
+ from RattleCallTable.Abi.Sysno use Sysno, number
+ use RattleCallTable.Linux.External.Signature as Model
++from RattleBehavior.Budget use MappingBudget, mapping_4k
+ from RattleLinux.Row use Row, row
+ from Rattle.linux.specs.Lemmas.Operands use
+     filling, find_transfer, has_its_forms, is_clear, itself, may_ask, narrow, transfer_with, wide
+@@ -53,6 +54,17 @@
+         rw (has_its_forms read_row) refl in
+     cond_some _ _ _ (sym lends ∙ found)
+ 
++pub read_service_at : (mapping : MappingBudget) → (image : RattleFunction.Processor.Image) {loaded writable : ℕ → Bool}
++    (registers : Arm64Refinement.Processor.Registers)
++    → has_code image (Bits.toNat registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
++    → eqb (Bits.toNat registers.pc % 4) 0 ≡ true
++    → reg registers 8 ≡ 63
++    → reg registers 0 ≡ 0
++    → service_at_with_mapping mapping image loaded writable registers ≡ some (finds_transfer (find_transfer itself read_row (reg registers)))
++unfolding service_at_with_mapping
++read_service_at mapping image registers svc aligned nr fd0 =
++    rw (aligned, svc, nr, read_number) (rw (fd0, fd0) refl)
++
+ pub read_service : (image : RattleFunction.Processor.Image) {loaded writable : ℕ → Bool}
+     (registers : Arm64Refinement.Processor.Registers)
+     → has_code image (Bits.toNat registers.pc) [ 0x01, 0x00, 0x00, 0xd4 ] ≡ true
+@@ -61,8 +73,7 @@
+     → reg registers 0 ≡ 0
+     → service_at image loaded writable registers ≡ some (finds_transfer (find_transfer itself read_row (reg registers)))
+ unfolding service_at
+-read_service image registers svc aligned nr fd0 =
+-    rw (aligned, svc, nr, read_number) (rw (fd0, fd0) refl)
++read_service = read_service_at mapping_4k
+ 
+ -- A served AArch64 read uses the shared transfer and is restricted to stdin.
+ pub read_call : (image : RattleFunction.Processor.Image) (loaded writable : ℕ → Bool)
+--- a/rattle/tools/arm64-asm/proofs/zip-heap-map-frame-check/src/Lib.antt
++++ b/rattle/tools/arm64-asm/proofs/zip-heap-map-frame-check/src/Lib.antt
+@@ -2,6 +2,7 @@
+ pub mod Platform
+ pub mod LaunchPath
+ pub mod ReadPath
++pub mod SharedFirstRead
+ pub mod RepeatPath
+ pub mod ShortInputLaunch
+ pub mod DecoderBudget
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/zip-heap-map-frame-check/src/SharedFirstRead.antt
+@@ -0,0 +1,92 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- The linked first stdin request starts the same transfer on the shared machine.
++from AArch64.Linux.Abi use k64, sys_read, sys_write
++from AArch64.Linux.Load use Launch
++from AArch64.Linux.Process use LinuxState, x
++from AArch64.Linux.Threads use InCall, KernelEvent, ProcStep, callEvent, callSent, ev_read_call,
++    mainThreadWith, singleProcWith, threadAt, threadCpu, tx, updateThread
++from AArch64.State use Running
++from Arm64Refinement.A64Bridge use regs_of, sent_of
++from Arm64Refinement.A64Dispatch use OutAt, reg_is
++from Arm64Refinement.A64Explain use ExplainsAt
++from Arm64Refinement.A64Kernel use checked_call_at, has_code, reg, service_at_with_mapping
++from Arm64Refinement.A64Plain use call_out_at, read_blocks, x_tx
++from Arm64Refinement.A64Steps use matched_at
++from Arm64Refinement.A64SysRead use read_number, read_request_is, read_row, read_service_at, read_transfer
++from Arm64Refinement.A64Guarantees use call_read
++from Arm64Refinement.MultiLinux use call_request
++from Arm64Refinement.Processor use Abi, aarch64
++from Prim.Native.Nat use ◌^◌
++from Rattle.linux.specs.Lemmas.Operands use find_transfer, has_its_forms, itself
++from RattleBehavior.Budget use MappingBudget
++from RattleThreads.Buffers use seen_by
++from RattleThreads.Kernel use finds_transfer, request_for
++from RattleThreads.Machine use Host, Process
++from X86.Base.Bits use Bits, toNat
++from X86.Init use addNat, eqBits, ◌#◌, ◌+◌, ◌<◌, ◌==◌
++from std.Bool use false, true
++from std.List use List, [], ◌∷◌
++from std.Option use some
++from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
++from ZipGraceHeapMapFrame.ReadPath use WaitingInput
++from ZipGraceReadArgs.Process use reading
++from ZipGraceReadCall use requests_stdin
++use AArch64.Linux.Threads
++use X86.Std.BitVec
++
++abbrev pub read_registers : Bits 64 → LinuxState → Arm64Refinement.Processor.Registers
++read_registers mask trap = regs_of (mainThreadWith mask trap)
++
++pub grace_first_read_shared_request :
++    {abi : Abi} → (host : Host (aarch64 abi)) → (mapping : MappingBudget) →
++    (l : Launch) → (mask : Bits 64) → (trap : LinuxState) → (base : Bits 64) →
++    WaitingInput l trap base →
++    (m : Process (aarch64 abi)) → (evs : List KernelEvent) →
++    let r = read_registers mask trap in
++    has_code host.image 0x4383b4 [ 1, 0, 0, 0xd4 ] ≡ true →
++    host.kernel.service_at r ≡ service_at_with_mapping mapping host.image host.is_loaded host.is_loaded_writable r →
++    ExplainsAt host k64 mapping (singleProcWith mask trap) evs m →
++    ProcStep (singleProcWith mask trap) (ev_read_call 1 (0 # 64) (524288 # 64)) (reading mask trap) ×
++    OutAt host k64 mapping (singleProcWith mask trap) (reading mask trap)
++        (ev_read_call 1 (0 # 64) (524288 # 64)) evs m (some 0)
++unfolding threadAt AArch64.Linux.Threads.nthThread threadCpu callEvent callSent tx x
++    BitVec.toNat BitVec.ofNat AArch64.Linux.Abi.sys_read AArch64.Linux.Abi.sys_write
++grace_first_read_shared_request host mapping l mask trap base waiting m evs code service explain =
++    let r = read_registers mask trap in
++    let w = reg r in
++    let t = mainThreadWith mask trap in
++    let p = singleProcWith mask trap in
++    let cpu : threadCpu p t ≡ trap = refl in
++    let k8 = sym (x_tx p t 8) ∙ ap (λ s. x s 8) cpu ∙ waiting.read.number in
++    let k0 = sym (x_tx p t 0) ∙ ap (λ s. x s 0) cpu ∙ waiting.read.fd in
++    let k2 = sym (x_tx p t 2) ∙ ap (λ s. x s 2) cpu ∙ waiting.read.length in
++    let nr : w 8 ≡ 63 = reg_is t 8 sys_read k8 in
++    let fd : w 0 ≡ 0 = reg_is t 0 (0 # 64) k0 in
++    let count : w 2 ≡ 524288 = reg_is t 2 (524288 # 64) k2 in
++    let exact_pc : toNat r.pc ≡ 0x4383b4 = ap toNat waiting.read.pc in
++    let svc = service ∙ read_service_at mapping host.image r (rw exact_pc code) (rw exact_pc refl) nr fd in
++    let checked : checked_call_at mapping host.image host.is_loaded host.is_loaded_writable r ≡
++        some (finds_transfer (find_transfer itself read_row w)) = rw (nr, read_number, fd, fd) refl in
++    let selected : find_transfer itself read_row w (seen_by m.memory 0) ≡ some (read_transfer w) =
++        rw (has_its_forms read_row, count) refl in
++    let running : p.status ≡ Running = waiting.read.running in
++    let matched = matched_at host k64 mapping explain running in
++    let reads : (tx t 8 == sys_read) ≡ true = rw k8 refl in
++    let writes : (tx t 8 == sys_write) ≡ false = rw k8 refl in
++    let size : toNat t.pc + 4 < 2 ^ 64 = grind only exact_pc in
++    let blocks = read_blocks t k8 in
++    let sent : callSent (threadCpu p t) ≡ [] = rw (ap (λ s. x s 8) cpu ∙ waiting.read.number) refl in
++    let request : request_for (read_transfer w) (sent_of host m 0 (read_transfer w)) ≡
++        call_request t.regs (callSent (threadCpu p t)) =
++        read_request_is r (seen_by m.memory 0) fd ∙ sym (call_read t.regs _ writes reads) in
++    let run = call_out_at host k64 mapping 0 (read_transfer w) explain running refl refl
++        (matched.running (rw running refl)) (matched.tasks 0 t refl) svc checked selected blocks size request in
++    let native = requests_stdin waiting.call trap base (524288 # 64) waiting.read p 0 t
++        waiting.read.running refl refl refl in
++    let event = ev_read_call 1 (0 # 64) (524288 # 64) in
++    let same_event : callEvent t.tid (threadCpu p t) ≡ event =
++        ap (callEvent t.tid) cpu ∙ rw (waiting.read.number, waiting.read.fd, waiting.read.length) refl in
++    let same_wait = ap (λ bytes. updateThread p 0 (record t { wait = InCall bytes })) sent in
++    let matched_call = subst (λ q. OutAt host k64 mapping p q (callEvent t.tid (threadCpu p t)) evs m (some 0))
++        same_wait run in
++    (native, subst (λ e. OutAt host k64 mapping p (reading mask trap) e evs m (some 0)) same_event matched_call)

@@ -657,6 +657,13 @@ awk '
 mv "$project/src/Lib.antt.ready" "$project/src/Lib.antt"
 rm "$project/src/Lib.antt.new"
 
+# Strengthen the already assembled fixed mixed execution at its event list.
+if [ "$thread" -eq 1 ]; then
+    patch --batch --forward -F0 -p1 -d "$project/.." < "$checker/mixed-attempts.patch"
+    printf '%s\n' 'from ZipGraceChecksumBlock.MixedReservedExit use launch_mixed_no_attempts' >> "$project/src/CheckerAudit.antt"
+    set -- "$@" --show ZipGraceChecksumBlock.MixedReservedExit.launch_mixed_no_attempts
+fi
+
 if [ -n "${ANTT_CACHE_DIR:-}" ]; then
     if [ "$short_run" -eq 1 ]; then fixture=fill-last-symbols-run; fi
     if [ "$header" -eq 1 ]; then fixture=fill-last-header; fi
@@ -709,11 +716,34 @@ PYKERNEL
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string "$@" \
         "$work/kernel" 2>&1 || result=$?
     printf '%s\n' "$result" > "$work/kernel.exit"
-) | awk '/^(kernel:|checked:|native extensions enabled:|-- it rests on |passed$|missing:|error:|cannot|unknown)/' > "$work/audit"
-if [ "$(cat "$work/kernel.exit")" != 0 ]; then
-    tail -30 "$work/audit"
-    exit 1
-fi
+) | awk '/^(kernel:|checked:|native extensions enabled:|-- it rests on |passed$|antt-core:|missing:|error:|cannot|unknown)/' > "$work/audit"
+
+case "$(cat "$work/kernel.exit")" in
+    0) ;;
+    3)
+        if ! grep -q '^antt-core: all was accepted, but these are too large to print' "$work/audit"; then
+            cat "$work/audit"
+            exit 1
+        fi
+        # The named terms were checked. Independently replay the same objects
+        # without expanding those terms so the acceptance has exit status zero.
+        if ! antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+            "$work/kernel" > "$work/kernel-only" 2>&1; then
+            cat "$work/kernel-only"
+            exit 1
+        fi
+        grep '^checked:' "$work/audit" > "$work/audited-count"
+        grep '^checked:' "$work/kernel-only" | cmp - "$work/audited-count"
+        grep -qx 'kernel: new' "$work/kernel-only"
+        grep -qx 'kernel: proved' "$work/kernel-only"
+        grep -x 'passed' "$work/kernel-only" >> "$work/audit"
+        grep '^antt-core: all was accepted' "$work/audit" >&2
+        ;;
+    *)
+        cat "$work/audit"
+        exit 1
+        ;;
+esac
 printf 'Named audits\n'
 printf '%s\n' "$@" | grep -v '^--show$'
 grep -E '^(kernel:|checked:|native extensions enabled:|-- it rests on .*axioms:|passed$)' "$work/audit"
