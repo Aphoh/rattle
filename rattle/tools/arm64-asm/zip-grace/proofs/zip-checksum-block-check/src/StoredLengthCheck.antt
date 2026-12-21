@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Link both native length loads to the stored block complement decision.
 from AArch64.Linux.Abi use k64
+from AArch64.Linux.Facts use read64_agree
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use LinuxState
 from AArch64.Memory use Mem-perm, Mem-read16, Mem-read64, Perm-rw, vmMetaUnit
@@ -34,6 +35,8 @@ pub record PairLoaded (s q : LinuxState) (len_address nlen_address : Bits 64) : 
     pub sp : q.sp ≡ s.sp
     pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
     pub cells : (a : Bits 64) → Outside (s.sp + 520 # 64) 8 a → q.mem.cells a ≡ s.mem.cells a
+    pub input_base : q.regs (19 # 5) ≡ s.regs (19 # 5)
+    pub input_limit : q.regs (22 # 5) ≡ s.regs (22 # 5)
     pub os : q.os ≡ s.os
 
 pub loads_length_pair :
@@ -84,11 +87,13 @@ loads_length_pair {svc} l ok s text pc live base cursor reg frame first backup w
         length = ap (λ at. Mem-read64 q.mem (at + 520 # 64)) result.sp ∙
             ap (λ m. Mem-read64 m (u.sp + 520 # 64)) result.mem ∙ ready.length;
         sp = result.sp ∙ prefix_sp; os = result.os ∙ ready.os ∙ loaded.os;
+        input_base = result.base ∙ ready.input_base ∙ loaded.base;
+        input_limit = result.limit ∙ ready.input_limit ∙ loaded.limit;
         permissions = λ addr. ap (λ m. Mem-perm m addr) result.mem ∙ ready.permissions addr ∙ ap (λ m. Mem-perm m addr) loaded.mem;
         cells = λ addr away. ap (λ m. m.cells addr) result.mem ∙ cells addr away;
     })
 
-pub VerifiedPair : (s q : LinuxState) → (len nlen : ℕ) → Type 0
+unfoldable pub VerifiedPair : (s q : LinuxState) → (len nlen : ℕ) → Type 0
 VerifiedPair s q len nlen =
     ((len + nlen ≡ 65535) × CheckedPair s q 0x419530) ⊎
     (((len + nlen ≡ 65535) → ⊥) × CheckedPair s q 0x4196f0)
@@ -132,6 +137,17 @@ checks_length_pair {svc} l ok s text pc live base cursor reg frame first backup 
                 (len # 64) (nlen # 64) geometry.inverse check_frame (omega l_small) (omega n_small) bad in
             (t, q, steps_app prefix tail, geometry, inr (mismatch, checked)))
 
+pub record LengthEffects (s q : LinuxState) (base cursor len : Bits 64) : Type 0 where
+    pub running : q.status ≡ Running
+    pub sp : q.sp ≡ s.sp
+    pub input_base : q.regs (19 # 5) ≡ base
+    pub input_limit : q.regs (22 # 5) ≡ s.regs (22 # 5)
+    pub cursor_word : Mem-read64 q.mem (q.sp + 496 # 64) ≡ cursor
+    pub len_word : Mem-read64 q.mem (q.sp + 520 # 64) ≡ len
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm s.mem a
+    pub cells : (a : Bits 64) → Outside (s.sp + 496 # 64) 32 a → q.mem.cells a ≡ s.mem.cells a
+    pub os : q.os ≡ s.os
+
 pub begins_stored_block_lengths :
     {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
     (s : LinuxState) → TextIntact l s → s.pc ≡ 0x4193e4 # 64 → s.status ≡ Running →
@@ -143,7 +159,8 @@ pub begins_stored_block_lengths :
     let a = refill_address base byte in let b = refill_address base (byte + 2 # 64) in
     HalfwordFrame s a → HalfwordFrame s b →
     (aligned loaded q : LinuxState) × Steps svc s q × PairLoaded aligned loaded a b ×
-        VerifiedPair loaded q (toNat (Mem-read16 s.mem a)) (toNat (Mem-read16 s.mem b))
+        VerifiedPair loaded q (toNat (Mem-read16 s.mem a)) (toNat (Mem-read16 s.mem b)) ×
+        LengthEffects s q base byte (toNat (Mem-read16 s.mem a) # 64)
 unfolding VerifiedPair BitVec.toNat BitVec.ofNat BitVec.add Mem-read16
 begins_stored_block_lengths {svc} l ok s text pc live base limit count cursor in_reg limit_reg ordered enough frame roof writable wire next =
     let byte = aligned_cursor count cursor in
@@ -175,4 +192,24 @@ begins_stored_block_lengths {svc} l ok s text pc live base limit count cursor in
         ready.input setup ready.address ready.pointer (move_frame a wire) (move_frame b next) in
     let checked_input = subst (λ len. VerifiedPair u q len (toNat (Mem-read16 t.mem b))) (ap toNat low) checked in
     let checked_original = subst (VerifiedPair u q (toNat (Mem-read16 s.mem a))) (ap toNat high) checked_input in
-    (t, u, q, steps_app prefix tail, loaded, checked_original)
+    let branch : (target : ℕ) × CheckedPair u q target =
+        elim checked [ inl good ↦ (0x419530, good.1) | inr bad ↦ (0x4196f0, bad.1) ] in
+    let end = branch.1 in
+    let post : LengthEffects s q base byte (toNat (Mem-read16 s.mem a) # 64) = record {
+        running = end.running; sp = end.sp ∙ loaded.sp ∙ ready.sp;
+        input_base = end.input_base ∙ loaded.input_base ∙ ready.input;
+        input_limit = end.input_limit ∙ loaded.input_limit ∙ ready.input_limit;
+        cursor_word = ap (λ sp. Mem-read64 q.mem (sp + 496 # 64)) end.sp ∙
+            ap (λ m. Mem-read64 m (u.sp + 496 # 64)) end.mem ∙
+            ap (λ sp. Mem-read64 u.mem (sp + 496 # 64)) loaded.sp ∙
+            read64_agree u.mem t.mem (t.sp + 496 # 64) (λ i small.
+                loaded.cells (t.sp + 496 # 64 + i # 64) (grind only (small, ap toNat ready.sp, roof))) ∙ ready.cursor;
+        len_word = ap (λ sp. Mem-read64 q.mem (sp + 520 # 64)) end.sp ∙
+            ap (λ m. Mem-read64 m (u.sp + 520 # 64)) end.mem ∙ loaded.length ∙ ap (λ w. toNat w # 64) low;
+        permissions = λ p. ap (λ m. Mem-perm m p) end.mem ∙ loaded.permissions p ∙ ready.permissions p;
+        cells = λ p apart. ap (λ m. m.cells p) end.mem ∙
+            loaded.cells p (grind only (apart, ap toNat ready.sp, roof, BitVec.toNat_lt p)) ∙
+            ready.cells p (grind only (apart, roof, BitVec.toNat_lt p));
+        os = end.os ∙ loaded.os ∙ ready.os;
+    } in
+    (t, u, q, steps_app prefix tail, loaded, checked_original, post)

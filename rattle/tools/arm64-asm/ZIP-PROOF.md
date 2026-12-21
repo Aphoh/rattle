@@ -231,8 +231,13 @@ byte-specific proofs and rerun the native tests on the new file.
    agrees with the existing codec's stored-block parser given the
    admitted input byte representation, length fields, and stack and
    mapping premises. The parser lemmas also cover a short header, a
-   mismatched complement and a truncated payload. Iteration across
-   arbitrary block sequences remains open. The linked `checksum::block` routine now has an entry-to-return proof for
+   mismatched complement and a truncated payload. One native theorem now
+   connects the admitted eight-byte refill through the block type,
+   aligned length pair, payload capacity checks, positive-length copy
+   and decoder backedge. It checks the copied bytes and both cursors
+   with the incoming buffer, placement, bounds and phase premises still
+   explicit. Iteration across arbitrary block sequences remains open.
+   The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
    stack pointer. The proof assumes a writable stack and an input slice
