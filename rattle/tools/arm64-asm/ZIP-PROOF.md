@@ -867,15 +867,18 @@ and the successful SIGPIPE syscall.
 
 ## Linked fixed-code cumulative counts
 
-The cumulative-count entry and one-iteration theorem cover the fixed literal/length
-and distance cases of `Code::set`. The entry at `0x41f7b8` initializes the used
-count to zero and preserves the exact histogram. For each length from 1 through
-15, the theorem checks the path from `0x41f7e0` back to that address. It covers
-the loaded bin, the two cumulative range fields, their scratch copies and the
-incremented loop index. The premises specify the frame, a readable and writable
-code object below the frame, and the incoming counts for that length. The
-mathematical totals are 288 and 32 symbols and 32,768 occupied slots in both cases.
-Loop induction, the sorting pass, and the connected ELF decompression proof
+The linked cumulative-count proof takes the literal/length or distance histogram
+at `0x41f7b8` to the first sorting iteration at `0x41f8ec`. It checks all
+15 loop iterations, the terminal first-index store, the occupied-space check,
+and the zero sorting index. The theorem supplies the exact first, used, next,
+and coded-symbol arrays, preserves the input lengths and permissions, and
+requires the existing 1,504-byte frame and a readable and writable Code object
+below it and above read-only data. The mathematical totals are 288 and 32 symbols
+and 32,768 occupied slots in both cases.
+
+The 64 KiB loader theorem checks the 256 bytes at `0x4401f1` against the
+existing codec bit-reversal specification. The sorting pass and its use of the
+table, the populated decoder tables, and the whole-ELF decompression theorem
 remain open.
 
 ## Proof artifacts

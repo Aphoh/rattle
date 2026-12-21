@@ -769,6 +769,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedCodeSumInit.starts_cumulative_code_counts \
     --show ZipGraceChecksumBlock.FixedCodeSumLocal.updates_fixed_sum_locals \
     --show ZipGraceChecksumBlock.FixedCodeSumIteration.accumulates_one_fixed_code_length \
+    --show ZipGraceChecksumBlock.FixedCodeSumLoop.cumulative_counts_up_to \
+    --show ZipGraceChecksumBlock.FixedCodeSumExit.finishes_fixed_cumulative_loop \
+    --show ZipGraceChecksumBlock.FixedCodeSortingInput.prepares_fixed_code_sorting \
+    --show ZipGraceChecksumBlock.FixedCodeLengths.linked_reverse_byte \
+    --show ZipGraceChecksumBlock.FixedCodeLengths.loaded_reverse_byte \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \
