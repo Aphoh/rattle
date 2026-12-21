@@ -490,8 +490,15 @@ byte-specific proofs and rerun the native tests on the new file.
    guarded writable 5,632-byte stack range, initialized TLS and
    allocator globals, the exact arguments, 64 KiB page mode, and the
    admitted fresh arena and misaligned-then-aligned mapping replies.
-   Bringing the launch-established TLS state to the fallback entry
-   and composing the subsequent table copies and decoder remain open.
+   The checked caller continuation stores the allocator result, takes
+   the nonnull branches, and runs the native table copies through
+   `0x41df88`. A process refinement extends the admitted allocator trace
+   through this continuation. It checks that the heap contains all 56,352
+   bytes of the caller's two original tables, in order. The proof uses
+   the backed caller frame and an admitted mapping whose returned
+   payload lies below that frame. The launch-to-allocator handoff,
+   the table constructor epilogue and its consumers still need to be
+   composed with the decoder.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
