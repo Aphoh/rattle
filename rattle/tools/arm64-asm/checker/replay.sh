@@ -9,6 +9,8 @@ caller=0
 symbols=0
 hit=0
 consume=0
+stream=0
+end=0
 case "${1:-}" in
     --fill-last|--fill-last-prefix)
         fixture=fill-last
@@ -25,8 +27,10 @@ case "${1:-}" in
         caller=1
         shift
         ;;
-    --fill-last-symbols-hit|--fill-last-symbols-consume)
-        if [ "$1" = --fill-last-symbols-consume ]; then consume=1; fi
+    --fill-last-symbols-hit|--fill-last-symbols-consume|--fill-last-symbols-stream|--fill-last-symbols-end)
+        if [ "$1" != --fill-last-symbols-hit ]; then consume=1; fi
+        if [ "$1" = --fill-last-symbols-stream ]; then stream=1; fi
+        if [ "$1" = --fill-last-symbols-end ]; then stream=1; end=1; fi
         fixture=fill-last
         symbols=1
         caller=1
@@ -40,7 +44,7 @@ case "${1:-}" in
         ;;
 esac
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume] PREPARED_PR30_SOURCE ELF" >&2
+    echo "usage: $0 [--fill-last | --fill-last-caller | --fill-last-symbols | --fill-last-symbols-caller | --fill-last-symbols-hit | --fill-last-symbols-consume | --fill-last-symbols-stream | --fill-last-symbols-end] PREPARED_PR30_SOURCE ELF" >&2
     exit 2
 fi
 
@@ -87,6 +91,18 @@ cp "$project/src/Lib.antt" "$project/src/Lib.antt.new"
 printf '\nmod ResultSpans\n' >> "$project/src/Lib.antt.new"
 case "$fixture:$symbols" in
     fill-last:1)
+        if [ "$end" -eq 1 ]; then
+            # Strengthen the preserved-register and caller-slot facts before
+            # layout specialization. Patch private files only. The prepared
+            # tree may share hard links with other replays.
+            mkdir "$work/end"
+            cp "$checker"/fill-last/*.antt "$project/src/ShortRefillHelper.antt" \
+                "$project/src/FixedSymbolsShortCall.antt" "$work/end/"
+            patch --batch --forward -F0 -p0 -d "$work/end" < "$checker/fill-last-end.patch"
+            for proof in "$work/end"/*.antt; do
+                mv "$proof" "$project/src/$(basename "$proof")"
+            done
+        fi
         python3 -B "$checker/fill-last-layout.py" "$project/src"
         for module in FillLastBranch FillLastPrefix FillLastSetup LinkedPrefixCopy \
             FillLastInit FillLastTaken FillLastWord FillLastUpdate FillLastReturn FillLastFull \
@@ -116,6 +132,18 @@ ANTT
             printf '\npub mod SymbolsFirstShortConsume\n' >> "$project/src/Lib.antt.new"
             printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFirstShortConsume use first_short_consume' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.SymbolsFirstShortConsume.first_short_consume
+        fi
+        if [ "$stream" -eq 1 ]; then
+            printf '\npub mod FillLastPacked\npub mod SymbolsFirstShortStream\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFirstShortStream use short_word, first_short_stream' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.SymbolsFirstShortStream.short_word \
+                --show ZipGraceChecksumBlock.SymbolsFirstShortStream.first_short_stream
+        fi
+        if [ "$end" -eq 1 ]; then
+            printf '\npub mod SymbolsFirstShortEnd\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.SymbolsFirstShortEnd use returns_short_end, process_returns_first_short_fixed_end' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.SymbolsFirstShortEnd.returns_short_end \
+                --show ZipGraceChecksumBlock.SymbolsFirstShortEnd.process_returns_first_short_fixed_end
         fi
         ;;
     table:0)

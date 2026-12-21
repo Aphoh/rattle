@@ -159,6 +159,34 @@ the root hit. Both paths retain the packed entry, capacity and updated
 cursor. The proof ends before dispatch or error handling and makes no
 assumption about which branch is taken.
 
+Run `sh replay.sh --fill-last-symbols-stream "$PR30_SOURCE" "$OUT/baseline.elf"`
+to check `SymbolsFirstShortStream.short_word` and `first_short_stream`.
+The stream interpretation assumes the input list has the native length,
+its unread suffix is exactly the bytes supplied to the helper, and the
+original Bits satisfy the position equation and `Buffered` at that
+position. It derives the padded word and refilled buffer. Use a prepared
+tree with the stage 131 `FixedSymbolStream.origin_buffered` field.
+At dispatch, the pre-consumption word at SP+120 remains buffered at
+the original position. The code matches the stream and the word, count and cursor
+represent the stream after the code and extra bits. At the other
+endpoint the stream ends before the selected entry's full width.
+
+Run `sh replay.sh --fill-last-symbols-end "$PR30_SOURCE" "$OUT/baseline.elf"`
+on a prepared stage 131 source with the fixed symbols return proofs.
+This option uses GNU patch to strengthen the AnTT records in a private
+copy before layout specialization. It checks x19 and x24 preservation,
+the output pointer, and the saved caller frame across the short helper,
+lookup and consumption. Both end theorems are in `SymbolsFirstShortEnd`.
+
+* `returns_short_end` uses a consumed short-path result, dispatch PC,
+  symbol 256 and the original end slot to reach the caller at `0x419b8c`.
+* `process_returns_first_short_fixed_end` starts at `0x419798` with the
+  stream premises, a source match for 256 and seven bits in bounds.
+  It derives the hit and the successful count branch. It proves the
+  return tag, residual Bits and end in the caller's result, the restored
+  frame, and the codec's `decode_one` result for any output and continuation.
+  The proof ends before the caller handles the result.
+
 For a branch register change, run the rebuild with `--fill-last` before
 its three arguments and pass its new `variant.elf` to the same replay.
 This build uses x10 in place of x9 for the two conditional branch tests.

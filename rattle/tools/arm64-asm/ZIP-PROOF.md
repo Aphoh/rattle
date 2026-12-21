@@ -993,6 +993,31 @@ starts after the copy admission checks, with the repeat routine's buffer
 and window premises. The other copying paths, the loop and the full
 decompressor remain open.
 
+The [short end replay](zip-grace/fill-last-caller/symbols-end-replay.log)
+reaches the same caller return after a short refill, with seven available
+bits and a source match for symbol 256. It reconstructs the initial saved
+registers and preserves their slots through the real helper call. It also
+establishes the codec result for this end symbol.
+
+On the wide literal path, the store now leads through the next root preload
+and tag dispatch. If the fast routine is skipped because the full input is
+shorter than eight bytes or the output capacity is below 322 bytes, the
+normal loop rejoins at `0x41e490` with the reduced bit count, updated
+window end and original descriptors. The wide entry itself requires eight
+readable bytes, so its slow fallback uses the capacity condition. The
+literal byte must be outside the frame and table region. A prepared first
+repeat match now composes the distance and capacity checks, linked
+`rt_f26` copy and continuation payload through `0x41ef80` under the
+stated history, slack and window/stack separation premises.
+
+The [dynamic header replay](zip-grace/fixture/dynamic-header-replay.log)
+checks the accepted native path from the refill join `0x41a2a4` to
+`0x41a388`. It derives the same HLIT, HDIST and HCLEN as the existing
+DEFLATE header specification, with a reconstructed reader after 14 bits.
+The guard proofs also cover the short-input and invalid-count branches.
+Entry from the dynamic block tag, its code-length loop and later decoding
+remain open.
+
 ## Saved return addresses and thread exclusion
 
 The single-thread trace proof derives the live return-address and TLS invariants

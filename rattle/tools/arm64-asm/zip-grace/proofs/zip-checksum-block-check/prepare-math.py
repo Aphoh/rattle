@@ -53,15 +53,30 @@ project(
     rattle / "third_party/adler2/checksum/specs", ["Lib.antt", "Labels.antt"],
 )
 lemma_modules = ["Base", "Buffer", "Num", "BitLaws", "LittleEndian", "Chained", "Words",
-                 "Stored", "Readers", "HuffmanLaws", "Paste", "Turn", "Counts", "Limits", "Look"]
+                 "Stored", "Readers", "HuffmanLaws", "Paste", "Turn", "Counts", "Limits", "Look", "TableLaws"]
 chained = ["Bits", "Deflate", "Huffman"]
 project(
-    "lemmas", "Rattle.lemmas.specs", format_mount, rattle / "examples/zlib/lemmas/specs",
+    "lemmas", "Rattle.lemmas.specs", format_mount | {"Rattle.format.types": "../format-types"}, rattle / "examples/zlib/lemmas/specs",
     [name + ".antt" for name in lemma_modules if name != "Chained"]
     + ["Base/Bitwise.antt", "Base/Lists.antt", "Base/Numbers.antt", "Base/Tests.antt"]
     + [f"Chained/{name}.antt" for name in chained],
     "".join(f"pub mod {name}\n" for name in lemma_modules),
 )
+
+# The generated format types replace the upstream Rattle table projections.
+# Open those concrete lists for the unchanged finite comparisons.
+table_laws = dest / "lemmas/src/TableLaws.antt"
+laws = table_laws.read_text(encoding="utf-8")
+for kind in ("length", "distance"):
+    unfolding = f"unfolding {kind}_base {kind}_extra"
+    if laws.count(unfolding) != 1:
+        raise ValueError(f"unrecognized upstream table unfolding for {kind}")
+    laws = laws.replace(
+        unfolding,
+        f"{unfolding} Rattle.format.types.tables-{kind.upper()}_BASES Rattle.format.types.tables-{kind.upper()}_EXTRAS",
+    )
+table_laws.write_text(laws, encoding="utf-8")
+
 (dest / "lemmas/src/Chained.antt").write_text("".join(f"pub mod {name}\n" for name in chained), encoding="utf-8")
 project(
     "proofs", "Rattle.checksum.crate.proofs",

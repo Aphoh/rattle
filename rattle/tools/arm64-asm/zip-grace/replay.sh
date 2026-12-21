@@ -917,6 +917,26 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedSymbolsRepeatResume.resumes_symbols_repeat \
     --show ZipGraceChecksumBlock.FixedSymbolsRepeatLeaf.runs_symbols_repeat_leaf \
     --show ZipGraceChecksumBlock.FixedSymbolsRepeatLeaf.dispatches_and_runs_symbols_repeat \
+    --show ZipGraceChecksumBlock.FixedSymbolsAbi.keeps_symbols_input_slots \
+    --show ZipGraceChecksumBlock.FixedSymbolsLiteralResume.resumes_symbols_after_literal \
+    --show ZipGraceChecksumBlock.FixedSymbolsMatchResume.packages_symbols_after_match \
+    --show ZipGraceChecksumBlock.FixedDecoderLiteralContinue.continues_after_first_fixed_literal \
+    --show ZipGraceChecksumBlock.FixedDecoderLiteralContinue.reloops_after_first_fixed_literal \
+    --show ZipGraceChecksumBlock.FixedDecoderMatchPrepare.fixed_match_length_range \
+    --show ZipGraceChecksumBlock.FixedDecoderMatchPrepare.prepares_output_for_first_fixed_match \
+    --show ZipGraceChecksumBlock.FixedDecoderMatchRepeat.resumes_first_fixed_repeat \
+    --show ZipGraceChecksumBlock.FixedDecoderMatchRepeat.copies_first_fixed_repeat \
+    --show ZipGraceChecksumBlock.FixedSymbolsNormalGate.takes_symbols_more \
+    --show ZipGraceChecksumBlock.FixedSymbolsSlowReloop.stashes_slow_reloop \
+    --show ZipGraceChecksumBlock.FixedSymbolsSlowReloop.installs_slow_reloop \
+    --show ZipGraceChecksumBlock.FixedSymbolsSlowReloop.reloads_slow_descriptors \
+    --show ZipGraceChecksumBlock.FixedSymbolsNormalReloop.reloops_symbols_more \
+    --show ZipGraceChecksumBlock.DynamicHeaderGuard.tests_dynamic_header_guard \
+    --show ZipGraceChecksumBlock.DynamicHeaderFields.extracts_dynamic_counts \
+    --show ZipGraceChecksumBlock.DynamicHeaderFields.advances_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicHeaderAccepted.accepted_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicHeaderBuffered.buffered_dynamic_counts \
+    --show ZipGraceChecksumBlock.DynamicHeaderBuffered.native_reads_dynamic_fields \
     --show GraceZipLinkRegister.Slots.from_launch \
     --show GraceZipLinkRegister.Slots.via_frames \
     --show ZipGraceChecksumBlock.FixedCodeReturn.returns_fixed_code_to_tables \
