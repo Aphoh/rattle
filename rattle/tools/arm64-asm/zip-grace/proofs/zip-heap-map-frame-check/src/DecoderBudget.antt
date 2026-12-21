@@ -2,11 +2,11 @@
 -- A launch has 131072 mapped bytes below the initial stack pointer.  The
 -- guard at the reached main state must also admit the two active frames.
 from AArch64.Linux.Abi use k64, sysinfo_size
-from AArch64.Linux.Facts use layout, perm_stack, room, sp_nat
+from AArch64.Linux.Facts use read64_agree, layout, perm_stack, room, sp_nat
 from AArch64.Linux.Load use Launch, launchOk, spAt, stackGap, start
 from AArch64.Linux.Process use Free, LinuxState, inRange
 from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, startProcess
-from AArch64.Memory use Mem-perm, Perm-rw, vmMetaUnit
+from AArch64.Memory use Mem-read64, cellPerm, Mem-perm, Perm-rw, vmMetaUnit
 from AArch64.Proofs.Mem use toNat_add
 from GraceZipElf.Fresh use image, stack_above_image
 from GraceZipReturnSlotSyscalls.Memory use free_avoids_mapped
@@ -22,6 +22,8 @@ from std.List use List, ◌++◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
 from std.Path use ap, subst, sym, ◌≡◌, ◌∙◌
+from ZipGraceStart use launch_cpu
+from ZipGraceFirstAllocator.FreshSlot use initial_cell
 from ZipGraceEarlyPrefix use process_launch_reaches_main_or_traps
 from ZipGraceFirstHeapMap use MapHeadroom, MapStack, frame_size, initial_gate_byte, map_stack_at_launch, process_main_first_mmap, request_bytes
 from ZipGraceHeapMapAny.Placement use writable_was_used
@@ -95,14 +97,39 @@ abbrev pub MainBudget : (l : Launch) → launchOk k64 image l ≡ true →
     (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size → Type 0
 MainBudget = LaunchAllowance 0
 
-pub launch_prepares_reserved_request :
+pub record InitialHeap (l : Launch) (s : LinuxState) : Type 0 where
+    pub lower : (a : Bits 64) → toNat a < 0x460038 → Mem-perm (launch_cpu l).mem a ≡ some Perm-rw →
+        s.mem.cells a ≡ (launch_cpu l).mem.cells a
+    pub gate : (a : Bits 64) → 0x4600b8 ≤ toNat a → toNat a < 0x4600c0 →
+        s.mem.cells a ≡ some (some (Perm-rw, tt), 0 # 8)
+    pub slot : (i : ℕ) → i < 8 → Mem-perm s.mem (0x47c870 # 64 + i # 64) ≡ some Perm-rw
+    pub empty : Mem-read64 s.mem (0x47c870 # 64) ≡ 0 # 64
+
+pub move_initial_heap : (l : Launch) → (s t : LinuxState) → InitialHeap l s →
+    ((a : Bits 64) → toNat a < 0x490000 → Mem-perm s.mem a ≡ some Perm-rw → t.mem.cells a ≡ s.mem.cells a) →
+    InitialHeap l t
+unfolding Mem-perm cellPerm BitVec.toNat BitVec.ofNat BitVec.add
+move_initial_heap l s t initial kept =
+    let slot = λ (i : ℕ) (small : i < 8).
+        kept (0x47c870 # 64 + i # 64) (grind only small) (initial.slot i small) in
+    record {
+        lower = λ a hi rw_.
+            let old = initial.lower a hi rw_ in
+            kept a (omega hi) (ap cellPerm old ∙ rw_) ∙ old;
+        gate = λ a lo hi. kept a (omega hi) (ap cellPerm (initial.gate a lo hi)) ∙ initial.gate a lo hi;
+        slot = λ i small. ap cellPerm (slot i small) ∙ initial.slot i small;
+        empty = read64_agree t.mem s.mem (0x47c870 # 64) slot ∙ initial.empty;
+    }
+
+pub launch_prepares_initial_request :
     (extra : ℕ) → extra + 6368 ≤ 131072 →
     (l : Launch) → (ok : launchOk k64 image l ≡ true) → (bytes : List (Bits 8)) → (count : length bytes ≡ sysinfo_size) →
     LaunchAllowance extra l ok bytes count →
     (out : LinuxState) × (events : List KernelEvent) ×
     ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
-    ((PreparedRequest l out × ReservedCaller extra out (out.sp + frame_size # 64)) ⊎ StartupTrap out)
-launch_prepares_reserved_request extra fits l ok bytes count budget =
+    ((PreparedRequest l out × ReservedCaller extra out (out.sp + frame_size # 64) × InitialHeap l out) ⊎ StartupTrap out)
+unfolding Mem-perm cellPerm BitVec.toNat BitVec.add BitVec.ofNat
+launch_prepares_initial_request extra fits l ok bytes count budget =
     let prefix = process_launch_reaches_main_or_traps l ok bytes count in
     elim prefix.5 [
       inr trapped ↦ (prefix.0, prefix.1, prefix.2, inr trapped)
@@ -121,6 +148,20 @@ launch_prepares_reserved_request extra fits l ok bytes count budget =
         let request_frame = request_frame_from_entry l ok ready.0 prefix.0 entry.0 entry.1
             ready.1 guard entry.2 context context.buffer page low in
         let backed = from_main_reserving extra fits l ok ready.0 prefix.0 entry.1 ready.1 context f depth in
+        let below = λ (a : Bits 64) (hi : toNat a < 0x490000).
+            ap (λ q. q.mem.cells a) entry.4 ∙ request_preserves_lower entry.1 f a hi in
+        let initial : InitialHeap l r.0 = record {
+            lower = λ a hi _. below a (omega hi) ∙ context.lower a hi;
+            gate = λ a lo hi. below a (omega hi) ∙ context.gate_cells a lo hi ∙ initial_gate_byte l ok a lo hi;
+            slot = λ i small.
+                let a = 0x47c870 # 64 + i # 64 in
+                let at = toNat_add (0x47c870 # 64) (i # 64) in
+                ap cellPerm (below a (grind only (at, small, BitVec.toNat_ofNat 64 i))) ∙ context.permissions a ∙
+                    ap cellPerm (ready.1.kept_cells a (grind only (at, small, BitVec.toNat_ofNat 64 i))
+                        (grind only (at, small, BitVec.toNat_ofNat 64 i)) ∙ initial_cell l ok i small);
+            empty = read64_agree r.0.mem entry.1.mem (0x47c870 # 64) (λ i small.
+                below _ (grind only (toNat_add (0x47c870 # 64) (i # 64), small, BitVec.toNat_ofNat 64 i))) ∙ context.empty;
+        } in
         (r.0, events, steps, inl (record {
           mmap = r.3;
           frame = subst BeforeAnyReply (sym entry.4) request_frame;
@@ -129,8 +170,22 @@ launch_prepares_reserved_request extra fits l ok bytes count budget =
               ∙ request_preserves_lower entry.1 f a (omega hi)
               ∙ context.gate_cells a lo hi
               ∙ initial_gate_byte l ok a lo hi;
-        }, subst (λ q. ReservedCaller extra q (q.sp + frame_size # 64)) (sym entry.4) backed))
+        }, subst (λ q. ReservedCaller extra q (q.sp + frame_size # 64)) (sym entry.4) backed, initial))
     ]
+
+pub launch_prepares_reserved_request :
+    (extra : ℕ) → extra + 6368 ≤ 131072 →
+    (l : Launch) → (ok : launchOk k64 image l ≡ true) → (bytes : List (Bits 8)) → (count : length bytes ≡ sysinfo_size) →
+    LaunchAllowance extra l ok bytes count →
+    (out : LinuxState) × (events : List KernelEvent) ×
+    ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out) ×
+    ((PreparedRequest l out × ReservedCaller extra out (out.sp + frame_size # 64)) ⊎ StartupTrap out)
+launch_prepares_reserved_request extra fits l ok bytes count budget =
+    let (out, events, steps, result) = launch_prepares_initial_request extra fits l ok bytes count budget in
+    (out, events, steps, elim result [
+        inl ready ↦ inl (ready.0, ready.1)
+      | inr trapped ↦ inr trapped
+    ])
 
 pub launch_prepares_backed_request :
     (l : Launch) → (ok : launchOk k64 image l ≡ true) → (bytes : List (Bits 8)) → (count : length bytes ≡ sysinfo_size) →

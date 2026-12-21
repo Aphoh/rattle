@@ -377,6 +377,12 @@ ANTT
             printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmConstructorAdapter use warm_saved_table_enters_first_mixed_symbols, warm_saved_table_commits_first_literal' >> "$project/src/CheckerAudit.antt"
             set -- "$@" --show ZipGraceChecksumBlock.MixedWarmConstructorAdapter.warm_saved_table_enters_first_mixed_symbols
             set -- "$@" --show ZipGraceChecksumBlock.MixedWarmConstructorAdapter.warm_saved_table_commits_first_literal
+            cp "$checker/fill-last/MixedWarmCallerTransport.antt" "$checker/fill-last/MixedWarmUnlinkFirstLiteral.antt" "$project/src/"
+            printf '\npub mod MixedWarmCallerTransport\npub mod MixedWarmUnlinkFirstLiteral\n' >> "$project/src/Lib.antt.new"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmCallerTransport use carries_warm_decoder_caller' >> "$project/src/CheckerAudit.antt"
+            printf '%s\n' 'from ZipGraceChecksumBlock.MixedWarmUnlinkFirstLiteral use warm_unlink_through_first_literal' >> "$project/src/CheckerAudit.antt"
+            set -- "$@" --show ZipGraceChecksumBlock.MixedWarmCallerTransport.carries_warm_decoder_caller
+            set -- "$@" --show ZipGraceChecksumBlock.MixedWarmUnlinkFirstLiteral.warm_unlink_through_first_literal
         fi
         ;;
     table:0:0)

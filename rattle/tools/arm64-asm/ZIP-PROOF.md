@@ -1478,3 +1478,29 @@ Both pinned kernels checked 122,189 items and 1,179 named axiom-free
 audits in the integrated replay. The optional mixed-thread replay
 checked 106,143 items with 63 named axiom-free audits. Both replays
 used the same fixed ELF as the Grace fixture receipt.
+
+The fixed launch now checks the native startup carry of the first 70
+TLS bytes and their initial writable zero state. It also derives five
+initial allocator globals at 0x416474 after input allocation and read.
+The cold first-page reset carries the native spill footprint. The owner
+publication at 0x42d1a4 checks the actual segment store, counts one
+active page of four, preserves the six refill words, and preserves
+unrelated memory. This cut starts with the first page already selected
+and the live arena identifier and its access permissions.
+
+The warm cut now carries the saved decoder frame and allocation
+metadata through the actual warm unlink and allocator return. The
+optional composition runs to the first literal, with a remaining
+endpoint premise that the stack guard register x28 is preserved. The
+dynamic HCLEN table return now connects through the linked repeat and
+copy calls to the first wide reader lookup and proves its Huffman At
+witness. It requires the native saved caller words, backing for the
+scratch frame and a separate readable input window.
+
+The integrated replay re-elaborates the TLS, startup return and launch
+libraries before invoking both kernels, so changes to their records
+are reflected in the cached module objects. An isolated cache recovered
+the integrated replay. Both kernels checked 122,359 items with 1,186
+named axiom-free audits. The optional replay checked 106,876 items with
+65 named axiom-free audits. These are checks of the fixed ELF identified
+above, with the existing Grace fixture receipt as the native run.

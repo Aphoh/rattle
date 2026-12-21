@@ -117,7 +117,8 @@ fi
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
 jobs=${ANTT_JOBS:-4}
-for project in refinement zip-argv-memory-check zip-launch-first-call-check \
+for project in refinement zip-argv-memory-check zip-tls-check zip-startup-return-check \
+    zip-process-main-tail-check zip-launch-main-check zip-deterministic-startup-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
     zip-first-allocator-check zip-allocator-mir-check zip-after-first-allocator-check \
     zip-null-keep-check zip-keep-bridge-check zip-map-success-bridge-check zip-map-full-mir-check \
@@ -903,6 +904,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTableFillLongTail.finishes_empty_fill_long_tail \
     --show ZipGraceChecksumBlock.FixedTableFillEpilogue.returns_from_linked_table_fill \
     --show ZipGraceChecksumBlock.DynamicHclenFillReturn.returns_dynamic_hclen_root \
+    --show ZipGraceChecksumBlock.DynamicHclenReaderInit.initializes_hclen_reader_scratch \
+    --show ZipGraceChecksumBlock.DynamicHclenFirstReaderEntry.enters_first_dynamic_hclen_iteration \
+    --show ZipGraceChecksumBlock.DynamicHclenFirstWide.fills_and_reads_first_dynamic_hclen_wide \
     --show ZipGraceChecksumBlock.DynamicHclenRows.widening_preserves_hclen_rows \
     --show ZipGraceChecksumBlock.DynamicHclenRows.writing_hclen_symbol_extends_rows \
     --show ZipGraceChecksumBlock.DynamicHclenRows.hclen_ranges_empty_after_seven \
@@ -1233,6 +1237,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceReadArgs.DecodeStart.decoder_first_allocation \
     --show ZipGraceReadArgs.DecodeAlloc.decoder_calls_first_allocator \
     --show ZipGraceChecksumBlock.MixedWarmTableCopyReturn.warm_table_copy_and_return \
+    --show ZipGraceChecksumBlock.MixedColdOwnerAttach.cold_first_page_publishes_mapped_owner \
+    --show ZipGraceTls.tls_bss_cells \
+    --show ZipGraceChecksumBlock.MixedColdInitial.launch_initializes_cold_allocator \
+    --show ZipGraceChecksumBlock.MixedWarmUnlinkToTable.warm_unlink_returns_owned_table \
     --show ZipGraceChecksumBlock.MixedWarmTableOwnership.keeps_warm_table_owner_and_use \
     --show ZipGraceChecksumBlock.MixedInputBacking.mapped_allocator_from_input \
     --show ZipGraceChecksumBlock.MixedInputBacking.launch_mixed_allocator_continuation \
