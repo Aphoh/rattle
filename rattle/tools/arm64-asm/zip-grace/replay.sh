@@ -391,4 +391,13 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.HeaderDispatch.marks_reserved_error \
     --show ZipGraceChecksumBlock.JoinedBlockHeader.fast_refill_decodes_header \
     --show ZipGraceChecksumBlock.JoinedBlockHeader.fast_refill_dispatches \
+    --show ZipGraceChecksumBlock.StoredLengthEntry.reaches_stored_length \
+    --show ZipGraceChecksumBlock.StoredLengthReads.reads_stored_len \
+    --show ZipGraceChecksumBlock.StoredLengthReads.reads_stored_nlen \
+    --show ZipGraceChecksumBlock.StoredLengthPair.sets_up_nlen \
+    --show ZipGraceChecksumBlock.StoredLengthPair.accepts_stored_lengths \
+    --show ZipGraceChecksumBlock.StoredLengthPair.rejects_stored_lengths \
+    --show ZipGraceChecksumBlock.StoredLengthCheck.loads_length_pair \
+    --show ZipGraceChecksumBlock.StoredLengthCheck.checks_length_pair \
+    --show ZipGraceChecksumBlock.StoredLengthCheck.begins_stored_block_lengths \
     "$ANTT_CACHE_DIR"

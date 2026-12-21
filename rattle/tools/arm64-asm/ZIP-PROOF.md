@@ -212,8 +212,12 @@ byte-specific proofs and rerun the native tests on the new file.
    The fast refill continues through the three-bit block header and
    the exact native dispatch to stored, fixed Huffman, dynamic Huffman,
    or reserved-block handling. The reserved branch checks the error
-   flag and zero result length at the decoder error join. The
-   linked `checksum::block` routine now has an entry-to-return proof for
+   flag and zero result length at the decoder error join. With four
+   input bytes available, the stored branch aligns the cursor, reads
+   both little-endian length fields from the input, and takes the
+   success or malformed-length continuation according to their sum.
+   The general stored payload bounds, copy, and loop backedge still
+   need to be connected. The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
    stack pointer. The proof assumes a writable stack and an input slice
