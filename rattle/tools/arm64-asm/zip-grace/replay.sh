@@ -78,9 +78,11 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-long-distance-all-symbols.
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-distance-row-reuse-and-svc-opcode.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-long-rank-control.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-distance-width-loop.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-distance-fill-return.patch"
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongRankGate\npub mod LongRankWord\npub mod LongWidthAdvance\npub mod LongRankControl\npub mod LongRootChoice\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceRankStep\npub mod LongDistanceWidthLoop\npub mod LongDistanceAllWidths\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod ShortDistanceSlotBridge\npub mod InitialDistanceCodecTable\npub mod LongDistanceEnter\npub mod DecodedDistanceComplete\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -1008,6 +1010,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LongDistanceWidthLoop.fills_remaining_codec_long_distance_width \
     --show ZipGraceChecksumBlock.LongDistanceAllWidths.fills_codec_long_distance_widths \
     --show ZipGraceChecksumBlock.LongDistanceAllWidths.native_distance_long_widths_satisfy_filled \
+    --show ZipGraceChecksumBlock.ShortDistanceSlotBridge.short_distance_slot_satisfies_codec \
+    --show ZipGraceChecksumBlock.ShortDistanceSlotBridge.short_distance_says_for_full_word \
+    --show ZipGraceChecksumBlock.InitialDistanceCodecTable.obtains_initial_native_distance_ownership \
+    --show ZipGraceChecksumBlock.LongDistanceEnter.enters_codec_long_distance_fill \
+    --show ZipGraceChecksumBlock.DecodedDistanceComplete.fills_accepted_decoded_distance_table \
     --show ZipGraceChecksumBlock.LongDistanceFixtureExtras.loads_fixture_long_distance_extra \
     --show ZipGraceChecksumBlock.LongDistanceFixtureChain.fixture_reuses_then_writes_second_distance \
     --show ZipGraceChecksumBlock.LongFillReplicaGate.exits_empty_long_replica_loop \

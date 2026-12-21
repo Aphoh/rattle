@@ -2193,10 +2193,18 @@ the checked loop processes every remaining rank through width 15.
 Both insertion branches preserve the frame permissions and distance
 descriptor needed by the next iteration. At the actual epilogue
 entry, the native table agrees with a table satisfying the existing
-codec `Filled` contract. The short-root completion still needs to
-supply the initial prefix invariant, and the caller must carry the
-returned table into decoding.
-[Long-distance width-loop replay](zip-grace/replay.log)
+codec `Filled` contract.
+
+The accepted dynamic distance-table call now reaches its actual ARM64
+return at `0x41e330`. The proof decodes the checked short-root words into
+codec entries, establishes the initial long-loop invariant, and carries
+the frame pointer, guard, permissions and saved words through the
+existing epilogue. The returned state retains the checked table backed
+by the codec `Filled` contract. The proof takes the measured and sorted
+code, a canonical code witness, the initial empty subtables and the
+stated caller frame as premises. The outer caller must establish these
+premises and carry the returned table into decoding.
+[Dynamic distance-table return replay](zip-grace/replay.log)
 
 The shared launch path reaches the real `decompress::main` entry at
 `0x410dd0` after an admitted stack growth. It checks the pinned
