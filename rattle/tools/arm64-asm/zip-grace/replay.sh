@@ -653,6 +653,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedMediumPageCapacity.computes_first_medium_page_length \
     --show ZipGraceChecksumBlock.FixedMediumPageCapacity.computes_first_medium_page_bytes \
     --show ZipGraceChecksumBlock.FixedFirstMediumRetryFlow.first_page_computes_usable_bytes_after_retry \
+    --show ZipGraceChecksumBlock.FixedMediumPageReset.clears_initial_page_field \
+    --show ZipGraceChecksumBlock.FixedMediumPageReset.clears_initial_page_words \
+    --show ZipGraceChecksumBlock.FixedMediumPageReserve.stores_medium_block_size \
+    --show ZipGraceChecksumBlock.FixedMediumPageReserve.stores_medium_reserved_blocks \
+    --show ZipGraceChecksumBlock.FixedMediumPageReserve.stores_medium_page_bin \
+    --show ZipGraceChecksumBlock.FixedMediumPageReserve.initializes_first_medium_page \
+    --show ZipGraceChecksumBlock.FixedFirstMediumRetryFlow.first_page_initializes_block_fields_after_retry \
     --show GraceZipReturnSlotSyscalls.Guard.restored_return_guard \
     --show GraceZipReturnSlotSyscalls.Guard.linked_pair_epilogue \
     --show GraceZipReturnSlotSyscalls.Guard.guarded_process_return \

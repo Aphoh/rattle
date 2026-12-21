@@ -395,8 +395,13 @@ byte-specific proofs and rerun the native tests on the new file.
    that the initialized first-page offset and size class give nine
    blocks. The linked process reads the initialized start pointer,
    subtracts the segment base, and computes the usable span of
-   519,680 bytes in `x0` at `0x42d0b8`. The later native
-   capacity store, queue insertion, allocation return, and
+   519,680 bytes in `x0` at `0x42d0b8`. It derives the
+   first page's writable header, block size, and bin from the
+   original constructor and checks every linked `page::init`
+   store through `0x42d178`. Those stores clear the initial
+   queues and flags, set block size 57,344 and bin 87, and store
+   nine in the reserved-block field. The later segment owner
+   release store, queue insertion, allocation return, and
    Huffman composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
