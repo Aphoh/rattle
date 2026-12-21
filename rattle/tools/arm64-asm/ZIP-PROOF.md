@@ -427,8 +427,14 @@ byte-specific proofs and rerun the native tests on the new file.
    checks the constructor's stack-slot round trip and return to
    `rt_f30` at `0x422588`, with the initialized page in `x0`,
    the original stack pointer, and `x19` through `x27` and `x29`
-   restored. Block delivery, other allocation outcomes, whole-process
-   thread exclusion and Huffman composition remain open.
+   restored. A separate caller theorem starts at that return PC,
+   checks the nonnull page and empty free-list branches, and follows
+   the native geometry loads, division and remainder to the choice
+   of one initial block at `0x422948`. It requires the recorded page
+   fields and writable spill frame explicitly. Linking those memory
+   facts from the constructor and delivering the block are open,
+   along with other allocation outcomes, whole-process thread
+   exclusion and Huffman composition.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
