@@ -421,8 +421,13 @@ byte-specific proofs and rerun the native tests on the new file.
    empty class-87 page bin, the process also installs the first
    page in that bin, preserves the actual saved frame, and returns
    the initialized page pointer in `x0` to `rt_f36` at
-   `0x426204`. The continuation that delivers the allocator's
-   block to the decompressor, other allocation outcomes, whole-process
+   `0x426204`. The same trace preserves the constructor's saved
+   words from its prologue, through both mappings and both nested
+   calls. With the short-refill call's actual link in `x30`, it
+   checks the constructor's stack-slot round trip and return to
+   `rt_f30` at `0x422588`, with the initialized page in `x0`,
+   the original stack pointer, and `x19` through `x27` and `x29`
+   restored. Block delivery, other allocation outcomes, whole-process
    thread exclusion and Huffman composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
