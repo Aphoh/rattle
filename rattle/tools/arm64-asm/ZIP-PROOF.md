@@ -406,9 +406,13 @@ byte-specific proofs and rerun the native tests on the new file.
    initialization. It checks the real `STLR` at `0x42d1a0`
    stores that ID in the aligned segment-owner word. This proof
    uses the single CPU instruction semantics for the release
-   store. The remaining queue insertion, allocation return,
-   whole-process thread exclusion and Huffman composition remain
-   open.
+   store. Next it preserves the used/page-count words (one and
+   four), checks the classification branches, increments the
+   four-page unfilled counter, and selects the unfilled queue
+   path at `0x42d2b8`. A separate native theorem checks the
+   empty queue head load under its frame and emptiness premises.
+   Queue insertion, allocation return, whole-process thread
+   exclusion and Huffman composition remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
