@@ -347,4 +347,14 @@ antt-core --kernel both -j 4 --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.SmallAllocationRoute.reaches_initialized_bin \
     --show ZipGraceChecksumBlock.SmallLocalRelease.returns_from_small_local_release \
     --show ZipGraceChecksumBlock.MainDropSmall.small_local_main_release \
+    --show ZipGraceChecksumBlock.KeepControlCAS.clears_control_if_equal \
+    --show ZipGraceChecksumBlock.KeepControlBranch.prepares_control_cas \
+    --show ZipGraceChecksumBlock.KeepControlBranch.continues_after_control_cas \
+    --show ZipGraceChecksumBlock.KeepControlBranch.updates_keep_control \
+    --show ZipGraceChecksumBlock.KeepControlCompare.selects_control_update \
+    --show ZipGraceChecksumBlock.KeepControlCompare.processes_control_match \
+    --show ZipGraceChecksumBlock.KeepControlLoads.loads_first_keep_control \
+    --show ZipGraceChecksumBlock.KeepControlLoads.loads_second_keep_control \
+    --show ZipGraceChecksumBlock.KeepControlLoads.runs_first_keep_control \
+    --show ZipGraceChecksumBlock.KeepControlLoads.runs_second_keep_control \
     "$ANTT_CACHE_DIR"
