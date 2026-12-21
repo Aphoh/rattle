@@ -360,8 +360,14 @@ byte-specific proofs and rerun the native tests on the new file.
    The page model supplies the writable segment and disjoint stack
    for installation. The retained native trace had first base
    `0xe041abca0000`, retry length `0x29fff0`, and aligned retry base
-   `0xe041abc00000`. Continuing from `rt_f54` to the allocated page
-   and table, and composing Huffman decoding, remain open.
+   `0xe041abc00000`. The linked `rt_f54` continuation separately
+   checks the nonnull return, writes the page shift, stride, count,
+   and two zero queue words, then reads the flag and enters the first
+   of four page header iterations at `0x42ce30`. It takes the saved
+   shift, page dimensions, readable flag, writable header, and
+   disjoint stack spill as premises. Connecting these premises to the
+   mapping result and finishing the allocation and Huffman paths
+   remain open.
    The linked `checksum::block` routine now has an entry-to-return proof for
    chunks up to 4,096 bytes. It reuses the checksum crate's sum invariants,
    checks both packed sums, and restores the caller's saved registers and
