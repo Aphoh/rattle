@@ -3934,3 +3934,9 @@ The branch starts at the reached native parser result and assumes live, disjoint
 The reached native header now supplies the stored block's caller and dispatch. The proof covers the native length reads, byte copy, malformed inputs, and insufficient output capacity. For a successful nonfinal block, the following native header carries the same decoder locals, guarded stack reserve, linked constants, and buffer bounds. Either cache may be empty or live. The copy and refill preserve the empty slot or the live slot, native table bytes, and write permissions.
 
 This gives the stored case of the loop from a framed parsed header through its next parsed header. This also covers streams that start with stored blocks and empty caches.
+
+#### Preserve the decoder state through a warm fixed block
+
+A reached fixed header and live fixed cache now carry the same decoder state through the existing native symbol loop, result commit, and following header read. The dynamic cache may be empty or live. The proofs retain the caller's geometry, stack reserve, slots, constant data, both cache words, and any live table bytes under the stated disjointness premises.
+
+This gives a repeatable cached fixed transition from parsed header to parsed header. The original native trace and its stream equation are returned together with the continuation state. First allocation, the full stream induction, and process completion remain open.
