@@ -237,6 +237,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-later-cache-native-stream-
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-reached-initial-warm-allocation.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-warm-placement-and-occupied-bin.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-occupied-page-search.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-live-page-extension.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -350,6 +351,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedArenaWordLoad.store_word_at_x12 \
+    --show ZipGraceChecksumBlock.FixedOccupiedCollect.checks_local_collection_and_live_page \
+    --show ZipGraceChecksumBlock.FixedOccupiedExtension.prepares_live_page_capacity \
+    --show ZipGraceChecksumBlock.FixedOccupiedExtension.makes_room_for_second_block \
     --show ZipGraceChecksumBlock.FixedPageDrainCall.page_bin_calls_drain_at \
     --show ZipGraceChecksumBlock.FixedPageBinMiss.allocator_calls_page_search_at \
     --show ZipGraceChecksumBlock.FixedPageEntryMiss.allocator_enters_occupied_search_at \
@@ -3639,4 +3644,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedPageEntryMiss.allocator_enters_occupied_search_at \
     --show ZipGraceChecksumBlock.FixedOccupiedPageSearch.scans_quiet_page_head \
     --show ZipGraceChecksumBlock.FixedOccupiedPageSearch.allocator_reaches_quiet_head \
+    --show ZipGraceChecksumBlock.FixedArenaWordLoad.store_word_at_x12 \
+    --show ZipGraceChecksumBlock.FixedOccupiedCollect.checks_local_collection_and_live_page \
+    --show ZipGraceChecksumBlock.FixedOccupiedExtension.prepares_live_page_capacity \
+    --show ZipGraceChecksumBlock.FixedOccupiedExtension.makes_room_for_second_block \
     "$ANTT_CACHE_DIR"
