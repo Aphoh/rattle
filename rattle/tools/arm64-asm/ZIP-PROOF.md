@@ -4563,3 +4563,16 @@ of the pruned program with the captured static projection as a premise.
 The placement of all retained objects, optimizer certificates, the
 native simulation for all reached paths, and the perturbed rebuild
 remain open.
+
+### Check the linked mmap request and successful return
+
+The shared map request proof now uses only the instructions it executes.
+It reaches the actual frozen mmap service and asks for max(1, size) for
+a typed Rattle call with size in x9. The nine words through the syscall
+are checked against the linked image. The proof is independent of the
+TLS data and slots used by the refusal path.
+
+The four words after the syscall are also checked. On a successful
+kernel reply, the routine returns to x30 with the address bits in x9,
+and preserves SP and the saved registers. The mapping refusal path still
+needs the frozen slot and TLS premises and a proof of their effects.
