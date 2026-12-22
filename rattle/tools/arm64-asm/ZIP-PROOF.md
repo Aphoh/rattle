@@ -3898,3 +3898,9 @@ The warm fixed route from 0x41972c now composes the symbol call, nonfinal commit
 The previously checked wide and short header refills now compose with the actual block-type dispatch. The parser witness determines which of the stored, fixed, dynamic, and reserved branch addresses is reached. The checked dispatch preserves live input and output, stack and scratch, source pointer, output cursor, and the established header. The process trace for reading and dispatching a header has no clone attempts. The reserved branch reaches the native malformed-input join at 0x41b778, in agreement with the existing stream parser.
 
 A separate linked proof takes a reached stored branch at 0x4193e4 through its existing native outcomes. On a successful nonfinal block it supplies the caller slots and stack guard to the same next header reader, then follows the reader to dispatch or truncation. It starts with the backed native branch, its output fields, and the input and output separation and clearance premises.
+
+#### Run the following header reader after a dynamic block
+
+The dynamic block proof now carries the original source slot through the two native Code builds and the actual call to the decoder's shared symbols loop. The committed block preserves the live input, output, stack permissions, and guard. A successful nonfinal block supplies the exact saved reader state to the following native header read, including both refill routes and truncated input. The header result and the stream equation describe the same trace.
+
+This continuation can start at the first dynamic refill or consume the checked result from the warm cache and post-allocation constructor paths. The measured dynamic tables, backed decoder stack, disjoint input and output, and recorded input clearances remain premises of the respective entry lemmas.
