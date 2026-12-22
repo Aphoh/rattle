@@ -216,6 +216,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-from-parsed-header.
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-loop-from-parsed-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-optional-fixed-cache.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-decoder-block-progress.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-stream-transitions.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -323,6 +324,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.NativeDecoderStream.completes_native_decoder_stream \
+    --show ZipGraceChecksumBlock.NativeDecoderStream.continues_native_stream_after_header \
+    --show ZipGraceChecksumBlock.StoredStreamTransition.native_stored_is_stream_transition \
+    --show ZipGraceChecksumBlock.FixedStreamTransition.native_cached_fixed_is_stream_transition \
+    --show ZipGraceChecksumBlock.ReservedStreamTransition.native_reserved_is_stream_transition \
     --show ZipGraceChecksumBlock.DecoderBlockProgress.resumed_block_has_sufficient_fuel \
     --show ZipGraceChecksumBlock.DecoderBlockProgress.native_stored_advance_makes_progress \
     --show ZipGraceChecksumBlock.DecoderBlockProgress.native_fixed_advance_makes_progress \
@@ -3392,4 +3398,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecoderBlockProgress.native_dynamic_advance_makes_progress \
     --show ZipGraceChecksumBlock.DecoderProcessTrace.lifts_pure_decoder_trace \
     --show ZipGraceChecksumBlock.DecoderProcessTrace.appends_decoder_process_trace \
+    --show ZipGraceChecksumBlock.NativeDecoderStream.completes_native_decoder_stream \
+    --show ZipGraceChecksumBlock.NativeDecoderStream.continues_native_stream_after_header \
+    --show ZipGraceChecksumBlock.StoredStreamTransition.native_stored_is_stream_transition \
+    --show ZipGraceChecksumBlock.FixedStreamTransition.native_cached_fixed_is_stream_transition \
+    --show ZipGraceChecksumBlock.ReservedStreamTransition.native_reserved_is_stream_transition \
     "$ANTT_CACHE_DIR"

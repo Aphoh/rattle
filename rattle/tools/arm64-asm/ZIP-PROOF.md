@@ -3952,3 +3952,9 @@ The previously checked dynamic-to-fixed proof uses the live-cache instance of th
 Successful stored, fixed, and dynamic blocks advance the actual reader within the input. The stored proof uses the decoded LEN/NLEN position and native byte alignment. The fixed proof uses the symbol reader's progress. The dynamic proof combines its reached header result and the shared codec's bound on the remaining bits with the native symbol progress. The same bit-count bound preserves sufficient fuel at the following header.
 
 The process trace interface now composes linked decoder paths while retaining the proof that none of their observed events is a clone attempt. Pure native segments use the existing Linux process lift. Whole-process exclusion still needs replay of the remaining runtime paths.
+
+#### Bind the native block branches to the shared stream induction
+
+The stored and cached fixed branches now supply transitions for the existing Deflate stream induction. A successful nonfinal branch feeds the reached parsed header and exact output into the next iteration, with sufficient fuel from the checked native bit advance. A final success supplies the linked trailer state, output bytes, and remaining bits. Malformed input, a truncated following header, reserved blocks, and insufficient capacity produce their native rejection states and the corresponding codec result. Each of these traces carries the proof that its events contain no clone attempts.
+
+The stream theorem is instantiated with native parser and terminal states. Its remaining branch premises are the dynamic and cold coded paths. The process proof still needs allocator and exit composition from launch through runtime.
