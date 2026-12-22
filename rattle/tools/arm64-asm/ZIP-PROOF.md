@@ -3108,3 +3108,26 @@ literal/length and distance counts are within the format bounds. It also
 needs the reached backing for the reader, stack and writable code object.
 The initial native refill and the out-of-range count branches still need
 to be joined. The complete decoder loop and process conclusion remain open.
+
+## Initial wide dynamic-header refill
+
+From the native reader state at `0x41a0b8`, the proof follows the linked
+branch to the first wide load when at least eight bytes remain, combines those
+bytes with the current reservoir, and establishes the buffered reader at
+`0x41a2a4` with at least 56 bits. It preserves the stack, wire and table
+backing used by the count-field theorem. A combined trace checks both count
+rejections through the codec's failure result and the failure tag in the
+ELF. In-range counts continue into the HCLEN width loop and constructor.
+
+The native eight-byte reader is present at two addresses in the ELF. The
+proof checks equality of the actual encoded instructions and replays the
+same counted execution at the earlier address. The replay lemma requires
+matching loaded code, aligned instruction addresses, and a checked read-only
+instruction subset with no PC-relative effects. Each copied step preserves
+memory and advances the program counter by four bytes.
+
+A separate trace stages an already allocated, non-null table and its scratch
+slots. The linked test for fewer than eight bytes reaches the short helper
+call site at `0x41a254`. The caller argument setup and result-slot copy
+are checked. Joining them through the callee's stack layout and deriving
+the initial backing from the allocator path remain open.

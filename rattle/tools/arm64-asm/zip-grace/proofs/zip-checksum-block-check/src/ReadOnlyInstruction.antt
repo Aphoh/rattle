@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Address-independent instruction semantics for the linked eight-byte reader.
+from AArch64.Eval use setPStateOpt, evalLogical, evalAddSub, execInstPure, execLdr, execAddSubImm, execLogicalShift, execBitfield, finishFlags, fault,
+    evalAddrMode, applyWb, checkAddrSPAligned, AddrMode-baseReg, shiftVal
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-canRead, vmMetaUnit
+from AArch64.Ops use PState, RegWidth, W32, W64, B8, MemWidth-bytes
+from AArch64.Semantics use isSvc0
+from AArch64.State use Running, setPC, advancePC, setStatus, readReg, readReg64, readReg32,
+    writeReg, writeReg64, setPState
+from AArch64.Syntax use Instr, Reg, sp, xzr, ldr, Offset, gpr, addSubImm, bitfield, logicalShift
+from X86.Base.Bits use Bits, zext
+from X86.Init use if◌then◌else◌, addBits, ◌#◌, ◌+◌, ◌<<<◌
+from X86.Proofs.Basics use by_cases
+from std.Bool use Bool, false, true, false≢true
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+
+unfoldable pub relocatable_read_op : Instr → Bool
+relocatable_read_op (ldr W32 B8 false _ (Offset (gpr _) _)) = true
+relocatable_read_op (addSubImm W64 _ _ (gpr _) _ _) = true
+relocatable_read_op (bitfield W32 _ (gpr _) (gpr _) _ _) = true
+relocatable_read_op (bitfield W64 _ (gpr _) (gpr _) _ _) = true
+relocatable_read_op (logicalShift W32 _ _ _ _ _ _) = true
+relocatable_read_op (logicalShift W64 _ _ _ _ _ _) = true
+relocatable_read_op _ = false
+
+pub record ReadOnlyEffect (s : LinuxState) (op : Instr) : Type 0 where
+    pub ordinary : isSvc0 op ≡ false
+    pub memory : (execInstPure op s).mem ≡ s.mem
+    pub advance : (execInstPure op s).status ≡ Running → (execInstPure op s).pc ≡ s.pc + 4 # 64
+    pub set_location : (p : Bits 64) → (execInstPure op s).status ≡ Running →
+        execInstPure op (setPC s p) ≡ setPC (execInstPure op s) (p + 4 # 64)
+
+
+read_reg_at :
+    (s : LinuxState) → (at : Bits 64) → (w : RegWidth) → (r : Reg) → readReg (setPC s at) w r ≡ readReg s w r
+unfolding setPC readReg readReg32 readReg64
+read_reg_at s at W32 (gpr r) = refl
+read_reg_at s at W32 sp = refl
+read_reg_at s at W32 xzr = refl
+read_reg_at s at W64 (gpr r) = refl
+read_reg_at s at W64 sp = refl
+read_reg_at s at W64 xzr = refl
+
+record FlagCompletion (s : LinuxState) (w : RegWidth) (dst : Reg) (value : Bits 64 × Option PState) : Type 0 where
+    memory : (finishFlags s w dst value).mem ≡ s.mem
+    advance : (finishFlags s w dst value).pc ≡ s.pc + 4 # 64
+    moved : (at : Bits 64) → finishFlags (setPC s at) w dst value ≡ setPC (finishFlags s w dst value) (at + 4 # 64)
+
+flag_completion : (s : LinuxState) → (w : RegWidth) → (dst : Reg) → (value : Bits 64 × Option PState) →
+    FlagCompletion s w dst value
+unfolding finishFlags setPC setPState setPStateOpt advancePC writeReg writeReg64
+flag_completion s W32 dst (value, none) = record { memory = refl; advance = refl; moved = λ _. refl; }
+flag_completion s W64 dst (value, none) = record { memory = refl; advance = refl; moved = λ _. refl; }
+flag_completion s W32 dst (value, some flags) = record { memory = refl; advance = refl; moved = λ _. refl; }
+flag_completion s W64 dst (value, some flags) = record { memory = refl; advance = refl; moved = λ _. refl; }
+
+pub read_only_effect : (s : LinuxState) → (op : Instr) → relocatable_read_op op ≡ true → ReadOnlyEffect s op
+unfolding execInstPure execLdr execAddSubImm execLogicalShift execBitfield finishFlags fault
+    evalAddrMode applyWb checkAddrSPAligned AddrMode-baseReg AArch64.Eval.checkRegSPAligned setPC advancePC setStatus
+    readReg readReg64 readReg32 writeReg writeReg64 setPStateOpt isSvc0 MemWidth-bytes relocatable_read_op
+read_only_effect s (ldr W32 B8 false dst (Offset (gpr base) off)) admissible =
+    let addr = readReg64 s (gpr base) + off in
+    by_cases (Mem-canRead s.mem addr 1)
+        (λ yes. record {
+            ordinary = refl;
+            memory = rw yes refl;
+            advance = λ _. rw yes refl;
+            set_location = λ p _. rw yes refl;
+        })
+        (λ no. record {
+            ordinary = refl;
+            memory = rw no refl;
+            advance = λ live. absurd (cc (rw no at live));
+            set_location = λ p live. absurd (cc (rw no at live));
+        })
+read_only_effect s (addSubImm W64 op dst (gpr left) imm shift) admissible =
+    let amount = if shift then zext 64 imm <<< 12 else zext 64 imm in
+    let value = evalAddSub W64 op (readReg s W64 (gpr left)) amount none in
+    let copied = flag_completion s W64 dst value in
+    record { ordinary = refl; memory = copied.memory; advance = λ _. copied.advance; set_location = λ p _. copied.moved p; }
+read_only_effect s (bitfield W32 op (gpr dst) (gpr from) r m) admissible =
+    record { ordinary = refl; memory = refl; advance = λ _. refl; set_location = λ p _. refl; }
+read_only_effect s (bitfield W64 op (gpr dst) (gpr from) r m) admissible =
+    record { ordinary = refl; memory = refl; advance = λ _. refl; set_location = λ p _. refl; }
+read_only_effect s (logicalShift W32 op dst left right shift amount) admissible =
+    let value = λ (a b : Bits 64). evalLogical W32 op a (shiftVal W32 b shift amount) s.pstate in
+    let copied = flag_completion s W32 dst (value (readReg s W32 left) (readReg s W32 right)) in
+    record { ordinary = refl; memory = copied.memory; advance = λ _. copied.advance; set_location = λ p _.
+        ap (λ a. finishFlags (setPC s p) W32 dst (value a (readReg (setPC s p) W32 right))) (read_reg_at s p W32 left) ∙
+        ap (λ b. finishFlags (setPC s p) W32 dst (value (readReg s W32 left) b)) (read_reg_at s p W32 right) ∙ copied.moved p; }
+read_only_effect s (logicalShift W64 op dst left right shift amount) admissible =
+    let value = λ (a b : Bits 64). evalLogical W64 op a (shiftVal W64 b shift amount) s.pstate in
+    let copied = flag_completion s W64 dst (value (readReg s W64 left) (readReg s W64 right)) in
+    record { ordinary = refl; memory = copied.memory; advance = λ _. copied.advance; set_location = λ p _.
+        ap (λ a. finishFlags (setPC s p) W64 dst (value a (readReg (setPC s p) W64 right))) (read_reg_at s p W64 left) ∙
+        ap (λ b. finishFlags (setPC s p) W64 dst (value (readReg s W64 left) b)) (read_reg_at s p W64 right) ∙ copied.moved p; }
+read_only_effect s op admissible = absurd (false≢true admissible)
