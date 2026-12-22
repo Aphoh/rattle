@@ -247,6 +247,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/host-heap-and-pruning.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/reservation-invariant.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/host-remap-and-alignment.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/native-retained-unmap.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/process-mapping-budget.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt

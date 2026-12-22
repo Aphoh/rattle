@@ -4162,3 +4162,20 @@ whole-mapping verdict for that source. The remaining work is to bind
 the lean-zip source verdict to the frozen MIR and use these results in
 the full process proof. Both release fixtures still start with a
 process satisfying the existing source refinement.
+
+### Share loader and fair-process proofs across host page sizes
+
+The shared process refinement now takes the host mapping budget through
+startup, stack claim, rehosting, step summaries, and MIR usage accounting.
+The same fair-run proof derives both prefix explanations and a fair MIR
+run. The existing x86 theorem uses the shared assembly of these proofs with
+its four-kilobyte page profile.
+
+The new theorem takes a loader witness for the selected profile and a
+per-step simulation from the prepared process. It returns the existing
+FollowsSourceAt relation, including soundness and the reached-request
+obligations. The Grace instantiation still needs the 64 KiB preparation
+witness and a per-step simulation for its linked program, including the
+whole-release policy and reservation invariants. The proof here does
+not assume that the complete frozen program has already been linked to
+MIR.
