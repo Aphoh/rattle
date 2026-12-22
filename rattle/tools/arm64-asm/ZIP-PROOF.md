@@ -3291,3 +3291,19 @@ through the checked installation path. The remaining work includes
 deriving the rest of the input, output and read-only memory resources
 from earlier reached states, covering the remaining allocator cases,
 and composing the whole stream and cleanup with thread exclusion.
+
+## Dynamic block codec result
+
+The linked dynamic block now produces the existing `Deflate.dynamic`
+codec result. Successful decoding proves the returned output prefix,
+remaining bits, cursor, buffered word and count, and native block
+decision. Malformed input, including invalid tables, gives codec failure.
+The native capacity error implies that every successful codec result
+would exceed the output window.
+
+The codec theorem uses the output prefix present at the reached
+literal-code entry. For rejected headers the output prefix is irrelevant.
+Connecting the successful path's prefix to the original block-entry
+prefix, carrying the initial resources from the real allocator and
+caller states, and composing complete stream and process outcomes remain
+open.

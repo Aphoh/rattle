@@ -165,6 +165,7 @@ printf 'pub mod DynamicTablePair\npub mod DynamicTableMissFlow\n' >> rattle/tool
 printf 'pub mod DynamicMissHeaderFrame\npub mod DynamicAllocatedStorage\npub mod DynamicHeapHeaderHandoff\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod HclenLengthCallerBacking\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod HclenBlockCallerFrame\npub mod HclenHeaderCallerFrame\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicBlockCodec\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -272,6 +273,8 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_block_outcome_matches_codec \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.linked_dynamic_block_matches_codec \
     --show ZipGraceChecksumBlock.HclenBlockCallerFrame.carries_block_caller_backing \
     --show ZipGraceChecksumBlock.HclenHeaderCallerFrame.first_dynamic_refill_preserves_block_frame \
     --show ZipGraceChecksumBlock.HclenHeaderCallerFrame.dynamic_counts_preserve_block_frame \
@@ -2829,4 +2832,6 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_after_resolved_header_with_caller \
     --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_with_caller \
     --show ZipGraceChecksumBlock.DynamicTripleFrame.then_triple_frame \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_block_outcome_matches_codec \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.linked_dynamic_block_matches_codec \
     "$ANTT_CACHE_DIR"
