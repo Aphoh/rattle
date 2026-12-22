@@ -2850,3 +2850,18 @@ stream and output prefix. It takes a reached frame, live tables, a valid
 in-window match, and bounds keeping the input and tables below the copy
 scratch. It also takes the existing slow-backedge and refill premises.
 The dispatch and repeated-loop theorems still need composition.
+
+## One dispatch for all slow dynamic symbols
+
+A single theorem starts at the linked Huffman root after either refill.
+It proves a transition to a successful literal or match with strict bit
+progress, an end-of-block return, malformed input, or an output-capacity
+return. The checks use the actual table lookups, reader count, output end,
+and distance and length values. When the bits run out, the reader
+invariant supplies the codec's EOF fact. The result shares one More state
+and write footprint across literal and match paths.
+
+The theorem takes the reached reader, live tables, caller frame, and match
+scratch backing as premises. It covers one dispatch. Connecting More to
+the slow and fast iterations, preserving their backing invariants, and
+composing the block and process proofs remain open.

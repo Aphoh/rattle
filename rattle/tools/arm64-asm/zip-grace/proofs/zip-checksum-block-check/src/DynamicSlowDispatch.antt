@@ -1,0 +1,200 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Dispatch one refilled native symbol to More, End, malformed input or a full window.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use vmMetaUnit
+from AArch64.Semantics use Steps
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from Rattle.common.specs.Codes use lengths_of
+from Rattle.common.specs.Lemmas.Stream use onward
+from Rattle.format.specs.Tables use distance_extras, length_extras
+from Rattle.lean_inflate.specs.Entries use Finds
+from Rattle.lean_inflate.types use table-Entry as Entry, table-Table as Table, tables-Tables as Tables
+from Rattle.lemmas.specs.Base use split
+from Rattle.lemmas.specs.Buffer use Buffered, buffer-drop, buffer-less
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌>>>◌
+use X86.Std.BitVec
+from native.List use length, take
+from std.Bool use true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, subst, sym, ◌≡◌
+from ZipGraceChecksumBlock.CodecTableLookup use filled_codec_lookup
+from ZipGraceChecksumBlock.DynamicDistanceLookup use distance_table_entry
+from ZipGraceChecksumBlock.DynamicFastBlockEnd use DynamicFastBlockEnded
+from ZipGraceChecksumBlock.DynamicFastRun use FastDirectPrefix
+from ZipGraceChecksumBlock.DynamicLiteralLookup use literal_table_entry
+from ZipGraceChecksumBlock.DynamicMatchEffects use DynamicMatchEffects
+from ZipGraceChecksumBlock.DynamicMatchFull use handles_dynamic_match_full
+from ZipGraceChecksumBlock.DynamicMatchReject use handles_dynamic_match_rejection
+from ZipGraceChecksumBlock.DynamicRefilledSymbols use DynamicRefilledSymbols
+from ZipGraceChecksumBlock.DynamicSlowBlockEnd use finishes_refilled_dynamic_end
+from ZipGraceChecksumBlock.DynamicSlowLiteral use advances_refilled_dynamic_literal
+from ZipGraceChecksumBlock.DynamicSlowLiteralFull use handles_refilled_dynamic_full_literal
+from ZipGraceChecksumBlock.DynamicSlowMatch use advances_refilled_dynamic_match
+from ZipGraceChecksumBlock.DynamicSlowShortage use rejects_refilled_dynamic_main_shortage, rejects_refilled_dynamic_unused_entry
+from ZipGraceChecksumBlock.DynamicSymbolsMore use DynamicSymbolsMore
+from ZipGraceChecksumBlock.FixedCodeLengthCopyCall.FixedCodeKind use distance, literal
+from ZipGraceChecksumBlock.FixedDecoderWideStream use shift_word_to_number
+from ZipGraceChecksumBlock.FixedSymbolsBases use FixedBases
+from ZipGraceChecksumBlock.FixedSymbolsErrorToCaller use ErrorToCaller
+from ZipGraceChecksumBlock.FixedSymbolsMatchDistance use match_distance
+from ZipGraceChecksumBlock.FixedSymbolsMatchLength use match_length
+from ZipGraceChecksumBlock.FixedSymbolsRepeatLeaf use RepeatBacking
+from ZipGraceChecksumBlock.SymbolsNearOutput use window_bytes
+from ZipGraceMainEntry use TextIntact
+
+pub record SlowMatchBacking (s : LinuxState) (pair input window capacity : Bits 64) (bytes : List ℕ) : Type 0 where
+    pub main_bases : FixedBases s literal
+    pub distance_bases : FixedBases s distance
+    pub repeat : RepeatBacking s window capacity
+    pub tables_below : toNat pair + 56352 + 768 ≤ toNat s.sp
+    pub input_below : toNat input + length bytes + 768 ≤ toNat s.sp
+
+pub data SlowSymbolOutcome (caller s q : LinuxState) (pair input input_len window capacity end : Bits 64)
+    (tables : Tables) (ls ds bytes : List ℕ) (at : ℕ) : Type 0 where
+    more :
+        (word count cursor packed next_end : Bits 64) → (next_at : ℕ) → at < next_at →
+        DynamicSymbolsMore caller q pair input input_len window capacity next_end word count cursor packed tables ls ds bytes next_at →
+        FastDirectPrefix s q tables bytes at next_at window capacity end next_end →
+        DynamicMatchEffects s q window capacity →
+        SlowSymbolOutcome caller s q pair input input_len window capacity end tables ls ds bytes at
+    ended :
+        (r : LinuxState) → (word count cursor : Bits 64) → (finished : ℕ) →
+        DynamicFastBlockEnded caller s r q word count cursor window capacity end end tables bytes at finished →
+        SlowSymbolOutcome caller s q pair input input_len window capacity end tables ls ds bytes at
+    malformed :
+        (r : LinuxState) → ErrorToCaller caller r q (0 # 8) →
+        (let before = take (toNat end) (window_bytes s.mem window capacity) in
+            onward (lengths_of tables.main.code) (lengths_of tables.back.code) bytes before at before ≡ none) →
+        SlowSymbolOutcome caller s q pair input input_len window capacity end tables ls ds bytes at
+    capacity_full :
+        (r : LinuxState) → ErrorToCaller caller r q (1 # 8) →
+        ((result : List ℕ × List ℕ) → let before = take (toNat end) (window_bytes s.mem window capacity) in
+            onward (lengths_of tables.main.code) (lengths_of tables.back.code) bytes before at before ≡ some result →
+            toNat capacity < length result.0) →
+        SlowSymbolOutcome caller s q pair input input_len window capacity end tables ls ds bytes at
+
+entry_width :
+    (t : Table) → (first : ℕ) → (extras : List ℕ) → (x : ℕ) → (e : Entry) →
+    Finds t first extras x e → e.total ≤ 28
+entry_width t first extras x e found = elim found [
+    inl empty ↦ omega (ap (λ y. y.total) empty.0)
+  | inr hit ↦ omega (hit.1.few.0, hit.1.few.1)
+]
+
+abbrev SlowStep :
+    (LinuxState → LinuxState → Type 0) → Launch → (caller s : LinuxState) →
+    (pair input input_len window capacity end : Bits 64) → Tables → (ls ds bytes : List ℕ) → ℕ → Type 0
+SlowStep svc l caller s pair input input_len window capacity end tables ls ds bytes at =
+    (q : LinuxState) × Steps svc s q × SlowSymbolOutcome caller s q pair input input_len window capacity end tables ls ds bytes at × TextIntact l q
+
+pub dispatches_refilled_dynamic_symbol :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (caller s : LinuxState) → TextIntact l s →
+    (pair input input_len window capacity end word available cursor : Bits 64) →
+    (tables : Tables) → (ls ds bytes : List ℕ) → length ls ≤ 286 → length ds ≤ 30 → (at : ℕ) →
+    DynamicRefilledSymbols caller s pair input input_len window capacity end word available cursor tables ls ds bytes at →
+    SlowMatchBacking s pair input window capacity bytes →
+    SlowStep svc l caller s pair input input_len window capacity end tables ls ds bytes at
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+dispatches_refilled_dynamic_symbol {svc} l ok caller s text pair input input_len window capacity end word available cursor
+    tables ls ds bytes l_cap d_cap at state backing =
+    let root = state.root in
+    let entry = literal_table_entry tables (toNat word) in
+    let available_bits = toNat available in
+    let buffered = buffer-less available_bits (omega state.count_small) state.lookahead in
+    let ready = root.native.ready.0 in
+    let found = filled_codec_lookup tables.main 257 length_extras ready.main (toNat word) in
+    let width = entry_width tables.main 257 length_extras (toNat word) entry found in
+    let literal_step : entry.symbol < 256 → entry.total ≤ available_bits → SlowStep svc l caller s pair input input_len window capacity end tables ls ds bytes at = λ is_literal enough.
+        split (toNat capacity) (toNat end)
+            (λ full.
+                let (needs_space, (r, q, steps, rejected, q_text)) = handles_refilled_dynamic_full_literal {svc = svc}
+                    l ok caller s text pair input input_len window capacity end word available cursor tables ls ds bytes l_cap d_cap at
+                    state is_literal enough (omega (full, state.end_inside)) in
+                (q, steps, capacity_full r rejected needs_space, q_text))
+            (λ room.
+                let (q, steps, next, prefix, effect, q_text) = advances_refilled_dynamic_literal {svc = svc}
+                    l ok caller s text pair input input_len window capacity end word available cursor tables ls ds bytes l_cap d_cap at
+                    state is_literal enough room in
+                let positive : 0 < entry.total = elim found [
+                    inl absent ↦ absurd (omega (ap (λ y. y.symbol) absent.0, is_literal))
+                  | inr hit ↦ omega (hit.0.some, hit.1.plain (omega is_literal))
+                ] in
+                let keep : DynamicMatchEffects s q window capacity = record {
+                    stack = effect.stack; fp = effect.fp; guard = effect.guard; window_reg = effect.window;
+                    permissions = effect.permissions;
+                    outside = λ a stack _ out. effect.outside a (grind only (stack, root.frame.roof))
+                        (grind only (room, out, state.memory.window_low, BitVec.toNat_lt s.sp, BitVec.toNat_lt a));
+                } in
+                (q, steps, more _ _ _ _ _ _ (omega positive) next prefix keep, q_text)) in
+    let match_step : 257 ≤ entry.symbol → entry.symbol < 286 → entry.total ≤ available_bits → SlowStep svc l caller s pair input input_len window capacity end tables ls ds bytes at = λ minimum maximum enough.
+        let shifted = word >>> entry.total in
+        let left = available_bits - entry.total in
+        let back = distance_table_entry tables (toNat shifted) in
+        let run = match_length entry.symbol entry.total entry.before word # 64 in
+        let amount = match_distance back.symbol back.total back.before shifted # 64 in
+        let back_found = filled_codec_lookup tables.back 0 distance_extras ready.back (toNat shifted) in
+        let back_width = entry_width tables.back 0 distance_extras (toNat shifted) back back_found in
+        let next_view = subst (λ b. Buffered bytes (at + entry.total) b (64 - entry.total))
+            (sym (shift_word_to_number word entry.total (omega width))) (buffer-drop state.lookahead entry.total (omega width)) in
+        let padded = buffer-less 15 (omega width) next_view in
+        let rejection : ((30 ≤ back.symbol) ⊎ (back.symbol < 30 ×
+            ((left < back.total × toNat cursor ≡ length bytes) ⊎ (back.total ≤ left × toNat end < toNat amount)))) →
+            SlowStep svc l caller s pair input input_len window capacity end tables ls ds bytes at = λ bad.
+            let (reason, (r, q, steps, returned, q_text)) =
+                handles_dynamic_match_rejection {svc = svc} l ok caller s text root.pc root.running state.context
+                    pair word available window end capacity cursor tables ls ds bytes l_cap d_cap root.below root.native
+                    root.table_slot root.reservoir root.count_slot state.window_at state.end_at state.end_inside backing.main_bases
+                    backing.distance_bases at state.cursor_inside state.position buffered minimum maximum enough padded bad in
+            (q, steps, malformed r returned reason, q_text) in
+        split 30 back.symbol (λ unused. rejection (inl unused))
+            (λ valid. split back.total left
+                (λ have_distance. split (toNat amount) (toNat end)
+                    (λ in_history. split (toNat end + toNat run) (toNat capacity)
+                        (λ room.
+                            let (q, steps, next, prefix, effect, q_text) = advances_refilled_dynamic_match {svc = svc}
+                                l ok caller s text pair input input_len window capacity end word available cursor
+                                tables ls ds bytes l_cap d_cap at state backing.main_bases backing.distance_bases backing.repeat
+                                backing.tables_below backing.input_below minimum maximum enough valid have_distance in_history room in
+                            let positive : 0 < entry.total = elim found [
+                                inl absent ↦ absurd (omega (maximum, ap (λ y. y.symbol) absent.0))
+                              | inr hit ↦ omega (hit.0.some, hit.1.extra minimum)
+                            ] in
+                            (q, steps, more _ _ _ _ _ _ (omega positive) next prefix effect, q_text))
+                        (λ full.
+                            let (needs_space, (r, q, steps, returned, q_text)) = handles_dynamic_match_full {svc = svc}
+                                l ok caller s text root.pc root.running state.context pair word available window end capacity cursor
+                                tables ls ds bytes l_cap d_cap root.below root.native root.table_slot root.reservoir root.count_slot
+                                state.window_at state.end_at state.inputs.working_capacity backing.main_bases backing.distance_bases at
+                                state.cursor_inside state.position buffered minimum maximum enough valid have_distance in_history state.end_inside full in
+                            (q, steps, capacity_full r returned needs_space, q_text)))
+                    (λ far. rejection (inr (valid, inr (have_distance, far)))))
+                (λ short. rejection (inr (valid, inl (short, state.exhausted (entry.total + back.total) (omega (width, back_width))
+                    (omega (short, enough))))))) in
+    split entry.total available_bits
+        (λ enough. split 286 entry.symbol
+            (λ unused.
+                let (r, q, steps, rejected, reason, q_text) = rejects_refilled_dynamic_unused_entry {svc = svc}
+                    l ok caller s text pair input input_len window capacity end word available cursor tables ls ds bytes l_cap d_cap at
+                    state unused enough in
+                (q, steps, malformed r rejected reason, q_text))
+            (λ used. split 256 entry.symbol
+                (λ nonliteral. split 257 entry.symbol
+                    (λ length_code. match_step length_code used enough)
+                    (λ end_marker.
+                        let (r, q, steps, returned, q_text) = finishes_refilled_dynamic_end {svc = svc}
+                            l ok caller s text pair input input_len window capacity end word available cursor tables ls ds bytes l_cap d_cap at
+                            state (omega (nonliteral, end_marker)) enough in
+                        (q, steps, ended r _ _ _ _ returned, q_text)))
+                (λ is_literal. literal_step is_literal enough)))
+        (λ short.
+            let (r, q, steps, rejected, reason, q_text) = rejects_refilled_dynamic_main_shortage {svc = svc}
+                l ok caller s text pair input input_len window capacity end word available cursor tables ls ds bytes l_cap d_cap at
+                state short in
+            (q, steps, malformed r rejected reason, q_text))
