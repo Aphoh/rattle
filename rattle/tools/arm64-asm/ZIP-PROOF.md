@@ -2826,3 +2826,12 @@ reestablishes the invariant at the next lookup. The slow-backedge and
 short-stack backing premises are part of the theorem. Integrating the
 successful match path and the fast-call edge with this state and proving
 iteration to a terminal result remain open.
+
+## Slow literal output-capacity return
+
+When the output end equals capacity, the native comparison branches before
+the byte store and returns reason byte 1 to the saved decoder caller. The
+proof checks that the successful codec continuation from the same Huffman
+entry would have an output strictly longer than capacity. It reuses the
+shared symbols return code and the codec's output-prefix theorem. The
+refilled reader, live tables, and caller frame are explicit premises.
