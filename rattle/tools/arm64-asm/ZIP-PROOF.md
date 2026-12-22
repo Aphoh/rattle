@@ -4118,3 +4118,22 @@ The existing pruning refinement now transports reached whole-release evidence th
 The loader starts with no live pages allocations. The shared invariant assigns each live pages allocation ownership of its physically rounded reservation, including padding. A grant establishes the invariant in either caller-visible outcome of the allocation. A whole release consumes the existing ownership and preserves every other allocation's reservation, whether the released pages physically disappear or remain mapped. Changes that preserve a block's shape preserve this ownership when the owner table is unchanged.
 
 These local laws still need to be composed over the reachable steps of the frozen process. The replay supplies the reusable facts for startup, the shared map and unmap transitions, and memory updates with unchanged allocation geometry.
+
+### Host-page remapping and reservation alignment
+
+The shared remapping proof now takes separate source and host extents. It
+uses the same placement, data preservation, and synchronization proof for
+legacy 4 KiB partial releases and whole host reservation releases. Its 64 KiB
+entry uses a live whole-mapping token and the owned reservation extent.
+The reservation invariant carries proof that each live allocation base is
+aligned to the host page width. The alignment comes from the actual grant. Whole unmap and remap share
+the same retirement lemma. Remap then grants the new aligned reservation
+and transports the ownership invariant through the store and both returned
+charts.
+
+The frozen ARM64 runtime's remap SVC has success and refusal lemmas indexed
+by host page width. The success lemma requires a reached source call and
+the model's placement and availability evidence. These proofs establish
+the shared mapping transitions and native request shapes. The reached
+allocator and unmap caller composition and the whole executable theorem
+remain open.
