@@ -2740,3 +2740,22 @@ guard, input, table and window separation, and the linked base arrays as
 premises. The stop witness is intended for the checked error, end, and
 slow-handoff continuations. Their complete composition with the block
 and process loops remains open.
+
+## The linked dynamic fast branch and its continuations
+
+Starting at the wrapper's reached More branch, the proof follows the
+actual fast call. It derives preservation of the saved input and output
+descriptors, transports the guard and stack backing, and preserves the
+live tables and buffer bytes across the call. The existing fast-frame
+setup supplies the mixed-loop invariant at the first symbol.
+
+The mixed-loop stop witness selects the existing native continuation.
+A budget stop returns to the slow refill header. End-of-block returns
+the codec's output and reader to the block decoder. A reserved
+literal/length code, reserved distance, or invalid output-history
+distance returns the malformed-input result to the same caller.
+
+The theorem takes a reached More state and its memory, reader, ABI,
+stack and table premises. The continuation is available for an
+induction over the entire symbols loop. That induction and the block
+and process composition are still open.
