@@ -3892,3 +3892,9 @@ Both outcomes lift to the Linux process with no clone attempts on this segment. 
 The symbols and decoder-commit proofs now preserve the stack guard and the decoder locals below offset 176. Those checked effects retain the source pointer at offset 136 and the writable short-refill frame. With the native next reader and live regions, the checked continuation executes the next wide or short header read.
 
 The warm fixed route from 0x41972c now composes the symbol call, nonfinal commit, and following header refill into one native trace. The previous block's Deflate stream equation and the following header refer to the same intermediate reader and output. The proof includes the next header's native truncation rejection and takes the live cache, buffer geometry, and stack backing as premises. Cold branches and the whole stream induction still need composition.
+
+#### Carry a decoded outer header into the linked block branch
+
+The previously checked wide and short header refills now compose with the actual block-type dispatch. The parser witness determines which of the stored, fixed, dynamic, and reserved branch addresses is reached. The checked dispatch preserves live input and output, stack and scratch, source pointer, output cursor, and the established header. The process trace for reading and dispatching a header has no clone attempts. The reserved branch reaches the native malformed-input join at 0x41b778, in agreement with the existing stream parser.
+
+A separate linked proof takes a reached stored branch at 0x4193e4 through its existing native outcomes. On a successful nonfinal block it supplies the caller slots and stack guard to the same next header reader, then follows the reader to dispatch or truncation. It starts with the backed native branch, its output fields, and the input and output separation and clearance premises.
