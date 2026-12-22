@@ -4520,3 +4520,27 @@ The source evidence excludes use of the spawn stub when the linked
 source agrees with the exact captured optimized MIR. Exclusion of
 every native thread-creation attempt additionally requires the
 reached Linux instruction and syscall proof.
+
+### Frozen memory routines, source projection and native thread prefixes
+
+The linked unmap and remap entries use the same frozen image and the
+existing runtime refinement. The checker reads 6 unmap words and 25
+remap words from the executable and binds their syscall instructions to
+the entry symbols. The routines have checked argument, exit and reply
+relations under the recorded caller-entry and kernel premises. The
+allocator proof still needs to discharge those premises on reached paths.
+
+The original source verdict and the ARM capture agree on all 54 static
+definitions and 2,628 lookups across 657 selected names in a separate
+both-kernel replay. The checked static visibility rule retains 31 of
+those entries and vacates 23. The vacating proof preserves whole-release
+requests, and the unused layouts fit in an 8 KiB hole. The 64 KiB loader
+has writable zero cells at the proposed range [0x481000, 0x483000).
+Two retained definitions have no corresponding symbol. The complete
+placement and its preservation by startup are open.
+
+A native prefix theorem excludes both Linux thread-creation syscall
+numbers using the low 32 bits of x8 and proves conservation of the one
+initial thread slot. It requires a simulation from the initial native
+state and evidence about each reached syscall. That simulation remains
+open for the whole executable, including paths containing indirect calls.
