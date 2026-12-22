@@ -192,6 +192,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-native-symbol-tables
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-fixed-symbol-loop.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-caller-and-fixed-stream.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-warm-fixed-stream.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-payload-guards.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -299,6 +300,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.StoredPayloadBounds.checks_stored_payload_bounds \
+    --show ZipGraceChecksumBlock.StoredPayloadBounds.records_invalid_stored_payload \
+    --show ZipGraceChecksumBlock.StoredBoundsStream.stored_bounds_decision_matches_stream \
+    --show ZipGraceChecksumBlock.StoredBoundsStream.native_stored_payload_guards_refine_stream \
+    --show ZipGraceChecksumBlock.StoredBoundsStream.native_short_stored_payload_reaches_decoder_error \
     --show ZipGraceChecksumBlock.FixedTablesEntry.selects_cached_fixed_table \
     --show ZipGraceChecksumBlock.CachedFixedSymbols.invokes_cached_fixed_symbols \
     --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.commits_fixed_symbols_to_decoder \
@@ -3122,4 +3128,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.CachedFixedSymbols.invokes_cached_fixed_symbols \
     --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.commits_fixed_symbols_to_decoder \
     --show ZipGraceChecksumBlock.CachedFixedSymbols.decoder_refines_cached_fixed_stream_step_without_host_calls \
+    --show ZipGraceChecksumBlock.StoredPayloadBounds.checks_stored_payload_bounds \
+    --show ZipGraceChecksumBlock.StoredPayloadBounds.records_invalid_stored_payload \
+    --show ZipGraceChecksumBlock.StoredBoundsStream.stored_bounds_decision_matches_stream \
+    --show ZipGraceChecksumBlock.StoredBoundsStream.native_stored_payload_guards_refine_stream \
+    --show ZipGraceChecksumBlock.StoredBoundsStream.native_short_stored_payload_reaches_decoder_error \
     "$ANTT_CACHE_DIR"

@@ -3726,3 +3726,24 @@ equation for block end, malformed input and output exhaustion. The cache
 hit takes the live native table witness, backed stack and buffers, and
 decoded header as entry facts. The enclosing block loop still has to
 establish those facts across earlier blocks and allocator transitions.
+
+## Match the native stored-payload guards against the stream contract
+
+The native checks at `0x419530` now cover an admitted payload, a short
+payload, and an output window that would overflow. All three cases use
+one proof of the linked input and output comparisons. Short data follows
+the invalid-input branch at `0x4196f0` and records the malformed-input
+tag at the decoder error join `0x41b778`. Output exhaustion records the
+capacity reason at the same join.
+
+The existing Deflate specification supplies the corresponding stream
+equation. A short payload rejects the stream. An admitted stored block
+supplies the input slice and next position, ready for the checked copy or
+empty-copy path. When output capacity is insufficient, the proved size
+of the stored payload bounds every successful result of the whole stream.
+
+The theorem starts after the linked length fields have been read with
+their valid complement. It takes the actual input bytes, the byte-aligned
+header, and a backed caller frame as premises. Truncated length fields,
+joining the copy and tail paths for every block, and the whole-process
+theorem remain open.
