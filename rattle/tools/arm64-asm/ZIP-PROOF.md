@@ -3547,3 +3547,19 @@ lists. The proof derives the post-store retirement metadata from those
 premises. Establishing these premises on all reachable paths, proving
 alternate release branches, and connecting the following cleanup to
 checksum verification and process exit remain open.
+
+## Connect quiet dynamic cleanup to checksum and Linux exit
+
+The release-to-trailer interface carries the native footer, register and stack
+relations, permissions, and preserved cells. The existing fixed-table path
+and the final dynamic path use the same checked trailer and exit continuation.
+For a completed dynamic block with a locally owned quiet allocation and an
+empty fixed-cache holder, the proof follows the actual skip branch, carries
+the exact footer from the compiled decoder, validates the output checksum, and
+reaches the modeled process exit after stdout and buffer release.
+
+The theorem starts at the completed native dynamic block. It takes the local
+allocator, trailer, caller, and host I/O facts at that point, including a
+matching checksum and a buffer release contract. Nonempty fixed-cache
+cleanup after a dynamic block, malformed trailer and other rejection
+paths, allocator reachability, and whole-program composition remain open.
