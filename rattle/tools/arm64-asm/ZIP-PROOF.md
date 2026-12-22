@@ -2675,3 +2675,17 @@ The result starts with the prepared native match state and
 takes the live repeat scratch frame and output window as
 premises. The inline single-chunk and far-loop paths and the
 composition of successive matches and literals remain open.
+
+## Inline backreferences in the fast decoder
+
+When the run fits within both the distance and 32 bytes, the fast loop
+stages one 32-byte chunk on the stack before copying it to the output
+window. The native proof shows that the source bytes survive staging,
+that the padded store stays within the window, and that the output end
+advances only by the logical run. It uses the existing match-history
+contract to prove the output prefix and returns to the fast loop header
+with the next reader words and Huffman entry.
+
+The theorem starts from the prepared match with the stated frame and
+window premises. The fast far loop, the two fast distance errors, and
+the theorem for successive mixed symbol iterations remain open.
