@@ -162,6 +162,7 @@ printf 'pub mod HclenHeaderHandoff\n' >> rattle/tools/arm64-asm/proofs/zip-check
 printf 'pub mod DynamicHeaderToBlock\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod HclenReachedBlockBacking\npub mod HclenReservedBlockHandoff\npub mod DynamicTableConstructorEntry\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicTablePair\npub mod DynamicTableMissFlow\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicMissHeaderFrame\npub mod DynamicAllocatedStorage\npub mod DynamicHeapHeaderHandoff\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -269,6 +270,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedCodeReverseTable.reverse_table_from_linked_cells \
+    --show ZipGraceChecksumBlock.FixedTableMissFlow.constructor_return_preserves_caller_cells \
+    --show ZipGraceChecksumBlock.FixedTableMissFlow.constructor_restores_decoder_frame \
+    --show ZipGraceChecksumBlock.DynamicMissHeaderFrame.restores_header_frame_after_dynamic_allocation \
+    --show ZipGraceChecksumBlock.DynamicAllocatedStorage.dynamic_header_storage_after_heap_return \
+    --show ZipGraceChecksumBlock.DynamicHeapHeaderHandoff.starts_header_after_dynamic_heap_return \
     --show ZipGraceChecksumBlock.FixedTableInitialization.constructor_builder_stack \
     --show ZipGraceChecksumBlock.FixedTableFirstReturn.constructor_first_result_frame \
     --show ZipGraceChecksumBlock.FixedTablePair.constructor_builds_tables_with_frame \
@@ -2786,4 +2793,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicTablePair.dynamic_miss_builds_tables_with_frame \
     --show ZipGraceChecksumBlock.FixedTableMissFlow.constructor_returns_mir_heap_tables \
     --show ZipGraceChecksumBlock.DynamicTableMissFlow.dynamic_miss_returns_mir_heap_tables \
+    --show ZipGraceChecksumBlock.FixedCodeReverseTable.reverse_table_from_linked_cells \
+    --show ZipGraceChecksumBlock.FixedTableMissFlow.constructor_return_preserves_caller_cells \
+    --show ZipGraceChecksumBlock.FixedTableMissFlow.constructor_restores_decoder_frame \
+    --show ZipGraceChecksumBlock.DynamicMissHeaderFrame.restores_header_frame_after_dynamic_allocation \
+    --show ZipGraceChecksumBlock.DynamicAllocatedStorage.dynamic_header_storage_after_heap_return \
+    --show ZipGraceChecksumBlock.DynamicHeapHeaderHandoff.starts_header_after_dynamic_heap_return \
     "$ANTT_CACHE_DIR"

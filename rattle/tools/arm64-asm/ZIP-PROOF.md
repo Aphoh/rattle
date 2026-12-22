@@ -3241,3 +3241,20 @@ empty allocator state and each admitted mmap choice from the existing
 runtime theorem. Carrying the resulting memory, reader and table backing
 into post-allocation dynamic header decoding remains open, as do the other
 allocator routes needed by the complete decompressor.
+
+## Dynamic heap return to the native header
+
+The verified constructor return now supplies the caller stack and saved
+header fields, the empty table holder and the input pointer. It also
+supplies the writable code object in the actual allocated block and
+the HCLEN subframe within the constructor stack reservation. The fixed
+and dynamic paths reuse the same caller-frame and reverse-table lemmas.
+
+Starting from that return, the proof runs the cache install and the
+linked reader setup to the first dynamic header refill at `0x41a0b8`.
+The heap-return result comes from the existing allocator proof. The
+wire bytes, their extent and separation, the ELF read-only data and the
+guard bound are still premises at the allocator return. The full process
+proof must carry them from the reached pre-allocation state, cover other
+allocator routes, and compose the reader with the remaining block,
+stream and cleanup proofs.
