@@ -222,6 +222,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-decoder-block-induc
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-cache-allocator-entry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-warm-cache-table-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-mir-table-heap-encoding.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-cache-installation.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -329,6 +330,9 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.preserves_decoder_buffers_across_cache_allocation \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.installs_reached_dynamic_cache \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.reached_fixed_cache_enters_symbols \
     --show ZipGraceChecksumBlock.FixedTablePair.table_pair_encodings_move_with_constructor_bytes \
     --show ZipGraceChecksumBlock.FixedTablePair.carries_mir_table_pair \
     --show ZipGraceChecksumBlock.WarmCacheTableReturn.copied_warm_table_keeps_mir_encoding \
@@ -3468,4 +3472,7 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.WarmCacheTableReturn.queued_warm_page_reaches_unlink \
     --show ZipGraceChecksumBlock.ColdCacheTableReturn.fixed_cache_miss_returns_mir_tables \
     --show ZipGraceChecksumBlock.ColdCacheTableReturn.dynamic_cache_miss_returns_mir_tables \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.preserves_decoder_buffers_across_cache_allocation \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.installs_reached_dynamic_cache \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.reached_fixed_cache_enters_symbols \
     "$ANTT_CACHE_DIR"
