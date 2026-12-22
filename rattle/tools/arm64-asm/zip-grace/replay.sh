@@ -99,6 +99,7 @@ printf 'pub mod DynamicMatchBadHistory\npub mod DynamicDistanceRejection\npub mo
 printf 'pub mod DynamicSlowReloop\npub mod DynamicFastEntry\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastLiteral\npub mod DynamicLiteralCodec\npub mod DynamicFastLiteralStream\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastSetup\npub mod DynamicFastLoop\npub mod DynamicFastRun\npub mod DynamicFastCallRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod NativeFastTerminalReturn\npub mod NativeFastErrorReply\npub mod NativeFastErrorReturn\npub mod FixedSymbolsFastErrorToCaller\npub mod FixedSymbolsFastOuterContext\npub mod DynamicFastNonliteral\npub mod DynamicFastMainReject\npub mod NativeFastDistanceRoot\npub mod NativeFastDistanceLinked\npub mod DynamicFastDistance\npub mod DynamicFastMatchDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastNonliteralGate\npub mod NativeFastEndReply\npub mod NativeFastTerminalCopy\npub mod NativeFastEndReturn\npub mod DynamicFastDispatch\npub mod DynamicFastEnd\npub mod FixedSymbolsFastEndToCaller\npub mod DynamicFastBlockEnd\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastSlowHandoff\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastLinkedTable\npub mod DynamicFastCodecSelection\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -224,6 +225,26 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.NativeFastNonliteralGate.chooses_fast_reserved_or_match \
+    --show ZipGraceChecksumBlock.CodecTableLookup.codec_lookup_excludes_lower_symbols \
+    --show ZipGraceChecksumBlock.DynamicMatchCodecReject.dynamic_main_rejection_follows_codec \
+    --show ZipGraceChecksumBlock.NativeFastErrorReply.stages_fast_reserved_error \
+    --show ZipGraceChecksumBlock.NativeFastErrorReply.builds_fast_error_reply \
+    --show ZipGraceChecksumBlock.NativeFastTerminalReturn.returns_fast_terminal_packet \
+    --show ZipGraceChecksumBlock.NativeFastErrorReturn.returns_staged_fast_error_to_symbols \
+    --show ZipGraceChecksumBlock.NativeFastErrorReturn.returns_fast_reserved_to_symbols \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_selected_symbols_error_to_caller \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastTerminal.selects_fast_symbols_error_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastErrorToCaller.returns_fast_error_through_symbols \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastOuterContext.keeps_symbols_context_after_fast \
+    --show ZipGraceChecksumBlock.DynamicFastNonliteral.consumes_fast_dynamic_nonliteral \
+    --show ZipGraceChecksumBlock.DynamicFastNonliteral.checks_fast_length_branch \
+    --show ZipGraceChecksumBlock.DynamicFastMainReject.rejects_fast_dynamic_main_entry \
+    --show ZipGraceChecksumBlock.NativeFastDistanceRoot.loads_fast_distance_root \
+    --show ZipGraceChecksumBlock.NativeFastDistanceRoot.selects_fast_distance_root \
+    --show ZipGraceChecksumBlock.NativeFastDistanceLinked.loads_fast_linked_distance_subtable \
+    --show ZipGraceChecksumBlock.DynamicFastDistance.checks_fast_dynamic_distance_lookup \
+    --show ZipGraceChecksumBlock.DynamicFastMatchDispatch.reaches_dynamic_fast_match_fields \
     --show ZipGraceChecksumBlock.FixedSymbolsFastWorkLiteral.selects_guarded_fast_work_entry \
     --show ZipGraceChecksumBlock.NativeFastNonliteralGate.skips_fast_literal \
     --show ZipGraceChecksumBlock.NativeFastNonliteralGate.chooses_fast_end_or_length \
@@ -2279,4 +2300,24 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedSymbolsFastTerminal.selects_fast_symbols_end_result \
     --show ZipGraceChecksumBlock.FixedSymbolsFastEndToCaller.returns_fast_end_through_symbols \
     --show ZipGraceChecksumBlock.DynamicFastBlockEnd.finishes_fast_dynamic_literal_prefix_at_end \
+    --show ZipGraceChecksumBlock.NativeFastNonliteralGate.chooses_fast_reserved_or_match \
+    --show ZipGraceChecksumBlock.CodecTableLookup.codec_lookup_excludes_lower_symbols \
+    --show ZipGraceChecksumBlock.DynamicMatchCodecReject.dynamic_main_rejection_follows_codec \
+    --show ZipGraceChecksumBlock.NativeFastErrorReply.stages_fast_reserved_error \
+    --show ZipGraceChecksumBlock.NativeFastErrorReply.builds_fast_error_reply \
+    --show ZipGraceChecksumBlock.NativeFastTerminalReturn.returns_fast_terminal_packet \
+    --show ZipGraceChecksumBlock.NativeFastErrorReturn.returns_staged_fast_error_to_symbols \
+    --show ZipGraceChecksumBlock.NativeFastErrorReturn.returns_fast_reserved_to_symbols \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_selected_symbols_error_to_caller \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastTerminal.selects_fast_symbols_error_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastErrorToCaller.returns_fast_error_through_symbols \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastOuterContext.keeps_symbols_context_after_fast \
+    --show ZipGraceChecksumBlock.DynamicFastNonliteral.consumes_fast_dynamic_nonliteral \
+    --show ZipGraceChecksumBlock.DynamicFastNonliteral.checks_fast_length_branch \
+    --show ZipGraceChecksumBlock.DynamicFastMainReject.rejects_fast_dynamic_main_entry \
+    --show ZipGraceChecksumBlock.NativeFastDistanceRoot.loads_fast_distance_root \
+    --show ZipGraceChecksumBlock.NativeFastDistanceRoot.selects_fast_distance_root \
+    --show ZipGraceChecksumBlock.NativeFastDistanceLinked.loads_fast_linked_distance_subtable \
+    --show ZipGraceChecksumBlock.DynamicFastDistance.checks_fast_dynamic_distance_lookup \
+    --show ZipGraceChecksumBlock.DynamicFastMatchDispatch.reaches_dynamic_fast_match_fields \
     "$ANTT_CACHE_DIR"

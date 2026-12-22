@@ -2620,3 +2620,23 @@ output window and the padded input view as premises. The
 fast match and malformed-entry branches, full block loop,
 and whole-process decompression and thread exclusion remain
 open.
+
+## Reserved fast symbols and distance lookup
+
+A reserved or missing literal/length entry now returns the
+malformed-input result through the fast and symbols callers
+to the block decoder at 0x419b8c. The shared codec also rejects
+the same input at that symbol. Fast End and Error share the
+packet copy and epilogue. The fast and slow error paths share
+the final symbols error result and return.
+
+For a valid length symbol, the proof follows the fast loop
+through the selection of the distance entry at 0x421298. It
+checks direct and linked Huffman entries against the live
+distance table, exposes the native entry fields, and carries
+the consumed reader and live tables across lookup. Both
+results assume the stated native frame, caller, input, window
+and table facts. Fast numeric fields, distance validity,
+copy paths and subsequent symbols still need composition.
+The full block and process refinement and universal thread
+exclusion remain open.
