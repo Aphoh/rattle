@@ -4112,3 +4112,9 @@ The replay script builds the small exporter from the pinned sibling AnTT source.
 The shared mapping transition uses one implementation for the existing x86 case and the host-rounded case. The post-map state carries ownership of the full reservation whether the executing thread acquires the shared picture or temporarily retains its mapping write. The whole-unmap process transition uses that ownership and the source's whole-allocation evidence, preserves the precise MIR history, and derives mappedness of the requested host span. The transition accounts for removal and retention of mapped pages.
 
 The existing pruning refinement now transports reached whole-release evidence through a closed item-table prune when the same statics remain visible. It also preserves behavior with the supplied mapping budget, including the rounded counts of grants and refusals. The replay checks the generic transport, leaving the closed-list and table identities for the frozen lean-zip input as separate obligations.
+
+### Ownership of live host reservations
+
+The loader starts with no live pages allocations. The shared invariant assigns each live pages allocation ownership of its physically rounded reservation, including padding. A grant establishes the invariant in either caller-visible outcome of the allocation. A whole release consumes the existing ownership and preserves every other allocation's reservation, whether the released pages physically disappear or remain mapped. Changes that preserve a block's shape preserve this ownership when the owner table is unchanged.
+
+These local laws still need to be composed over the reachable steps of the frozen process. The replay supplies the reusable facts for startup, the shared map and unmap transitions, and memory updates with unchanged allocation geometry.
