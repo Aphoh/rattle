@@ -3928,3 +3928,9 @@ This proves a native dynamic-to-fixed trace starting at the framed dynamic refil
 A parsed native header with a live dynamic cache now supplies the exact wire bytes, writable Code object, stack reserve, original decoder words, and linked constants for the warm dynamic entry. The native dispatch and cache selection lead to the existing dynamic header, table construction and symbols proof. On successful nonfinal output, both cache slots and both native tables are available at the next parsed header.
 
 The branch starts at the reached native parser result and assumes live, disjoint buffers and caches. The cold allocation path and arbitrary whole-stream iteration remain open.
+
+#### Close the stored continuation from the parsed header
+
+The reached native header now supplies the stored block's caller and dispatch. The proof covers the native length reads, byte copy, malformed inputs, and insufficient output capacity. For a successful nonfinal block, the following native header carries the same decoder locals, guarded stack reserve, linked constants, and buffer bounds. Either cache may be empty or live. The copy and refill preserve the empty slot or the live slot, native table bytes, and write permissions.
+
+This gives the stored case of the loop from a framed parsed header through its next parsed header. This also covers streams that start with stored blocks and empty caches.
