@@ -4444,3 +4444,19 @@ entered direct call. Its remaining premises express reached state:
 protected text, a stack above the image, the direct instance, and a
 valid ABI and MIR entry. The rest of the image is supplied by the outer
 link proof.
+
+### Use one host mapping budget in reserve, grant and refusal proofs
+
+The shared thread accounting invariant now carries the host mapping budget.
+The legacy x86 path uses the 4 KiB instance. A 64 KiB instance charges the
+host-page reservation once, when the request starts. The grant uses that
+existing advance. A refusal advances the source using the same request and
+refusal budget. The standalone grant geometry lemma makes its address-space
+cap explicit.
+
+The common dispatcher covers the three map progress transitions from a
+reached thread service. It returns the renewed physical reservation chart on
+grant as well as the logical sharing invariant. Generic kernel housekeeping
+is handled separately by its dispatcher. The full 64 KiB process invariant
+still needs whole-release and remap integration, entry-state construction,
+and proofs for the real linked allocator paths.
