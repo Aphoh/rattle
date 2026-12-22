@@ -3396,3 +3396,18 @@ into the first refill. The linked stream step still takes the reader,
 window, table and stack backing at that refill. Deriving those
 resources from reached caller states and composing the recursive
 stream, cleanup and process-wide thread proofs remain open.
+
+## Derive dynamic block caller backing from guarded memory
+
+The symbol decoder derives its native frame, fixed-size scratch
+regions, and slow and fast refill backing from a single guarded
+3,984-byte reservation. The linked dynamic block now takes the
+admitted disjoint input, table and output extents, saved caller
+arguments and linked read-only cells. It derives the caller backing
+that the codec-to-stream step uses. The existing fixed table facts
+provide the base and extra-bit lookups.
+
+The result starts at the first dynamic refill. The process proof
+still needs to establish those memory extents and saved arguments
+along the cache-hit and allocator paths, and compose all blocks,
+cleanup and thread exclusion.
