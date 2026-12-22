@@ -4026,3 +4026,9 @@ A fixed miss after a live dynamic cache still needs the active allocator route a
 The first dynamic miss now supplies the complete native stream transition when the fixed cache is empty. It keeps the inactive slot and guarded frame through the actual table installation, HCLEN path, and linked symbols return. The native transition carries the exact installed table through the next parsed header on a nonfinal success. The warm dynamic path uses the same transition proof.
 
 Both first-miss theorems start at the parsed native header. Each derives the matching allocator, MIR-encoded table return, decoder outcome, and subsequent ready state under the checked warm arena, queued segment, and layout premises. Each segment carries proofs of no clone attempts. A second cache miss with a live inactive table and the runtime derivation of first and later allocator states remain open.
+
+#### Select the next vacant page for a later Huffman cache miss
+
+The same native medium-page scan now checks both relevant selections. With the output page occupied, it selects the second page as before. With the output page and one Huffman table page occupied, it skips both and selects the third page. Both cases share the linked entry, guarded stack, saved caller registers and the instruction proofs for skipping an occupied page and selecting a vacant one. The scan preserves memory and identifies the exact selected descriptor.
+
+This checkpoint stops at the selected page. The later allocation still needs the native page activation, payload initialization and owned table return, with the preceding live table intact.

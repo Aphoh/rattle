@@ -228,6 +228,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-fixed-stream-s
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-fixed-cold-transition.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-fixed-decoder-invariant.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-cache-miss-stream-steps.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-next-medium-page-scan.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -335,6 +336,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.WarmMediumPageScan.skips_occupied_warm_medium_page \
+    --show ZipGraceChecksumBlock.WarmMediumPageScan.selects_vacant_warm_medium_page \
+    --show ZipGraceChecksumBlock.WarmMediumPageScan.selects_warm_third_medium_page_from_scan \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageSelect.warm_medium_attach_enters_scan \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageSelect.selects_warm_third_medium_page \
     --show ZipGraceChecksumBlock.DynamicStreamTransition.native_dynamic_result_is_stream_transition_after_prefix \
     --show ZipGraceChecksumBlock.ColdDynamicTransition.cold_dynamic_transition_preserves_empty_fixed_cache \
     --show ZipGraceChecksumBlock.FirstColdCacheStep.first_fixed_cache_miss_is_native_stream_step \
@@ -3518,4 +3524,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.ColdDynamicTransition.cold_dynamic_transition_preserves_empty_fixed_cache \
     --show ZipGraceChecksumBlock.FirstColdCacheStep.first_fixed_cache_miss_is_native_stream_step \
     --show ZipGraceChecksumBlock.FirstColdCacheStep.first_dynamic_cache_miss_is_native_stream_step \
+    --show ZipGraceChecksumBlock.WarmMediumPageScan.skips_occupied_warm_medium_page \
+    --show ZipGraceChecksumBlock.WarmMediumPageScan.selects_vacant_warm_medium_page \
+    --show ZipGraceChecksumBlock.WarmMediumPageScan.selects_warm_third_medium_page_from_scan \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageSelect.warm_medium_attach_enters_scan \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageSelect.selects_warm_third_medium_page \
     "$ANTT_CACHE_DIR"
