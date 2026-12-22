@@ -3946,3 +3946,9 @@ This gives a repeatable cached fixed transition from parsed header to parsed hea
 The dynamic continuation now uses one proof for the inactive fixed cache. The checked path preserves an empty fixed slot or the live fixed table, together with the newly built dynamic table, caller words, guarded stack, linked constants, and buffer bounds. This covers consecutive dynamic blocks in streams that have yet to build a fixed table.
 
 The previously checked dynamic-to-fixed proof uses the live-cache instance of the same continuation. Both variants assume the recorded warm table, guarded memory and separated buffers. Cold construction and the whole-stream and process theorems remain open.
+
+#### Reduce the remaining Deflate fuel at every native block advance
+
+Successful stored, fixed, and dynamic blocks advance the actual reader within the input. The stored proof uses the decoded LEN/NLEN position and native byte alignment. The fixed proof uses the symbol reader's progress. The dynamic proof combines its reached header result and the shared codec's bound on the remaining bits with the native symbol progress. The same bit-count bound preserves sufficient fuel at the following header.
+
+The process trace interface now composes linked decoder paths while retaining the proof that none of their observed events is a clone attempt. Pure native segments use the existing Linux process lift. Whole-process exclusion still needs replay of the remaining runtime paths.
