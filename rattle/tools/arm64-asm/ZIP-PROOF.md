@@ -3381,3 +3381,18 @@ live block backing. Full stream composition must recover that
 backing from actual earlier states and carry reader, tables and
 output to the next block or to the final stream result. The complete
 allocator, cleanup and single-threaded process claims remain open.
+
+## Relate one linked dynamic block to the shared stream decoder
+
+Given the reached native record of the original parsed header, the
+linked dynamic decoder agrees with the shared stream decoder for a
+success or a malformed-input result. On success, the same final bit
+selects either the existing output or the recursive decoder on the
+advanced reader and output prefix. The capacity outcome retains its
+block codec bound. It has no stream result equation in this theorem.
+
+Cache hits and allocator returns preserve the parsed header contract
+into the first refill. The linked stream step still takes the reader,
+window, table and stack backing at that refill. Deriving those
+resources from reached caller states and composing the recursive
+stream, cleanup and process-wide thread proofs remain open.

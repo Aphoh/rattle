@@ -170,6 +170,7 @@ printf 'pub mod DynamicStreamCodec\n' >> rattle/tools/arm64-asm/proofs/zip-check
 printf 'pub mod DecodedFinalHeader\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-symbols-header-frames.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-final-header.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-stream-step.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -277,6 +278,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.carries_saved_block_header \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.enters_cached_dynamic_header_with_header \
+    --show ZipGraceChecksumBlock.DynamicAllocatedHeader.enters_dynamic_header_after_allocation_with_header \
+    --show ZipGraceChecksumBlock.DynamicHeapHeaderHandoff.starts_header_after_dynamic_heap_return_with_header \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.lifts_native_dynamic_codec_to_stream_step \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.linked_dynamic_block_refines_stream_step \
     --show ZipGraceChecksumBlock.DecodedPairSymbolsBlock.runs_symbols_after_accepted_table_fills_with_header \
     --show ZipGraceChecksumBlock.DecodedCodesSymbolsBlock.runs_symbols_after_accepted_code_returns_with_header \
     --show ZipGraceChecksumBlock.DynamicHeaderToBlock.map_dynamic_header_entry_evidence \
@@ -2888,4 +2895,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHeaderToBlock.map_dynamic_header_entry_evidence \
     --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_decision_uses_original_final_bit \
     --show ZipGraceChecksumBlock.DynamicBlockCodec.linked_dynamic_block_preserves_original_final_bit \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.carries_saved_block_header \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.enters_cached_dynamic_header_with_header \
+    --show ZipGraceChecksumBlock.DynamicAllocatedHeader.enters_dynamic_header_after_allocation_with_header \
+    --show ZipGraceChecksumBlock.DynamicHeapHeaderHandoff.starts_header_after_dynamic_heap_return_with_header \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.lifts_native_dynamic_codec_to_stream_step \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.linked_dynamic_block_refines_stream_step \
     "$ANTT_CACHE_DIR"
