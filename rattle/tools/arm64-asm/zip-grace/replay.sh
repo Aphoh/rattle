@@ -102,6 +102,7 @@ printf 'pub mod DynamicFastSetup\npub mod DynamicFastLoop\npub mod DynamicFastRu
 printf 'pub mod NativeFastShortDispatch\npub mod FastSymbolsRepeatCall\npub mod FastSymbolsRepeatResume\npub mod FastSymbolsRepeatLeaf\npub mod NativeFastMatchResume\npub mod DynamicFastNearMatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastShortCopyPrelude\npub mod NativeFastShortCopy\npub mod NativeFastShortCopyResume\npub mod FastShortMatchHistory\npub mod DynamicFastShortMatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastDistanceReject\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod NativeFastFarEdges\npub mod NativeFastFarSpillPrelude\npub mod NativeFastFarWritePrelude\npub mod NativeFastFarCopyHalf\npub mod NativeFastFarMatchLap\npub mod StagedFarMatchLoop\npub mod NativeFastFarMatchLoop\npub mod DynamicFastFarMatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastMatchLength\npub mod NativeFastDistanceSymbol\npub mod NativeFastMatchDistance\npub mod DynamicFastMatchNumbers\npub mod NativeFastMatchHistory\npub mod NativeFastDistanceConsume\npub mod NativeFastMatchPreload\npub mod DynamicFastMatchOutput\npub mod NativeFastCopySites\npub mod NativeFastCopyChunk\npub mod NativeFastBulkDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastTerminalReturn\npub mod NativeFastErrorReply\npub mod NativeFastErrorReturn\npub mod FixedSymbolsFastErrorToCaller\npub mod FixedSymbolsFastOuterContext\npub mod DynamicFastNonliteral\npub mod DynamicFastMainReject\npub mod NativeFastDistanceRoot\npub mod NativeFastDistanceLinked\npub mod DynamicFastDistance\npub mod DynamicFastMatchDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastNonliteralGate\npub mod NativeFastEndReply\npub mod NativeFastTerminalCopy\npub mod NativeFastEndReturn\npub mod DynamicFastDispatch\npub mod DynamicFastEnd\npub mod FixedSymbolsFastEndToCaller\npub mod DynamicFastBlockEnd\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -229,6 +230,16 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.NativeFastFarEdges.starts_fast_far_loop \
+    --show ZipGraceChecksumBlock.NativeFastFarEdges.advances_fast_far_loop \
+    --show ZipGraceChecksumBlock.NativeFastFarSpillPrelude.prepares_fast_far_spill \
+    --show ZipGraceChecksumBlock.NativeFastFarWritePrelude.prepares_fast_far_write \
+    --show ZipGraceChecksumBlock.NativeFastFarCopyHalf.copies_fast_far_match_half \
+    --show ZipGraceChecksumBlock.FarMatchHistory.extends_staged_match_history \
+    --show ZipGraceChecksumBlock.NativeFastFarMatchLap.copies_fast_far_match_lap \
+    --show ZipGraceChecksumBlock.StagedFarMatchLoop.copies_staged_far_match_loop \
+    --show ZipGraceChecksumBlock.NativeFastFarMatchLoop.copies_fast_far_match_loop \
+    --show ZipGraceChecksumBlock.DynamicFastFarMatch.copies_and_reloops_dynamic_fast_far_match \
     --show ZipGraceChecksumBlock.NativeFastErrorReply.stages_fast_bad_distance_error \
     --show ZipGraceChecksumBlock.NativeFastErrorReply.stages_fast_bad_history_error \
     --show ZipGraceChecksumBlock.NativeFastErrorReturn.returns_fast_error_site_to_symbols \
@@ -2388,4 +2399,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicFastDistanceReject.reaches_fast_distance_error \
     --show ZipGraceChecksumBlock.DynamicFastDistanceReject.returns_fast_distance_error_to_symbols \
     --show ZipGraceChecksumBlock.DynamicFastDistanceReject.rejects_fast_dynamic_distance \
+    --show ZipGraceChecksumBlock.NativeFastFarEdges.starts_fast_far_loop \
+    --show ZipGraceChecksumBlock.NativeFastFarEdges.advances_fast_far_loop \
+    --show ZipGraceChecksumBlock.NativeFastFarSpillPrelude.prepares_fast_far_spill \
+    --show ZipGraceChecksumBlock.NativeFastFarWritePrelude.prepares_fast_far_write \
+    --show ZipGraceChecksumBlock.NativeFastFarCopyHalf.copies_fast_far_match_half \
+    --show ZipGraceChecksumBlock.FarMatchHistory.extends_staged_match_history \
+    --show ZipGraceChecksumBlock.NativeFastFarMatchLap.copies_fast_far_match_lap \
+    --show ZipGraceChecksumBlock.StagedFarMatchLoop.copies_staged_far_match_loop \
+    --show ZipGraceChecksumBlock.NativeFastFarMatchLoop.copies_fast_far_match_loop \
+    --show ZipGraceChecksumBlock.DynamicFastFarMatch.copies_and_reloops_dynamic_fast_far_match \
     "$ANTT_CACHE_DIR"

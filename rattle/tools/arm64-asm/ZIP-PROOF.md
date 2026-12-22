@@ -2703,3 +2703,18 @@ fast packet and restored caller frame as the reserved literal/length
 case. The proof reaches the block decoder's error return at 0x419b8c
 and agrees with the codec's rejection. The reached fast-loop,
 caller-frame, table and base-array premises remain explicit.
+
+## Far backreferences in the fast decoder
+
+The slow and fast padded loops use one proof of progress, termination,
+write bounds and agreement with the codec output. Each layout supplies
+its exact register assignments, stack slots, and checked 64-byte
+iteration. The iteration reads the second 32-byte chunk after the first
+store, so an overlapping match observes the bytes it just produced.
+
+The fast proof follows the distance split, the loop and the result
+store, then reaches the next fast-loop instruction with the computed
+output end, reader words and live next-entry value. The run initially
+has the prepared match state and a backed output window. Reconstructing
+the full fast-loop invariant after arbitrary literals and matches
+remains a separate obligation.
