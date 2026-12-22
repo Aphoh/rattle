@@ -203,6 +203,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-linked-fixed-cache-reentry
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-fixed-native-reentry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-cache-reentry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-header-reentry.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-cache-and-heap-reentry.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -310,6 +311,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicPrefixReentry.dynamic_stream_reentry_from_memory \
+    --show ZipGraceChecksumBlock.DynamicCachedBlock.prepares_cached_dynamic_refill \
+    --show ZipGraceChecksumBlock.DynamicCachedBlock.cached_dynamic_block_supplies_next_header \
+    --show ZipGraceChecksumBlock.DynamicAllocatedBlock.prepares_allocated_dynamic_refill \
+    --show ZipGraceChecksumBlock.DynamicAllocatedBlock.allocated_dynamic_block_supplies_next_header \
     --show ZipGraceChecksumBlock.HclenBlockCallerFrame.appends_hclen_block_frame_effect \
     --show ZipGraceChecksumBlock.HclenLengthCallerBacking.hclen_length_frame_effect \
     --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_with_fill_tracking_caller \
@@ -3259,4 +3265,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_tracks_caller \
     --show ZipGraceChecksumBlock.DynamicPrefixReentry.dynamic_header_outcome_supplies_next_header \
     --show ZipGraceChecksumBlock.DynamicPrefixReentry.dynamic_stream_step_supplies_next_header \
+    --show ZipGraceChecksumBlock.DynamicPrefixReentry.dynamic_stream_reentry_from_memory \
+    --show ZipGraceChecksumBlock.DynamicCachedBlock.prepares_cached_dynamic_refill \
+    --show ZipGraceChecksumBlock.DynamicCachedBlock.cached_dynamic_block_supplies_next_header \
+    --show ZipGraceChecksumBlock.DynamicAllocatedBlock.prepares_allocated_dynamic_refill \
+    --show ZipGraceChecksumBlock.DynamicAllocatedBlock.allocated_dynamic_block_supplies_next_header \
     "$ANTT_CACHE_DIR"

@@ -3874,3 +3874,9 @@ The proof takes the measured input bytes and unchanged permissions from the exis
 The linked dynamic trace starting at 0x41a0b8 now carries the original decoder stack, input base, size, and memory permissions through header refill, counts, widths, and the HCLEN loop. The proof carries the size across the actual Code calls and uses the reached construction theorem for reentry. A successful nonfinal result supplies the next native reader at 0x418c48, input and output backing, the decoder frame, and the reader's cursor, count, and output-size bounds. The checked Deflate stream equation refers to that same linked result. Earlier malformed and capacity cases use their existing codec evidence.
 
 The result takes live input permissions, a backed caller frame, and the recorded wire and table clearance from the initial stack. The fixed and dynamic cache words at the measured Code-call state are preserved through the remaining dynamic path. The proof from the cache gate or allocator to the first refill, and composition over an arbitrary sequence of blocks, remain open.
+
+#### Reuse dynamic reentry after a cache hit or the allocator return
+
+The linked warm dynamic cache route at 0x4193c0 and the linked dynamic constructor return both supply the same proof at the first refill. The warm route transports the live frame and input permissions through the cache branch. The constructor-return route recovers the original input registers and the frame permissions at every backed decoder slot from the checked allocator return. Both routes carry the existing stream equation and next-header result under the recorded memory and guard premises.
+
+The constructor-return theorem starts with the reached encoded heap-table result and the low input allocation. It leaves the preceding allocator route and the whole stream induction open. This checkpoint uses the same fixed ELF and Grace fixtures.
