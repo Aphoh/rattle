@@ -2865,3 +2865,19 @@ The theorem takes the reached reader, live tables, caller frame, and match
 scratch backing as premises. It covers one dispatch. Connecting More to
 the slow and fast iterations, preserving their backing invariants, and
 composing the block and process proofs remain open.
+
+## The fast call returns to the common reader or block caller
+
+The same More state used by the slow wrapper now starts a checked fast
+call when at least eight input bytes and 322 bytes of output capacity
+make the native wrapper choose that path. The proof composes the linked
+fast body with either its End or malformed return, or its budget return
+through the selected refill back to the common reader. The codec
+relation starts at the original More state.
+
+The proof derives the short refill's scratch backing from the fast call's
+stack and its bounds. The call, the fast loop, and the budget-return gate
+preserve the stack position, guard and memory permissions used for this
+derivation. Fast backing, table lengths and the reached More state remain
+premises. A repeated symbols theorem still needs to keep those premises
+across every reentry and compose with the outer decoder.
