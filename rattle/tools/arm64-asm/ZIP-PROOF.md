@@ -2337,3 +2337,23 @@ Both kernels replayed 95,822 items and eight named results with no axioms.
 The full symbol loop, source and process composition, and universal
 thread exclusion remain open.
 [Short refill proof](checker/README.md#dynamic-symbols-after-a-short-refill)
+
+## Dynamic byte literals, end markers, and input shortage
+
+From the dynamic root read, an admitted byte literal follows the linked
+load, consume, dispatch, native byte write, and next-root preload. The
+proof keeps both Huffman tables and relates the native reader transition
+to the shared Huffman codec. It requires the backed frame, buffers and
+output space, the established table interpretation, and the current
+reader's agreement with the input stream. It ends at the next dispatch
+handoff at `0x41ef80`.
+
+For symbol 256 with enough bits, the native path returns the advanced
+reader and the existing successful end-of-block result to the decoder.
+The insufficient-bit branch returns the existing error result. The
+proof transports the reached saved-register and return-address facts
+through selection and the branch. Separately, a short refill whose
+available bits cannot meet a valid Huffman entry's width has already
+consumed the final input byte. The full process proof still has to
+compose the error and end returns with later decoder behavior. Dynamic
+matches, output growth and repeated loop entry remain open.

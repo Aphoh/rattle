@@ -91,6 +91,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-symbols-abi-and-dyn
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-literal-root-lookup.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-symbol-step.patch"
 printf 'pub mod NativeLiteralSubtable\npub mod DynamicLiteralLookup\npub mod DynamicLiteralCount\npub mod DynamicLiteralStep\npub mod DynamicLiteralMirArithmetic\npub mod DynamicLiteralMirRequest\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicLiteralStore\npub mod DynamicLiteralWriteStep\npub mod DynamicLiteralStream\npub mod DynamicLiteralFrame\npub mod DynamicLiteralReturn\npub mod DynamicShortExhaustion\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongRankGate\npub mod LongRankWord\npub mod LongWidthAdvance\npub mod LongRankControl\npub mod LongRootChoice\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceRankStep\npub mod LongDistanceWidthLoop\npub mod LongDistanceAllWidths\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -210,6 +211,15 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicLiteralStep.steps_dynamic_literal_from_root \
+    --show ZipGraceChecksumBlock.DynamicLiteralStep.steps_dynamic_literal_after_refill \
+    --show ZipGraceChecksumBlock.DynamicLiteralStore.stores_and_preloads_dynamic_literal \
+    --show ZipGraceChecksumBlock.DynamicLiteralWriteStep.follows_dynamic_byte_literal \
+    --show ZipGraceChecksumBlock.DynamicLiteralStream.follows_and_decodes_dynamic_byte_literal \
+    --show ZipGraceChecksumBlock.DynamicLiteralStream.dynamic_byte_literal_matches_stream \
+    --show ZipGraceChecksumBlock.DynamicLiteralReturn.returns_from_dynamic_symbol_end \
+    --show ZipGraceChecksumBlock.DynamicLiteralReturn.returns_from_dynamic_input_shortage \
+    --show ZipGraceChecksumBlock.DynamicShortExhaustion.short_refill_exhausted \
     --show ZipGraceChecksumBlock.NativeLiteralSubtable.loads_linked_literal_subtable \
     --show ZipGraceChecksumBlock.DynamicLiteralLookup.checks_dynamic_literal_lookup \
     --show ZipGraceChecksumBlock.DynamicLiteralCount.tests_dynamic_literal_count \
@@ -2063,4 +2073,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicLiteralMirRequest.pairs_linked_literal_value \
     --show ZipGraceChecksumBlock.FixedSymbolsMirNative.native_packed_entry_bytes \
     --show ZipGraceSymbolsMirCheck.FixedSymbolsMirEval.selects_generic_linked_entry \
+    --show ZipGraceChecksumBlock.DynamicLiteralStep.steps_dynamic_literal_from_root \
+    --show ZipGraceChecksumBlock.DynamicLiteralStep.steps_dynamic_literal_after_refill \
+    --show ZipGraceChecksumBlock.DynamicLiteralStore.stores_and_preloads_dynamic_literal \
+    --show ZipGraceChecksumBlock.DynamicLiteralWriteStep.follows_dynamic_byte_literal \
+    --show ZipGraceChecksumBlock.DynamicLiteralStream.follows_and_decodes_dynamic_byte_literal \
+    --show ZipGraceChecksumBlock.DynamicLiteralStream.dynamic_byte_literal_matches_stream \
+    --show ZipGraceChecksumBlock.DynamicLiteralReturn.returns_from_dynamic_symbol_end \
+    --show ZipGraceChecksumBlock.DynamicLiteralReturn.returns_from_dynamic_input_shortage \
+    --show ZipGraceChecksumBlock.DynamicShortExhaustion.short_refill_exhausted \
     "$ANTT_CACHE_DIR"
