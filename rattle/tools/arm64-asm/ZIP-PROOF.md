@@ -3454,3 +3454,21 @@ prefix up to the checked block trace length remains host-free.
 This covers the block and its host-free dispatch under the recorded
 entry assumptions. Whole-process exclusion still needs the reachable
 allocator choices, all loop iterations, terminal paths, and cleanup.
+
+## Follow a successful nonfinal block to the next wide header
+
+The successful symbol return records the bounds on buffered bits
+and produced output. For a nonfinal dynamic block the actual
+committed reader selects the next refill route. With eight bytes
+available, the linked wide route reads and parses the next header
+at the codec's returned bit position. The proof verifies the new
+cursor bound, preservation of the output window and committed
+output length, and the codec result of the preceding block.
+The header proof shares the same wide refill with fixed and stored
+blocks.
+
+The short route records the exact reader and remaining-byte bound.
+It still needs a complete linked header read and rejection proof
+from that state. Both routes take the documented stack and input
+backing at the native loop edge. Recursive stream composition,
+cleanup, and process-wide thread exclusion remain open.

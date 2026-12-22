@@ -175,6 +175,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-caller-memory.patc
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-cached-block.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-allocated-block.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-block-process.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-next-wide-header.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -282,6 +283,9 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.JoinedBlockHeader.fast_refill_reads_codec_header_with_cursor \
+    --show ZipGraceChecksumBlock.DecoderNextWideHeader.next_wide_header_after_block_decision \
+    --show ZipGraceChecksumBlock.DynamicBlockResume.resumes_after_nonfinal_dynamic_block \
     --show ZipGraceChecksumBlock.DynamicBlockProcess.lifts_linked_dynamic_stream_step \
     --show ZipGraceChecksumBlock.DynamicBlockProcess.appends_linked_dynamic_stream_step \
     --show ZipGraceChecksumBlock.DynamicBlockProcess.linked_dynamic_stream_step_prefix_has_no_syscalls \
@@ -2941,4 +2945,7 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicBlockProcess.appends_linked_dynamic_stream_step \
     --show ZipGraceChecksumBlock.DynamicBlockProcess.linked_dynamic_stream_step_prefix_has_no_syscalls \
     --show ZipGraceChecksumBlock.DynamicBlockProcess.lifts_dynamic_dispatch_through_stream_step \
+    --show ZipGraceChecksumBlock.JoinedBlockHeader.fast_refill_reads_codec_header_with_cursor \
+    --show ZipGraceChecksumBlock.DecoderNextWideHeader.next_wide_header_after_block_decision \
+    --show ZipGraceChecksumBlock.DynamicBlockResume.resumes_after_nonfinal_dynamic_block \
     "$ANTT_CACHE_DIR"
