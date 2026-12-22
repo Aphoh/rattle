@@ -3530,3 +3530,20 @@ The retirement epilogue now recognizes the dynamic call site's linked return
 address. The reached-release theorem stops at function entry. Retirement
 metadata, the return to fixed-cache cleanup, and alternate cleanup paths
 remain to be composed with the executable-level proof.
+
+## Return from dynamic cache retirement through the linked call site
+
+A successful final dynamic block now reaches the fixed-cache check at
+`0x41b4ec` through the actual empty-page retirement function and the
+dynamic call site's linked continuation. The two cache sites share the
+retirement body, the register and stack restoration proof, the small
+metadata proof over the allocator's stores, and footer preservation.
+The native footer values, exact output window, and bit position relation
+carry through the dynamic release.
+
+The theorem takes the live cache, stack, and local quiet-page facts at the
+final block, including a single remaining node and empty adjacent and remote
+lists. The proof derives the post-store retirement metadata from those
+premises. Establishing these premises on all reachable paths, proving
+alternate release branches, and connecting the following cleanup to
+checksum verification and process exit remain open.

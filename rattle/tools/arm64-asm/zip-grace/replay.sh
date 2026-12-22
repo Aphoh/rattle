@@ -180,6 +180,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-next-short-header.
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-final-cache-release.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-local-release.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-release-stores.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-quiet-retirement.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -287,6 +288,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedRetireQuiet.returns_after_quiet_decoder_retire_at \
+    --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.quiet_metadata_after_stores \
+    --show ZipGraceChecksumBlock.DynamicFinalTablePush.retires_reached_dynamic_table_to_fixed_cache \
+    --show ZipGraceChecksumBlock.DynamicFinalTableRetire.retires_final_dynamic_cache_to_fixed_check \
     --show ZipGraceChecksumBlock.FixedTableReleaseStores.links_release_node_at \
     --show ZipGraceChecksumBlock.FixedTableReleaseStores.updates_release_head_at \
     --show ZipGraceChecksumBlock.FixedTableReleaseStores.decrements_release_count_at \
@@ -2986,4 +2991,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTableReleaseRetire.dispatches_release_retire_at \
     --show ZipGraceChecksumBlock.FixedTableReleasePush.pushes_table_and_dispatches_at \
     --show ZipGraceChecksumBlock.DynamicFinalTablePush.pushes_reached_dynamic_table_and_retires \
+    --show ZipGraceChecksumBlock.FixedRetireQuiet.returns_after_quiet_decoder_retire_at \
+    --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.quiet_metadata_after_stores \
+    --show ZipGraceChecksumBlock.DynamicFinalTablePush.retires_reached_dynamic_table_to_fixed_cache \
+    --show ZipGraceChecksumBlock.DynamicFinalTableRetire.retires_final_dynamic_cache_to_fixed_check \
     "$ANTT_CACHE_DIR"
