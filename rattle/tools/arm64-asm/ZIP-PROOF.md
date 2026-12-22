@@ -4409,3 +4409,22 @@ The continuation receives the real result encoding, machine and MIR
 states, and ownership of the framing proof. It still needs to
 construct the standard function exit from these facts and derive the
 entry premises from the reached caller.
+
+### Check the entered Table::new call against Rattle's common function exit
+
+For a well-typed entered call of the linked constructor, the shared
+refinement checks either the inline stack overflow or the normal return.
+It derives the actual frame and result-buffer permissions from the
+entered ABI and shared private stack ownership. The shared exit
+checks the return address, restored stack pointer, x19 through x29,
+exact result encoding, and preservation of MIR memory and the caller's
+private bytes. The proof uses the general rules for stack privacy,
+representation of bytes without provenance, and the function-exit
+record.
+
+This certificate takes the linked entry and trap bytes, the selected
+MIR instance and original declarations, the loaded text agreement,
+and a stack above the linked image. These are the remaining binding
+obligations when composing the full ELF and its verified callers.
+The fixed native constructor shares these exit rules with x86. Replay
+of a register- or frame-perturbed ARM64 rebuild is still open.

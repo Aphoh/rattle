@@ -1,0 +1,569 @@
+--- a/rattle/compiler/backend/refinement/function/src/Agreement.antt
++++ b/rattle/compiler/backend/refinement/function/src/Agreement.antt
+@@ -9,11 +9,12 @@
+ from RattleLanguage.Options use any, bind, is_some, only_if
+ from RattleLanguage.Syntax use StaticId
+ from RattleLanguage.Target use x86_64
+-from RattleLanguage.Value use BlockId, Provenance, byte, no_provenance, to_block, uninit
++from RattleLanguage.Value use BlockId, Byte, Provenance, byte, no_provenance, to_block, to_c_function, to_function, to_table, uninit
+ from RattleMemory.Memory use Block, Memory, has_address, holds_static, is_stack
+ from native.Bool use ltb
+ from native.List use get_elem?
+-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
++from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
++from std.List use []
+ from std.Option use Option, none, some
+ from std.Path use ◌≡◌
+ 
+@@ -51,6 +52,16 @@
+       → get_elem? memory id ≡ some block
+       → has_byte address block ≡ true
+       → Encodes (block.contents address) (bytes address)
++
++-- Scalar bytes with no provenance dependency have the same encoding in every memory.
++pub encodes_without_provenance : (D : Provenance → Type 0) (memory : Memory) (b : Byte) (n : ℕ)
++    → Encodes (λ _. ⊥) [] b n → Encodes D memory b n
++encodes_without_provenance _ _ uninit _ proof = proof
++encodes_without_provenance _ _ (byte _ no_provenance) _ proof = proof
++encodes_without_provenance _ _ (byte _ (to_block _)) _ (_, never) = absurd (false≢true never)
++encodes_without_provenance _ _ (byte _ (to_function _ _)) _ (_, never) = absurd never
++encodes_without_provenance _ _ (byte _ (to_c_function _ _)) _ (_, never) = absurd never
++encodes_without_provenance _ _ (byte _ (to_table _ _)) _ (_, never) = absurd never
+ 
+ mod _ (setting : Setting) where
+   abbrev pub is_own : Block → Bool
+--- a/rattle/compiler/backend/refinement/function/src/Proofs/Frame.antt
++++ b/rattle/compiler/backend/refinement/function/src/Proofs/Frame.antt
+@@ -195,6 +195,18 @@
+           let part = own_at memory it.0 it.1 it.2 (grind_qf only (it.3, own)) in
+           absurd (unowned it.0 part.0 part.1 (sym (part.3 address) ∙ it.3)))
+         λ free. ap₂ (λ a b. a && not b) on_stack free
++
++  -- A call owns no MIR block below its frame top. That part of its stack is private.
++  pub stack_below_call_is_private : {space_end : ℕ} (memory : Memory) (bytes : ℕ → ℕ)
++      (top address : ℕ) → IsWellFormedBelow setting space_end memory bytes
++      → in_range setting.stack address ≡ true → address < top
++      → ((id : BlockId) (block : Block) → own_part setting memory id ≡ some block
++          → lies_on (range top (end_of setting.stack - top)) block.addresses ≡ true)
++      → is_private setting memory address ≡ true
++  stack_below_call_is_private memory bytes top address wf on_stack below_top surrounds =
++      private_unless_owned memory bytes address wf on_stack λ id block found has_byte.
++        grind_qf only (surrounds id block found, byte_is_in_range block address has_byte,
++          below_top, wf.stack_fits address on_stack)
+ 
+   pub stack_is_low : {space_end : ℕ} (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
+       → IsWellFormedBelow setting space_end memory bytes
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/A64EntryFrame.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/A64EntryFrame.antt
+@@ -14,7 +14,7 @@
+ from RattleFunction.Function use CallSite, routine_of
+ from RattleFunction.Processor use Cpu, Image, Rights, Routine, Setting
+ from RattleFunction.Proofs.Blocks use by_test
+-from RattleFunction.Proofs.Frame use byte_is_in_range, private_unless_owned, stack_is_low
++from RattleFunction.Proofs.Frame use stack_below_call_is_private
+ from RattleFunction.Simulation use IsCall, State, plain_rights
+ from RattleLanguage.Bytes use end_of, in_range, range
+ from RattleLanguage.Options use is_some
+@@ -66,11 +66,8 @@
+         let caller_above : sp_of now.cpu ≤ top = omega in
+         let on_stack : in_range setting.stack address ≡ true =
+             grind_qf only (entry.passes.has_room, entry.passes.is_on_stack, frame_fits, lower, higher, room_below, caller_above) in
+-        let mapped = stack_is_low setting now.memory now.cpu.bytes address wf on_stack in
+-        (private_unless_owned setting now.memory now.cpu.bytes address wf on_stack
+-            (λ id part found occupied.
+-              grind_qf only (entry.stack_is_free id part found, byte_is_in_range part address occupied,
+-                higher, caller_above, mapped.1)),
++        (stack_below_call_is_private setting now.memory now.cpu.bytes top address wf on_stack
++            (omega (higher, caller_above)) entry.stack_is_free,
+           by_test (is_some (setting.image.bytes address))
+             (λ yes. absurd (grind_qf only (wf.image_is_apart address (grind_qf only yes), on_stack)))
+             (λ no. no))
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/LinuxPrepares.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/LinuxPrepares.antt
+@@ -5,7 +5,7 @@
+ -- Linux run with no `svc` and no exclusive store is then the processor's only step, from the
+ -- mirrored `Cpu` to one that mirrors the next Linux state.
+ use AArch64.Eval.{execInstPure}
+-use AArch64.Memory.{Mem, Mem-canExec, Mem-perm, Mem-read32, Mem-read8, Option-r, Option-w, Option-x, Perm, cellPerm, vmMetaUnit}
++use AArch64.Memory.{Mem, Mem-canExec, Mem-perm, Mem-read32, Mem-read8, Option-r, Option-w, Option-x, Perm, Perm-rw, cellPerm, vmMetaUnit}
+ use AArch64.Proofs.Area.{Area, Away, Each, SameRead, SameWrite, Writable, allPerm_same}
+ use AArch64.Proofs.FootExec.{exec_frame, exec_perm, exec_reads, exec_rights, exec_stores, footprint_reframe, stores_within}
+ use AArch64.Proofs.FootFails.{exec_fails, exclusive_store_consumes, keepsFails}
+@@ -16,16 +16,20 @@
+ use X86.Base.Bits
+ use X86.Base.Bits.{Bits}
+ use X86.Init.{addBits, addNat, false, true, ◌#◌, ◌+◌, ◌<◌, ◌&&◌, !◌}
+-from Prim.Native.Nat use suc, ℕ
+-from Arm64Refinement.A64ExecSim use away_of, each_at, each_in, in_area, meta_unit, read8_cells
++from Prim.Native.Nat use suc, ℕ, ◌^◌
++from native.Nat use mod-eq_of_lt
++from Arm64Refinement.A64ExecSim use away_of, each_at, each_in, in_area, meta_unit, read8_cells, read8_lift
+ from Arm64Refinement.A64Footprint use each_map
+-from Arm64Refinement.Processor use Abi, Fits, MayRun, Registers, Step, aarch64, fetched, lift, perm
++from Arm64Refinement.AtomicLoad use byte_wf
++from Arm64Refinement.Processor use Abi, Fits, MayRun, Registers, Step, aarch64, fetched, grants_write, is_code, lift, perm
+ from Arm64Refinement.Run use Model, Moves, Shape, Stands, advance, shape_of
+ from Arm64Refinement.RunsSym use Unwritten, step_bytes_lt, step_unwritten
++from RattleFunction.Agreement use IsWellFormedBelow, is_private
+ from RattleFunction.Processor use Cpu, Image, Rights, Setting
+ from RattleFunction.Simulation use Reaches, State, after_instruction, by_instruction, plain_rights
+ from RattleFunction.Proofs.Blocks use by_test
+ from RattleLanguage.Bytes use Range
++from RattleMemory.Memory use Memory
+ from RattleThreads.Machine use Host
+ from RattleThreads.Start use Prepares, prepares_more, rights_with
+ from std.List use [], ◌∷◌
+@@ -88,6 +92,45 @@
+     {s : CpuState O (Unit {0})} {cpu : Cpu Registers} → Mirrors image rights s cpu → s.pc ≡ cpu.registers.pc
+ unfolding reframe lift
+ mirror_pc image rights mir = ap (λ (model : Model). model.pc) mir.0
++
++pub mirror_register : {O : Type 0} (image : Image) (rights : Rights)
++    {s : CpuState O (Unit {0})} {cpu : Cpu Registers} → Mirrors image rights s cpu
++    → (r : Bits 5) → s.regs r ≡ cpu.registers.regs r
++unfolding reframe lift
++mirror_register image rights mir r = ap (λ (model : Model). model.regs r) mir.0
++
++pub mirror_stack : {O : Type 0} (image : Image) (rights : Rights)
++    {s : CpuState O (Unit {0})} {cpu : Cpu Registers} → Mirrors image rights s cpu → s.sp ≡ cpu.registers.sp
++unfolding reframe lift
++mirror_stack image rights mir = ap (λ (model : Model). model.sp) mir.0
++
++pub mirror_wellformed_byte : {O : Type 0} (setting : Setting) (rights : Rights)
++    (memory : Memory) {s : CpuState O (Unit {0})} {cpu : Cpu Registers}
++    → Mirrors setting.image rights s cpu
++    → IsWellFormedBelow setting (Prim.Native.Nat.◌+◌ (2 ^ 48) 4096) memory cpu.bytes
++    → (address : Bits 64) → Bits.toNat (Mem-read8 s.mem address) ≡ cpu.bytes (Bits.toNat address)
++mirror_wellformed_byte setting rights memory {cpu = cpu} mir wf address =
++    let n = Bits.toNat address in
++    ap Bits.toNat ((mir.1 address).1 ∙ read8_lift setting.image rights cpu [] address)
++    ∙ X86.Std.BitVec.toNat_ofNat 8 _
++    ∙ ap (λ v. Prim.Native.Nat.◌%◌ v 256) (byte_wf setting memory cpu n wf)
++    ∙ mod-eq_of_lt (wf.has_bytes n)
++
++-- Recover a writable native stack byte from shared private ownership.
++pub mirror_private_rw : {O : Type 0} (setting : Setting) (rights : Rights)
++    (memory : Memory) {s : CpuState O (Unit {0})} {cpu : Cpu Registers}
++    → Mirrors setting.image rights s cpu
++    → IsWellFormedBelow setting (Prim.Native.Nat.◌+◌ (2 ^ 48) 4096) memory cpu.bytes
++    → (a : Bits 64) → is_private setting memory (Bits.toNat a) ≡ true
++    → grants_write rights (Bits.toNat a) ≡ true → Mem-perm s.mem a ≡ some Perm-rw
++unfolding Mem-perm lift perm cellPerm Perm-rw
++mirror_private_rw setting rights memory mir wf a private writes =
++    let n = Bits.toNat a in
++    let not_text : is_code setting.image n ≡ false =
++        by_test (is_code setting.image n)
++          (λ yes. absurd (grind_qf only (wf.image_is_apart n (grind_qf only yes), private)))
++          (λ no. no) in
++    (mir.1 a).0 ∙ rw (not_text, writes) refl
+ 
+ mod _ {O : Type 0} (image : Image) (rights : Rights) where
+   pub mirror_fetch : {s : CpuState O (Unit {0})} {cpu : Cpu Registers} {i : Instr}
+--- a/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
++++ b/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+@@ -1277,4 +1277,6 @@
+ pub mod TableUnitBinding
+ pub mod TableStackOverflow
+ pub mod TableSuccess
++pub mod TableExit
++pub mod TableCall
+ pub mod CopyRefinement
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/TableCall.antt
+@@ -0,0 +1,216 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- The complete ordinary function exit for an entered call of the captured constructor.
++from AArch64.Linux.Abi use k64
++from AArch64.Linux.Load use Launch, launchOk
++from AArch64.Linux.Process use LinuxState
++from AArch64.State use Running
++from Arm64Refinement.A64Kernel use has_code
++from Arm64Refinement.A64Stubs use aapcs64_inline_overflow
++from Arm64Refinement.Convention use arguments_end, result_place, signature_for, sp_of, x
++from Arm64Refinement.LinuxPrepares use Mirrors, erase_oracle, mirror_pc, mirror_private_rw, mirror_register, mirror_stack
++from Arm64Refinement.Processor use aarch64
++from GraceZipElf.Fresh use image
++from Prim.Native.Nat use ℕ, ◌^◌
++from Prim.Native.String use String
++from Rattle.x64_refinement.specs.Convention use by_address, padded, type_size
++from RattleDenotation.Platform use SystemCall
++from RattleFunction.Cache use no_updates
++from RattleFunction.Function use CallSite, IsEntry, IsExit, routine_of
++from RattleFunction.Processor use Routine, Setting
++from RattleFunction.Proofs.Blocks use by_test
++from RattleFunction.Proofs.Frame use stack_below_call_is_private
++from RattleFunction.Simulation use Reaches, State, arrives, assumes, encoding, plain_rights, the_cache
++from RattleFunction.Agreement use is_private
++from RattleDenotation.Operations use Invocation
++from RattleFunction.Operations use resumed
++use RattleInstances.Program as Instances
++from RattleLanguage.Bytes use in_range, range
++from native.Bool use leb, leb-eq-true_iff, leb-eq-false_iff
++from RattleMachine.Thread use Caller, at_node
++from RattleTrees.Node use ret
++from RattleTrees.Proofs.Tree use root-node
++from X86.Base.Bits use Bits, toNat
++from X86.Init use addBits, addNat, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
++use X86.Std.BitVec
++from std.Bool use true
++from std.List use List, [], ◌∷◌
++from std.Option use Option, some, some-injective
++from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
++from ZipGraceChecksumBlock.EmptyTableBuilderEntry use BuilderStack, GuardStack, builder_base
++from ZipGraceChecksumBlock.TableExit use table_preserves_caller, table_returns_by_abi
++from ZipGraceChecksumBlock.TableNewMirResult use concrete_table, denoted_table
++from ZipGraceChecksumBlock.TableReturnCopy use TableResultPlace
++from ZipGraceChecksumBlock.TableStackOverflow use table_guard_reaches_abort
++from ZipGraceChecksumBlock.TableSuccess use table_success_reaches
++from ZipGraceChecksumBlock.TableUnitBinding use complete_mir_table_return_abi, linked, table_new, table_result_slot
++from ZipGraceMainEntry use TextIntact
++
++abbrev pub constructor_call : (way : ℕ) (callers : List Caller) → CallSite
++constructor_call way callers = record {
++    callee = record { id = table_new; generic_args = [] };
++    arguments = []; result_type = concrete_table; way = way; callers = callers;
++}
++
++mod _ (room : Routine → ℕ) (setting : Setting) where
++  abbrev abi : Arm64Refinement.Processor.Abi
++  abi = aapcs64_inline_overflow room
++
++  abbrev processor : RattleFunction.Processor.Processor
++  processor = aarch64 abi
++
++  pub table_success_is_exit :
++      (way : ℕ) (callers : List Caller) → {now : State processor}
++      → IsEntry processor setting (constructor_call way callers) now
++      → (l : Launch) → launchOk k64 image l ≡ true
++      → (s : LinuxState) → TextIntact l s → s.pc ≡ 0x4219b4 # 64 → s.status ≡ Running
++      → (frame : BuilderStack s) → (off : ℕ) → 58000 ≤ off
++      → TableResultPlace (record s { sp = builder_base s }) off
++      → s.regs (8 # 5) ≡ builder_base s + off # 64 → (lr : Bits 64) → s.regs (30 # 5) ≡ lr
++      → s.exclFails ≡ true ∷ []
++      → Mirrors setting.image (plain_rights processor setting now) (erase_oracle s) now.cpu
++      → (calls : String → Option SystemCall) → setting.program ≡ linked calls
++      → setting.image.instance (record { id = table_new; generic_args = [] }) ≡ []
++      → Reaches processor setting (IsExit processor setting (constructor_call way callers) now) now
++  unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
++  table_success_is_exit way callers {now} entered l ok s text pc live frame off enough place output lr link
++      oracle initial calls program_eq direct =
++      assumes λ valid_before.
++      let wf0 = valid_before.0 in
++      let site = constructor_call way callers in
++      let call = entered.is_call in
++      let rights = plain_rights processor setting now in
++      let ds = ap (λ p. p.declarations) program_eq in
++      let private_byte = is_private setting now.memory in
++      let result_slot = table_result_slot setting calls ds now.cpu (encoding processor setting now) private_byte
++          (room (routine_of site)) call.passes in
++      let indirect : (signature_for setting.program.declarations [] concrete_table).result ≡ by_address =
++          ap (λ d. (signature_for d [] concrete_table).result) ds ∙ (complete_mir_table_return_abi calls).0 in
++      let padded_size : padded (type_size setting.program.declarations concrete_table) ≡ 28176 =
++          ap (λ d. padded (type_size d concrete_table)) ds ∙ (complete_mir_table_return_abi calls).1 in
++      let lend : result_place setting [] concrete_table now.cpu ≡ range (x now.cpu 8) 28176 =
++          rw (indirect, padded_size) refl in
++      let top = arguments_end setting [] concrete_table now.cpu in
++      let top_above : sp_of now.cpu ≤ top = omega in
++      let frame_end : toNat (builder_base s) + 58000 ≡ sp_of now.cpu =
++          grind only (frame.room, BitVec.toNat_lt s.sp, ap toNat (mirror_stack setting.image rights initial)) in
++      let lo : setting.stack.start ≤ toNat (builder_base s) =
++          omega (call.passes.has_limit, frame.guard, ap toNat (mirror_register setting.image rights initial (28 # 5))) in
++      let frame_private = λ (n : ℕ) (inside : in_range (range (toNat (builder_base s)) 58000) n ≡ true).
++          let high : n < sp_of now.cpu = grind_qf only (inside, frame_end) in
++          let on_stack : in_range setting.stack n ≡ true =
++              grind_qf only (lo, inside, high, top_above, call.passes.is_on_stack) in
++          stack_below_call_is_private setting now.memory now.cpu.bytes top n wf0 on_stack
++              (omega (high, top_above)) call.stack_is_free in
++      let roof : toNat (s.regs (8 # 5)) + 28176 < 2 ^ 64 =
++          grind only (ap toNat output, place.roof, BitVec.toNat_lt (builder_base s)) in
++      table_success_reaches abi setting l ok s text pc live frame off enough place output lr link
++          oracle initial calls program_eq direct callers entered.has_entered
++        λ t checked cpu _ final _.
++          assumes λ valid_after.
++          let D = (the_cache processor setting).Describes now.tables in
++          let (agrees, unchanged) = table_preserves_caller setting rights now.memory calls program_eq
++              initial final checked wf0 valid_after.0 (omega frame.room) roof top top_above
++              frame_private result_slot.each D call.in_sync in
++          arrives (record {
++              result = denoted_table;
++              is_returning = ap (λ nd. at_node nd callers) (root-node (ret denoted_table));
++              is_return = record {
++                  in_sync = agrees;
++                  returns = table_returns_by_abi setting rights now.memory calls program_eq
++                      initial final checked valid_after.0 roof link D;
++                  memory = rw lend unchanged;
++                  tables = no_updates;
++              };
++              same_frames = refl;
++          })
++
++  -- The call contract supplies every byte permission used by either stack-guard branch.
++  pub table_call_reaches_exit :
++      (way : ℕ) (callers : List Caller) → {now : State processor}
++      → IsEntry processor setting (constructor_call way callers) now
++      → setting.image.entry (routine_of (constructor_call way callers)) ≡ some 0x4219b4
++      → has_code setting.image 0x4219cc [ 0x00, 0x00, 0x20, 0xd4 ] ≡ true
++      → 0x490000 ≤ setting.stack.start
++      → (l : Launch) → launchOk k64 image l ≡ true
++      → (s : LinuxState) → TextIntact l s → s.status ≡ Running → s.exclFails ≡ true ∷ []
++      → Mirrors setting.image (plain_rights processor setting now) (erase_oracle s) now.cpu
++      → (calls : String → Option SystemCall) → setting.program ≡ linked calls
++      → setting.image.instance (record { id = table_new; generic_args = [] }) ≡ []
++      → Reaches processor setting (IsExit processor setting (constructor_call way callers) now) now
++  unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
++  table_call_reaches_exit way callers {now} entered linked_entry trap above_image l ok s text live oracle
++      initial calls program_eq direct =
++      assumes λ valid.
++      let wf = valid.0 in
++      let site = constructor_call way callers in
++      let call = entered.is_call in
++      let rights = plain_rights processor setting now in
++      let pc : s.pc ≡ 0x4219b4 # 64 =
++          BitVec.ext _ _ (ap toNat (mirror_pc setting.image rights initial)
++              ∙ some-injective _ _ (sym call.is_at ∙ linked_entry)) in
++      let stack = ap toNat (mirror_stack setting.image rights initial) in
++      let x28 = ap toNat (mirror_register setting.image rights initial (28 # 5)) in
++      let limit : toNat (s.regs (28 # 5)) ≡ setting.stack.start + 0x30000 = x28 ∙ call.passes.has_limit in
++      let above_limit : toNat (s.regs (28 # 5)) ≤ toNat s.sp = omega (x28, stack, call.passes.is_above_limit) in
++      let safe_base : 0x490000 + 58000 ≤ toNat s.sp = omega (above_image, above_limit, limit) in
++      let top = arguments_end setting [] concrete_table now.cpu in
++      let could_write = λ (a : Bits 64) (lo : setting.stack.start ≤ toNat a) (hi : toNat a < toNat s.sp).
++          let below_top : toNat a < top = omega (hi, stack) in
++          let on_stack : in_range setting.stack (toNat a) ≡ true =
++              grind_qf only (lo, below_top, call.passes.is_on_stack) in
++          let private = stack_below_call_is_private setting now.memory now.cpu.bytes top (toNat a)
++              wf on_stack below_top call.stack_is_free in
++          mirror_private_rw setting rights now.memory initial wf a private (grind_qf only private) in
++      let alignment = ap (λ n. Prim.Native.Nat.◌%◌ n 16) stack ∙ call.passes.is_aligned in
++      let guard_frame : GuardStack s = record {
++          aligned = alignment; room = safe_base;
++          saved_area = λ i small.
++              let a = BitVec.sub s.sp (16 # 64) + i # 64 in
++              let at : toNat a ≡ toNat s.sp - 16 + i =
++                  grind only (safe_base, small, BitVec.toNat_lt s.sp) in
++              could_write a (omega (at, limit, above_limit)) (omega (at, small));
++      } in
++      by_test (leb (toNat (s.regs (28 # 5))) (toNat (builder_base s)))
++        (λ enough.
++          let guard = (leb-eq-true_iff _ _).0 enough in
++          let frame : BuilderStack s = record {
++              aligned = alignment; room = safe_base; guard = guard;
++              writable = λ i small.
++                  let a = builder_base s + i # 64 in
++                  let at : toNat a ≡ toNat s.sp - 58000 + i =
++                      grind only (safe_base, small, BitVec.toNat_lt s.sp) in
++                  let base : toNat (builder_base s) ≡ toNat s.sp - 58000 =
++                      grind only (safe_base, BitVec.toNat_lt s.sp) in
++                  could_write a (omega (at, base, guard, limit)) (omega (at, small));
++          } in
++          let slot = table_result_slot setting calls (ap (λ p. p.declarations) program_eq)
++              now.cpu (encoding processor setting now) (is_private setting now.memory)
++              (room (routine_of site)) call.passes in
++          let result_ptr = x now.cpu 8 in
++          let slots_high : result_ptr + 28176 < 2 ^ 64 =
++              omega (wf.stack_fits (result_ptr + 28175)
++                  (grind_qf only (slot.each (result_ptr + 28175) (grind_qf)))) in
++          let base = toNat (builder_base s) in
++          let off = result_ptr - base in
++          let lo : base + 58000 ≤ result_ptr =
++              grind only (slot.is_above.0, safe_base, stack, BitVec.toNat_lt s.sp) in
++          let offset_ok : base + off ≡ result_ptr = omega lo in
++          let place : TableResultPlace (record s { sp = builder_base s }) off = record {
++              roof = omega (offset_ok, slots_high);
++              writable = λ i small.
++                  let a = builder_base s + off # 64 + i # 64 in
++                  let at : toNat a ≡ result_ptr + i = grind only (offset_ok, slots_high, small) in
++                  let private = slot.each (toNat a) (grind_qf only (at, small)) in
++                  mirror_private_rw setting rights now.memory initial wf a private (grind_qf only private);
++          } in
++          let output : s.regs (8 # 5) ≡ builder_base s + off # 64 =
++              BitVec.ext _ _ (grind only (ap toNat (mirror_register setting.image rights initial (8 # 5)),
++                  offset_ok, slots_high)) in
++          table_success_is_exit way callers entered l ok s text pc live frame off (omega lo) place
++              output (s.regs (30 # 5)) refl oracle initial calls program_eq direct)
++        (λ low.
++          let invoke = Invocation.call (record { id = table_new; generic_args = [] }) [] concrete_table in
++          let thread = entered.has_entered ∙ ap (λ program. resumed (Instances.enter
++              (Instances.with_instances program setting.image.instance) invoke) callers) program_eq in
++          table_guard_reaches_abort room setting l ok s text pc live guard_frame
++              ((leb-eq-false_iff _ _).0 low) oracle initial trap calls [] [] concrete_table direct callers thread)
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/TableExit.antt
+@@ -0,0 +1,166 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- Check the caller's ordinary AAPCS64 return contract from the verified native result.
++from AArch64.Linux.Facts use read8_agree
++from AArch64.Linux.Process use LinuxState
++from AArch64.Proofs.Mem use Outside
++from Arm64Refinement.Convention use HasReturned, result_bytes_by, signature, signature_for, sp_of, x
++from Arm64Refinement.LinuxPrepares use Mirrors, erase_oracle, mirror_pc, mirror_register, mirror_stack, mirror_wellformed_byte
++from Arm64Refinement.Processor use Registers
++from Prim.Native.Nat use ℕ, ◌^◌
++from Prim.Native.String use String
++from Rattle.x64_refinement.specs.Convention use Holds, by_address, bytes_from
++from Rattle.x64_refinement.specs.Lemmas.Values use size_of_layout
++from RattleDenotation.Platform use SystemCall
++from RattleFunction.Agreement use
++    Agree, Encodes, IsWellFormedBelow, MayBecome, encodes_without_provenance, has_byte, is_private
++from RattleFunction.Processor use Cpu, Rights, Setting
++from RattleFunction.Proofs.Blocks use any_at, by_test
++from RattleLanguage.Bytes use in_range, range
++from native.Bool use leb
++from std.Bool use false, false≢true, not, true, ◌&&◌
++from RattleLanguage.Layout use layout_of
++from RattleLanguage.Proofs.Options use bind_found
++from RattleLanguage.Value use Provenance
++from RattleMemory.Memory use Memory
++use X86.Base.Bits
++from X86.Base.Bits use Bits, toNat
++from X86.Init use addBits, addNat, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
++use X86.Std.BitVec
++from std.List use []
++from std.Option use Option
++from std.Path use ap, refl, subst, subst⁻¹, sym, ◌≡◌, ◌∙◌
++from ZipGraceChecksumBlock.EmptyTableBuilderEntry use builder_base
++from ZipGraceChecksumBlock.TableFunctionRefinement use OriginalTableReturn
++from ZipGraceChecksumBlock.TableNewMirResult use concrete_table, denoted_table
++from ZipGraceChecksumBlock.TableUnitBinding use complete_mir_table_return_abi, linked
++
++mod _ (setting : Setting) (rights : Rights) (memory : Memory)
++    (calls : String → Option SystemCall)
++    (program_eq : setting.program ≡ linked calls)
++    {s t : LinuxState} {first last : Cpu Registers} {lr : Bits 64}
++    (initial : Mirrors setting.image rights (erase_oracle s) first)
++    (final : Mirrors setting.image rights (erase_oracle t) last)
++    (checked : OriginalTableReturn s t calls lr) where
++
++  abbrev limit : ℕ
++  limit = 2 ^ 48 + 4096
++
++  abbrev declaration_eq : setting.program.declarations ≡ (linked calls).declarations
++  declaration_eq = ap (λ p. p.declarations) program_eq
++
++  pub table_holds_return :
++      IsWellFormedBelow setting limit memory last.bytes
++      → toNat (s.regs (8 # 5)) + 28176 < 2 ^ 64
++      → (D : Provenance → Type 0)
++      → Holds setting.program.declarations (Encodes D memory) denoted_table (bytes_from (x first 8) last.bytes)
++  unfolding BitVec.toNat BitVec.ofNat BitVec.add
++  table_holds_return wf roof D =
++      let ds = (linked calls).declarations in
++      let (layout, has_layout, encoded) = bind_found (layout_of ds concrete_table)
++          (λ layout. layout.encode 0 denoted_table) checked.result_bytes in
++      let size : layout.size ≡ 28176 = sym (size_of_layout ds concrete_table layout has_layout) ∙ refl in
++      let pointer = s.regs (8 # 5) in
++      let ptr = mirror_register setting.image rights initial (8 # 5) in
++      record {
++          layout = layout; nans = 0; bytes = checked.native.bytes;
++          has_layout = ap (λ d. layout_of d concrete_table) declaration_eq ∙ has_layout;
++          encodes = encoded;
++          each = λ i bound.
++              let addr = pointer + i # 64 in
++              let n : toNat addr ≡ x first 8 + i =
++                  grind only (roof, size, bound, ap toNat ptr) in
++              let byte_agrees =
++                  mirror_wellformed_byte setting rights memory final wf addr ∙ ap last.bytes n in
++              subst (Encodes D memory (checked.native.bytes i)) byte_agrees
++                  (encodes_without_provenance D memory (checked.native.bytes i) _
++                      (checked.native.related i (omega (bound, size))));
++      }
++
++  saved : (i : ℕ) → i < 29 → 18 < i → x last i ≡ x first i
++  unfolding BitVec.toNat BitVec.ofNat
++  saved i high low =
++      let reg = Bits.ofNat 5 i in
++      ap toNat (sym (mirror_register setting.image rights final reg)
++          ∙ checked.native.call_state.registers reg (grind only (high, low)) (grind only high)
++          ∙ mirror_register setting.image rights initial reg)
++
++  pub table_returns_by_abi :
++      IsWellFormedBelow setting limit memory last.bytes
++      → toNat (s.regs (8 # 5)) + 28176 < 2 ^ 64 → s.regs (30 # 5) ≡ lr
++      → (D : Provenance → Type 0)
++      → HasReturned setting [] concrete_table first (Encodes D memory) denoted_table last
++  table_returns_by_abi wf roof link D =
++      let storage : (signature setting [] concrete_table first).result ≡ by_address =
++          ap (λ d. (signature_for d [] concrete_table).result) declaration_eq ∙ (complete_mir_table_return_abi calls).0 in
++      let last_fp : x last 29 ≡ x first 29 =
++          ap toNat (sym (mirror_register setting.image rights final (29 # 5))
++              ∙ checked.native.frame_ptr ∙ mirror_register setting.image rights initial (29 # 5)) in
++      record {
++          has_result = subst⁻¹ (Holds setting.program.declarations (Encodes D memory) denoted_table)
++              (ap (λ method. result_bytes_by method (x first 8) last) storage)
++              (table_holds_return wf roof D);
++          is_back = (
++              ap toNat (sym (mirror_pc setting.image rights final) ∙ checked.native.pc
++                  ∙ sym link ∙ mirror_register setting.image rights initial (30 # 5)),
++              ap toNat (sym (mirror_stack setting.image rights final) ∙ checked.native.stack
++                  ∙ mirror_stack setting.image rights initial));
++          keeps_registers = rw (saved 19 omega omega, saved 20 omega omega, saved 21 omega omega,
++              saved 22 omega omega, saved 23 omega omega, saved 24 omega omega, saved 25 omega omega,
++              saved 26 omega omega, saved 27 omega omega, saved 28 omega omega, last_fp) refl;
++      }
++
++  -- The physical writes are confined to the private callee frame and the lent result.
++  pub table_preserves_caller :
++      IsWellFormedBelow setting limit memory first.bytes
++      → IsWellFormedBelow setting limit memory last.bytes
++      → 58000 ≤ toNat s.sp → toNat (s.regs (8 # 5)) + 28176 < 2 ^ 64
++      → (top : ℕ) → sp_of first ≤ top
++      → ((n : ℕ) → in_range (range (toNat (builder_base s)) 58000) n ≡ true
++          → is_private setting memory n ≡ true)
++      → ((n : ℕ) → in_range (range (x first 8) 28176) n ≡ true
++          → is_private setting memory n ≡ true)
++      → (D : Provenance → Type 0) → Agree D memory first.bytes
++      → Agree D memory last.bytes
++        × MayBecome setting (λ n. leb top n && not (in_range (range (x first 8) 28176) n))
++            memory first.bytes memory last.bytes
++  unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
++  table_preserves_caller wf0 wf1 frame_room result_roof top above frame_private result_private D agree =
++      let frame = range (toNat (builder_base s)) 58000 in
++      let out = range (x first 8) 28176 in
++      let same_ptr = ap toNat (mirror_register setting.image rights initial (8 # 5)) in
++      let frame_end : toNat (builder_base s) + 58000 ≡ sp_of first =
++          grind only (frame_room, BitVec.toNat_lt s.sp, ap toNat (mirror_stack setting.image rights initial)) in
++      let unchanged : (n : ℕ) → n < 2 ^ 64
++          → in_range frame n ≡ false → in_range out n ≡ false → last.bytes n ≡ first.bytes n =
++          λ n low frame_out result_out.
++              let a = n # 64 in
++              let exact : toNat a ≡ n = grind only low in
++              let frame_off : Outside (builder_base s) 58000 a =
++                  grind only (frame_end, frame_out, exact, low, BitVec.toNat_lt first.registers.sp,
++                      BitVec.toNat_lt (builder_base s)) in
++              let result_off : Outside (s.regs (8 # 5)) 28176 a =
++                  grind only (same_ptr, result_out, result_roof, exact, low) in
++              sym (mirror_wellformed_byte setting rights memory final wf1 a ∙ ap last.bytes exact)
++                  ∙ ap toNat (read8_agree t.mem s.mem a (checked.native.outside a frame_off result_off))
++                  ∙ mirror_wellformed_byte setting rights memory initial wf0 a ∙ ap first.bytes exact in
++      let still_agrees : Agree D memory last.bytes = λ id blk n found has.
++          let present = any_at (has_byte n) memory id blk found has in
++          let low : n < 2 ^ 64 = omega ((wf0.is_mapped n (grind_qf only present)).1) in
++          let outside : (inside : std.Bool.Bool) → (inside ≡ true → is_private setting memory n ≡ true)
++              → inside ≡ false =
++              λ inside at. by_test inside
++                  (λ yes. absurd (false≢true (grind_qf only (at yes, present))))
++                  (λ no. no) in
++          subst⁻¹ (Encodes D memory (blk.contents n))
++              (unchanged n low (outside (in_range frame n) (frame_private n))
++                  (outside (in_range out n) (result_private n)))
++              (agree id blk n found has) in
++      (still_agrees, record {
++          same_addresses = λ _ blk found _. (blk, found, refl, refl);
++          same_stack_blocks = λ _. refl;
++          same_private_bytes = λ n kept private.
++              let on_stack : in_range setting.stack n ≡ true = grind_qf only private in
++              let low : n < 2 ^ 64 = omega (wf0.stack_fits n on_stack) in
++              let above_frame : in_range frame n ≡ false = grind_qf only (above, kept, frame_end) in
++              unchanged n low above_frame (grind_qf only kept);
++      })
+--- a/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/TableFunctionRefinement.antt
++++ b/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/TableFunctionRefinement.antt
+@@ -49,7 +49,7 @@
+ 
+ abbrev pub EncodesAt : LinuxState → Bits 64 → Bytes → Type 0
+ EncodesAt s ptr bytes = (i : ℕ) → i < 28176 →
+-    Encodes (λ _. Unit {0}) [] (bytes i) (toNat (Mem-read8 s.mem (ptr + i # 64)))
++    Encodes (λ _. ⊥) [] (bytes i) (toNat (Mem-read8 s.mem (ptr + i # 64)))
+ 
+ packed_zero : (s q : LinuxState) → PackedCode s q → (i : ℕ) → i < 1546 →
+     Mem-read8 q.mem (q.sp + 1552 # 64 + i # 64) ≡ 0 # 8
