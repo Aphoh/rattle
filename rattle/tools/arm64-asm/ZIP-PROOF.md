@@ -3922,3 +3922,9 @@ This continuation starts at the first dynamic refill and assumes an existing liv
 The native dynamic continuation carries the original caller slots, guarded stack reserve, linked constants, buffer bounds, and both table caches through the following header read. If the next parsed block is fixed, the actual native dispatch enters the warm fixed cache branch. The fixed symbols proof then runs using that same reached caller state and cache. The input reader and output window agree across the handoff, and the fixed stream contract holds for those bytes and the measured bit position.
 
 This proves a native dynamic-to-fixed trace starting at the framed dynamic refill under the stated live cache, allocation, and memory premises. Truncation has its separately checked codec rejection. The full stream induction, reached allocator states, and Linux exit composition remain open.
+
+#### Reach the warm dynamic branch from the parsed header
+
+A parsed native header with a live dynamic cache now supplies the exact wire bytes, writable Code object, stack reserve, original decoder words, and linked constants for the warm dynamic entry. The native dispatch and cache selection lead to the existing dynamic header, table construction and symbols proof. On successful nonfinal output, both cache slots and both native tables are available at the next parsed header.
+
+The branch starts at the reached native parser result and assumes live, disjoint buffers and caches. The cold allocation path and arbitrary whole-stream iteration remain open.
