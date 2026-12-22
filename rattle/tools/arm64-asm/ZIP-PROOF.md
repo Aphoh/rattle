@@ -3856,3 +3856,9 @@ Cache construction and the allocator still need to establish the backing used to
 The linked native fixed-cache check now carries the memory invariant from 0x41972c through the actual symbol call and the result commit. On a successful nonfinal block, the existing Deflate stream equation and the next header at 0x418c48 refer to the same native result. The reader, decoder stack, input bytes, output backing, and saved cache slots are available at reentry under the live-cache and stated memory premises.
 
 The shared reply dispatch now carries a success witness through the returned result without changing the decoded, malformed, or capacity cases. The proofs about the caller use the linked preservation of the input base and limit registers. This checkpoint supplies the warm fixed branch. The first fixed construction, full dynamic header and table prefix, and allocator still need to establish the corresponding next-iteration invariant.
+
+#### Establish a live fixed cache on its first construction
+
+The linked route from 0x419798 now uses the same native result-commit and next-header proofs as the warm fixed path. After a successful nonfinal block, the native reader and the existing Deflate stream result agree at 0x418c48. The checked state carries the new fixed cache pointer and native Huffman table, preserves the dynamic cache word, and retains the live decoder frame, input bytes, and output backing. The proof starts with the reached table reservation and uses the recorded disjointness and stack-clearance premises.
+
+The shared coded-block trace now lifts into the single-thread process with no clone attempts for either linked reply site. This applies to the framed decoded, malformed, and capacity outcomes of the pure segment. The earlier allocator and later host paths still need to be composed before this establishes thread exclusion for the process.
