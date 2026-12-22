@@ -1,0 +1,158 @@
+--- a/crates/antt-core/src/direct.rs
++++ b/crates/antt-core/src/direct.rs
+@@ -47,6 +47,7 @@
+ pub type Whole<'a> = (String, &'a [u8], usize, Vec<usize>);
+ 
+ struct Module<'a> {
++    prefix: String,
+     file: File<'a>,
+     input: usize,
+     /// the number of its first item
+@@ -232,6 +233,7 @@
+                 .resize(first as usize + whole.2, (module as u32, NONE));
+             let (rank, targets, whom) = Default::default();
+             (self.modules).push(Module {
++                prefix: whole.0.clone(),
+                 file,
+                 input,
+                 first,
+@@ -503,6 +505,67 @@
+         let alike = self.for_names(here, names.map(|it| it.0).collect());
+         let all = whole.iter().map(|&it| (it, Some(Sends::Whole(0))));
+         self.bring(g, here, &Vec::from_iter(all.chain(stated).chain(alike)))
++    }
++
++    /// Writes a core-only object for each module in the selected proof closure.
++    /// These objects are inputs for a separate, unmodified checker run.
++    pub fn export_closure(
++        &self,
++        g: &mut Globals,
++        here: &mut Here,
++        roots: &[ItemRef],
++        output: &std::path::Path,
++    ) -> Result<usize, String> {
++        use antt_text::checksum::Xxh64;
++        use std::collections::BTreeMap;
++        use std::io::Write;
++
++        let closure = with_all_below(self, roots);
++        if let Some(item) = closure.iter().find(|&&item| self.has_no_proof(item)) {
++            return Err(format!("{} has no proof", self.name(*item)));
++        }
++        self.for_print(g, here, roots, &[])
++            .ok_or("could not load complete bodies of the selected proof closure")?;
++        let mut modules: BTreeMap<usize, Vec<ItemRef>> = BTreeMap::new();
++        let built_in = self.built_in.ok_or("missing built-ins")?;
++        for item in closure {
++            if let Some(who) = self.who(item).filter(|&who| who >= built_in) {
++                let module = self.items[who as usize].0 as usize;
++                modules.entry(module).or_default().push(
++                    self.here(here, item).ok_or("selected item has no body or signature")?,
++                );
++            }
++        }
++        let signatures: HashMap<_, _> = here.items.values().filter_map(|(item, sig)| match item {
++            ItemRef::Data(id) => Some((*id, sig.as_ref()?)),
++            _ => None,
++        }).collect();
++        std::fs::create_dir(output).map_err(|e| e.to_string())?;
++        let natives = g.natives().names();
++        let mut count = 0;
++        for (index, (module, items)) in modules.into_iter().enumerate() {
++            let name = self.modules[module].prefix.strip_suffix('.').ok_or("missing module name")?;
++            let bytes = antt_text::binary::encode(g, &items, &|id| signatures.get(&id).map(|it| (*it).clone()))
++                .map_err(|e| format!("cannot encode {name}: {e:?}"))?;
++            let header = format!(
++                "--@ antt-checked {}\n--@ module {name}\n--@ items {}\n--@ natives {}\n--@ holes []\n--@ shows 0\n--@ reads incomplete\n--@ directory 0\n",
++                crate::built_in::FORMAT, items.len(), natives.join(" "),
++            );
++            let body = format!("--@ body {}\n", bytes.len());
++            let mut digest = Xxh64::new();
++            digest.update(header.as_bytes());
++            digest.update(body.as_bytes());
++            digest.update(&bytes);
++            let mut file = std::fs::File::create(output.join(format!("{index:05}.oantt")))
++                .map_err(|e| e.to_string())?;
++            write!(file, "{header}--@ digest xxh64:{:016x}\n{body}", digest.finish())
++                .and_then(|()| file.write_all(&bytes)).map_err(|e| e.to_string())?;
++            count += items.len();
++        }
++        if count == 0 {
++            return Err("no non-built-in definitions in the selected proof closure".into());
++        }
++        Ok(count)
+     }
+ 
+     /// A frame that is not checked.
+--- a/crates/antt-core/src/lib.rs
++++ b/crates/antt-core/src/lib.rs
+@@ -89,6 +89,7 @@
+     natives: Option<String>,
+     allowed: String,
+     shown: Vec<String>,
++    export_closure: Option<String>,
+     hashes: bool,
+     files: Vec<String>,
+     busy: Arc<Busy>,
+@@ -135,6 +136,7 @@
+             "--allow-native-ext" => it.natives = Some(value()?),
+             "--allow-axioms" => it.allowed = value()?,
+             "--show" => it.shown.push(value()?),
++            "--export-closure" => it.export_closure = Some(value()?),
+             "--hashes" => it.hashes = true,
+             "--help" => return Err((2, USAGE.into())),
+             _ if a.starts_with('-') => return Err((2, format!("{a} is no option; {USAGE}"))),
+@@ -350,19 +352,35 @@
+             added.ok_or_else(Fell::unread)?;
+         }
+         g.end_group(false);
++        if let Some(path) = asked.export_closure.as_deref() {
++            let roots = asked.shown.iter().map(|name| {
++                all.definition(&g, name)
++                    .ok_or_else(|| Fell::Said((1, format!("no definition named {name}"))))
++            }).collect::<Result<Vec<_>, _>>()?;
++            if roots.is_empty() {
++                return Err(Fell::Said((2, "--export-closure requires at least one --show root".into())));
++            }
++            let count = all.export_closure(&mut g, &mut here, &roots, std::path::Path::new(path))
++                .map_err(|why| Fell::Said((1, why)))?;
++            say(format!("exported: {count} items for {} named roots", roots.len())).map_err(Fell::Said)?;
++            return Ok(None);
++        }
+         let (met, last) = all.check(&how)?;
+         let shown = Vec::from_iter(asked.shown.iter().filter_map(|it| all.definition(&g, it)));
+         let axioms = all.axioms(&shown);
+         if tells && *left + met.len() == 0 {
+             (all.for_print(&mut g, &mut here, &axioms, &shown)).ok_or_else(Fell::unread)?;
+         }
+-        Ok((met, last, [axioms, shown]))
++        Ok(Some((met, last, [axioms, shown])))
+     });
+     let limit = |it: &ResourceLimitExceeded| Fell::Said((3, in_words(it).to_string()));
+     let ended = catch_unwind(silent);
+     asked.busy.clear();
+-    let (met, last, found) =
+-        ended.unwrap_or_else(|it| Err(it.downcast_ref().map_or_else(Fell::unread, limit)))?;
++    let Some((met, last, found)) =
++        ended.unwrap_or_else(|it| Err(it.downcast_ref().map_or_else(Fell::unread, limit)))?
++    else {
++        return Ok(Ok(()));
++    };
+     *left += met.len();
+     let lines = inputs.iter().enumerate().try_for_each(|(k, input)| {
+         let met = Vec::from_iter(met.iter().filter(|it| it.0 == k));
+@@ -409,8 +427,14 @@
+             }
+         };
+         if let Some(why) = fell {
++            if asked.export_closure.is_some() {
++                return Err(why);
++            }
+             return in_order(&asked, begun()?).and(Err(why));
+         }
++    }
++    if asked.export_closure.is_some() {
++        std::process::exit(0);
+     }
+     let why = format!(
+         "{} met a limit: see the lines that begin with `not checked`. Over their statements the kernel accepted all else that was read; axioms and missing files were not looked at (the limits are --step-limit, --memory-limit and --stack-size)",

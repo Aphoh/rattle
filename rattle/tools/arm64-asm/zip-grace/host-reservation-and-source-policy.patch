@@ -1,0 +1,1590 @@
+--- a/rattle/compiler/backend/refinement/threads/src/Mapping.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Mapping.antt
+@@ -121,3 +121,16 @@
+     → in_range part address ≡ true → in_range (whole_pages_at host_page part) address ≡ true
+ logical_bytes_in_host host_page positive part address here =
+     grind only (here, rounded_span host_page part.size positive)
++
++-- A host reservation measured in whole host pages is already rounded
++-- for every smaller page geometry that divides the host page size.
++pub reservation_unchanged : (source_page host_page : ℕ) → 0 < source_page
++    → host_page % source_page ≡ 0 → (part : Range)
++    → whole_pages_at source_page (whole_pages_at host_page part) ≡ whole_pages_at host_page part
++reservation_unchanged source_page host_page positive divisible part =
++    let reserved = whole_pages_at host_page part in
++    let multiple = dvd-mul_left_of_dvd source_page (dvd_of_mod-eq-zero source_page divisible)
++        ((part.size + (host_page - 1)) / host_page) in
++    let exact : round_up reserved.size source_page ≡ reserved.size =
++        omega (round_up_is_least source_page positive reserved.size reserved.size omega multiple) in
++    ap (range part.start) (rounded_span source_page reserved.size positive ∙ exact)
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Sharing/Pages.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Sharing/Pages.antt
+@@ -9,7 +9,7 @@
+ from RattleFunction.Processor use Processor
+ from RattleFunction.Proofs.Blocks use by_test
+ from RattleIeee.Float use low
+-from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
++from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, overlap, range
+ from RattleLanguage.MemoryOp use map_pages, unmap_pages
+ from RattleLanguage.Options use all, any, bind, is_some
+ from RattleLanguage.Target use address_space, x86_64
+@@ -19,10 +19,12 @@
+ from RattleMemory.Memory use
+     Block, BlockKind, Memory, ThreadId, allocate, block_id, deallocate, has_address, is_clear_of,
+     is_stack, is_thread_local, new_block, pages, perform_memory, pointer_into, stack
++from RattleMemory.Proofs.Memory use WholeMapping
+ from RattleMemory.Result use Result, assume, done, impossible, ◌>>=◌
+ from RattleThreads.Buffers use Buffered, Store, assigned
+ from RattleThreads.Build use ArePages, Build, Region, pages_under, setting_of
+-from RattleThreads.Kernel use whole_pages
++from RattleThreads.Kernel use whole_pages, whole_pages_at
++from RattleThreads.Mapping use reservation_unchanged, source_span_in_host
+ from RattleThreads.Proofs.Protocol use Reserve, fresh
+ from RattleThreads.Proofs.Sharing.Births use
+     Birth, Death, Loss, birth_becomes, core_after_loss, core_born, loss_becomes, others_after_birth,
+@@ -30,7 +32,7 @@
+ from RattleThreads.Proofs.Sharing.Blocks use
+     Becomes, Replaces, append_replaces, becomes_itself, becomes_then, block_at, block_cases,
+     block_found_at, block_past, clear_of_holes, set_replaces
+-from RattleThreads.Proofs.Sharing.Cutting use Cutting, cutting_found, cutting_is_possible
++from RattleThreads.Proofs.Sharing.Cutting use Cutting, cutting_found, cutting_is_possible, retires_whole_mapping
+ from RattleThreads.Proofs.Sharing.Effect use is_cut, may_manage
+ from RattleThreads.Proofs.Sharing.Invariant use
+     Core, Global, Others, Present, Shared, ghost_of, global_of, shared_with, writes_to
+@@ -98,6 +100,20 @@
+             by_test (has_address old (new.start + i))
+               (λ has. absurd (each (new.start + i) (grind_qf only inside) has)) (ap not)))
+       λ apart. rw apart
++
++-- A host reservation that is free is also free under the source geometry.
++mod _ {processor : Processor} (build : Build processor) where
++  pub source_mapping_is_free : (mapped : ℕ → Bool) (host_page : ℕ)
++      → 0 < host_page → host_page % 4096 ≡ 0 → (part : Range)
++      → AreFree build mapped (whole_pages_at host_page part) → AreFree build mapped part
++  source_mapping_is_free mapped host_page positive divides part free =
++      let reservation = whole_pages_at host_page part in
++      let exact = reservation_unchanged 4096 host_page omega divides part in
++      let contains : is_inside (whole_pages part) (whole_pages reservation) ≡ true =
++          ap (is_inside (whole_pages part)) exact
++          ∙ source_span_in_host 4096 host_page omega positive divides part in
++      (free.0, free.1, omega (contains, free.2), λ address here.
++        free.3 address (grind_qf only (here, contains)))
+ 
+ -- What a successful `deallocate` has found.
+ pub record Freeing (memory : Memory) (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+@@ -282,17 +298,139 @@
+     pub pages_are_real : is_real new_pages ≡ true
+     pages_are_real = grind_qf only (free.1, fits_user_space, processor.space_is_small)
+ 
++    abbrev pub grant_on : Range → Global processor
++    grant_on part = granted build g part (pages_of (length g.memory)) g.chart.spares
++
++    pub host_grant_owns_reservation : (host_page : ℕ) → host_page % 4096 ≡ 0
++        → (address : ℕ) → in_range (whole_pages_at host_page (range start (max 1 size))) address ≡ true
++        → (grant_on (whole_pages_at host_page (range start (max 1 size)))).chart.owner address
++            ≡ pages_of (length g.memory)
++    host_grant_owns_reservation host_page divides address here =
++        let reservation = whole_pages_at host_page (range start (max 1 size)) in
++        let exact = reservation_unchanged 4096 host_page omega divides (range start (max 1 size)) in
++        let belongs = ap (λ part. in_range part address) exact ∙ here in
++        ap (λ in_part. cond in_part (pages_of (length g.memory)) (g.chart.owner address)) belongs
++
++    abbrev pub while_mapping_on : Range → History → Global processor
++    while_mapping_on part history =
++        record (recorded build (grant_on part) id (whole_write (length g.memory) (range start size))
++          history) { memory = g.memory ++ [ new_pages ] }
++
++    abbrev pub after_mapping_on : Range → History → Global processor
++    after_mapping_on part history = released build (while_mapping_on part history) id
++
++    -- The allocation history continues to use the requested byte count. The
++    -- owner and contents of the whole host reservation are established here.
++    mod _ (part : Range) (available : AreFree build g.mapped part)
++        (covers : (address : ℕ) → in_range (whole_pages (range start (max 1 size))) address ≡ true
++            → in_range (whole_pages part) address ≡ true) where
++      pub away_maps_on : (history : History)
++          → record_access id (whole_write (length g.memory) (range start size)) g.history
++            ≡ done history
++          → Away build (after_mapping_on part history) locals id region spare
++            × Becomes
++                (setting_of build region)
++                g.memory g.flat
++                (g.memory ++ [ new_pages ])
++                (grant_on part).flat
++            × HasMade build
++                (while_mapping_on part history)
++                locals id region spare
++                (length g.memory)
++                (range start size)
++      away_maps_on history went =
++          let block = length g.memory in
++          let after = g.memory ++ [ new_pages ] in
++          let new = whole_write block (range start size) in
++          let has_region = away.settled.has_region in
++          let same_bytes = grant_spares build g away.core part available in
++          let granted_core =
++            core_granted build g away.core part (pages_of block) g.chart.spares available (λ _ _. refl)
++              (λ _ _ had. inl had) λ _ _ _ ended _. (ended, refl) in
++          let noted = recorded build (grant_on part) id new history in
++          let noted_core =
++            core_recorded build (grant_on part) id new history region granted_core has_region went refl
++              λ _ _ _ i. (block_past g.memory block omega i).writable in
++          let inside : (address : ℕ)
++              → has_byte address new_pages ≡ true
++              → in_range (range start size) address ≡ true =
++            λ _ has. grind_qf only has in
++          let birth : Birth build noted id region block after new_pages = record {
++            replaces = append_replaces g.memory new_pages;
++            is_fresh = omega;
++            has_region = has_region;
++            is_mine = refl;
++            is_live = refl;
++            sane = ap (λ test. test || false) pages_are_real;
++            lies = λ address neighbor within _ same_page.
++                ap (λ test. cond test (pages_of block) (g.chart.owner neighbor))
++                  (covers neighbor (on_mapped_page address neighbor within same_page));
++            keeps_page = λ neighbor _ same_page.
++                ap (λ test. cond test (pages_of block) (g.chart.owner neighbor))
++                  (covers neighbor (stays_on_page start (max 1 size) start neighbor free.0 same_page
++                    (in_whole_pages (range start (max 1 size)) start (grind_qf only tt))));
++            is_clear = λ other address has. pages_are_clear other address (inside address has);
++            bytes = λ address has.
++                inl
++                  (recorded_writes build (grant_on part) id new history address refl (inside address has));
++          } in
++          let born = record noted { memory = after } in
++          let born_core = core_born build noted noted_core id region block after new_pages birth in
++          let born_others =
++            others_after_birth build noted noted_core id region block after new_pages birth locals (
++              others_recorded build (grant_on part) id new history region granted_core has_region went
++                locals
++                (rehoused_others build g (grant_on part) away.core.space same_bytes locals id
++                  (λ _ _ _. (refl, refl)) away.others)) in
++          let born_settled =
++            settled_after_birth build noted noted_core id region block after new_pages birth spare (
++              same_settled build (grant_on part) noted (
++                rehoused_settled build g (grant_on part) away.core.space same_bytes id region spare spare
++                  refl away.settled.has_spare away.settled)) in
++          (record {
++            core = core_released build born id born_core λ other address has wrote.
++                let is_new : block_at after other ≡ new_pages =
++                  ap (block_at after) (only_write new history other address wrote).0
++                  ∙ replaced_here birth.replaces in
++                subst
++                  (λ (it : Block).
++                    Encodes ((cache_of build).Describes g.tables) after (it.contents address)
++                      ((grant_on part).flat address))
++                  (sym is_new)
++                  (ap (λ test. cond test 0 (g.flat address))
++                      (covers address (in_mapping address
++                        (inside address (sym (ap (has_byte address) is_new) ∙ has)))),
++                    tt);
++            others = others_released build born id born_core locals region has_region born_others;
++            settled = same_settled build born (after_mapping_on part history) born_settled;
++            holds_nothing = assigned_here born.held id [];
++          },
++            becomes_then (setting_of build region)
++              (rehoused_becomes build g (grant_on part) away.core.space same_bytes id region has_region
++                g.memory g.flat
++                (becomes_itself (setting_of build region) g.memory g.flat g.flat λ _ _. refl))
++              (owns_own_stack away.core.space id region has_region)
++              (birth_becomes build noted noted_core id region block after new_pages birth refl
++                (setting_of build region)),
++            record {
++              core = born_core;
++              others = born_others;
++              settled = born_settled;
++              contents = new_pages.contents;
++              is_new = replaced_here birth.replaces;
++              is_low = omega (free.1, fits_user_space);
++              is_aligned = free.0;
++              holds = assigned_here g.held id (new ∷ g.held id) ∙ λ i. new ∷ away.holds_nothing i;
++            })
++
+     abbrev pub with_grant : Global processor
+-    with_grant =
+-        granted build g (range start (max 1 size)) (pages_of (length g.memory)) g.chart.spares
++    with_grant = grant_on (range start (max 1 size))
+ 
+     abbrev pub while_mapping : History → Global processor
+-    while_mapping history =
+-        record (recorded build with_grant id (whole_write (length g.memory) (range start size))
+-          history) { memory = g.memory ++ [ new_pages ] }
++    while_mapping = while_mapping_on (range start (max 1 size))
+ 
+     abbrev pub after_mapping : History → Global processor
+-    after_mapping history = released build (while_mapping history) id
++    after_mapping = after_mapping_on (range start (max 1 size))
+ 
+     pub away_maps : (history : History)
+         → record_access id (whole_write (length g.memory) (range start size)) g.history
+@@ -309,90 +447,7 @@
+               (length g.memory)
+               (range start size)
+     away_maps history went =
+-        let part = range start (max 1 size) in
+-        let block = length g.memory in
+-        let after = g.memory ++ [ new_pages ] in
+-        let new = whole_write block (range start size) in
+-        let has_region = away.settled.has_region in
+-        let same_bytes = grant_spares build g away.core part free in
+-        let granted_core =
+-          core_granted build g away.core part (pages_of block) g.chart.spares free (λ _ _. refl)
+-            (λ _ _ had. inl had) λ _ _ _ ended _. (ended, refl) in
+-        let noted = recorded build with_grant id new history in
+-        let noted_core =
+-          core_recorded build with_grant id new history region granted_core has_region went refl
+-            λ _ _ _ i. (block_past g.memory block omega i).writable in
+-        let inside : (address : ℕ)
+-            → has_byte address new_pages ≡ true
+-            → in_range (range start size) address ≡ true =
+-          λ _ has. grind_qf only has in
+-        let birth : Birth build noted id region block after new_pages = record {
+-          replaces = append_replaces g.memory new_pages;
+-          is_fresh = omega;
+-          has_region = has_region;
+-          is_mine = refl;
+-          is_live = refl;
+-          sane = ap (λ test. test || false) pages_are_real;
+-          lies = λ address neighbor within _ same_page.
+-              ap (λ test. cond test (pages_of block) (g.chart.owner neighbor))
+-                (on_mapped_page address neighbor within same_page);
+-          keeps_page = λ neighbor _ same_page.
+-              ap (λ test. cond test (pages_of block) (g.chart.owner neighbor))
+-                (stays_on_page start (max 1 size) start neighbor free.0 same_page
+-                  (in_whole_pages part start (grind_qf only tt)));
+-          is_clear = λ other address has. pages_are_clear other address (inside address has);
+-          bytes = λ address has.
+-              inl
+-                (recorded_writes build with_grant id new history address refl (inside address has));
+-        } in
+-        let born = record noted { memory = after } in
+-        let born_core = core_born build noted noted_core id region block after new_pages birth in
+-        let born_others =
+-          others_after_birth build noted noted_core id region block after new_pages birth locals (
+-            others_recorded build with_grant id new history region granted_core has_region went
+-              locals
+-              (rehoused_others build g with_grant away.core.space same_bytes locals id
+-                (λ _ _ _. (refl, refl)) away.others)) in
+-        let born_settled =
+-          settled_after_birth build noted noted_core id region block after new_pages birth spare (
+-            same_settled build with_grant noted (
+-              rehoused_settled build g with_grant away.core.space same_bytes id region spare spare
+-                refl away.settled.has_spare away.settled)) in
+-        (record {
+-          core = core_released build born id born_core λ other address has wrote.
+-              let is_new : block_at after other ≡ new_pages =
+-                ap (block_at after) (only_write new history other address wrote).0
+-                ∙ replaced_here birth.replaces in
+-              subst
+-                (λ (it : Block).
+-                  Encodes ((cache_of build).Describes g.tables) after (it.contents address)
+-                    (with_grant.flat address))
+-                (sym is_new)
+-                (ap (λ test. cond test 0 (g.flat address))
+-                    (in_mapping address
+-                      (inside address (sym (ap (has_byte address) is_new) ∙ has))),
+-                  tt);
+-          others = others_released build born id born_core locals region has_region born_others;
+-          settled = same_settled build born (after_mapping history) born_settled;
+-          holds_nothing = assigned_here born.held id [];
+-        },
+-          becomes_then (setting_of build region)
+-            (rehoused_becomes build g with_grant away.core.space same_bytes id region has_region
+-              g.memory g.flat
+-              (becomes_itself (setting_of build region) g.memory g.flat g.flat λ _ _. refl))
+-            (owns_own_stack away.core.space id region has_region)
+-            (birth_becomes build noted noted_core id region block after new_pages birth refl
+-              (setting_of build region)),
+-          record {
+-            core = born_core;
+-            others = born_others;
+-            settled = born_settled;
+-            contents = new_pages.contents;
+-            is_new = replaced_here birth.replaces;
+-            is_low = omega (free.1, fits_user_space);
+-            is_aligned = free.0;
+-            holds = assigned_here g.held id (new ∷ g.held id) ∙ λ i. new ∷ away.holds_nothing i;
+-          })
++        away_maps_on (range start (max 1 size)) free (λ _ here. here) history went
+ 
+   mod _ (pointer : Pointer) (size : ℕ) (after : Memory)
+       (cutting : Cutting g.memory pointer size after) where
+@@ -500,18 +555,21 @@
+             λ outside. inl (grind_qf only (had, outside, cutting.is_within));
+     }
+ 
+-    abbrev pub after_unmapping : History → Buffered → (removes : Bool) → Global processor
+-    after_unmapping history real removes =
++    abbrev pub after_releasing : Range → History → Buffered → (removes : Bool) → Global processor
++    after_releasing reservation history real removes =
+         revoked build (released build (record (holding_hole history real) { memory = after }) id)
+-          hole removes g.chart.regions g.chart.spares
+-
+-    pub away_unmaps : (history : History) (real : Buffered) (removes : Bool)
++          reservation removes g.chart.regions g.chart.spares
++
++    away_releases : (reservation : Range) (history : History) (real : Buffered) (removes : Bool)
+         → Core build (holding_hole history real)
+           × Others build (holding_hole history real) locals id
+         → HasLanded real
+-        → Away build (after_unmapping history real removes) locals id region spare
++        → ((address : ℕ) → in_range (whole_pages reservation) address ≡ true
++            → g.chart.owner address ≡ pages_of cutting.block)
++        → HasLeft (in_range (whole_pages reservation)) cut
++        → Away build (after_releasing reservation history real removes) locals id region spare
+           × Becomes (setting_of build region) g.memory g.flat after g.flat
+-    away_unmaps history real removes (noted_core, noted_others) landed =
++    away_releases reservation history real removes (noted_core, noted_others) landed owned left =
+         let block = cutting.block in
+         let has_region = away.settled.has_region in
+         let new = whole_write block hole in
+@@ -527,15 +585,15 @@
+           absurd (
+             not_in_hole address (sym (ap (has_byte address) (is_rest other there.0)) ∙ has)
+               there.1) in
+-        let last = after_unmapping history real removes in
++        let last = after_releasing reservation history real removes in
+         (record {
+           core =
+-              core_revoked build quiet quiet_core hole removes (pages_of block) g.chart.regions
+-                g.chart.spares hole_is_owned
++              core_revoked build quiet quiet_core reservation removes (pages_of block) g.chart.regions
++                g.chart.spares owned
+                 (λ never. grind_qf only never, λ never. grind_qf only never)
+                 (λ other same.
+-                  subst (HasLeft (in_range (whole_pages hole)))
+-                    (sym (is_rest other (grind_qf only same))) cut_has_left)
++                  subst (HasLeft (in_range (whole_pages reservation)))
++                    (sym (is_rest other (grind_qf only same))) left)
+                 (λ _ _ had. (had, λ never. grind_qf only never))
+                 (λ _ _ had. (had, λ never. grind_qf only never)) (λ _ _ had. inl had)
+                 (λ _ _ _ never. absurd (grind_qf only never)) λ _ _ _ ended _. (ended, refl);
+@@ -556,6 +614,54 @@
+         },
+           loss_becomes build noted noted_core id region block after loss
+             (ap is_stack cutting.is_mapping) (setting_of build region))
++
++    abbrev pub after_unmapping : History → Buffered → (removes : Bool) → Global processor
++    after_unmapping = after_releasing hole
++
++    pub away_unmaps : (history : History) (real : Buffered) (removes : Bool)
++        → Core build (holding_hole history real)
++          × Others build (holding_hole history real) locals id
++        → HasLanded real
++        → Away build (after_unmapping history real removes) locals id region spare
++          × Becomes (setting_of build region) g.memory g.flat after g.flat
++    away_unmaps history real removes noted landed =
++        away_releases hole history real removes noted landed hole_is_owned cut_has_left
++
++    -- The footprint of the MIR cut stays logical. The mapping owner gives up the
++    -- entire host reservation, including any padding, even on a retained release.
++    pub away_releases_whole : (host_page : ℕ) → host_page % 4096 ≡ 0 → 0 < size
++        → WholeMapping g.memory pointer size
++        → ((address : ℕ) → in_range (whole_pages_at host_page hole) address ≡ true
++            → g.chart.owner address ≡ pages_of cutting.block)
++        → (history : History) (real : Buffered) (removes : Bool)
++        → Core build (holding_hole history real)
++          × Others build (holding_hole history real) locals id
++        → HasLanded real
++        → Away build (after_releasing (whole_pages_at host_page hole) history real removes)
++            locals id region spare
++          × Becomes (setting_of build region) g.memory g.flat after g.flat
++    away_releases_whole host_page divides positive whole owned history real removes noted landed =
++        let reservation = whole_pages_at host_page hole in
++        let same_pages = reservation_unchanged 4096 host_page omega divides hole in
++        let owned_here = subst
++            (λ span. (address : ℕ) → in_range span address ≡ true
++                → g.chart.owner address ≡ pages_of cutting.block)
++            (sym same_pages) owned in
++        let named = some-injective _ _ (sym cutting.has_block ∙ whole.named) in
++        let retired : cut.live ≡ false =
++            sym (ap (λ b. b.live) (replaced_here cutting.replaces))
++            ∙ ap (λ id. (block_at after id).live) named
++            ∙ retires_whole_mapping g.memory after pointer size whole cutting in
++        let found = block_found_at g.memory cutting.block
++            (ap (get_elem? g.memory) named ∙ whole.found) in
++        let extent : cut.addresses.size ≡ size =
++            ap (λ b. b.addresses.size) found ∙ ap (λ r. r.size) whole.extent in
++        let left : HasLeft (in_range (whole_pages reservation)) cut =
++            λ _ _ present _ _. elim present [
++              | inl had ↦ grind_qf only (had, retired)
++              | inr (empty, _) ↦ grind_qf only (empty, extent, positive)
++            ] in
++        away_releases reservation history real removes noted landed owned_here left
+ 
+ -- ## The laws
+ 
+--- a/rattle/compiler/backend/refinement/instances/src/Proofs/ToMir.antt
++++ b/rattle/compiler/backend/refinement/instances/src/Proofs/ToMir.antt
+@@ -5,10 +5,11 @@
+ 
+ from Prim.Native.Nat use suc, zero, ℕ
+ use RattleBehavior.Behavior as MirBehavior
+-from RattleBehavior.Behavior use Behavior, HangingCalls, MayAskAt
++from RattleBehavior.Behavior use Behavior, HangingCalls, MayAskAt, next_operation
+ use RattleBehavior.Budget as MirBudget
++from RattleBehavior.Proofs.Statics use same_steps
+ from RattleBehavior.Budget use MappingBudget, RuntimeConfig, mapping_4k, usage_after_at
+-from RattleDenotation.Operations use Builtin
++from RattleDenotation.Operations use Builtin, Call, Op, Request, RequestAnswer, on_world, plain as plain_request, remap_pages
+ from RattleDenotation.Program use Program
+ use RattleInstances.Behavior as OwnBehavior
+ use RattleInstances.Budget as OwnBudget
+@@ -17,16 +18,23 @@
+ use RattleInstances.Machine as OwnMachine
+ use RattleInstances.Thread as OwnThread
+ use RattleMachine.Fairness as MirFairness
++from RattleLanguage.MemoryOp use unmap_pages
++from RattleLanguage.Options use bind
++from RattleLanguage.Value use Value
+ from RattleMachine.Fairness use MayHang
+ use RattleMachine.Machine as MirMachine
+ from RattleMachine.Machine use State
+ use RattleMachine.Thread as MirThread
+-from RattleMachine.Thread use Thread
++from RattleMachine.Proofs.WholeMappings use ReleasesWholeAt, UsesWholeReleases
++from RattleMachine.Thread use Caller, Thread, at_node
+ from RattleMachine.World use World
+ from RattleMemory.Memory use ThreadId
++from RattleTrees.Tree use Tree, op, ◌⊕◌
++from std.Bool use false
+ from std.List use List
+-from std.Logic use ∥∥₁_map
+-from std.Path use ap₂, refl, subst⁻¹, ◌∙◌, ◌≡◌
++from std.Logic use inl, ∥∥₁_map
++from std.Option use Option, some
++from std.Path use ap₂, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+ 
+ mod _ {program : Program} where
+   abbrev pub thread_step : {before after : Thread}
+@@ -104,6 +112,19 @@
+   same_usage mapping config it (suc time) =
+       ap₂ (usage_after_at mapping config) (same_mover (it.step time)) (same_usage mapping config it time)
+ 
++abbrev RequestNode : Option Thread → Request → Type 0
++RequestNode selected request =
++    (next : RequestAnswer request → Tree (Op ⊕ Call) Value) × (callers : List Caller)
++    × (selected ≡ some (at_node (op (inl (on_world request)) next) callers))
++
++request_node : (selected : Option Thread) (request : Request)
++    → bind selected next_operation ≡ some (on_world request) → RequestNode selected request
++request_node (some (at_node (op (inl (on_world asked)) next) callers)) request reached =
++    let same : asked ≡ request = grind_qf only reached in
++    subst (RequestNode (some (at_node (op (inl (on_world asked)) next) callers))) same
++      (next, callers, refl)
++request_node _ _ reached = absurd (grind_qf only reached)
++
+ mod _ (source : MirBehavior.Source) where
+   pub explanation_at : (mapping : MappingBudget) → {may_hang : HangingCalls} {behavior : Behavior}
+       → OwnBehavior.ExplanationAt (plain_source source) mapping may_hang behavior
+@@ -148,6 +169,27 @@
+     is_next = it.is_next;
+   }
+ 
++  whole_at_request :
++      UsesWholeReleases (MirBehavior.as_loaded source.config source.program) source.main
++      → (request : Request) → (reach : OwnBehavior.MayReach (plain_source source) (on_world request))
++      → MirMachine.is_asleep reach.world reach.id ≡ false → ReleasesWholeAt request reach.world
++  unfolding may_reach
++  whole_at_request whole request reach awake =
++      let stepped = may_reach reach in
++      let (next, callers, found) = request_node _ request stepped.is_next in
++      whole stepped.first stepped.starts stepped.threads stepped.world stepped.id
++        (same_steps source.program (MirBehavior.as_loaded source.config source.program).statics stepped.steps)
++        request next callers found awake
++
++  pub uses_whole_mappings :
++      UsesWholeReleases (MirBehavior.as_loaded source.config source.program) source.main
++      → OwnBehavior.UsesWholeMappings (plain_source source)
++  uses_whole_mappings whole (on_world (plain_request (unmap_pages p size))) reach awake =
++      whole_at_request whole (plain_request (unmap_pages p size)) reach awake
++  uses_whole_mappings whole (on_world (remap_pages p size new_size)) reach awake =
++      whole_at_request whole (remap_pages p size new_size) reach awake
++  uses_whole_mappings _ _ _ _ = tt
++
+   -- Safety is of all runs, so it goes the other way.
+   pub was_safe : MirBehavior.IsSafe source → OwnBehavior.IsSafe (plain_source source)
+   was_safe safe outcome trace (first, starts, ends) =
+--- a/rattle/logic/contracts/src/Link.antt
++++ b/rattle/logic/contracts/src/Link.antt
+@@ -175,6 +175,7 @@
+         Final = g.Final;
+         joins_all = g.joins_all;
+         retires_main = g.retires_main;
++        whole_releases = g.whole_releases;
+       }
+ 
+       mod _ (home : Home) where
+--- a/rattle/logic/contracts/src/Main.antt
++++ b/rattle/logic/contracts/src/Main.antt
+@@ -115,6 +115,7 @@
+   pub shares_log : Bool
+   -- Whether `main` starts with no share, and owing its farewell.
+   pub retires_main : Bool
++  pub whole_releases : Bool
+   -- What ghost name 1 holds from the start, if the statics or `main` need to know.
+   pub started : Option Model
+   pub Returns : Value → List Exchange → Type 𝓁
+@@ -163,6 +164,7 @@
+   abbrev pub guarantee_for : Guarantee {𝓁}
+   guarantee_for = record {
+     fold = one_above e.fold;
++    whole_releases = e.whole_releases;
+     is_free = λ it. not (e.protocol.covers it) && e.permissions.calls it;
+     Allowed = λ events.
+         (all (is_of e.protocol.covers) events ≡ true) × e.protocol.Allowed (calls_of events);
+--- a/rattle/logic/contracts/tests/src/Memory/Unmapped.antt
++++ b/rattle/logic/contracts/tests/src/Memory/Unmapped.antt
+@@ -15,6 +15,7 @@
+ mod Unmapped {𝓁} where
+ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+ from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌, ◌⊢◌
++from RattleContracts.Ambient {𝓁} use with_no_statics
+ from RattleAssertions.Shares use whole
+ from RattleContracts.Crate {𝓁} use Crate, Proved, crate, declares, no_exports
+ from RattleContracts.Main {𝓁} use
+@@ -27,7 +28,7 @@
+ from RattleContractsTests.Support.Effects use MayUnmap
+ from RattleContractsTests.Support.Harness {𝓁} use
+     HasARun, executable, passes, plain_main, plain_proof
+-from RattleContractsTests.Support.Hosted {𝓁} use hosted_where, is_hosted
++from RattleContractsTests.Support.Hosted {𝓁} use hosted_if, is_hosted
+ from RattleContractsTests.Support.Targets use Chip, big64, little32, little64, target_of
+ from RattleContractsTests.Support.Twins use faults
+ from RattleDenotation.Operations use plain
+@@ -50,6 +51,7 @@
+ from RattleOwnership.Setting {𝓁} use
+     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+ from RattleOwnership.Values use IsPlace, int_type, layout_for
++from RattleSep.Conclusion use Guarantee
+ from RattleSep.Operations.Allocation {𝓁} use ArePages, Placed, map_pages_rule, unmap_part_rule
+ from RattleSep.Operations.Requests {𝓁} use requesting
+ from RattleSep.Places.Laws {𝓁} use points_room, raw_bytes_of, raw_join, raw_room, raw_split
+@@ -74,6 +76,7 @@
+ from RattleTriples.Memory {𝓁} use allocation, bytes_at
+ from RattleTriples.Rule {𝓁} use Claim
+ from RattleTriples.Triple {𝓁} use Triple
++from std.Bool use false
+ from std.List use [], ◌∷◌
+ from std.Logic use inl
+ from std.Option use none, some
+@@ -152,6 +155,7 @@
+ 
+   unmaps_a_page : {c : Claim} ⦃unmaps : MayUnmap c.fold⦄ (low p : Pointer)
+       → HasSmallPages S.declarations
++      → S.machine.whole_releases ≡ false
+       → block_id p ≡ block_id low
+       → (p.address % 4096 ≡ 0) × low.address ≤ p.address × p.address ≤ low.address + 4096
+       → Triple c
+@@ -159,7 +163,7 @@
+           (requesting (plain (MemoryOp.unmap_pages p 4096)))
+           λ _. allocation pages low 8192
+   unfolding raw_bytes
+-  unmaps_a_page ⦃unmaps⦄ low p small same_block (aligned, above, below) =
++  unmaps_a_page ⦃unmaps⦄ low p small relaxed same_block (aligned, above, below) =
+       let page : ArePages (range p.address 4096) (range low.address 8192) = record {
+         inside = grind only (above, below);
+         not_all = omega;
+@@ -168,10 +172,11 @@
+       } in
+       strengthen (for_each_beside _ _ λ xs. for_each_beside _ _ λ _. choosing _ xs itself) (
+         from_each {Φ = λ xs. bytes_at whole p 4096 xs ∗ allocation pages low 8192}
+-          λ xs. unmap_part_rule low 8192 p 4096 ⦃allowed = unmaps p 4096⦄ xs same_block page)
+-
+-  app_proved : ⦃has_mapping : HasMapping⦄ → HasSmallPages S.declarations → Proved (app one_page)
+-  app_proved small _ _ main_declared =
++          λ xs. unmap_part_rule low 8192 p 4096 ⦃allowed = unmaps p 4096⦄ xs same_block page relaxed)
++
++  app_proved : ⦃has_mapping : HasMapping⦄ → HasSmallPages S.declarations
++      → S.machine.whole_releases ≡ false → Proved (app one_page)
++  app_proved small relaxed _ _ main_declared =
+       implementing (main_with one_page) [] main_contract nothing_known refl refl λ _ τ t _ _.
+         let space = space_at_least S.declarations.target in
+         performing [] "pages" refl maps_pages (map_pages_rule 8192) (elim [
+@@ -198,13 +203,13 @@
+             storing "byte" refl itself
+             _ ←
+                 performing [ "low", "mapping" ] "mapping" refl unmaps_pages
+-                  (unmaps_a_page low low small refl (aligned, omega, omega))
++                  (unmaps_a_page low low small relaxed refl (aligned, omega, omega))
+             receiving refl refl unit_typed
+             loading _ _ "byte" refl itself
+             have [ "byte", "rest" ] [ "high" ] (mono (points_room _ _ _) itself ⨾ whole_page high)
+             _ ←
+                 performing [ "high", "mapping" ] "mapping" refl unmaps_pages
+-                  (unmaps_a_page low high small refl (omega, omega, omega))
++                  (unmaps_a_page low high small relaxed refl (omega, omega, omega))
+             receiving refl refl unit_typed
+             returning refl
+             leaving [] refl (give refl)
+@@ -220,9 +225,13 @@
+     → ExecutableProof (linked one_page chip)
+ proof chip inside =
+     plain_proof inside refl
+-      (hosted_where (is_hosted inside refl) HasSmallPages
+-          (subst HasSmallPages inside.declarations (has_small_pages chip)) no_more
+-          λ R S os _ met. let instance mapping = os.mapping in app_proved ⦃R = R⦄ ⦃S = S⦄ met.0,
++      (hosted_if (is_hosted inside refl)
++          (λ D _ g. HasSmallPages D × (g.whole_releases ≡ false))
++          (with_no_statics inside.ambient)
++          (subst HasSmallPages inside.declarations (has_small_pages chip),
++            ap (λ (g : Guarantee {𝓁}). g.whole_releases) (sym inside.claims))
++          no_more λ R S os _ met.
++            let instance mapping = os.mapping in app_proved ⦃R = R⦄ ⦃S = S⦄ met.0.0 met.0.1,
+         tt)
+       (plain_main (declares inside.sees.0 main_declared) (λ _. tt) (λ _. refl) (λ _. (tt, itself))
+         λ _ _. itself)
+--- a/rattle/logic/contracts/tests/src/Queue/Claim.antt
++++ b/rattle/logic/contracts/tests/src/Queue/Claim.antt
+@@ -61,6 +61,7 @@
+   rules = some (rules_of own_impls);
+   shares_log = false;
+   retires_main = false;
++  whole_releases = false;
+   started = none;
+ }
+ 
+--- a/rattle/logic/contracts/tests/src/Support/Claims.antt
++++ b/rattle/logic/contracts/tests/src/Support/Claims.antt
+@@ -128,6 +128,7 @@
+   Exits = λ _ _. Lift {0, 𝓁} ⊥;
+   shares_log = false;
+   retires_main = false;
++  whole_releases = false;
+   started = none;
+ })
+ 
+--- a/rattle/logic/contracts/tests/src/Support/Harness.antt
++++ b/rattle/logic/contracts/tests/src/Support/Harness.antt
+@@ -90,6 +90,7 @@
+   rules = none;
+   shares_log = false;
+   retires_main = false;
++  whole_releases = false;
+   started = none;
+ }
+ 
+--- a/rattle/logic/semantics/machine/src/Proofs.antt
++++ b/rattle/logic/semantics/machine/src/Proofs.antt
+@@ -7,3 +7,5 @@
+ pub mod Progress
+ pub mod Fairness
+ pub mod Messages
++
++pub mod WholeMappings
+--- /dev/null
++++ b/rattle/logic/semantics/machine/src/Proofs/WholeMappings.antt
+@@ -0,0 +1,34 @@
++-- Copyright 2026 Anthropic PBC
++-- SPDX-License-Identifier: Apache-2.0
++
++from RattleDenotation.Operations use Call, Invocation, Op, Request, RequestAnswer, on_world, plain, remap_pages
++from RattleDenotation.Program use Program
++from RattleLanguage.MemoryOp use unmap_pages
++from RattleLanguage.Value use Value
++from RattleMachine.Machine use Starts, State, Steps, is_asleep, running
++from RattleMachine.Thread use Caller, Thread, at_node
++from RattleMachine.World use World
++from RattleMemory.Memory use ThreadId
++from RattleMemory.Proofs.Memory use WholeMapping
++from RattleTrees.Tree use Tree, op, ◌⊕◌
++from native.List use get_elem?
++from std.Bool use false
++from std.List use List
++from std.Logic use inl
++from std.Option use some
++from std.Path use ◌≡◌
++
++abbrev pub ReleasesWholeAt : Request → World → Type 0
++ReleasesWholeAt (plain (unmap_pages p size)) w = WholeMapping w.memory p size
++ReleasesWholeAt (remap_pages p size _) w = WholeMapping w.memory p size
++ReleasesWholeAt _ _ = Unit
++
++-- A safety property at reached, awake, pre-request states. It needs no execution
++-- of the request and therefore covers refusal and divergence as well as success.
++abbrev pub UsesWholeReleases : Program → Invocation → Type 0
++UsesWholeReleases program main =
++    (initial : State) → Starts program main initial
++    → (threads : List Thread) (w : World) (id : ThreadId) → Steps program initial (running threads w)
++    → (request : Request) (next : RequestAnswer request → Tree (Op ⊕ Call) Value) (callers : List Caller)
++    → get_elem? threads id ≡ some (at_node (op (inl (on_world request)) next) callers)
++    → is_asleep w id ≡ false → ReleasesWholeAt request w
+--- a/rattle/logic/semantics/memory/src/Proofs/Memory.antt
++++ b/rattle/logic/semantics/memory/src/Proofs/Memory.antt
+@@ -22,9 +22,11 @@
+ from native.Bool use all_below, eqb, ltb
+ from native.List use get_elem?, length, set
+ from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
++from std.HLevel use ⊥_prop
+ from std.List use [], ◌++◌, ◌∷◌
+-from std.Option use Option, none, none-ne-some, some
+-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
++from std.Logic use ∥∥₁_elim
++from std.Option use Option, none, none-ne-some, some, some-injective
++from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+ 
+ -- The pointer and length identify the original live allocation's exact extent.
+ pub record WholeMapping (memory : Memory) (pointer : Pointer) (size : ℕ) : Type 0 where
+@@ -35,6 +37,52 @@
+   pub is_mapping : block.kind ≡ pages
+   pub is_live : block.live ≡ true
+   pub extent : block.addresses ≡ range pointer.address size
++
++-- Deciding the witness only inspects the named block and its public shape.
++-- In particular, it needs no equality test on byte functions.
++pub decide_whole_mapping : (memory : Memory) (pointer : Pointer) (size : ℕ)
++    → Dec (WholeMapping memory pointer size)
++decide_whole_mapping memory pointer size =
++    elim (block_id pointer) as (λ id. block_id pointer ≡ id → Dec (WholeMapping memory pointer size)) [
++      | none ↦ λ missing. no λ whole. none-ne-some _ (sym missing ∙ whole.named)
++      | some id ↦ λ named.
++          elim (get_elem? memory id) as
++              (λ at. get_elem? memory id ≡ at → Dec (WholeMapping memory pointer size)) [
++            | none ↦ λ missing. no λ whole.
++                let same = some-injective _ _ (sym named ∙ whole.named) in
++                none-ne-some _ (sym missing ∙ ap (get_elem? memory) same ∙ whole.found)
++            | some block ↦ λ found.
++                let test = is_pages block.kind && block.live
++                    && eqb block.addresses.start pointer.address && eqb block.addresses.size size in
++                elim test as (λ b. test ≡ b → Dec (WholeMapping memory pointer size)) [
++                  | true ↦ λ passed. yes (record {
++                      id = id;
++                      block = block;
++                      named = named;
++                      found = found;
++                      is_mapping = grind_qf only passed;
++                      is_live = grind_qf only passed;
++                      extent = ap₂ range (grind_qf only passed) (grind_qf only passed);
++                    })
++                  | false ↦ λ failed. no λ whole.
++                      let same = some-injective _ _ (sym named ∙ whole.named) in
++                      let body = some-injective _ _ (sym found ∙ ap (get_elem? memory) same ∙ whole.found) in
++                      let would_pass : test ≡ true =
++                          subst (λ b. is_pages b.kind && b.live && eqb b.addresses.start pointer.address
++                              && eqb b.addresses.size size ≡ true) (sym body)
++                            (grind_qf only (whole.is_mapping, whole.is_live, whole.extent)) in
++                      false≢true (sym failed ∙ would_pass)
++                ] refl
++          ] refl
++    ] refl
++
++pub whole_mapping_from_truncation : (memory : Memory) (pointer : Pointer) (size : ℕ)
++    → ∥ WholeMapping memory pointer size ∥₁ → WholeMapping memory pointer size
++whole_mapping_from_truncation memory pointer size hidden =
++    elim (decide_whole_mapping memory pointer size) [
++      | yes found ↦ found
++      | no missing ↦ absurd (∥∥₁_elim hidden ⊥_prop missing)
++    ]
+ 
+ abbrev pub IfDone : {A : Type 0} → Result A → (A → Type 0) → Type 0
+ IfDone (done a) P = P a
+--- a/rattle/logic/sep/src/Adequate/Limits.antt
++++ b/rattle/logic/sep/src/Adequate/Limits.antt
+@@ -9,6 +9,7 @@
+ from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, exists₁, ◌⊢◌
+ from RattleAssertions.Quantifiers use given, truth
+ from RattleDenotation.Operations use Invocation
++from RattleDenotation.Operations use Request, RequestAnswer, on_world
+ from RattleDenotation.Program use Program, enter
+ from RattleLanguage.Proofs.Options use index_in_bounds
+ from RattleLanguage.Types use Declarations
+@@ -21,7 +22,7 @@
+ from RattleMemory.Memory use ThreadId
+ from RattleSep.Adequate.Books {𝓁} use
+     Books, Good, Preserved, Seat, get_ready, holds_of, none_below_zero, override, own_objective,
+-    own_part, seat_fact, take_step
++    own_part, reseated, seat_fact, take_step
+ from RattleSep.Adequate.Calls {𝓁} use aiming, retargeted
+ from RattleSep.Adequate.Count {𝓁} use HasThreads, threads_stay
+ from RattleSep.Adequate.Machine use
+@@ -29,7 +30,7 @@
+ from RattleSep.Adequate.Mirror {𝓁} use
+     Copies, Copy, OfCopy, copy_step, found_awake, of_copy, one_surer, original_of, same_length
+ from RattleSep.Adequate.Plans {𝓁} use and_then, arrived, moved, stand, step_of
+-from RattleSep.Adequate.Pool {𝓁} use IsFor, think
++from RattleSep.Adequate.Pool {𝓁} use IsFor, request_fact, think
+ from RattleSep.Adequate.Runs {𝓁} use Safe
+ from RattleSep.Adequate.Thread {𝓁} use Bodies, Entry, Mode, solution, steps_in, thread_rule
+ from RattleSep.Conclusion use AreWithin, IsInside, IsWithin, Throughout, heirs_after, heirs_along
+@@ -45,7 +46,7 @@
+ from RattleTriples.Fold use Fold, Includes, counts_as
+ from RattleTriples.Leading {𝓁} use by_step
+ from RattleTriples.Memory {𝓁} use Machine
+-from RattleTriples.Rule {𝓁} use Logic, shift
++from RattleTriples.Rule {𝓁} use Code, Logic, RequestOK, shift
+ from native.Bool use eqb
+ from native.Decide use ℕ_discrete
+ from native.List use get_elem?, length
+@@ -107,6 +108,25 @@
+               (seat_fact threads w u _ found n r.0 _
+                 (step.1 _ ⨾ rule_is_within u s.mode (moved s.stands.plan step.0).holds thread) r.1)
+               λ it. (it.0, subst (λ f. IsWithin f thread) (sym r.2.lower) it.1)
++
++    pub next_request_ok :
++        (books : Books) (n : ℕ) (threads : List Thread) (w : World) (me : ThreadId)
++        (request : Request) (next : RequestAnswer request → Code Value) (callers : List Caller)
++        → get_elem? threads me ≡ some (awake (RealThread.at_node (op (inl (on_world request)) next) callers))
++        → ¬ (B.Goal me (awake (RealThread.at_node (op (inl (on_world request)) next) callers)))
++        → Good books n threads w
++        → ∥ RequestOK M.whole_releases request w ∥₁
++    next_request_ok books n threads w me request next callers found unreached good =
++        let thread = awake (RealThread.at_node (op (inl (on_world request)) next) callers) in
++        ∥∥₁_elim
++          (get_ready threads w me thread found unreached n
++            (λ _ _. Unit {𝓁 + 2}) (λ _ _ _ _ _ _. tt) books good tt)
++          ∥∥₁_prop λ ready.
++            let seat = ready.0.seats me in
++            let step = step_of seat.stands.plan ready.3 in
++            request_fact (λ u. holds_of (ready.0.seats u)) threads w me
++                (own_part ready.0.news ready.0.horizon) seat.mode (holds_of (reseated seat step.0))
++                request next callers n found (step.1 thread) ready.1
+ 
+   mod _ (B : Bodies) (aimless : (u : ThreadId) (thread : Thread) → ¬ (B.Goal u thread))
+       (program : Program) (word : IsFor ⦃B = B⦄ program)
+--- a/rattle/logic/sep/src/Adequate/Pool.antt
++++ b/rattle/logic/sep/src/Adequate/Pool.antt
+@@ -67,7 +67,7 @@
+ from RattleTriples.Obligations use is_visible
+ from RattleTriples.Outside use ExitsAs, is_setback
+ from RattleTriples.Rule {𝓁} use
+-    CallStart, Claim, Code, IsDefined, IsDefinedCall, Logic, Reply, acts, everything, finishes,
++    CallStart, Claim, Code, IsDefined, IsDefinedCall, Logic, Reply, RequestOK, acts, everything, finishes,
+     fresh_replies, may_return, may_stop, performs_from, spawns, started, starts
+ from RattleTriples.State {𝓁} use machine_state
+ from RattleTriples.State.Trace {𝓁} use IsAllowed, trace_state
+@@ -111,6 +111,7 @@
+   abbrev pub guarantee : Guarantee {𝓁}
+   guarantee = record {
+     fold = M.fold;
++    whole_releases = M.whole_releases;
+     is_free = M.is_free;
+     Allowed = M.Allowed;
+     outside = M.outside;
+@@ -662,7 +663,7 @@
+                 λ t.
+                   ∥∥₁_map
+                     (shows _ _ _ (Lift {0, 𝓁} (IsDefined me request w))
+-                      ((for_each λ defined. forget ⨾ give (record { lower = defined })) ⨾ unchanged)
++                      ((for_each λ checked. forget ⨾ give (record { lower = checked.0 })) ⨾ unchanged)
+                       t.2)
+                     λ defined. absurd (
+                       defined.lower choice (
+@@ -774,3 +775,23 @@
+       step_keeps {thread} word enters found ready step left bound good =
+           step_by (index_in_bounds threads me thread found) word enters step left bound good
+             (still (mono (at_mono _ (mono itself ready)) itself) (focus X _ thread found good))
++
++      -- Tell the caller what the proof establishes before a platform reply is chosen.
++      pub request_fact : (request : Request) (next : RequestAnswer request → Code Value)
++          (callers : List Caller) (n : ℕ)
++          → get_elem? threads me ≡ some (at_node (op (inl (on_world request)) next) callers)
++          → holds me (at_node (op (inl (on_world request)) next) callers)
++            ⊢ thread_rule me mode O (at_node (op (inl (on_world request)) next) callers)
++          → Standing X holds n threads w
++          → ∥ RequestOK M.whole_releases request w ∥₁
++      request_fact request next callers n found ready good =
++          let thread = at_node (op (inl (on_world request)) next) callers in
++          ∥∥₁_elim
++            (asked (index_in_bounds threads me thread found) n request next callers (λ _. Unit {0}) (λ _. forget ⨾ give tt)
++              (still (mono (at_mono _ (mono itself ready)) itself) (focus X _ thread found good)))
++            ∥∥₁_prop
++            λ t. ∥∥₁_map
++              (shows _ _ _ (Lift {0, 𝓁} (RequestOK M.whole_releases request w))
++                ((for_each λ checked. forget ⨾ give (record { lower = checked.1 })) ⨾ unchanged)
++                t.2)
++              λ proof. proof.lower
+--- a/rattle/logic/sep/src/Conclusion.antt
++++ b/rattle/logic/sep/src/Conclusion.antt
+@@ -4,32 +4,37 @@
+ -- What adequacy concludes of a program's runs. `Proofs/Claim.antt` derives the statement of
+ -- `logic/guarantees` from it.
+ from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+-from RattleDenotation.Operations use Invocation, await_reply, on_world
++from RattleDenotation.Operations use Invocation, Request, RequestAnswer, await_reply, on_world, plain, remap_pages
+ from RattleDenotation.Platform use Event
+ from RattleDenotation.Program use Program
+ from RattleGuarantees.Guarantee use NeverReturns
++from RattleLanguage.MemoryOp use unmap_pages
+ from RattleLanguage.Value use Value
+ from RattleMachine.Fairness use IsFair, MayHang, NeverHalts, Run, mover
+ from RattleMachine.Machine use
+     Outcome, Starts, State, Step, StepBy, Steps, aborted, faulted, first_step, halted, has_returned,
+     is_asleep, no_steps, performs, returned, running, schedules, stopped, trace_of
++from RattleMachine.Proofs.WholeMappings use ReleasesWholeAt, UsesWholeReleases
+ from RattleMachine.Thread use Caller, Thread, at_node
+ from RattleMachine.World use World
+ from RattleMemory.Memory use ThreadId
++from RattleMemory.Proofs.Memory use whole_mapping_from_truncation
+ from RattleSep.Outside use Exchange, SystemRequest, calls_of
+ from RattleTrees.Tree use op, root
+ from RattleTriples.Fold use Allows, Fold, MayAbort, counts_as, may_deadlock
+ from RattleTriples.Outside use Ending, ExitsAs, Outside, is_setback, only_events, with_result
++from RattleTriples.Rule {0} use Code, RequestOK
+ from native.Bool use eqb
+ from native.List use get_elem?, length
+ from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+ from std.List use List
+-from std.Logic use Lift, inl, inr
++from std.Logic use Lift, inl, inr, ∥∥₁_map
+ from std.Option use Option, none, some
+ from std.Path use ◌≡◌
+ 
+ pub record Guarantee {κ} : Type (κ + 1) where
+   pub fold : Fold
++  pub whole_releases : Bool
+   -- The calls that any code may make. They aren't logged.
+   pub is_free : SystemRequest → Bool
+   -- What the log may be.
+@@ -215,6 +220,12 @@
+   pub within : (threads : List Thread) (w : World)
+       → Steps program initial (running threads w)
+       → AreWithin g.fold (λ _. true) threads w
++  pub requests : (threads : List Thread) (w : World) (id : ThreadId)
++      → Steps program initial (running threads w)
++      → (request : Request) (next : RequestAnswer request → Code Value) (callers : List Caller)
++      → get_elem? threads id ≡ some (at_node (op (inl (on_world request)) next) callers)
++      → is_asleep w id ≡ false
++      → ∥ RequestOK g.whole_releases request w ∥₁
+   pub ends_fairly : may_deadlock g.fold ≡ false → EndsFairly program g.outside initial
+   pub others_return : g.joins_all ≡ true → OthersReturn program g.outside initial
+   pub threads_return :
+@@ -224,3 +235,18 @@
+ abbrev pub Guarantees {κ} : Program → (main : Invocation) → Guarantee {κ} → Type κ
+ Guarantees program main g =
+     (initial : State) → Starts program main initial → Keeps program g initial
++
++whole_release_at : (mode : Bool) → mode ≡ true → (request : Request) (w : World)
++    → ∥ RequestOK mode request w ∥₁ → ReleasesWholeAt request w
++whole_release_at _ strict (plain (unmap_pages p size)) w it =
++    whole_mapping_from_truncation w.memory p size (∥∥₁_map it λ prove. prove strict)
++whole_release_at _ strict (remap_pages p size _) w it =
++    whole_mapping_from_truncation w.memory p size (∥∥₁_map it λ prove. prove strict)
++whole_release_at _ _ _ _ _ = tt
++
++pub guarantees_whole_releases {𝓁} : (program : Program) (main : Invocation) (g : Guarantee {𝓁})
++    → g.whole_releases ≡ true → Guarantees program main g → UsesWholeReleases program main
++guarantees_whole_releases program main g strict guarantees initial starts threads w id steps
++    request next callers found awake =
++    whole_release_at g.whole_releases strict request w
++      ((guarantees initial starts).requests threads w id steps request next callers found awake)
+--- a/rattle/logic/sep/src/Operations/Allocation.antt
++++ b/rattle/logic/sep/src/Operations/Allocation.antt
+@@ -4,10 +4,10 @@
+ -- The rules for making and freeing blocks of stack and of pages.
+ mod Allocation {𝓁} where
+ from Prim.Native.Nat use ℕ, ◌%◌
+-from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌
++from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌, ◌⊢◌
+ from RattleAssertions.Derived {𝓁} use Update
+ from RattleAssertions.Ghost {𝓁} use variable
+-from RattleAssertions.Quantifiers use given
++from RattleAssertions.Quantifiers use given, truth
+ from RattleAssertions.Shares use half, whole
+ from RattleDenotation.Operations use on_memory, on_world, plain, remap_pages
+ from RattleDenotation.Platform use map_refused
+@@ -15,23 +15,26 @@
+ from RattleLanguage.MemoryOp use allocate_stack, free_stack, load, map_pages, store, unmap_pages
+ from RattleLanguage.Types use Declarations
+ from RattleLanguage.Value use BlockId, Byte, Pointer, byte, no_provenance, uninit
++from RattleMachine.History use View
+ from RattleMachine.World use World, perform, perform_plain
+ from RattleMemory.Memory use
+     BlockKind, Memory, ThreadId, allocate, block_id, is_stack, new_block, pages, stack
++from RattleMemory.Proofs.Memory use WholeMapping
+ from RattleMemory.Result use Result, assumed, done, impossible, undefined, ◌>>=◌ as and_with
+ from RattleSep.Operations.Requests {𝓁} use by_state, requesting
+ from RattleSep.Script {𝓁} use ◌▸◌
+ from RattleSep.State.Accessing {𝓁} use trimmed
+-from RattleSep.State.Allocating {𝓁} use heap_allocate, heap_free, heap_unmap, heap_unmap_part
++from RattleSep.State.Allocating {𝓁} use allocation_names_whole_mapping, heap_allocate, heap_free, heap_unmap, heap_unmap_part
+ pub from RattleSep.State.Allocating {𝓁} use ArePages, Placed
++from RattleSep.State.Finding {𝓁} use allocation_objective
+ from RattleSep.State.Interpretation {𝓁} use state_ignores
+ from RattleSep.State.Steps {𝓁} use
+     Runs, beside, by_heap, defined_by_heap, ends_with, goes_on, heap_load, heap_step, heap_store,
+     reply_by_heap, runs_from_each
+ from RattleSpecs.Proofs.SepAssertion {𝓁} use
+-    along, at_mono, at_split, comm, first, forget, from_view, itself, mono, ◌⨾◌
++    along, at_mono, at_split, comm, first, second, forget, from_view, itself, mono, ◌⨾◌
+ from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+-from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each_beside, give, there_is
++from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give, there_is
+ from RattleSpecs.Proofs.SepScript {𝓁} use entailed
+ from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen, weaken
+ from RattleSpecs.Proofs.SepTripleStarting use from_each
+@@ -40,9 +43,10 @@
+ from RattleTriples.Rule {𝓁} use Claim, Logic
+ from RattleTriples.State {𝓁} use heap_state, machine_state
+ from RattleTriples.Triple {𝓁} use Triple
++from std.Bool use false, false≢true, true
+ from std.List use [], ◌++◌, ◌∷◌
+ from std.Option use Option, none, some
+-from std.Path use refl, ◌∙◌, ◌≡◌
++from std.Path use refl, sym, ◌∙◌, ◌≡◌
+ 
+ as_it_is : (r : Result (Pointer × Memory)) → r ≡ and_with r λ made. done (made.0, made.1)
+ as_it_is (done _) = refl
+@@ -143,6 +147,17 @@
+                     refl refl refl refl)
+             λ _. forget)
+ 
++  knows_whole : (me : ThreadId) (p : Pointer) (size : ℕ) (P : Assertion)
++      → ((V : View) → P at V ⊢ allocation pages p size)
++      → (w : World) (n : ℕ)
++      → machine_state w n ∗ P at w.history.views me
++        ⊢ truth (M.whole_releases ≡ true → WholeMapping w.memory p size)
++  unfolding machine_state
++  knows_whole me p size P token w n =
++      mono (first _) (token (w.history.views me))
++      ⨾ allocation_names_whole_mapping w.memory w.history p size
++      ⨾ for_each λ whole. give λ _. whole
++
+   pub unmap_pages_rule :
+       {c : Claim} (p : Pointer) (size : ℕ)
+       ⦃allowed : Allows c.fold (on_memory (unmap_pages p size))⦄ (xs : Bytes)
+@@ -157,6 +172,9 @@
+         from_each {Φ = λ z. bytes_at whole p size xs ∗ described_as pages p size z} λ z.
+           weaken
+             (by_heap (plain (unmap_pages p size)) (λ _. freed_as pages p size z)
++              ⦃checked = knows_whole c.thread p size _
++                (λ V. at_mono V (second _ ⨾ choosing _ z itself)
++                  ⨾ from_view V (allocation_objective pages p size))⦄
+               λ w _.
+                 entailed (
+                   mono itself
+@@ -170,16 +188,18 @@
+       ⦃allowed : Allows c.fold (on_memory (unmap_pages p size))⦄ (xs : Bytes)
+       → block_id p ≡ block_id base
+       → ArePages (range p.address size) (range base.address total)
++      → M.whole_releases ≡ false
+       → Triple c
+           (bytes_at whole p size xs ∗ allocation pages base total)
+           (requesting (plain (unmap_pages p size)))
+           λ _. allocation pages base total
+   unfolding allocation
+-  unmap_part_rule {c} base total p size xs same_block part =
++  unmap_part_rule {c} base total p size xs same_block part relaxed =
+       strengthen (comm _ _ ⨾ for_each_beside _ _ λ z. comm _ _ ⨾ choosing _ z itself) (
+         from_each {Φ = λ z. bytes_at whole p size xs ∗ described_as pages base total z} λ z.
+           weaken
+             (by_heap (plain (unmap_pages p size)) (λ _. described_as pages base total z)
++              ⦃checked = λ _ _. forget ⨾ give λ strict. absurd (false≢true (sym relaxed ∙ strict))⦄
+               λ w _.
+                 entailed (
+                   mono itself
+@@ -275,7 +295,10 @@
+   unfolding allocation
+   remap_pages_rule {c} p size new_size xs aligned =
+       let Φ = remapped p size new_size xs in
+-      by_heap (remap_pages p size new_size) Φ λ w. elim [
++      by_heap (remap_pages p size new_size) Φ
++        ⦃checked = knows_whole c.thread p size _
++          (λ V. at_mono V (second _) ⨾ from_view V (allocation_objective pages p size))⦄
++        λ w. elim [
+         | none ↦ ends_with c.thread w Φ none itself
+         | some address ↦
+             runs_from_each c.thread w (λ z. bytes_at whole p size xs ∗ described_as pages p size z)
+--- a/rattle/logic/sep/src/Operations/Atomics.antt
++++ b/rattle/logic/sep/src/Operations/Atomics.antt
+@@ -219,7 +219,7 @@
+                                 r))
+                       ⨾ for_each λ h. give (still_defined o r h))
+               finish [ "state", "word", "rest" ] (
+-                  choosing _ safe
++                  choosing _ (safe, tt)
+                     (for_all λ r. without_world (one_reply c w n x r.0 r.1 since numbers))))
+ 
+   none_below_zero : (writes : List Message) → NoneBelow 0 writes
+@@ -250,7 +250,7 @@
+       → Triple c P (requesting fence) λ _. Q
+   unfolding machine_state
+   fence_rule {c} P Q e = by_everything fence _ λ w n.
+-      choosing _ (λ _ clash. cc only clash)
++      choosing _ ((λ _ clash. cc only clash), tt)
+         (for_all λ r. assoc _ _ _ ⨾ (fencing w n r).it ⨾ under (assoc' _ _ _))
+       ⨾ unchanged
+     where
+--- a/rattle/logic/sep/src/Operations/Blocking.antt
++++ b/rattle/logic/sep/src/Operations/Blocking.antt
+@@ -236,7 +236,7 @@
+                 finish [ "heap", "word", "rest", "mine", "state" ] (
+                     assuming _ _ _ (
+                       comm _ _
+-                      ⨾ choosing _ safe (
++                      ⨾ choosing _ (safe, tt) (
+                           for_all
+                             λ r. (replied w n x facts r).it ⨾ under (assoc' _ _ _ ⨾ assoc' _ _ _))))
+             in assoc _ _ _ ⨾ assoc _ _ _ ⨾ opened.it ⨾ under (comm _ _ ⨾ applied _)
+@@ -454,7 +454,7 @@
+         ⨾ mono nothing_visible itself
+         ⨾ acts_freshly c P 0 (wake address count) (λ _. Q)
+             λ w n.
+-              choosing _ (λ _. assumed_is_defined true _)
++              choosing _ ((λ _. assumed_is_defined true _), tt)
+                 (for_all λ z.
+                   assoc _ _ _
+                   ⨾ assoc _ _ _
+--- a/rattle/logic/sep/src/Operations/Requests.antt
++++ b/rattle/logic/sep/src/Operations/Requests.antt
+@@ -9,7 +9,8 @@
+ from RattleAssertions.Quantifiers use truth
+ from RattleAssertions.Shares use Share
+ from RattleDenotation.Operations use
+-    Call, Invocation, Op, Request, RequestAnswer, abort, on_world, spawn
++    Call, Invocation, Op, Request, RequestAnswer, abort, on_world, plain, remap_pages, spawn
++from RattleLanguage.MemoryOp use unmap_pages
+ from RattleLanguage.Syntax use AbortKind
+ from RattleLanguage.Types use Declarations
+ from RattleMachine.World use RequestChoice, World, perform
+@@ -38,7 +39,7 @@
+     Machine, deposit, enrolled, has_stake, running, thread_start, vacant
+ from RattleTriples.Milestones {𝓁} use visible
+ from RattleTriples.Rule {𝓁} use
+-    Claim, Code, Logic, Reply, acts, entering, everything, finishes, fresh_replies, left_after,
++    Claim, Code, Logic, Reply, RequestOK, acts, entering, everything, finishes, fresh_replies, left_after,
+     performs, shift, starts
+ from RattleTriples.State {𝓁} use machine_state
+ from RattleTriples.State.Ledger {𝓁} use ledger
+@@ -132,6 +133,22 @@
+       → machine_state w n ∗ P at w.history.views c.thread
+         ⊢ truth (¬ (perform D.target c.thread request choice w ≡ undefined))
+ 
++  abbrev ChecksRequest : Claim → Assertion → Request → Type (𝓁 + 1)
++  ChecksRequest c P request = (w : World) (n : ℕ)
++      → machine_state w n ∗ P at w.history.views c.thread
++        ⊢ truth (RequestOK M.whole_releases request w)
++
++  abbrev pub Checks : Claim → Assertion → Request → Type (𝓁 + 1)
++  Checks c P (plain (unmap_pages p size)) = ChecksRequest c P (plain (unmap_pages p size))
++  Checks c P (remap_pages p size new_size) = ChecksRequest c P (remap_pages p size new_size)
++  Checks _ _ _ = Unit {𝓁 + 1}
++
++  checked_request : (c : Claim) (P : Assertion) (request : Request)
++      → Checks c P request → ChecksRequest c P request
++  checked_request _ _ (plain (unmap_pages _ _)) checked = checked
++  checked_request _ _ (remap_pages _ _ _) checked = checked
++  checked_request _ _ _ _ = λ _ _. forget ⨾ give tt
++
+   abbrev pub UpdatesState :
+       Claim → Assertion → (request : Request) → (RequestAnswer request → Assertion) → Type (𝓁 + 1)
+   UpdatesState c P request Φ =
+@@ -142,18 +159,20 @@
+ 
+   pub acts_by_state :
+       (c : Claim) (P : Assertion) (request : Request) (Φ : RequestAnswer request → Assertion)
++      ⦃checked : Checks c P request⦄
+       → StaysDefined c P request
+       → UpdatesState c P request Φ
+       → P ⊢ acts c request Φ
+-  acts_by_state c P request Φ defined step = acts_anyhow c P request Φ λ w n.
++  acts_by_state c P request Φ ⦃checked⦄ defined step = acts_anyhow c P request Φ λ w n.
+       assoc _ _ _
+       ⨾ by do
+         from [ "world", "state" ]
+         safe ← learn [ "state" ] (
+             for_all_facts (λ choice. ¬ (perform D.target c.thread request choice w ≡ undefined))
+               (λ _. hlevel) λ choice. defined w n choice)
++        compatible ← learn [ "state" ] (checked_request c P request checked w n)
+         exact [ "world", "state" ] (
+-            choosing _ safe (
++            choosing _ (safe, compatible) (
+               for_all λ r.
+                 (basic {W = L.world ∗ L.outer} (without_world (step w n r))).it
+                 ⨾ under (assoc' _ _ _))
+@@ -162,21 +181,23 @@
+   pub performs_by_state :
+       (c : Claim) (P : Assertion) (request : Request) ⦃internal : IsInternal request⦄
+       (Φ : RequestAnswer request → Assertion)
++      ⦃checked : Checks c P request⦄
+       → StaysDefined c P request
+       → UpdatesState c P request Φ
+       → P ⊢ performs c request Φ
+-  performs_by_state c P request ⦃internal⦄ Φ defined step =
+-      acts_by_state c P request Φ defined step ⨾ internally c request Φ internal
++  performs_by_state c P request ⦃internal⦄ Φ ⦃checked⦄ defined step =
++      acts_by_state c P request Φ ⦃checked = checked⦄ defined step ⨾ internally c request Φ internal
+ 
+   pub by_state :
+       {c : Claim} {P : Assertion} (request : Request) ⦃internal : IsInternal request⦄
+       ⦃allowed : Allows c.fold (on_world request)⦄ (Φ : RequestAnswer request → Assertion)
++      ⦃checked : Checks c P request⦄
+       → StaysDefined c P request
+       → UpdatesState c P request Φ
+       → Triple c P (requesting request) Φ
+-  by_state {c} {P} request ⦃internal⦄ Φ defined step =
++  by_state {c} {P} request ⦃internal⦄ Φ ⦃checked⦄ defined step =
+       trigger_rule (inl (on_world request)) Φ
+-        (performs_by_state c P request ⦃internal = internal⦄ Φ defined step)
++        (performs_by_state c P request ⦃internal = internal⦄ Φ ⦃checked = checked⦄ defined step)
+ 
+   pub world_shift : {P Q : Assertion} → Update (L.world ∗ L.outer) P Q → P ⊢ shift Q
+   world_shift e = shifts _ _ λ w n. in_left _ e
+--- a/rattle/logic/sep/src/Operations/SeqCst.antt
++++ b/rattle/logic/sep/src/Operations/SeqCst.antt
+@@ -234,7 +234,7 @@
+                               (latest_writes w p size age))
+                             r h))
+               finish [ "state", "word", "rest" ] (
+-                  choosing _ safe (
++                  choosing _ (safe, tt) (
+                     for_all
+                       λ r. without_world (one_reply c w n x r.0 r.1 is_published since numbers))))
+ 
+--- a/rattle/logic/sep/src/Proofs/Adequacy.antt
++++ b/rattle/logic/sep/src/Proofs/Adequacy.antt
+@@ -32,7 +32,7 @@
+ from RattleSep.Adequate.Endless {𝓁} use
+     catches_up, copied, copy_is_fair, copy_is_quiet, copy_of_move, copy_of_waking, position
+ from RattleSep.Adequate.Fair {𝓁} use never_strict, none_left_behind
+-from RattleSep.Adequate.Limits {𝓁} use AlwaysWithin, call_is_within, next_is_within
++from RattleSep.Adequate.Limits {𝓁} use AlwaysWithin, call_is_within, next_is_within, next_request_ok
+ from RattleSep.Adequate.Machine use
+     State, Steps, Thread, as_real, at_node, awake, halted, is_over, live, main_goes_on, missed_by,
+     new_thread
+@@ -492,6 +492,11 @@
+                 (next_is_within it.0 0 c.inner w u thread _ (found_awake c u thread found up)
+                   (λ never_there. never_there) refl it.1)
+                 λ both. both.0;
++        requests = λ threads w id steps request next callers found up.
++            let (c, safe) = safe_copy steps in
++            ∥∥₁_elim safe ∥∥₁_prop λ it.
++              next_request_ok it.0 0 c.inner w id request next callers
++                (found_awake c id _ found up) (λ impossible. impossible) it.1;
+         ends_fairly = λ careful.
+             on_fair_runs (λ _. ⊥) λ it. ends_fairly it (is_total_if_careful M.fold careful);
+         others_return = λ joins.
+--- a/rattle/logic/sep/src/Rule.antt
++++ b/rattle/logic/sep/src/Rule.antt
+@@ -11,12 +11,12 @@
+ from RattleMachine.World use World
+ from RattleMemory.Memory use ThreadId
+ from RattleTriples.Memory {𝓁} use Machine
+-from RattleTriples.Rule {𝓁} use IsDefined, Logic, Reply, everything, left_after
++from RattleTriples.Rule {𝓁} use IsDefined, Logic, Reply, RequestOK, everything, left_after
+ 
+ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+   abbrev pub replies :
+       ThreadId → (request : Request) → World → ℕ → (RequestAnswer request → Assertion) → Assertion
+-  replies me request w n Φ = given (IsDefined me request w) (
++  replies me request w n Φ = given (IsDefined me request w × RequestOK M.whole_releases request w) (
+       for_any λ (r : Reply me request w). upd (
+         everything r.after (left_after n request r.choice)
+         ∗ Φ r.answer at r.after.history.views me))
+--- a/rattle/logic/sep/src/State/Calls.antt
++++ b/rattle/logic/sep/src/State/Calls.antt
+@@ -339,7 +339,7 @@
+               from [ "world", "state" ]
+               safe ← learn [ "state" ] (reply_is_defined w n)
+               exact [ "world", "state" ] (
+-                  choosing _ safe (
++                  choosing _ (safe, tt) (
+                     for_all λ z.
+                       (on_reply w n z.0 (left_after n (await_reply call) z.0.choice)
+                         (one_less n (is_setback M.outside (await_reply call) z.0.choice) z.2)).it
+--- a/rattle/logic/sep/src/State/Model.antt
++++ b/rattle/logic/sep/src/State/Model.antt
+@@ -56,6 +56,7 @@
+ pub record RunClaims : Type (𝓁 + 1) where
+   pub static_pointer : StaticId → Option Pointer
+   pub fold : Fold
++  pub whole_releases : Bool
+   pub is_free : SystemRequest → Bool
+   pub Allowed : List Event → Type 𝓁
+   pub system_calls : (name : String) → Option SystemCall
+@@ -89,6 +90,7 @@
+     closing = p.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1;
+     static_pointer = claims.static_pointer;
+     fold = claims.fold;
++    whole_releases = claims.whole_releases;
+     is_free = claims.is_free;
+     Allowed = claims.Allowed;
+     system_calls = claims.system_calls;
+--- a/rattle/logic/sep/src/State/Steps.antt
++++ b/rattle/logic/sep/src/State/Steps.antt
+@@ -22,7 +22,7 @@
+ from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌ as and_with
+ from RattleSep.Derived {𝓁} use anything
+ from RattleSep.Obtaining use learn
+-from RattleSep.Operations.Requests {𝓁} use IsInternal, none_spent, performs_by_state, requesting
++from RattleSep.Operations.Requests {𝓁} use Checks, IsInternal, none_spent, performs_by_state, requesting
+ from RattleSep.Script {𝓁} use without_world, ◌▸◌
+ from RattleSep.State.Accessing {𝓁} use
+     load_done, load_nothing, store_done, store_nothing, succeeds, trimmed, written_at
+@@ -177,14 +177,14 @@
+ 
+     pub performs_by_heap :
+         ⦃L : Logic⦄ (c : Claim) (P : Assertion) (request : Request) ⦃internal : IsInternal request⦄
+-        (Φ : RequestAnswer request → Assertion)
++        (Φ : RequestAnswer request → Assertion) ⦃checked : Checks c P request⦄
+         → ((w : World) (choice : RequestChoice request)
+             → Update emp
+                 (heap_state w.memory w.history ∗ P at w.history.views c.thread)
+                 (heap_step c.thread w Φ (perform D.target c.thread request choice w)))
+         → P ⊢ performs c request Φ
+-    performs_by_heap c P request ⦃internal⦄ Φ e =
+-        performs_by_state c P request ⦃internal = internal⦄ Φ
++    performs_by_heap c P request ⦃internal⦄ Φ ⦃checked⦄ e =
++        performs_by_state c P request ⦃internal = internal⦄ Φ ⦃checked = checked⦄
+           (λ w n choice. defined_by_heap c.thread _ request Φ w choice (e w choice) n)
+           λ w n r.
+             reply_by_heap c.thread _ request Φ w r.choice (e w r.choice) r.answer r.after n
+@@ -196,15 +196,15 @@
+     pub by_heap :
+         ⦃L : Logic⦄ {c : Claim} {P : Assertion} (request : Request) ⦃internal : IsInternal request⦄
+         ⦃allowed : Allows c.fold (RattleDenotation.Operations.on_world request)⦄
+-        (Φ : RequestAnswer request → Assertion)
++        (Φ : RequestAnswer request → Assertion) ⦃checked : Checks c P request⦄
+         → ((w : World) (choice : RequestChoice request)
+             → Update emp
+                 (heap_state w.memory w.history ∗ P at w.history.views c.thread)
+                 (heap_step c.thread w Φ (perform D.target c.thread request choice w)))
+         → Triple c P (requesting request) Φ
+-    by_heap {c} {P} request ⦃internal⦄ Φ e =
++    by_heap {c} {P} request ⦃internal⦄ Φ ⦃checked⦄ e =
+         trigger_rule (inl (RattleDenotation.Operations.on_world request)) Φ
+-          (performs_by_heap c P request ⦃internal = internal⦄ Φ e)
++          (performs_by_heap c P request ⦃internal = internal⦄ Φ ⦃checked = checked⦄ e)
+ 
+     pub heap_reads : (w : World) (V : View) (q : Share) (p : Pointer) (size align : ℕ) (xs : Bytes)
+         → p.address % align ≡ 0
+--- a/rattle/logic/statements/src/Linking/Closing.antt
++++ b/rattle/logic/statements/src/Linking/Closing.antt
+@@ -33,11 +33,12 @@
+ from RattleDescriptions.Program use MainContract, about_io, claim_of, unconfined, without_io
+ from RattleDescriptions.Use {𝓁} use Basics, HasStaticName, Host, Use, UseHolds, the_host
+ from RattleGuarantees.Crates use link
+-from RattleGuarantees.Guarantee use IsCorrect
++from RattleGuarantees.Guarantee use IsCorrect, main_call as user_entry
+ from RattleGuarantees.Limit use DoesOnly, KeepsWithin
+-from RattleGuarantees.Verified use IsCorrectForAllInputs, with_statics
++from RattleGuarantees.Verified use IsCorrectForAllInputs, StartsWith, with_statics
+ from RattleLanguage.Types use Concrete, Declarations
+ from RattleLanguage.Value use Value
++from RattleMachine.Proofs.WholeMappings use UsesWholeReleases
+ from RattleMachine.Statics use Placement, position_of
+ from RattleOwnership.Formula {𝓁} use Definition
+ from RattleOwnership.Marking {𝓁} use Follows, mark_by, rule_for
+@@ -49,7 +50,7 @@
+ from RattleOwnership.Shift {𝓁} use Alike
+ from RattleOwnership.Stage use everything
+ from RattleOwnership.Values use IsValidTarget
+-from RattleSep.Conclusion use Guarantee, Guarantees
++from RattleSep.Conclusion use Guarantee, Guarantees, guarantees_whole_releases
+ from RattleSep.Proofs.Fold use allows_both
+ from RattleSep.Script {𝓁} use ◌▸◌
+ from RattleSpecs.Ambient {𝓁} use Globals, HasGlobals, fstatics, static_entry
+@@ -618,10 +619,9 @@
+       → known.loading.launcher.loader.may_give inputs ≡ true
+       → let launch = launch_of known.loading inputs in
+         Loads (with_statics launch.statics linked)
+-        → IsCorrect
+-            (with_statics launch.statics (record linked { foreign = trees }))
+-            main.id
+-            (claim_of main launch.started)
++        → let program = with_statics launch.statics (record linked { foreign = trees }) in
++          IsCorrect program main.id (claim_of main launch.started)
++          × UsesWholeReleases program (user_entry main.id)
+   correct_with links inputs is_given linked_loads =
+       let launch = launch_of known.loading inputs in
+       let c = contents in
+@@ -668,7 +668,8 @@
+       let e =
+         beside trees (foreign_specs known c)
+           (executable_of host known.valid (all_code code) main launch measure) in
+-      keeps_main_claim host known.valid code launch measure trees (foreign_specs known c) main
++      let running = runs (all_but_panics main.wanted.may_panic) (marks_cover main.wanted, λ it. it) in
++      (keeps_main_claim host known.valid code launch measure trees (foreign_specs known c) main
+         (keeps_within (program_for e) (main_call e) (effects_of_main main.wanted.may_panic)
+           main.wanted.limit
+           λ may covered.
+@@ -679,7 +680,11 @@
+                     allows_both (all_but_panics main.wanted.may_panic) may o
+                       (marks_cover main.wanted o it) (covered o it),
+                   λ both. grind only both)))
+-        (runs (all_but_panics main.wanted.may_panic) (marks_cover main.wanted, λ it. it))
++        running,
++        subst
++          (λ program. UsesWholeReleases (record program { foreign = trees }) (user_entry main.id))
++          (is_the_link host known.valid code launch measure main)
++          (guarantees_whole_releases (program_for e) (main_call e) (guarantee_for e) refl running.keeps))
+ 
+   pub linked_is_correct :
+       ProgramLinks
+@@ -691,7 +696,18 @@
+       let (first, it) = links.loads.starts main.id in
+       record {
+         starts = (first, record { is_given = it.is_given; starts = it.starts });
+-        given = λ inputs it. correct_with links inputs it.is_given (
++        given = λ inputs it. (correct_with links inputs it.is_given (
+             links.loads.given main.id inputs
+-              (record { is_given = it.is_given; starts = it.starts }));
++              (record { is_given = it.is_given; starts = it.starts }))).0;
+       }
++
++  pub linked_uses_whole_releases :
++      ProgramLinks
++      → let program = record linked { foreign = trees } in
++        (inputs : known.loading.launcher.Input)
++        → StartsWith known.loading.launcher.loader program main.id inputs
++        → UsesWholeReleases (with_statics (known.loading.launcher.loader.statics inputs) program) (user_entry main.id)
++  linked_uses_whole_releases links inputs it =
++      (correct_with links inputs it.is_given (
++        links.loads.given main.id inputs
++          (record { is_given = it.is_given; starts = it.starts }))).1
+--- a/rattle/logic/statements/src/Linking/Executable.antt
++++ b/rattle/logic/statements/src/Linking/Executable.antt
+@@ -129,6 +129,7 @@
+   rules = none;
+   shares_log = has_io main.clauses;
+   retires_main = main.wanted.is_total;
++  whole_releases = true;
+   started = some launch.started;
+   Returns = λ value events.
+       (status : ℕ) × status < 256
+--- a/rattle/logic/statements/src/Linking/Staged/Program.antt
++++ b/rattle/logic/statements/src/Linking/Staged/Program.antt
+@@ -17,13 +17,15 @@
+     IdKind, ids_in, of_copy, of_definition, of_function, of_impl, of_local, of_rule, of_static,
+     of_type
+ from RattleGuarantees.Crates use CrateCode, all_code, link
+-from RattleGuarantees.Verified use IsCorrectForAllInputs
++from RattleGuarantees.Guarantee use main_call
++from RattleGuarantees.Verified use IsCorrectForAllInputs, StartsWith, with_statics
+ from RattleLanguage.Types use Concrete
+ from RattleLanguage.Value use Value
++from RattleMachine.Proofs.WholeMappings use UsesWholeReleases
+ from RattleMachine.Statics use Placement
+ from RattleSpecs.Spec {𝓁} use Trees
+ from RattleStatements.Linking.Closing {κ, μ, 𝓁} use
+-    MarksAreRight, ProgramLinks, code_of, linked_is_correct, loaded_values, outline
++    MarksAreRight, ProgramLinks, code_of, linked_is_correct, linked_uses_whole_releases, loaded_values, outline
+ from RattleStatements.Linking.Executable {κ, μ, 𝓁} use executable_of
+ from RattleStatements.Linking.Finding {𝓁} use each_is_in, rules_of
+ from RattleStatements.Linking.Launching {𝓁} use LoadsWithInputs, launch_of, static_names, unlaunched
+@@ -140,6 +142,22 @@
+         linked_is_correct host known code (all_linked crates) main limit
+           (staged_links code limit have_code has_main found apart loads statics)
+ 
++    pub releases_beside : (code : List CrateCode) (lock_limit : ℕ)
++        → HaveTheCode code
++        → HasMain lock_limit
++        → AllImportsFound host known crates
++        → IdsAreApart crates
++        → LoadsWithInputs known.loading.launcher.loader
++            (link host.target host.limits host.system_calls code)
++        → RulesAgree
++        → let program = record (link host.target host.limits host.system_calls code) { foreign = trees } in
++          (inputs : known.loading.launcher.Input)
++          → StartsWith known.loading.launcher.loader program main.id inputs
++          → UsesWholeReleases (with_statics (known.loading.launcher.loader.statics inputs) program) (main_call main.id)
++    releases_beside code limit have_code has_main found apart loads statics =
++        linked_uses_whole_releases host known code (all_linked crates) main limit
++          (staged_links code limit have_code has_main found apart loads statics)
++
+ pub staged_is_correct :
+     (host : Host) (known : KnownHost host) (crates : List StagedCrate) (main : MainContract {κ, μ})
+     (code : List CrateCode) (lock_limit : ℕ)
+@@ -156,4 +174,7 @@
+       correct =
+           correct_beside host known crates main code limit have_code has_main found apart loads
+             statics;
++      whole_releases =
++          releases_beside host known crates main code limit have_code has_main found apart loads
++            statics;
+     }
+--- a/rattle/logic/statements/src/Program.antt
++++ b/rattle/logic/statements/src/Program.antt
+@@ -8,7 +8,9 @@
+ from RattleDescriptions.Use {𝓁} use Host
+ from RattleGuarantees.Crates use link
+ pub from RattleGuarantees.Crates use CrateCode, all_code
+-from RattleGuarantees.Verified use IsCorrectForAllInputs, Loader
++from RattleGuarantees.Guarantee use main_call
++from RattleGuarantees.Verified use IsCorrectForAllInputs, Loader, StartsWith, with_statics
++from RattleMachine.Proofs.WholeMappings use UsesWholeReleases
+ from RattleOwnership.Model use Model
+ from std.List use List
+ 
+@@ -17,7 +19,15 @@
+   pub loader : Loader Input
+   pub model : Input → Model
+ 
+--- This is only a wrapper, for one field of a verdict's `IsVerified`.
++-- A source law over the same loaded MIR as the existing verdict.
++abbrev pub ProgramUsesWholeReleases {κ μ} : Launcher → Host
++    → List CrateCode → MainContract {κ, μ} → Type 0
++ProgramUsesWholeReleases launcher host crates main =
++    let program = link host.target host.limits host.system_calls crates in
++    (input : launcher.Input) → StartsWith launcher.loader program main.id input
++    → UsesWholeReleases (with_statics (launcher.loader.statics input) program) (main_call main.id)
++
++-- The source correctness results share the same linked program.
+ pub record ProgramIsCorrect {κ μ} (launcher : Launcher) (host : Host) (crates : List CrateCode)
+     (main : MainContract {κ, μ}) : Type (κ ⊔ μ) where
+   pub correct :
+@@ -25,3 +35,5 @@
+         (link host.target host.limits host.system_calls crates)
+         main.id
+         λ input. claim_of main (launcher.model input)
++
++  pub whole_releases : ProgramUsesWholeReleases launcher host crates main
+--- a/rattle/logic/triples/src/Memory.antt
++++ b/rattle/logic/triples/src/Memory.antt
+@@ -98,6 +98,8 @@
+   pub system_calls : (name : String) → Option SystemCall
+   -- `main`'s fold. A triple reads whether it may abort, before a report.
+   pub fold : Fold
++  -- Whether releases must name the complete original allocation.
++  pub whole_releases : Bool
+   -- The calls that any code may make. They aren't logged.
+   pub is_free : SystemRequest → Bool
+   -- What the log may be.
+--- a/rattle/logic/triples/src/Rule.antt
++++ b/rattle/logic/triples/src/Rule.antt
+@@ -12,12 +12,12 @@
+ from RattleAssertions.Quantifiers use exists, for_any, given, truth
+ from RattleAssertions.Views use no_accesses, ◌⊆◌
+ from RattleDenotation.Operations use
+-    Call, Invocation, Op, Request, RequestAnswer, abort, await_reply, on_memory, on_world, reserve,
++    Call, Invocation, Op, Request, RequestAnswer, abort, await_reply, on_memory, on_world, plain, remap_pages, reserve,
+     spawn, system_call, wait
+ from RattleDenotation.Platform use OpenCall
+ from RattleGuarantees.Calls use calls_of
+ from RattleIntegers.Integer use ℤ
+-from RattleLanguage.MemoryOp use MemoryOp
++from RattleLanguage.MemoryOp use MemoryOp, unmap_pages
+ from RattleLanguage.Options use bind
+ from RattleLanguage.Target use is_report
+ from RattleLanguage.Types use Declarations
+@@ -27,6 +27,7 @@
+ from RattleMachine.Proofs.Messages use NoneBelow
+ from RattleMachine.World use RequestChoice, World, perform, start_call
+ from RattleMemory.Memory use ThreadId
++from RattleMemory.Proofs.Memory use WholeMapping
+ from RattleMemory.Result use Result, done, undefined
+ from RattleMemory.ThreadLocals use cleanup
+ from RattleTrees.Tree use Node, Tree, choose, fault, op, ret, ◌⊕◌
+@@ -111,6 +112,13 @@
+       pub performed : started junk ≡ done (call, after)
+       pub grows : w.history.views me ⊆ after.history.views me
+ 
++-- A proof can require that mapping requests release exactly the allocation
++-- whose token the caller owns. The machine semantics still allow partial unmap.
++abbrev pub RequestOK : Bool → Request → World → Type 0
++RequestOK whole (plain (unmap_pages p size)) w = whole ≡ true → WholeMapping w.memory p size
++RequestOK whole (remap_pages p size _) w = whole ≡ true → WholeMapping w.memory p size
++RequestOK _ _ _ = Unit
++
+ -- One thing that a thread may do with its thread locals, once it has returned.
+ pub record Cleanup (me : ThreadId) (w : World) : Type 0 where
+   pub block : BlockId
+@@ -134,7 +142,7 @@
+       → ℕ
+       → (RequestAnswer request → Assertion)
+       → Assertion
+-  fresh_replies horizon me request w n Φ = given (IsDefined me request w) (
++  fresh_replies horizon me request w n Φ = given (IsDefined me request w × RequestOK M.whole_releases request w) (
+       for_any
+         λ (z : (r : Reply me request w) × NoneBelow horizon (passed_over w request r.choice)
+             × CanAfford n request r.choice).
