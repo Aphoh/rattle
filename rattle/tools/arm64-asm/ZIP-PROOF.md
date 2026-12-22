@@ -2488,3 +2488,25 @@ After preparing the pinned source with the main replay, run
 bundle. The script uses the archived checker overlay with SHA-256
 `892ca5e4009f36e2fa97f451100bf199ab9084eb70750ae226259612c958d63a`.
 The audit includes `DynamicShortReloop.reaches_next_short_dynamic_root`.
+
+## Fast direct byte literals
+
+The fast native literal proof now takes the decoded symbol and
+width from the encoded table entry. The checked fixed-table
+entry points invoke that same proof. The dynamic iteration reads
+the native table, checks the refill and fast loop limits, writes
+the byte, preloads the next root and returns to the fast loop.
+
+The codec proof connects the actual eight-byte input load to the
+shared bit reader, derives that the cached root still matches
+after refill, and proves that the native window prefix grows by
+the byte specified by the codec. The returned reader shows both
+the available bit count and the 11-bit view required for the
+next lookup. The codec proof uses the existing Huffman literal
+transition and the scalar copy proof now shares its byte-append
+lemma.
+
+The theorem starts at the fast loop header with the recorded
+ABI, table, stack and input/output buffer premises. The repeated
+loop, linked fast lookup, fast matches and exits, and the whole
+ELF refinement still need composition.
