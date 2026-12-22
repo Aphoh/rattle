@@ -2973,3 +2973,11 @@ The two linked callers now share the proofs for selecting and consuming End and 
 This theorem starts at the real symbols return with its checked native result and takes the reached caller frame, the final bit in the saved header word, and the window below the stack as premises. It has a trace that requires no host calls over that interval. Discharging these reached-state premises and composing stored, fixed, and dynamic blocks with the trailer and runtime remains open.
 
 The complete integrated closure replays 237 named results without axioms. The fixture bytes and the standalone short-refill and mixed Linux replay receipts remain the same.
+
+### Native dynamic block after the distance code return
+
+One checked native execution now joins the guard, table fills, symbols loop, caller reply, and block decision from the linked distance `Code::set` return. Malformed tables and malformed symbols reach the actual error branch. The successful symbols reply reaches the native next-block or trailer branch, selected by the live saved final bit. Exhausted window capacity reaches the shared error branch with its reason value and codec capacity condition.
+
+The caller stack backing at the symbols return follows from the saved stack pointer and the absence of any permission change along the checked host-free trace. The latter is a reusable consequence of the AArch64 instruction model's permission theorem. The starting decoder frame, measured codes, reader and buffer backing still have to come from the preceding native header. A whole-stream theorem must relate the saved final bit to that header, carry the remaining runtime state across every branch, and close the launch-to-exit and thread-exclusion obligations.
+
+The integrated replay audits 239 distinct results with no axioms in both AnTT kernels for the same ELF.

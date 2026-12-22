@@ -141,6 +141,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-decoded-symbols-effects.pa
 printf 'pub mod DynamicSymbolsInvocation\npub mod DecodedPairSymbolsBlock\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedCodesSymbolsBlock\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicSymbolsBlockDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod PureCallPermissions\npub mod DynamicCodeBlockNative\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -248,6 +249,8 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.PureCallPermissions.pure_calls_keep_permissions \
+    --show ZipGraceChecksumBlock.DynamicCodeBlockNative.runs_dynamic_block_after_code_returns_without_host_calls \
     --show ZipGraceChecksumBlock.FixedDecoderSymbolsReply.normalizes_decoder_symbols_reply_at \
     --show ZipGraceChecksumBlock.FixedDecoderSymbolsConsume.consumes_returned_symbols_end_at \
     --show ZipGraceChecksumBlock.FixedDecoderSymbolsConsume.consumes_returned_symbols_error_at \
@@ -2551,4 +2554,6 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedDecoderBlockDecision.decides_after_committing_symbols_at \
     --show ZipGraceChecksumBlock.DynamicSymbolsBlockDispatch.dispatches_dynamic_symbols_terminal \
     --show ZipGraceChecksumBlock.DynamicSymbolsBlockDispatch.dispatches_dynamic_symbols_terminal_without_host_calls \
+    --show ZipGraceChecksumBlock.PureCallPermissions.pure_calls_keep_permissions \
+    --show ZipGraceChecksumBlock.DynamicCodeBlockNative.runs_dynamic_block_after_code_returns_without_host_calls \
     "$ANTT_CACHE_DIR"
