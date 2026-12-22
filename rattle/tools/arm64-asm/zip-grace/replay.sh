@@ -182,6 +182,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-local-release.patch
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-release-stores.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-quiet-retirement.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-trailer-exit.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-both-cache-release-and-stream.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -289,6 +290,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.releases_chosen_quiet_fixed_table \
+    --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.releases_quiet_fixed_table_from_fixed_check \
+    --show ZipGraceChecksumBlock.DecoderReleaseCachePair.releases_fixed_cache_after_quiet_dynamic_release \
+    --show ZipGraceChecksumBlock.DecoderStreamComposition.completes_stream_from_block_steps \
     --show ZipGraceChecksumBlock.DecoderCacheCleanupGate.follows_empty_cache_skip_with_effects \
     --show ZipGraceChecksumBlock.QuietCodedDecoderExit.exits_after_table_cleanup \
     --show ZipGraceChecksumBlock.DynamicFinalTableRetire.retires_final_dynamic_cache_to_fixed_check_with_footer \
@@ -3006,4 +3011,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicFinalTableRetire.retires_final_dynamic_cache_to_fixed_check_with_footer \
     --show ZipGraceChecksumBlock.DynamicQuietDecoderExit.skips_empty_fixed_cache_after_dynamic_release \
     --show ZipGraceChecksumBlock.DynamicQuietDecoderExit.exits_after_quiet_final_dynamic_block \
+    --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.releases_chosen_quiet_fixed_table \
+    --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.releases_quiet_fixed_table_from_fixed_check \
+    --show ZipGraceChecksumBlock.DecoderReleaseCachePair.releases_fixed_cache_after_quiet_dynamic_release \
+    --show ZipGraceChecksumBlock.DecoderStreamComposition.completes_stream_from_block_steps \
     "$ANTT_CACHE_DIR"

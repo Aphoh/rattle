@@ -3563,3 +3563,18 @@ allocator, trailer, caller, and host I/O facts at that point, including a
 matching checksum and a buffer release contract. Nonempty fixed-cache
 cleanup after a dynamic block, malformed trailer and other rejection
 paths, allocator reachability, and whole-program composition remain open.
+
+## Join quiet releases for two live decoder caches
+
+The same fixed-table proof runs from its selected release entry after either
+a null dynamic cache or a completed dynamic release. When the dynamic and
+fixed pages satisfy the supported quiet local-release conditions, the proof
+carries the native footer and combined memory effects to the shared trailer
+entry. It takes the fixed holder, owner and heap facts at the reached
+fixed-cache check.
+
+The common stream induction composes native steps with the recursive DEFLATE
+specification by decreasing its existing fuel. It preserves success,
+malformed-input and output-capacity results and uses only the architecture's
+trace composition and state predicates. Instantiating its zero-fuel and
+single-block premises for all reachable decoder states remains open.
