@@ -99,6 +99,7 @@ printf 'pub mod DynamicMatchBadHistory\npub mod DynamicDistanceRejection\npub mo
 printf 'pub mod DynamicSlowReloop\npub mod DynamicFastEntry\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastLiteral\npub mod DynamicLiteralCodec\npub mod DynamicFastLiteralStream\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastSetup\npub mod DynamicFastLoop\npub mod DynamicFastRun\npub mod DynamicFastCallRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicFastBoundary\npub mod DynamicFastBudgetRun\npub mod DynamicFastProcessPrefix\npub mod NativeFastLiteralSubtable\npub mod DynamicFastLinkedSelect\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeLiteralSubtable\npub mod DynamicLiteralLookup\npub mod DynamicLiteralCount\npub mod DynamicLiteralStep\npub mod DynamicLiteralMirArithmetic\npub mod DynamicLiteralMirRequest\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicLiteralStore\npub mod DynamicLiteralWriteStep\npub mod DynamicLiteralStream\npub mod DynamicLiteralFrame\npub mod DynamicLiteralReturn\npub mod DynamicShortExhaustion\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -220,6 +221,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastNoWork.returns_from_fast_budget_boundary \
+    --show ZipGraceChecksumBlock.DynamicFastBoundary.returns_dynamic_fast_budget_boundary \
+    --show ZipGraceChecksumBlock.DynamicFastBudgetRun.finishes_fast_direct_prefix_at_budget \
+    --show ZipGraceChecksumBlock.DynamicFastProcessPrefix.process_runs_dynamic_fast_direct_prefix_from_call \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastDirectSelect.takes_fast_linked_root \
+    --show ZipGraceChecksumBlock.NativeFastLiteralSubtable.loads_fast_linked_literal_subtable \
+    --show ZipGraceChecksumBlock.DynamicFastLinkedSelect.selects_fast_linked_entry \
     --show ZipGraceChecksumBlock.FixedSymbolsFastNoWork.enters_fast_loop_from_place \
     --show ZipGraceChecksumBlock.FixedSymbolsFastNoWork.returns_fast_no_work \
     --show ZipGraceChecksumBlock.DynamicFastSetup.enters_dynamic_fast_loop \
@@ -2213,4 +2221,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicFastLoop.advances_dynamic_fast_direct_literal \
     --show ZipGraceChecksumBlock.DynamicFastRun.runs_fast_dynamic_direct_prefix \
     --show ZipGraceChecksumBlock.DynamicFastCallRun.runs_dynamic_fast_direct_prefix_from_call \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastNoWork.returns_from_fast_budget_boundary \
+    --show ZipGraceChecksumBlock.DynamicFastBoundary.returns_dynamic_fast_budget_boundary \
+    --show ZipGraceChecksumBlock.DynamicFastBudgetRun.finishes_fast_direct_prefix_at_budget \
+    --show ZipGraceChecksumBlock.DynamicFastProcessPrefix.process_runs_dynamic_fast_direct_prefix_from_call \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastDirectSelect.takes_fast_linked_root \
+    --show ZipGraceChecksumBlock.NativeFastLiteralSubtable.loads_fast_linked_literal_subtable \
+    --show ZipGraceChecksumBlock.DynamicFastLinkedSelect.selects_fast_linked_entry \
     "$ANTT_CACHE_DIR"

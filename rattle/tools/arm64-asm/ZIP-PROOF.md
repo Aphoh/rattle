@@ -2542,3 +2542,24 @@ allocated. The receipt is fixture/grace-fast-prefix-recheck.log.
 The commands ran python3 with each archived stdin-grace.py,
 stored-growth-grace.py and dynamic-long-distance-grace.py using
 the pinned ELF path, followed by probe-spanning-grace.py.
+
+## Fast budget return, linked selection, and process trace
+
+The fast loop now has a checked return for input and output budget
+stops after a run of direct literals. The proof takes the actual
+limit branch, packs the current reader and output index, and
+reuses the fast ABI epilogue to return to the saved caller.
+It preserves the output prefix admitted by the shared codec.
+A linked root now has a native selection proof from the branch
+at 0x420fc8 through the subtable row read and join at 0x421048.
+It uses the same subtable index and slot representation as the
+slow path. The theorem states the row bytes and readability
+premises. The subsequent linked symbol cases and their surrounding
+fast loop still need composition.
+
+The native direct-prefix proof from the actual fast call also
+lifts to the same Linux process model as the startup and runtime
+proofs. Its witness lacks raw thread-creation requests because its
+instructions are handled without syscalls. The whole-process
+thread exclusion and the complete decompression refinement are
+separate open theorems.
