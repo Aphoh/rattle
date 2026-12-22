@@ -1,0 +1,451 @@
+--- a/rattle/compiler/backend/refinement/threads/src/Kernel.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Kernel.antt
+@@ -68,6 +68,11 @@
+   sets_up : (settings : Range) → Service  -- as the process must before its first transfer
+   reads_size : Size → (place : ℕ) → Service
+   claims_stack : (probe : ℕ) → Service  -- as the process must before it changes any pages
++
++abbrev pub is_deferred_mapping : Service → Bool
++is_deferred_mapping (advises _) = true
++is_deferred_mapping (discards _) = true
++is_deferred_mapping _ = false
+ 
+ -- The service that a thread gets if it sees these bytes. A sound thread always finds a transfer.
+ abbrev pub found_in : (bytes : ℕ → ℕ) → Service → Service
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs.antt
+@@ -17,3 +17,4 @@
+ pub mod Endless
+ pub mod SharingLaws
+ pub mod Theorem
++pub mod Services
+--- /dev/null
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Services.antt
+@@ -0,0 +1,85 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- A service restriction established by the loader and preserved by host steps.
++
++from Prim.Native.Nat use ℕ
++from RattleBehavior.Budget use MappingBudget
++from RattleFunction.Processor use Processor
++from RattleFunction.Proofs.Blocks use by_test
++from RattleMemory.Memory use ThreadId
++from RattleThreads.Buffers use assigned, seen_by
++from RattleThreads.Kernel use Service, ends_thread, found_in
++from RattleThreads.Machine use
++    Host, KernelStepAt, Label, Phase, Process, ProcessStepAt, Task, UserStep, absent, acts,
++    begins, by_kernel, by_user, entered, enters, executing, flushes, flushes_early, grants_thread,
++    in_kernel, leaves, ready, resumes, retires, wakes_some, woken_up
++from RattleThreads.Runs use ProcessStepsAt, service_of, stays, then_steps
++from native.Bool use eqb
++from std.List use List, [], ◌∷◌
++from std.Option use some
++from std.Path use ap, refl, subst, sym, ◌≡◌
++
++mod _ {processor : Processor} (Allowed : Service → Type 0) where
++  abbrev pub UsesOnly : Process processor → Type 0
++  UsesOnly now = (id : ThreadId) → Allowed (service_of (now.tasks id))
++
++  after_assignment : (tasks : ThreadId → Task processor) (id : ThreadId) (task : Task processor)
++      → ((other : ThreadId) → Allowed (service_of (tasks other)))
++      → Allowed (service_of task)
++      → (other : ThreadId) → Allowed (service_of (assigned tasks id task other))
++  after_assignment tasks id task before allowed other =
++      by_test (eqb other id) (λ same. rw same allowed) λ differs. rw differs (before other)
++
++  same_service : (task : Task processor) → service_of (woken_up task) ≡ service_of task
++  same_service (in_kernel _ _ _) = refl
++  same_service _ = refl
++
++  mod _ (host : Host processor) (budget : MappingBudget) (quiet : Allowed ends_thread)
++      (decoded : (registers : processor.Registers) (service : Service)
++        → host.kernel.service_at registers ≡ some service → Allowed service)
++      (resolved : (bytes : ℕ → ℕ) (service : Service) → Allowed service → Allowed (found_in bytes service))
++      where
++    mod _ (now : Process processor) (id : ThreadId) (known : UsesOnly now) where
++      user_preserves : {task : Task processor} {label : Label} {after : Process processor}
++          → UserStep host now id task label after → UsesOnly after
++      user_preserves (begins {start} _) =
++          after_assignment now.tasks id (executing start []) known quiet
++      user_preserves (acts {start} {log} action _ _) =
++          after_assignment now.tasks id (executing start (action ∷ log)) known quiet
++      user_preserves (retires _ registers _ _) =
++          after_assignment now.tasks id (ready registers) known quiet
++      user_preserves (enters {registers} {service} asks) =
++          let actual = found_in (seen_by now.memory id) service in
++          after_assignment now.tasks id (in_kernel registers actual entered) known
++            (resolved (seen_by now.memory id) service (decoded registers service asks))
++      user_preserves (resumes {after = registers} _) =
++          after_assignment now.tasks id (ready registers) known quiet
++      user_preserves leaves = after_assignment now.tasks id absent known quiet
++
++      kernel_preserves :
++          {registers : processor.Registers} {service : Service} {phase next : Phase}
++          {after : Process processor}
++          → KernelStepAt host now id budget registers service phase next after → UsesOnly after
++      kernel_preserves (grants_thread child _ _ _) =
++          after_assignment now.tasks now.task_count (ready child) known quiet
++      kernel_preserves (wakes_some wakes _ _ _ _) = λ other.
++          by_test (wakes other)
++            (λ yes_wake. rw yes_wake
++              (subst Allowed (sym (same_service (now.tasks other))) (known other)))
++            λ no_wake. rw no_wake (known other)
++      kernel_preserves _ = known
++
++      one_step_preserves : {label : Label} {after : Process processor}
++          → ProcessStepAt host now id budget label after → UsesOnly after
++      one_step_preserves (by_user _ step) = user_preserves step
++      one_step_preserves (by_kernel {registers} {service} {next} {after} is_task step) =
++          after_assignment after.tasks id (in_kernel registers service next) (kernel_preserves step)
++            (subst Allowed (ap service_of is_task) (known id))
++      one_step_preserves (flushes _ _ _) = known
++      one_step_preserves (flushes_early _ _ _ _ _ _) = known
++
++    pub reachable_services :
++        {first last : Process processor} {labels : List Label}
++        → UsesOnly first → ProcessStepsAt host budget first labels last → UsesOnly last
++    reachable_services known stays = known
++    reachable_services known (then_steps id _ step rest) =
++        reachable_services (one_step_preserves _ id known step) rest
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Sound.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Sound.antt
+@@ -6,6 +6,7 @@
+ -- MIR could finish a pending system call at any time, and the thread would then hold its buffers.
+ 
+ from Prim.Native.Nat use ℕ
++from RattleBehavior.Budget use MappingBudget
+ from RattleDenotation.Operations use plain, remap_pages, wait
+ from RattleDenotation.Platform use Event
+ from RattleDenotation.Sha256 use next
+@@ -21,18 +22,20 @@
+ from RattleMemory.Memory use ThreadId
+ from RattleThreads.Buffers use
+     Holds, Log, lets_read, lets_write, locks, patched, replayed, seen_by, through
+-from RattleThreads.Build use Region, pages_under, setting_of
++from RattleThreads.Build use Region, pages_under, setting_of, source_in
+ from RattleThreads.Kernel use
+-    Service, Transfer, claims_stack, discards, kernel_reads, kernel_writes, remaps, transfers,
+-    waits, whole_pages
++    Service, Transfer, claims_stack, discards, is_deferred_mapping, kernel_reads, kernel_writes, remaps, transfers,
++    waits, whole_pages, whole_pages_at
+ from RattleThreads.Machine use
+     Phase, Process, Task, abandoned, absent, answered, asking, asleep, copying, entered, executing,
+     in_kernel, is_new, withdrawn, working
++from RattleThreads.Needs use MaySpawn
+ from RattleThreads.Proofs.Foresight use Tags
+ from RattleThreads.Proofs.Lending use still_returns
+ from RattleThreads.Proofs.Protocol use
+     MayTransfer, Sequel, Serves, Spare, for_abort, for_discard, for_end, for_release, for_remap,
+     for_transfer, for_unmap, for_unreserve, for_wait, same_sent, transfer_in
++from RattleThreads.Proofs.Services use UsesOnly
+ from RattleThreads.Proofs.SharingLaws use HasGot, Local, NoOtherGot, PlainLaws, ReadsAlone
+ from RattleThreads.Proofs.Steps.Accounts use region_of
+ from RattleThreads.Proofs.Steps.Alone use own_rights, permits_writing, replays_last, runs_alone
+@@ -40,7 +43,7 @@
+ from RattleThreads.Proofs.Steps.Invariant use
+     Awaits, Behaves, Books, Core, Delay, Ghost, IsExecuting, IsIn, IsLeaving, IsLiving, IsSetUp,
+     Premises, Scene, Slice, advising, leaving, leaving_rights, living, local_of, mapping, scene_of,
+-    sequel_of, slice_of, unborn, whole_of, with_bytes
++    sequel_of, single_thread_delivery_at, slice_of, unborn, whole_of, with_bytes
+ from RattleThreads.Proofs.Steps.Moves use Inside, IsAwake, defined_of, inside_of, plain_of, sync_of
+ from RattleThreads.Proofs.Steps.Outcomes use
+     NoOtherReads, NoOtherWrites, is_also_readable, no_other_reads, or_left
+@@ -49,9 +52,9 @@
+ from RattleThreads.Proofs.Steps.Transfers use is_holding
+ from RattleThreads.Proofs.Steps.User use bare_image, leaves_alone, may_be_alone, sees_image
+ from RattleThreads.Runs use
+-    IsDelivered, IsSound, MayRead, MayRemap, MayWrite, is_being_filled, is_leaving, is_pinned,
+-    is_unmapping, is_update, is_waiting_on, service_of
+-from std.Bool use Bool, false, false≢true, true, ◌||◌
++    IsDelivered, IsSound, IsSoundAt, MayRead, MayRemap, MayRemapAt, MayWrite, is_being_filled, is_leaving, is_pinned,
++    is_unmapping, is_unmapping_at, is_update, is_waiting_on, service_of
++from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+ from std.List use List
+ from std.Logic use inl, inr, ◌⊎◌
+ from std.Option use Option, some
+@@ -769,3 +772,68 @@
+     claims_alone =
+         λ probe _ is_claim. absurd (never_claims (now.tasks id) (core.behaves id) probe is_claim);
+   }
++
++
++  -- The current service's page effects are the only remaining host-width
++  -- premises once delivery follows from the single-thread source.
++  pub core_is_sound_single_at :
++      (budget : MappingBudget) → IsSetUp now → ¬ MaySpawn (source_in given.build)
++      → ((address : ℕ) → is_unmapping_at budget (now.tasks id) address ≡ true
++          → now.mapped address || now.leaving address ≡ true)
++      → ((registers : processor.Registers) (part : Range) (address : ℕ)
++          → now.tasks id ≡ in_kernel registers (discards part) entered
++          → in_range (whole_pages_at budget.page_bytes part) address ≡ true
++          → now.mapped address && not (in_range now.main_stack address) ≡ true)
++      → ((registers : processor.Registers) (part : Range) (address : ℕ)
++          → now.tasks id ≡ in_kernel registers (discards part) working
++          → in_range (whole_pages_at budget.page_bytes part) address ≡ true
++          → now.leaving address ≡ true)
++      → ((registers : processor.Registers) (part : Range) (size : ℕ)
++          → now.tasks id ≡ in_kernel registers (remaps part size) entered
++          → MayRemapAt given.build.host budget now part size)
++      → IsSoundAt given.build.host budget now id
++  core_is_sound_single_at budget setup no_spawn unmaps_here discards_here leaves_here remaps_here =
++      let sound = core_is_sound setup in
++      let delivery = single_thread_delivery_at given core no_spawn budget id in
++      record {
++        instruction = λ start log is_task.
++            let (rights, bytes, alone, reads, writes, sees, _) = sound.instruction start log is_task in
++            (rights, bytes, alone, reads, writes, sees, λ address _.
++              delivery address λ empty. cc only (sym empty ∙ is_task));
++        update = sound.update;
++        is_set_up = sound.is_set_up;
++        has_stack = sound.has_stack;
++        claims_once = sound.claims_once;
++        main_stays = sound.main_stays;
++        buffer = sound.buffer;
++        pins = sound.pins;
++        fills = sound.fills;
++        is_found = sound.is_found;
++        lends = sound.lends;
++        gathered = sound.gathered;
++        futex = sound.futex;
++        unmapping = unmaps_here;
++        discarding = discards_here;
++        still_leaving = leaves_here;
++        remapping = remaps_here;
++        uses_delivered = λ address used. delivery address λ empty. false≢true (rw empty at used);
++        claims_alone = sound.claims_alone;
++      }
++
++
++  pub core_is_sound_without_deferred_mapping_at :
++      (budget : MappingBudget) → IsSetUp now → ¬ MaySpawn (source_in given.build)
++      → UsesOnly (λ service. is_deferred_mapping service ≡ false) now
++      → ((address : ℕ) → is_unmapping_at budget (now.tasks id) address ≡ true
++          → now.mapped address || now.leaving address ≡ true)
++      → ((registers : processor.Registers) (part : Range) (size : ℕ)
++          → now.tasks id ≡ in_kernel registers (remaps part size) entered
++          → MayRemapAt given.build.host budget now part size)
++      → IsSoundAt given.build.host budget now id
++  core_is_sound_without_deferred_mapping_at budget setup no_spawn immediate unmaps_here remaps_here =
++      let no_discard : (registers : processor.Registers) (part : Range) (phase : Phase)
++          → ¬ (now.tasks id ≡ in_kernel registers (discards part) phase) =
++          λ _ _ _ same. false≢true (sym (immediate id) ∙ ap (λ task. is_deferred_mapping (service_of task)) same) in
++      core_is_sound_single_at budget setup no_spawn unmaps_here
++        (λ _ _ _ same _. absurd (no_discard _ _ entered same))
++        (λ _ _ _ same _. absurd (no_discard _ _ working same)) remaps_here
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Needed.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Needed.antt
+@@ -13,7 +13,7 @@
+ from RattleMachine.Thread use Thread
+ from RattleMemory.Memory use ThreadId
+ from RattleThreads.Build use Region, source_in
+-from RattleThreads.Kernel use Service
++from RattleThreads.Kernel use Service, starts_thread
+ from RattleThreads.Machine use Process, Task, entered, in_kernel
+ from RattleThreads.Needs use
+     IsNeeded, MaySpawn, to_advise, to_discard, to_end, to_end_thread, to_map, to_map_region,
+@@ -27,6 +27,7 @@
+ from RattleThreads.Proofs.Steps.Accounts use leftovers
+ from RattleThreads.Proofs.Steps.Invariant use
+     Behaves, Core, Delay, Ghost, IsIn, Premises, leaving, living, slice_of, unborn
++from RattleThreads.Proofs.Steps.Mir use gets_to
+ from RattleThreads.Proofs.Steps.Tidy use tidy_task
+ from RattleThreads.Runs use AsksOnly
+ from native.List use get_elem?
+@@ -99,3 +100,26 @@
+         (to_end_thread (was_spawned is_child found))
+   asks_for_a_need (in_kernel _ _ entered) _ (unborn _ _ _ _ never _) = absurd (grind_qf only never)
+   asks_for_a_need _ _ _ = tt
++
++
++-- An entered thread service is already an attempt, regardless of its reply.
++-- This uses the source reachability in Core, before constructing FollowsSourceAt.
++pub excludes_thread_service_at_core :
++    {processor : Processor} (given : Premises processor) {now : Process processor} {tags : Tags}
++    {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
++    → Core given now tags delays ghost
++    → ¬ MaySpawn (source_in given.build)
++    → (id : ThreadId) (registers : processor.Registers)
++    → ¬ (now.tasks id ≡ in_kernel registers starts_thread entered)
++excludes_thread_service_at_core given {now} {delays = delays} {ghost} core no_spawn id registers same =
++    let behaved = subst (λ task. Behaves given id task (delays id) (now.stable id) (slice_of ghost id))
++        same (core.behaves id) in
++    elim behaved [
++      | living it ↦ elim it.serves [
++          | for_spawn _ invocation _ _ is_at _ _ _ _ _ _ ↦
++              no_spawn (invocation, _, gets_to (source_in given.build) ghost.threads ghost.world id
++                core.books.is_safe (it.is_in.thread ∙ ap some is_at) refl)
++        ]
++      | leaving _ _ _ _ is_end ↦ absurd (cc only is_end)
++      | unborn _ _ _ _ is_absent _ ↦ absurd (cc only is_absent)
++    ]
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/A64Kernel.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/A64Kernel.antt
+@@ -6,8 +6,8 @@
+ -- reports a stack that overflowed. AArch64 numbers its calls as asm-generic does; each number is
+ -- turned into the call's x86 number, so that the same rows serve both.
+ from Arm64Refinement.Processor use Abi, Registers, aarch64
+-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+-from Rattle.linux.specs.Lemmas.Operands use service_by
++from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
++from Rattle.linux.specs.Lemmas.Operands use by_some_row, service_by, was_joined
+ from Rattle.linux.specs.Lemmas.Services use least_woken
+ from Rattle.linux.specs.Observe use thread_flags
+ from RattleBehavior.Behavior use exited, overflowed, panicked
+@@ -21,15 +21,17 @@
+ from RattleLanguage.Value use from_bits
+ from RattleLinux.Proofs use Row, indirect_calls, indirect_row, rows
+ from RattleThreads.Kernel use
+-    Kernel, Service, claims_stack, ends_process, ends_thread, maps,
++    Kernel, Service, claims_stack, ends_process, ends_thread, finds_transfer, found_in, is_deferred_mapping, maps,
+     memory_size, reads_size, remaps, sets_up, stack_limit, starts_thread, unmaps, waits, wakes,
+     yields
+-from RattleThreads.Machine use Host
++from RattleThreads.Machine use Host, Label, Process, absent, ready
++from RattleThreads.Proofs.Services use UsesOnly, reachable_services
++from RattleThreads.Runs use ProcessStepsAt, service_of
+ from native.Bool use eqb, leb, ltb
+ from std.Bool use Bool, cond, false, not, true, ◌&&◌
+ from std.List use List, [], ◌++◌, ◌∷◌
+-from std.Option use Option, none, some
+-from std.Path use refl, ◌≡◌
++from std.Option use Option, none, none-ne-some, some, some-injective
++from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+ use X86.Base.Bits
+ 
+ abbrev pub reg : Registers → (index : ℕ) → ℕ
+@@ -453,6 +455,106 @@
+ unfoldable pub service_at : Image → (loaded writable : ℕ → Bool) → Registers → Option Service
+ service_at = service_at_with_mapping mapping_4k
+ 
++abbrev Immediate : Option Service → Type 0
++Immediate reply = (service : Service) → reply ≡ some service → is_deferred_mapping service ≡ false
++
++no_service : Immediate none
++no_service _ impossible = absurd (none-ne-some _ impossible)
++
++immediate_service : (service : Service) → is_deferred_mapping service ≡ false → Immediate (some service)
++immediate_service service safe _ same = rw (sym (some-injective _ _ same)) safe
++
++immediate_choice : (test : Bool) {yes no : Option Service} → Immediate yes → Immediate no → Immediate (cond test yes no)
++immediate_choice true present _ = present
++immediate_choice false _ none_needed = none_needed
++
++immediate_when : (test : Bool) {service : Service} → is_deferred_mapping service ≡ false → Immediate (only_if test service)
++immediate_when test safe = immediate_choice test (immediate_service _ safe) no_service
++
++immediate_row_service : (word : ℕ → ℕ) (n : ℕ) (probe : Bool) → Immediate (row_service word n probe)
++immediate_row_service word n true = immediate_when _ refl
++immediate_row_service word n false = λ service found.
++    let row = by_some_row word rows n service found in
++    let reply = was_joined _ _ service row.3 in
++    rw (sym (some-injective _ _ reply.1)) refl
++
++abbrev ImmediateRows : List (ℕ × Option Service) → Type 0
++ImmediateRows [] = Unit
++ImmediateRows (row ∷ rest) = Immediate row.1 × ImmediateRows rest
++
++immediate_rows : (mapping : MappingBudget) (w : ℕ → ℕ) → ImmediateRows (services_at mapping w)
++immediate_rows mapping w =
++    let read_row = elim (eqb (w 0) 0)
++        as (λ test. Immediate (bind (only_if test 0) λ n. row_service w n false)) [
++          | true ↦ immediate_row_service w 0 false
++          | false ↦ no_service
++        ] in
++    (immediate_when _ refl,
++    (immediate_when _ refl,
++    (immediate_when _ refl,
++    (immediate_service _ refl,
++    (immediate_when _ refl,
++    (immediate_when _ refl,
++    (immediate_service _ refl,
++    (immediate_when _ refl,
++    (immediate_when _ refl,
++    (immediate_choice (eqb (w 1) 128)
++      (immediate_service (waits (w 0) (w 2 % 2 ^ 32) (only_if (ltb 0 (w 3)) (range (w 3) 16))) refl)
++      (immediate_when (eqb (w 1) 129) {service = wakes (w 0) (least_woken (w 2 % 2 ^ 32))} refl),
++    (immediate_service _ refl,
++    (read_row,
++    (immediate_row_service w 1 false,
++    (immediate_row_service w 14 (is_probe w 14),
++    (immediate_row_service w 271 false,
++    tt)))))))))))))))
++
++immediate_find : (wanted : ℕ) (entries : List (ℕ × Option Service))
++    → ImmediateRows entries
++    → Immediate (bind (find (λ (row : ℕ × Option Service). eqb row.0 wanted) entries) λ row. row.1)
++immediate_find _ [] _ = no_service
++immediate_find wanted (first ∷ rest) proof =
++    elim (eqb first.0 wanted)
++      as (λ test. Immediate (bind (cond test (some first) (find (λ row. eqb row.0 wanted) rest)) λ row. row.1)) [
++        | true ↦ proof.0
++        | false ↦ immediate_find wanted rest proof.1
++      ]
++
++immediate_call : (mapping : MappingBudget) (r : Registers) → Immediate (service_of_call_at mapping r)
++immediate_call mapping r =
++    let word = reg r in
++    elim (x86_number (word 8))
++      as (λ found. Immediate (bind found λ n.
++        bind (find (λ (row : ℕ × Option Service). eqb row.0 n) (services_at mapping word)) λ row. row.1)) [
++        | none ↦ no_service
++        | some n ↦ immediate_find n (services_at mapping word) (immediate_rows mapping word)
++      ]
++
++immediate_checked_call : (mapping : MappingBudget) (image : Image) (loaded writable : ℕ → Bool)
++    (r : Registers) → Immediate (checked_call_at mapping image loaded writable r)
++immediate_checked_call mapping image loaded writable r service found =
++    let call = service_of_call_at mapping r in
++    let safe = immediate_call mapping r in
++    elim call as (λ candidate.
++      Immediate candidate → bind candidate (λ s. only_if (has_settings image loaded writable s) s)
++        ≡ some service → is_deferred_mapping service ≡ false) [
++      | none ↦ λ _ never. absurd (none-ne-some _ never)
++      | some s ↦ λ guard. immediate_when (has_settings image loaded writable s) (guard s refl) service
++    ] safe found
++
++pub classifier_has_no_deferred_mapping :
++    (mapping : MappingBudget) (image : Image) (loaded writable : ℕ → Bool) (r : Registers)
++    → (service : Service)
++    → service_at_with_mapping mapping image loaded writable r ≡ some service
++    → is_deferred_mapping service ≡ false
++classifier_has_no_deferred_mapping mapping image loaded writable r =
++    let pc = Bits.toNat r.pc in
++    immediate_choice (eqb (pc % 4) 0)
++      (immediate_choice (has_code image pc [ 0x01, 0x00, 0x00, 0xd4 ])
++        (immediate_checked_call mapping image loaded writable r)
++        (immediate_choice (has_code image pc [ 0x01, 0x00, 0x00, 0x00 ])
++          (immediate_service _ refl) (immediate_when (has_code image pc [ 0x00, 0x00, 0x20, 0xd4 ]) refl)))
++      no_service
++
+ -- Linux returns past the `svc` with the result in x0, and keeps every other register.
+ pub record Resumes (before : Registers) (result : ℤ) (after : Registers) : Type 0 where
+   pub is_next : Bits.toNat after.pc ≡ Bits.toNat before.pc + 4
+@@ -491,6 +593,28 @@
+   kernel = aarch64_kernel_at mapping abi host.image host.is_loaded host.is_loaded_writable;
+ }
+ 
++deferred_after_resolution : (bytes : ℕ → ℕ) (service : Service)
++    → is_deferred_mapping (found_in bytes service) ≡ is_deferred_mapping service
++deferred_after_resolution _ (finds_transfer _) = refl
++deferred_after_resolution _ _ = refl
++
++pub reached_without_deferred_mappings : {abi : Abi}
++    → (mapping : MappingBudget) (raw_host : Host (aarch64 abi))
++    → {first last : Process (aarch64 abi)} {labels : List Label}
++    → (registers : Registers) → first.tasks 0 ≡ ready registers
++    → ((n : ℕ) → first.tasks (suc n) ≡ absent)
++    → ProcessStepsAt (aarch64_host_at mapping abi raw_host) mapping first labels last
++    → UsesOnly (λ service. is_deferred_mapping service ≡ false) last
++reached_without_deferred_mappings {abi} mapping raw_host {first} registers is_ready absent_others steps =
++    let allowed = λ (service : Service). is_deferred_mapping service ≡ false in
++    let initial : UsesOnly allowed first = elim [
++      | zero ↦ ap (λ task. is_deferred_mapping (service_of task)) is_ready
++      | suc n ↦ ap (λ task. is_deferred_mapping (service_of task)) (absent_others n)
++    ] in
++    reachable_services allowed (aarch64_host_at mapping abi raw_host) mapping refl
++      (classifier_has_no_deferred_mapping mapping raw_host.image raw_host.is_loaded raw_host.is_loaded_writable)
++      (λ bytes service safe. deferred_after_resolution bytes service ∙ safe) initial steps
++
+ -- The runtime's calls get the x86 rows they mean.
+ pub runtime_numbers :
+     (x86_number 222 ≡ some 9) × (x86_number 215 ≡ some 11) × (x86_number 134 ≡ some 13)

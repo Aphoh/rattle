@@ -4215,3 +4215,20 @@ charges the attempt. EINVAL for a zero length or unaligned base
 contradicts the admitted service. This local proof uses a maintained
 source-refinement witness at syscall entry. Applying it to every frozen
 lean-zip execution still requires the operational simulation.
+
+### Constrain the reached runtime services
+
+The ARM64 Linux classifier never emits page advice or deferred discard
+services. A shared process-step induction carries this property from the
+initial task through each reached process state, including kernel steps
+that change another task. This proof depends on the host classifier and
+loader task shape. It does not depend on the application refinement.
+
+For a no-spawn source, the shared soundness proof now uses the same
+instruction and runtime facts across page sizes. When the classifier
+rules out deferred mapping services, the explicit page-specific inputs
+are the unmap and remap obligations. The shared source reachability also
+excludes entry to the thread-creation service before any result is
+returned. This uses the source no-spawn proof and the reached shared
+invariant. The final executable still needs the operational simulation
+connecting those premises to every linked instruction.
