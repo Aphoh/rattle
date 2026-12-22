@@ -3970,3 +3970,9 @@ All four header types now have stream-transition proofs. The coded cache-miss br
 The native decoder step now uses both cache words and the heap layout as part of the state carried between blocks. The stored, cached fixed, cached dynamic, and reserved branches discharge their own step obligations. The shared Deflate stream theorem then iterates those steps with a fuel bound derived from bit progress, preserving the reached Linux trace and its no-clone-attempt condition.
 
 The theorem starts at a parsed native header. It takes two explicit step proofs as premises for a fixed or dynamic cache miss. Those premises must account for the reached allocator and produce the same continuation or terminal state. Linking this decoder result to launch, checksum and Linux cleanup remains open.
+
+#### Reach the shared allocator from either cold Huffman cache
+
+An empty fixed or dynamic Huffman cache at a parsed native header now takes its actual native dispatch and executes the corresponding MIR-checked table constructors. Both callers use the same native code to stage the pair, classify the request, and enter the warm allocator at 0x4221a0. The proof derives both nested frames from the guarded reserve and carries the input operands, saved return slots and permissions. The existing warm arena and TLS facts transfer across the dispatch. The resulting Linux trace carries an explicit proof that it makes no clone attempts.
+
+This checkpoint ends at the allocator entry. It requires the measured warm arena shape and a 170,816-byte guarded reserve. Allocation, installation and return into the block induction still require reached heap metadata and the remainder of the native allocator trace.

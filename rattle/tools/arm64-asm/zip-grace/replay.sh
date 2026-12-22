@@ -219,6 +219,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-decoder-block-progress.pat
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-stream-transitions.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-native-stream-transition.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-decoder-block-induction.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-cache-allocator-entry.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -326,6 +327,14 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.MixedWarmDecoderEntry.table_pair_calls_warm_allocator \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.table_constructors_use_guarded_reserve \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.fixed_cache_miss_builds_tables_from_parsed_header \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.dynamic_cache_miss_builds_tables_from_parsed_header \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.warm_builder_uses_guarded_reserve \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.dispatch_preserves_warm_allocator_inputs \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.fixed_cache_miss_calls_warm_allocator \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.dynamic_cache_miss_calls_warm_allocator \
     --show ZipGraceChecksumBlock.LinkedCachePreservation.linked_header_preserves_decoder_cache_words \
     --show ZipGraceChecksumBlock.LinkedCachePreservation.unchanged_memory_preserves_decoder_cache_words \
     --show ZipGraceChecksumBlock.NativeDecoderStream.empty_dynamic_slot_has_decoder_heap_layout \
@@ -3423,4 +3432,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.NativeDecoderStream.unchanged_cache_words_keep_decoder_heap_layout \
     --show ZipGraceChecksumBlock.NativeDecoderBlockStep.native_decoder_dispatches_stream_step \
     --show ZipGraceChecksumBlock.NativeDecoderBlockStep.completes_native_decoder_with_cold_cache_steps \
+    --show ZipGraceChecksumBlock.MixedWarmDecoderEntry.table_pair_calls_warm_allocator \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.table_constructors_use_guarded_reserve \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.fixed_cache_miss_builds_tables_from_parsed_header \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.dynamic_cache_miss_builds_tables_from_parsed_header \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.warm_builder_uses_guarded_reserve \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.dispatch_preserves_warm_allocator_inputs \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.fixed_cache_miss_calls_warm_allocator \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.dynamic_cache_miss_calls_warm_allocator \
     "$ANTT_CACHE_DIR"
