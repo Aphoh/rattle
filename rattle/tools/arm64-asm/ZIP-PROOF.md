@@ -3323,3 +3323,17 @@ refill. It ends at the decoder's block decision or error. The
 launch-to-exit theorem still needs initial backing from the full
 allocator and decoder entry, stream composition, and cleanup and
 thread exclusion for the whole process.
+
+## Compose a dynamic block with the stream codec
+
+The successful block result now exposes the native saved final flag.
+A shared codec equation consumes the three-bit block header and steps
+the recursive DEFLATE stream using the block result. For dynamic
+blocks it gives the correct final result or recursive continuation,
+and malformed input gives stream failure. The native-to-stream
+handoff takes preservation of the saved header word as a premise.
+The general codec equation can also be used for other block types.
+
+A process proof must still derive preservation of the saved final bit
+at the native decision, recover the loop invariant at the next block
+header, and compose all reachable block, allocator and cleanup paths.

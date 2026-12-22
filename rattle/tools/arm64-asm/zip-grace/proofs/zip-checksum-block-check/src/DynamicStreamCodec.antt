@@ -1,0 +1,95 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Place a dynamic block result in the existing recursive DEFLATE stream.
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-read64
+from native.List use length, take
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌/◌
+from Rattle.format.specs.Parser use and_then
+from Rattle.lemmas.specs.Chained.Bits use pick, with_number
+from Rattle.lemmas.specs.Chained.Deflate use Decoded, block, blocks, dynamic
+from Rattle.lemmas.specs.Num use ahead, num, num-add, num-with
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, eqNat, mulNat, ◌#◌, ◌==◌, ◌+◌, ◌*◌, ◌≤◌
+use X86.Std.BitVec
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use none, some
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.BlockHeaderContract use HeaderContract
+from ZipGraceChecksumBlock.DecoderFinalBlockGate use final_bit
+from ZipGraceChecksumBlock.FixedDecoderBlockDecision use BlockDecision
+from ZipGraceChecksumBlock.SymbolsNearOutput use window_bytes
+
+abbrev pub resumes_deflate_stream :
+    ℕ → Bool → List ℕ → List ℕ → Decoded
+resumes_deflate_stream fuel true output rest = some (output, rest)
+resumes_deflate_stream fuel false output rest = blocks fuel rest output
+
+remaining : (fuel : ℕ) → (last : Bool) → (parsed : Decoded) →
+    and_then parsed (λ later more. pick (final_bit last == 1) (some (later, more)) (blocks fuel more later)) ≡
+    and_then parsed (resumes_deflate_stream fuel last)
+unfolding pick final_bit
+remaining fuel true parsed = refl
+remaining fuel false parsed = refl
+
+pub deflate_block_stream_equation :
+    (fuel : ℕ) → (input output : List ℕ) → (at kind : ℕ) → (last : Bool) →
+    at + 3 ≤ length input * 8 →
+    num input at % 2 ≡ final_bit last → (num input at % 8) / 2 ≡ kind →
+    blocks (suc fuel) (ahead input at) output ≡
+    and_then (block kind (ahead input (at + 3)) output) (resumes_deflate_stream fuel last)
+unfolding blocks pick final_bit
+deflate_block_stream_equation fuel input output at kind last enough final tag =
+    let select = λ (f : ℕ) (tag : ℕ) (rest : List ℕ).
+        and_then (block tag rest output) (λ later more. pick (f == 1) (some (later, more)) (blocks fuel more later)) in
+    let final_parse = num-with input at 1 (λ f rest. with_number 2 rest (select f)) (omega enough) in
+    let type_parse = num-with input (at + 1) 2 (select (num input at % 2)) (omega enough) in
+    let parsed_tag : num input (at + 1) % 4 ≡ kind =
+        ap (λ n. n % 4) (num-add input at 1) ∙ omega tag in
+    let at3 : (at + 1) + 2 ≡ at + 3 = omega in
+    final_parse ∙ type_parse ∙ rw (parsed_tag, final, at3) (remaining fuel last (block kind (ahead input (at + 3)) output))
+pub dynamic_block_stream_equation :
+    (fuel : ℕ) → (input output : List ℕ) → (at : ℕ) → (last : Bool) →
+    at + 3 ≤ length input * 8 →
+    num input at % 2 ≡ final_bit last → (num input at % 8) / 2 ≡ 2 →
+    blocks (suc fuel) (ahead input at) output ≡
+    and_then (dynamic (ahead input (at + 3)) output) (resumes_deflate_stream fuel last)
+unfolding block
+dynamic_block_stream_equation fuel input output at last enough final kind =
+    deflate_block_stream_equation fuel input output at 2 last enough final kind
+
+pub continues_after_decoded_dynamic_block :
+    (s q returned : LinuxState) → (window capacity output word count cursor end : Bits 64) →
+    (fuel : ℕ) → (input : List ℕ) → (at finished : ℕ) → (last : Bool) →
+    at + 3 ≤ length input * 8 → num input at % 2 ≡ final_bit last → (num input at % 8) / 2 ≡ 2 →
+    BlockDecision returned q last word count cursor end →
+    dynamic (ahead input (at + 3)) (take (toNat output) (window_bytes s.mem window capacity)) ≡
+        some (take (toNat end) (window_bytes q.mem window capacity), ahead input finished) →
+    blocks (suc fuel) (ahead input at) (take (toNat output) (window_bytes s.mem window capacity)) ≡
+        resumes_deflate_stream fuel last (take (toNat end) (window_bytes q.mem window capacity)) (ahead input finished)
+unfolding and_then
+continues_after_decoded_dynamic_block s q returned window capacity output word count cursor end fuel input at finished last enough final kind native exact =
+    dynamic_block_stream_equation fuel input (take (toNat output) (window_bytes s.mem window capacity)) at last enough final kind ∙
+    ap (λ d. and_then d (resumes_deflate_stream fuel last)) exact
+
+pub rejects_stream_after_malformed_dynamic_block :
+    (fuel : ℕ) → (input output : List ℕ) → (at : ℕ) → (last : Bool) →
+    at + 3 ≤ length input * 8 →
+    num input at % 2 ≡ final_bit last → (num input at % 8) / 2 ≡ 2 →
+    dynamic (ahead input (at + 3)) output ≡ none →
+    blocks (suc fuel) (ahead input at) output ≡ none
+unfolding and_then
+rejects_stream_after_malformed_dynamic_block fuel input output at last enough final kind malformed =
+    dynamic_block_stream_equation fuel input output at last enough final kind ∙
+    ap (λ d. and_then d (resumes_deflate_stream fuel last)) malformed
+
+pub saved_dynamic_header_selects_codec_block :
+    (s returned : LinuxState) → (input : List ℕ) → (at : ℕ) → (last : Bool) →
+    HeaderContract s input at → Mem-read64 s.mem (s.sp + 448 # 64) ≡ 2 # 64 →
+    Mem-read64 returned.mem (returned.sp + 440 # 64) ≡ Mem-read64 s.mem (s.sp + 440 # 64) →
+    toNat (Mem-read64 returned.mem (returned.sp + 440 # 64)) % 2 ≡ final_bit last →
+    (num input at % 2 ≡ final_bit last) × ((num input at % 8) / 2 ≡ 2)
+unfolding BitVec.toNat BitVec.ofNat
+saved_dynamic_header_selects_codec_block s returned input at last header type_slot kept final =
+    let source = ap toNat kept ∙ header.header in
+    (omega (source, final), omega (ap toNat type_slot, header.block_type))

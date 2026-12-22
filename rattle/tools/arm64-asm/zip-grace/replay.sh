@@ -166,6 +166,7 @@ printf 'pub mod DynamicMissHeaderFrame\npub mod DynamicAllocatedStorage\npub mod
 printf 'pub mod HclenLengthCallerBacking\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod HclenBlockCallerFrame\npub mod HclenHeaderCallerFrame\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicBlockCodec\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicStreamCodec\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -273,6 +274,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.deflate_block_stream_equation \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.dynamic_block_stream_equation \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.continues_after_decoded_dynamic_block \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.rejects_stream_after_malformed_dynamic_block \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.saved_dynamic_header_selects_codec_block \
     --show ZipGraceChecksumBlock.HclenBlockCallerFrame.hclen_frame_keeps_output_window \
     --show ZipGraceChecksumBlock.HclenLengthCallerBacking.hclen_lengths_preserve_output_window \
     --show ZipGraceChecksumBlock.HclenReachedBlockBacking.hclen_literal_call_keeps_output_window \
@@ -2850,4 +2856,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_with_output_window \
     --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_codec_result_for_original_window \
     --show ZipGraceChecksumBlock.DynamicBlockCodec.linked_dynamic_block_matches_original_output \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.deflate_block_stream_equation \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.dynamic_block_stream_equation \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.continues_after_decoded_dynamic_block \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.rejects_stream_after_malformed_dynamic_block \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.saved_dynamic_header_selects_codec_block \
     "$ANTT_CACHE_DIR"
