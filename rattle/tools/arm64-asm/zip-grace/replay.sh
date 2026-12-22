@@ -179,6 +179,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-next-wide-header.p
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-next-short-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-final-cache-release.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-local-release.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-release-stores.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -286,6 +287,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedTableReleaseStores.links_release_node_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseStores.updates_release_head_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseStores.decrements_release_count_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseRetire.dispatches_release_retire_at \
+    --show ZipGraceChecksumBlock.FixedTableReleasePush.pushes_table_and_dispatches_at \
+    --show ZipGraceChecksumBlock.DynamicFinalTablePush.pushes_reached_dynamic_table_and_retires \
     --show ZipGraceChecksumBlock.FixedTableReleaseBin.prepares_release_bin_at \
     --show ZipGraceChecksumBlock.FixedTableReleaseOwner.acquires_release_owner_at \
     --show ZipGraceChecksumBlock.FixedTableReleaseLocal.prepares_local_release_after_cache_at \
@@ -2973,4 +2980,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedTableReleaseOwner.acquires_release_owner_at \
     --show ZipGraceChecksumBlock.FixedTableReleaseLocal.prepares_local_release_after_cache_at \
     --show ZipGraceChecksumBlock.DynamicFinalCacheRelease.prepares_local_release_after_final_dynamic_block \
+    --show ZipGraceChecksumBlock.FixedTableReleaseStores.links_release_node_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseStores.updates_release_head_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseStores.decrements_release_count_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseRetire.dispatches_release_retire_at \
+    --show ZipGraceChecksumBlock.FixedTableReleasePush.pushes_table_and_dispatches_at \
+    --show ZipGraceChecksumBlock.DynamicFinalTablePush.pushes_reached_dynamic_table_and_retires \
     "$ANTT_CACHE_DIR"

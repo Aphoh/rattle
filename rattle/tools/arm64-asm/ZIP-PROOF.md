@@ -3516,3 +3516,17 @@ The reached release theorem takes the documented live bin and TLS
 facts, including ownership and the zero page flag. The heap stores,
 retirement and alternate release paths, checksum and process
 termination still require composition.
+
+## Check shared heap stores and retirement dispatch
+
+The fixed and dynamic decoder table release sites share checked proofs for
+linking the freed node, updating the list head, decrementing the used count,
+and branching on the remaining count. The reached-release proof takes a live,
+locally owned dynamic page with one used node and disjoint heap, stack and
+output ranges. It follows the native stores to entry of the shared retirement
+function at `0x41cc28` and preserves the native footer and output window.
+
+The retirement epilogue now recognizes the dynamic call site's linked return
+address. The reached-release theorem stops at function entry. Retirement
+metadata, the return to fixed-cache cleanup, and alternate cleanup paths
+remain to be composed with the executable-level proof.
