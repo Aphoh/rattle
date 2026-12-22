@@ -4487,3 +4487,21 @@ adding the refusal event changes only the trace. Grant returns the
 new extent as before. The shared map dispatcher now returns the chart
 for all three transitions, making it available for the following
 release, remap or allocator call.
+
+### Prepare the same source entry with either host's linked runtime
+
+The shared startup builds the source protocol, main-thread entry
+invariant and initial reservation chart from the loaded memory and
+linked stubs. Its stub contract carries the actual host page width.
+The existing x86 process theorem invokes this startup at 4 KiB and
+provides the page equality locally to its legacy settlement path.
+For whole mappings the shared host proof derives unmap alignment
+from the reached MIR provenance and the current reservation chart.
+
+The frozen ARM executable's MIR was linked under the existing shared
+64-bit little-endian source profile, called x86_64 in the compiler.
+The ARM convention defines its MIR profile to be that same value.
+AArch64 instruction semantics and 64 KiB host reservations use the
+separate native processor and mapping interfaces. The prepared entry
+still needs linked function and runtime certificates for the full ELF
+and a 64 KiB transition proof from that entry.
