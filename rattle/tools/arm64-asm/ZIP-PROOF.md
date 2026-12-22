@@ -3623,3 +3623,16 @@ The shared induction now also accepts a remaining-bits bound that excludes
 zero fuel. A total native single-block transition for every reached state,
 including empty and failing stored blocks and arbitrary fixed blocks,
 remains open.
+
+## Include the fixed wide-literal route in the stream proof
+
+The existing native fixed-literal return carries an exact coded-block result
+with one codec step per symbol. A shared codec lemma carries that successful
+result to the stream's bit-based fuel. The linked fixed-block decision now
+preserves both the prior output prefix and the emitted bytes while taking the
+final result or continuing at the exact next bit position.
+
+This theorem covers the admitted sequence of wide fixed literals and its end
+marker. The common symbol loop already accounts for matches and rejection on
+the dynamic route. Reusing it with the wider fixed alphabets and carrying
+all caller resources across block types remain open.

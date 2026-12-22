@@ -186,6 +186,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-both-cache-release-and-str
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-reject-coded-trailer.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-rejected-input-exit.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-and-dynamic-stream-steps.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-literal-stream-step.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -293,6 +294,9 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DecoderStreamBounds.successful_decode_replays_with_enough_fuel \
+    --show ZipGraceChecksumBlock.FixedLiteralStream.returned_fixed_literals_match_stream_block \
+    --show ZipGraceChecksumBlock.FixedLiteralStream.committed_fixed_literals_refine_stream_step \
     --show ZipGraceChecksumBlock.DecoderStreamComposition.completes_stream_with_sufficient_fuel \
     --show ZipGraceChecksumBlock.DecoderStreamBounds.decoded_stream_preserves_output_length \
     --show ZipGraceChecksumBlock.DecoderStreamBounds.later_blocks_preserve_capacity_requirement \
@@ -3054,4 +3058,7 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicStreamCodec.requires_capacity_for_dynamic_stream \
     --show ZipGraceChecksumBlock.StoredBlockRefinement.stored_tail_matches_advanced_cursor \
     --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_positive_stored_block_refines_stream \
+    --show ZipGraceChecksumBlock.DecoderStreamBounds.successful_decode_replays_with_enough_fuel \
+    --show ZipGraceChecksumBlock.FixedLiteralStream.returned_fixed_literals_match_stream_block \
+    --show ZipGraceChecksumBlock.FixedLiteralStream.committed_fixed_literals_refine_stream_step \
     "$ANTT_CACHE_DIR"
