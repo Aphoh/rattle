@@ -3021,3 +3021,13 @@ The linked HCLEN handoff now supplies the native alphabet constructor's caller f
 The host-free HCLEN-to-block theorem now takes the smaller `ReachedHclenBacking` premise. The decoder's lower stack reservation, allocated table object and read-only constants, and live input and output backing must still be derived at the reached state by the preceding native proof. The saved final bit also still needs to be related to the enclosing codec stream. This checkpoint leaves the whole-stream and Linux process obligations open.
 
 The integrated replay audits 258 distinct results with no axioms in both AnTT kernels on the pinned ELF.
+
+### The decoder stack reserve reaches the alphabet constructor
+
+The native HCLEN handoff retains the reached stack pointer and guard from the actual length loop. The literal/length constructor entry is 272 bytes below the initial decoder frame. The existing guarded `ColdRootReserve` and preservation of permissions on the host-free prefix establish the 1,504-byte nested constructor reservation there. The composed block proof passes the derived reservation to the reached-entry backing proof.
+
+This result admits the guarded reserve at the accepted HCLEN fill. Further obligations include deriving that reserve at general dynamic-block entries, carrying the allocated table object and live input and output resources to the constructor, and joining every block and trailer path to Linux exit with universal thread exclusion.
+
+The CPU prefix theorem also checks that every execution from the same state, up to the length of a checked host-free trace, excludes host calls. It uses the existing uniqueness proof for a fetched ordinary instruction. Applying that result to every admitted program path still requires the complete process composition.
+
+The integrated replay audits 262 distinct results with no axioms in both AnTT kernels on the pinned ELF.
