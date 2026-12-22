@@ -190,6 +190,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-literal-stream-step.
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-common-header-and-stored-rejection.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-native-symbol-tables.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-fixed-symbol-loop.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-caller-and-fixed-stream.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -297,6 +298,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicSymbolsBlockDispatch.dispatches_symbols_terminal \
+    --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.decoder_dispatches_first_fixed_block_without_host_calls \
+    --show ZipGraceChecksumBlock.CodedSymbolsStream.coded_dispatch_refines_stream \
+    --show ZipGraceChecksumBlock.CodedSymbolsStream.fixed_dispatch_refines_stream \
+    --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.decoder_refines_first_fixed_stream_step_without_host_calls \
     --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_symbols_invocation \
     --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_fixed_symbols_invocation \
     --show ZipGraceChecksumBlock.FixedDecoderIntoRefill.stack_at_first_fixed_call \
@@ -3102,4 +3108,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedDecoderIntoRefill.stack_at_first_fixed_call \
     --show ZipGraceChecksumBlock.FixedDecoderIntoRefill.bits_at_first_fixed_call \
     --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.decoder_runs_first_fixed_symbols_without_host_calls \
+    --show ZipGraceChecksumBlock.DynamicSymbolsBlockDispatch.dispatches_symbols_terminal \
+    --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.decoder_dispatches_first_fixed_block_without_host_calls \
+    --show ZipGraceChecksumBlock.CodedSymbolsStream.coded_dispatch_refines_stream \
+    --show ZipGraceChecksumBlock.CodedSymbolsStream.fixed_dispatch_refines_stream \
+    --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.decoder_refines_first_fixed_stream_step_without_host_calls \
     "$ANTT_CACHE_DIR"

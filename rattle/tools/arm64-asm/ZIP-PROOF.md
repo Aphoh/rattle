@@ -3692,3 +3692,22 @@ the fixed call retains the input and output window's bytes when both
 ranges lie below the constructor stack region and are separate from the
 table pair. Cache hits, processing the caller's returned result, arbitrary
 block sequences and whole-process thread exclusion remain open.
+
+## Match the first fixed block against the shared stream contract
+
+The fixed decoder now consumes the complete native symbol-loop result
+with the same linked dispatch proof as the dynamic decoder. For a
+successful block it commits the returned bit reader and output end and
+chooses the next-block or trailer path from the original header bit.
+For malformed input or exhausted output it follows the linked error
+dispatch. A check on the native return derives the caller frame from
+stack restoration and the permissions preserved by the pure segment.
+
+The stream proof uses the existing fixed Huffman alphabets and the common
+Deflate block equation. It relates successful output and reader position,
+malformed-block rejection, and the minimum output capacity to the existing
+stream specification for the input. It takes the checked three-bit header,
+read-only data, live allocation, stack and disjoint input and output
+regions as entry facts. Fixed-cache reuse, deriving the entry facts from
+all preceding blocks and allocator paths, and the whole-process theorem
+remain open.
