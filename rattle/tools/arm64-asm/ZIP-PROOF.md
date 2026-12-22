@@ -2602,3 +2602,21 @@ codec reader invariant as premises. The return theorem applies
 when the fast run exhausts a budget. The fast match and
 terminal branches and the complete block and process
 refinement remain open.
+
+## Fast end-of-block return
+
+The fast path now proves the end-of-block branch from the
+reached fast loop after a run of literals. The proof executes
+the budget guards and wide refill, selects the live direct or
+linked entry, consumes the end symbol, and checks the native
+End packet and both returns. The fast and slow paths share
+the final symbols result copy and epilogue. The resulting
+state is at the block decoder's return address at 0x419b8c.
+
+The codec theorem agrees on the output prefix, the consumed
+end symbol and the reader position. The proof takes the live
+fast and symbols stack contexts, the native tables, the
+output window and the padded input view as premises. The
+fast match and malformed-entry branches, full block loop,
+and whole-process decompression and thread exclusion remain
+open.

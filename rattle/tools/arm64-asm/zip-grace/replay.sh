@@ -99,6 +99,7 @@ printf 'pub mod DynamicMatchBadHistory\npub mod DynamicDistanceRejection\npub mo
 printf 'pub mod DynamicSlowReloop\npub mod DynamicFastEntry\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastLiteral\npub mod DynamicLiteralCodec\npub mod DynamicFastLiteralStream\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastSetup\npub mod DynamicFastLoop\npub mod DynamicFastRun\npub mod DynamicFastCallRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod NativeFastNonliteralGate\npub mod NativeFastEndReply\npub mod NativeFastTerminalCopy\npub mod NativeFastEndReturn\npub mod DynamicFastDispatch\npub mod DynamicFastEnd\npub mod FixedSymbolsFastEndToCaller\npub mod DynamicFastBlockEnd\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastSlowHandoff\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastLinkedTable\npub mod DynamicFastCodecSelection\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastBoundary\npub mod DynamicFastBudgetRun\npub mod DynamicFastProcessPrefix\npub mod NativeFastLiteralSubtable\npub mod DynamicFastLinkedSelect\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -223,6 +224,20 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastWorkLiteral.selects_guarded_fast_work_entry \
+    --show ZipGraceChecksumBlock.NativeFastNonliteralGate.skips_fast_literal \
+    --show ZipGraceChecksumBlock.NativeFastNonliteralGate.chooses_fast_end_or_length \
+    --show ZipGraceChecksumBlock.NativeFastEndReply.stages_fast_end_reply \
+    --show ZipGraceChecksumBlock.NativeFastEndReply.builds_fast_end_reply \
+    --show ZipGraceChecksumBlock.NativeFastTerminalCopy.copies_fast_terminal_packet \
+    --show ZipGraceChecksumBlock.NativeFastEndReturn.returns_fast_end_to_symbols \
+    --show ZipGraceChecksumBlock.DynamicLiteralCodec.dynamic_end_follows_codec \
+    --show ZipGraceChecksumBlock.DynamicFastDispatch.checks_dynamic_fast_dispatch \
+    --show ZipGraceChecksumBlock.DynamicFastEnd.returns_fast_dynamic_end \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndToCaller.returns_selected_symbols_end_to_caller \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastTerminal.selects_fast_symbols_end_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastEndToCaller.returns_fast_end_through_symbols \
+    --show ZipGraceChecksumBlock.DynamicFastBlockEnd.finishes_fast_dynamic_literal_prefix_at_end \
     --show ZipGraceChecksumBlock.DynamicFastRun.runs_fast_dynamic_prefix \
     --show ZipGraceChecksumBlock.DynamicFastCallRun.runs_dynamic_fast_prefix_from_call \
     --show ZipGraceChecksumBlock.DynamicFastSlowHandoff.rejoins_dynamic_slow_after_fast_budget \
@@ -2250,4 +2265,18 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicFastRun.runs_fast_dynamic_prefix \
     --show ZipGraceChecksumBlock.DynamicFastCallRun.runs_dynamic_fast_prefix_from_call \
     --show ZipGraceChecksumBlock.DynamicFastSlowHandoff.rejoins_dynamic_slow_after_fast_budget \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastWorkLiteral.selects_guarded_fast_work_entry \
+    --show ZipGraceChecksumBlock.NativeFastNonliteralGate.skips_fast_literal \
+    --show ZipGraceChecksumBlock.NativeFastNonliteralGate.chooses_fast_end_or_length \
+    --show ZipGraceChecksumBlock.NativeFastEndReply.stages_fast_end_reply \
+    --show ZipGraceChecksumBlock.NativeFastEndReply.builds_fast_end_reply \
+    --show ZipGraceChecksumBlock.NativeFastTerminalCopy.copies_fast_terminal_packet \
+    --show ZipGraceChecksumBlock.NativeFastEndReturn.returns_fast_end_to_symbols \
+    --show ZipGraceChecksumBlock.DynamicLiteralCodec.dynamic_end_follows_codec \
+    --show ZipGraceChecksumBlock.DynamicFastDispatch.checks_dynamic_fast_dispatch \
+    --show ZipGraceChecksumBlock.DynamicFastEnd.returns_fast_dynamic_end \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndToCaller.returns_selected_symbols_end_to_caller \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastTerminal.selects_fast_symbols_end_result \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastEndToCaller.returns_fast_end_through_symbols \
+    --show ZipGraceChecksumBlock.DynamicFastBlockEnd.finishes_fast_dynamic_literal_prefix_at_end \
     "$ANTT_CACHE_DIR"
