@@ -227,6 +227,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-dynamic-stream
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-fixed-stream-step.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-fixed-cold-transition.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-fixed-decoder-invariant.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-cache-miss-stream-steps.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -334,6 +335,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicStreamTransition.native_dynamic_result_is_stream_transition_after_prefix \
+    --show ZipGraceChecksumBlock.ColdDynamicTransition.cold_dynamic_transition_preserves_empty_fixed_cache \
+    --show ZipGraceChecksumBlock.FirstColdCacheStep.first_fixed_cache_miss_is_native_stream_step \
+    --show ZipGraceChecksumBlock.FirstColdCacheStep.first_dynamic_cache_miss_is_native_stream_step \
     --show ZipGraceChecksumBlock.ColdFixedTransition.first_fixed_refill_restores_decoder_with_empty_dynamic \
     --show ZipGraceChecksumBlock.ColdFixedTransition.cold_fixed_transition_preserves_empty_dynamic_cache \
     --show ZipGraceChecksumBlock.NativeDecoderStream.continues_native_stream_after_header_with_trace \
@@ -3509,4 +3514,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.ColdFixedTransition.cold_fixed_block_is_native_stream_transition \
     --show ZipGraceChecksumBlock.ColdFixedTransition.first_fixed_refill_restores_decoder_with_empty_dynamic \
     --show ZipGraceChecksumBlock.ColdFixedTransition.cold_fixed_transition_preserves_empty_dynamic_cache \
+    --show ZipGraceChecksumBlock.DynamicStreamTransition.native_dynamic_result_is_stream_transition_after_prefix \
+    --show ZipGraceChecksumBlock.ColdDynamicTransition.cold_dynamic_transition_preserves_empty_fixed_cache \
+    --show ZipGraceChecksumBlock.FirstColdCacheStep.first_fixed_cache_miss_is_native_stream_step \
+    --show ZipGraceChecksumBlock.FirstColdCacheStep.first_dynamic_cache_miss_is_native_stream_step \
     "$ANTT_CACHE_DIR"

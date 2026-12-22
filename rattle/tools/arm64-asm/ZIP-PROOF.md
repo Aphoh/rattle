@@ -4020,3 +4020,9 @@ The named replay uses AnTT’s content-hash display for proof terms. Both kernel
 The first fixed symbols call now retains the caller local words, and the nonfinal commit carries its actual memory effects into the following header proof. From a parsed header with an empty dynamic slot, a fixed miss with the stated allocator and buffer premises supplies the complete native stream transition. On a nonfinal success the next parsed header has the fixed cache table, the empty dynamic slot, the caller words, the guarded stack, linked constants, and the output and input bounds. Final success and native failures use the same transition proof as cached fixed blocks.
 
 A fixed miss after a live dynamic cache still needs the active allocator route and preservation of that dynamic table. The warm arena and queued segment are explicit premises of the certified first-allocation path.
+
+#### Prove either first cache miss from the parsed header
+
+The first dynamic miss now supplies the complete native stream transition when the fixed cache is empty. It keeps the inactive slot and guarded frame through the actual table installation, HCLEN path, and linked symbols return. The native transition carries the exact installed table through the next parsed header on a nonfinal success. The warm dynamic path uses the same transition proof.
+
+Both first-miss theorems start at the parsed native header. Each derives the matching allocator, MIR-encoded table return, decoder outcome, and subsequent ready state under the checked warm arena, queued segment, and layout premises. Each segment carries proofs of no clone attempts. A second cache miss with a live inactive table and the runtime derivation of first and later allocator states remain open.
