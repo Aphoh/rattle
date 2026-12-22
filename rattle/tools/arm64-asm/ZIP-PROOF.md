@@ -3636,3 +3636,21 @@ This theorem covers the admitted sequence of wide fixed literals and its end
 marker. The common symbol loop already accounts for matches and rejection on
 the dynamic route. Reusing it with the wider fixed alphabets and carrying
 all caller resources across block types remain open.
+
+## Reuse the next header proof after a stored block
+
+The native wide and short header readers now start from the same entry
+condition after a coded block or a stored block. The stored backedge supplies
+the zero reservoir, committed byte cursor, and output length. Both refill
+routes use that state to read the next header, with the short route also
+covering truncation.
+
+The checked native LEN/NLEN comparison returns either the valid pair or
+the stored error branch with an exact whole-stream rejection equation.
+The stored input, stack and disjointness facts at those entry points
+remain premises.
+
+Native paired table preservation now takes the physical 288-slot bounds.
+The dynamic construction still takes the dynamic header's limits. The
+wider preservation theorem is available to the fixed symbol proof once
+its native table state has been connected.

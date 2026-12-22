@@ -187,6 +187,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-reject-coded-trailer.patch
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-rejected-input-exit.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-and-dynamic-stream-steps.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-literal-stream-step.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-common-header-and-stored-rejection.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -294,6 +295,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DecoderHeaderEntry.stored_block_reenters_header \
+    --show ZipGraceChecksumBlock.DecoderNextWideHeader.next_wide_header_from_entry \
+    --show ZipGraceChecksumBlock.DecoderNextShortHeader.next_short_header_from_entry \
+    --show ZipGraceChecksumBlock.StoredHeaderContinuation.reads_wide_header_after_stored_block \
+    --show ZipGraceChecksumBlock.StoredHeaderContinuation.reads_short_header_after_stored_block \
+    --show ZipGraceChecksumBlock.StoredLengthStream.native_stored_complement_agrees_with_stream \
+    --show ZipGraceChecksumBlock.DynamicSymbolsRefillEntry.keeps_linked_native_tables \
     --show ZipGraceChecksumBlock.DecoderStreamBounds.successful_decode_replays_with_enough_fuel \
     --show ZipGraceChecksumBlock.FixedLiteralStream.returned_fixed_literals_match_stream_block \
     --show ZipGraceChecksumBlock.FixedLiteralStream.committed_fixed_literals_refine_stream_step \
@@ -3061,4 +3069,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecoderStreamBounds.successful_decode_replays_with_enough_fuel \
     --show ZipGraceChecksumBlock.FixedLiteralStream.returned_fixed_literals_match_stream_block \
     --show ZipGraceChecksumBlock.FixedLiteralStream.committed_fixed_literals_refine_stream_step \
+    --show ZipGraceChecksumBlock.DecoderHeaderEntry.stored_block_reenters_header \
+    --show ZipGraceChecksumBlock.DecoderNextWideHeader.next_wide_header_from_entry \
+    --show ZipGraceChecksumBlock.DecoderNextShortHeader.next_short_header_from_entry \
+    --show ZipGraceChecksumBlock.StoredHeaderContinuation.reads_wide_header_after_stored_block \
+    --show ZipGraceChecksumBlock.StoredHeaderContinuation.reads_short_header_after_stored_block \
+    --show ZipGraceChecksumBlock.StoredLengthStream.native_stored_complement_agrees_with_stream \
+    --show ZipGraceChecksumBlock.DynamicSymbolsRefillEntry.keeps_linked_native_tables \
     "$ANTT_CACHE_DIR"
