@@ -153,6 +153,7 @@ printf 'pub mod DynamicHclenHistogramReturn\n' >> rattle/tools/arm64-asm/proofs/
 printf 'pub mod DynamicTripleShortCall\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-short-refill-shared-computation.patch"
 printf 'pub mod FillLastCore\npub mod FillLastScratchInput\npub mod FillLastScratchSetup\npub mod DynamicTripleFillLastEntry\npub mod DynamicTripleFillLastReturn\npub mod DynamicTripleFillLastFull\npub mod DynamicTripleShortNative\npub mod DynamicTripleShortDecision\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicTripleFrame\npub mod DynamicTripleMixedRefill\npub mod DynamicTriplesMixedLoop\npub mod DynamicHclenWidthHeader\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -260,6 +261,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicHclenShortBacking.exact_hclen_wire_suffix \
+    --show ZipGraceChecksumBlock.DynamicTripleWideRefill.wide_triple_refill_with_effects \
+    --show ZipGraceChecksumBlock.DynamicTriplesIndexedIteration.advances_hclen_iteration_with_effects \
+    --show ZipGraceChecksumBlock.DynamicTripleMixedRefill.refills_hclen_width_from_wire \
+    --show ZipGraceChecksumBlock.DynamicTriplesMixedLoop.finishes_hclen_widths_from_wire \
+    --show ZipGraceChecksumBlock.DynamicTriplesMixedLoop.initializes_and_reads_hclen_widths \
+    --show ZipGraceChecksumBlock.DynamicHclenWidthHeader.reads_hclen_widths_through_constructor \
     --show ZipGraceChecksumBlock.DynamicLengthShortRefillRepeat.finish_short_scratch_zeroing \
     --show ZipGraceChecksumBlock.FillLastScratchSetup.prepares_fill_last_copy \
     --show ZipGraceChecksumBlock.FillLastScratchInput.initializes_fill_last_from_scratch \
@@ -2653,4 +2661,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicTripleShortNative.runs_triple_short_refill \
     --show ZipGraceChecksumBlock.DynamicTripleShortDecision.rejects_truncated_hclen_width \
     --show ZipGraceChecksumBlock.DynamicTripleShortDecision.decides_hclen_short_width \
+    --show ZipGraceChecksumBlock.DynamicHclenShortBacking.exact_hclen_wire_suffix \
+    --show ZipGraceChecksumBlock.DynamicTripleWideRefill.wide_triple_refill_with_effects \
+    --show ZipGraceChecksumBlock.DynamicTriplesIndexedIteration.advances_hclen_iteration_with_effects \
+    --show ZipGraceChecksumBlock.DynamicTripleMixedRefill.refills_hclen_width_from_wire \
+    --show ZipGraceChecksumBlock.DynamicTriplesMixedLoop.finishes_hclen_widths_from_wire \
+    --show ZipGraceChecksumBlock.DynamicTriplesMixedLoop.initializes_and_reads_hclen_widths \
+    --show ZipGraceChecksumBlock.DynamicHclenWidthHeader.reads_hclen_widths_through_constructor \
     "$ANTT_CACHE_DIR"

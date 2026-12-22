@@ -3077,3 +3077,19 @@ suffix and stack reservation as premises. The full width-loop induction still
 needs to derive those premises for each refill and pass the completed header
 to the constructor. Runtime, whole-stream and process-wide thread obligations
 remain open.
+
+## Complete HCLEN width loop and constructor
+
+From the native header state at `0x41a388`, the proof runs initialization and
+all HCLEN widths. It derives each refill from the reached cursor and readable
+wire allocation, taking the linked wide or short branch. The induction
+carries the reader position, three-bit bound, and saved caller state. On
+success it passes the actual native width array into `Code::set` and carries
+the literal and distance counts and the saved reader to the table-fill call.
+It also checks that exhausted widths or an incomplete canonical code reach
+the header-failure tag and agree with the existing codec.
+
+The statement starts after the 14 count-field bits have been read. It assumes
+the reached wire allocation, stack reserve and writable code object. Joining
+those facts to the earlier block tag and allocator, and joining the table-fill
+call to the later stream and process proof, remain open.
