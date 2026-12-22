@@ -2957,3 +2957,11 @@ The symbols loop now uses the same return proof for both linked callers. The dyn
 The accepted native table fills now compose with that actual call. The proof obtains the literal/length and distance table witnesses from the executed constructors, preserves the live input and output backing, and uses those witnesses in the loop. This theorem starts with the state at the accepted constructor call and the established code lengths, bit-reader state, and frame and buffer backing. It covers end of block, codec rejection, and insufficient output capacity from that state. The native block dispatcher still needs to establish these premises from the dynamic header and consume the returned result.
 
 The integrated receipt records 228 distinct audited results with no axioms. Both AnTT kernels replay against the same fixed ELF hash listed above. The existing standalone short-refill and mixed Linux receipts are preserved.
+
+### Accepted and rejected table guards at the native code return
+
+One theorem now starts at the linked distance `Code::set` return with both native code measurements. It checks the literal/length and distance format guards against the codec decisions. The accepted branch runs the native table fills and linked symbols loop. A rejected table reaches the decoder's invalid-block branch at `0x41b778`. The guard instructions preserve memory, the live stack and reader backing, and the output window that relates the loop result to the starting state. The same composed trace can run with an empty host-call relation.
+
+The premises include the measured code lengths and caller frame, saved reader slots, and bounds and backing for the input and output. The dynamic header before the code return still needs to establish those premises. The outer block dispatcher still needs to consume a successful or failed symbols reply. This proof covers the guard-through-symbols span for the pinned ELF.
+
+The integrated replay audits 231 distinct results with no axioms in both AnTT kernels. The standalone short-refill and mixed Linux receipts still apply to the same ELF hash.
