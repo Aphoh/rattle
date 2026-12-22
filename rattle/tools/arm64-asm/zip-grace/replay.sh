@@ -233,6 +233,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-mapping-and-next-pa
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-geometry-and-reset.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-queue-and-attach-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-owned-mir-table-return.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-later-cache-native-stream-transitions.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -346,6 +347,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.keeps_decoder_cache_across_medium_allocation \
+    --show ZipGraceChecksumBlock.ColdDynamicRefill.medium_dynamic_refill_runs_shared_stream_step \
+    --show ZipGraceChecksumBlock.ColdFixedStream.medium_fixed_return_runs_shared_stream_step \
+    --show ZipGraceChecksumBlock.ColdDynamicTransition.medium_dynamic_transition_preserves_fixed_cache \
+    --show ZipGraceChecksumBlock.ColdFixedTransition.medium_fixed_transition_preserves_dynamic_cache \
+    --show ZipGraceChecksumBlock.FirstColdCacheStep.fixed_medium_cache_miss_is_native_stream_step \
+    --show ZipGraceChecksumBlock.FirstColdCacheStep.dynamic_medium_cache_miss_is_native_stream_step \
     --show ZipGraceChecksumBlock.MixedWarmSecondConstructorReturn.returns_warm_medium_page_to_refill \
     --show ZipGraceChecksumBlock.MixedWarmTableBlockReturn.warm_medium_table_block_returns_and_is_saved \
     --show ZipGraceChecksumBlock.MixedWarmSecondTableFlow.returns_warm_medium_table \
@@ -3601,4 +3609,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.WarmCacheTableReturn.warm_medium_unlink_returns_mir_encoded_tables \
     --show ZipGraceChecksumBlock.ColdCacheTableReturn.fixed_medium_cache_miss_returns_mir_tables \
     --show ZipGraceChecksumBlock.ColdCacheTableReturn.dynamic_medium_cache_miss_returns_mir_tables \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.keeps_decoder_cache_across_medium_allocation \
+    --show ZipGraceChecksumBlock.ColdDynamicRefill.medium_dynamic_refill_runs_shared_stream_step \
+    --show ZipGraceChecksumBlock.ColdFixedStream.medium_fixed_return_runs_shared_stream_step \
+    --show ZipGraceChecksumBlock.ColdDynamicTransition.medium_dynamic_transition_preserves_fixed_cache \
+    --show ZipGraceChecksumBlock.ColdFixedTransition.medium_fixed_transition_preserves_dynamic_cache \
+    --show ZipGraceChecksumBlock.FirstColdCacheStep.fixed_medium_cache_miss_is_native_stream_step \
+    --show ZipGraceChecksumBlock.FirstColdCacheStep.dynamic_medium_cache_miss_is_native_stream_step \
     "$ANTT_CACHE_DIR"

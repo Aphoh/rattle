@@ -4056,3 +4056,9 @@ The replay also audits the existing x86 `is_executable` theorem after the shared
 The fixed and dynamic cache-miss proofs now use the same implementation for the second or third page. From the parsed header and the recorded allocator entry premises, the linked path unlinks the queued segment, attaches the chosen page, refills and returns an owned block, copies both MIR-encoded tables, and restores the decoder caller. On the third-page path, the occupied descriptors stay intact. The result proves that heap bytes outside the arena, descriptor area, and new table are unchanged. It also carries a no-clone-attempt decoder trace over the covered constructor path.
 
 The earlier live table can share the segment when its bytes are disjoint from the writes recorded by the allocation theorem. The remaining obligations include deriving the queued-page and buffer premises from reached states, installing the new table in the full decoder transition while preserving the other live table, and proving the whole-process result.
+
+#### Continue the block stream with either inactive cache live
+
+The fixed and dynamic miss proofs now extend the shared native allocator and MIR table return through cache installation, block decoding, and the following header. They keep the other cache's pointer and native table contents when the recorded placement facts put its bytes outside the allocator and decoder writes. This applies to the second and third medium pages. On a successful nonfinal transition the following header carries both cache invariants, the linked constants, the guarded frame, and the updated stream bounds.
+
+This is a per-block theorem from a parsed native header and a matching allocation state. The whole-process proof still needs to establish and maintain the allocator entry state from the reached execution, compose the decoder with growth and terminal I/O and cleanup, and exclude thread attempts across the full trace.
