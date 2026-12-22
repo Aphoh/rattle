@@ -178,6 +178,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-block-process.patc
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-next-wide-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-next-short-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-final-cache-release.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-local-release.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -285,6 +286,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedTableReleaseBin.prepares_release_bin_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseOwner.acquires_release_owner_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseLocal.prepares_local_release_after_cache_at \
+    --show ZipGraceChecksumBlock.DynamicFinalCacheRelease.prepares_local_release_after_final_dynamic_block \
     --show ZipGraceChecksumBlock.FixedTableReleaseCache.prepares_release_cache_at \
     --show ZipGraceChecksumBlock.DynamicFinalCacheRelease.prepares_release_after_final_dynamic_block \
     --show ZipGraceChecksumBlock.BlockShortRefillJoin.joins_block_short_refill \
@@ -2964,4 +2969,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicBlockResume.continues_after_nonfinal_dynamic_block \
     --show ZipGraceChecksumBlock.FixedTableReleaseCache.prepares_release_cache_at \
     --show ZipGraceChecksumBlock.DynamicFinalCacheRelease.prepares_release_after_final_dynamic_block \
+    --show ZipGraceChecksumBlock.FixedTableReleaseBin.prepares_release_bin_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseOwner.acquires_release_owner_at \
+    --show ZipGraceChecksumBlock.FixedTableReleaseLocal.prepares_local_release_after_cache_at \
+    --show ZipGraceChecksumBlock.DynamicFinalCacheRelease.prepares_local_release_after_final_dynamic_block \
     "$ANTT_CACHE_DIR"

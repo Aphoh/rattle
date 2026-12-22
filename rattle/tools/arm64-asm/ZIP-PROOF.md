@@ -3503,3 +3503,16 @@ facts at the final native decision. It covers the cache setup
 through (0x41b348) for the dynamic table. The local bin release,
 other allocator outcomes, checksum and process exit still need
 composition for this path.
+
+## Check shared release through the local bin page flag
+
+The fixed and dynamic cache releases now share the same checked
+slab and bin arithmetic, acquire load, owner comparison and page
+flag path. The final dynamic block reaches the first local release
+store at the shared proof boundary. Its output window and the
+native footer stay intact through the selected path.
+
+The reached release theorem takes the documented live bin and TLS
+facts, including ownership and the zero page flag. The heap stores,
+retirement and alternate release paths, checksum and process
+termination still require composition.
