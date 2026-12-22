@@ -274,6 +274,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.HclenLengthCallerBacking.hclen_lengths_keep_saved_header_word \
+    --show ZipGraceChecksumBlock.HclenReachedBlockBacking.hclen_literal_call_keeps_saved_header_word \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_with_fill_window_and_header \
+    --show ZipGraceChecksumBlock.HclenReservedBlockHandoff.runs_dynamic_block_from_reached_hclen_fill_with_window_and_header \
+    --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_tracks_header_and_output \
     --show ZipGraceChecksumBlock.DynamicStreamCodec.deflate_block_stream_equation \
     --show ZipGraceChecksumBlock.DynamicStreamCodec.dynamic_block_stream_equation \
     --show ZipGraceChecksumBlock.DynamicStreamCodec.continues_after_decoded_dynamic_block \
@@ -2861,4 +2866,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicStreamCodec.continues_after_decoded_dynamic_block \
     --show ZipGraceChecksumBlock.DynamicStreamCodec.rejects_stream_after_malformed_dynamic_block \
     --show ZipGraceChecksumBlock.DynamicStreamCodec.saved_dynamic_header_selects_codec_block \
+    --show ZipGraceChecksumBlock.HclenLengthCallerBacking.hclen_lengths_keep_saved_header_word \
+    --show ZipGraceChecksumBlock.HclenReachedBlockBacking.hclen_literal_call_keeps_saved_header_word \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_with_fill_window_and_header \
+    --show ZipGraceChecksumBlock.HclenReservedBlockHandoff.runs_dynamic_block_from_reached_hclen_fill_with_window_and_header \
+    --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_tracks_header_and_output \
     "$ANTT_CACHE_DIR"

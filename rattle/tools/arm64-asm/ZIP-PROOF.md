@@ -3337,3 +3337,15 @@ The general codec equation can also be used for other block types.
 A process proof must still derive preservation of the saved final bit
 at the native decision, recover the loop invariant at the next block
 header, and compose all reachable block, allocator and cleanup paths.
+
+## Preserve the native final bit into the literal-code call
+
+The native refill, header counts, HCLEN widths, length reader and
+literal-code call now carry the saved three-bit block header along
+with the output window. The saved slot changes from caller offset
+440 to callee offset 712 at the literal-code entry. The checked
+memory relation equates the entire word at these slots.
+
+The stream proof needs that word at the final native block decision.
+Code return, table fills and the symbols loop still need to carry
+this slot from the reached literal-code entry through that decision.
