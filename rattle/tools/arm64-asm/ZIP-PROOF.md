@@ -2981,3 +2981,11 @@ One checked native execution now joins the guard, table fills, symbols loop, cal
 The caller stack backing at the symbols return follows from the saved stack pointer and the absence of any permission change along the checked host-free trace. The latter is a reusable consequence of the AArch64 instruction model's permission theorem. The starting decoder frame, measured codes, reader and buffer backing still have to come from the preceding native header. A whole-stream theorem must relate the saved final bit to that header, carry the remaining runtime state across every branch, and close the launch-to-exit and thread-exclusion obligations.
 
 The integrated replay audits 239 distinct results with no axioms in both AnTT kernels for the same ELF.
+
+### Both decoded alphabets from the native histogram
+
+The same theorem now starts with a completed native length histogram and checks all 15 cumulative bins, the sorted-code capacity branch, and the appropriate linked `Code::set` return for the literal/length or distance alphabet. It derives that the cumulative writes leave the copied lengths and stored count intact. The sort and return use the existing codec measurements, canonical-code proofs, and saved-register checks.
+
+This theorem takes the completed histogram, copied bytes and count, reverse-table backing, and saved frame as premises. Earlier header and copy code still needs to establish those facts at each call. The previous proof uses the reached distance-code return to run the native table guards, fills, symbols loop, and block dispatch.
+
+The integrated replay audits 241 distinct results with no axioms in both AnTT kernels for the same ELF.
