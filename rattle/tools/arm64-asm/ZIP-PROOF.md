@@ -2794,3 +2794,19 @@ It carries the accumulated codec prefix across the actual unchanged
 output window and reaches the root lookup with the full reader
 invariant. This proof takes reached frame and buffer premises.
 The repeated slow and fast symbol loop and whole program remain open.
+
+## Slow dynamic end and malformed main entries
+
+After either linked refill, the native slow Huffman dispatch now returns
+end-of-block with the codec's unread suffix, exact returned reader fields and
+unchanged decoded output. It reuses the shared end-of-block theorem for the
+codec and the linked symbols return convention.
+
+The native short-count return is tied to true EOF. The shared codec rejects
+a truncated literal, end marker, or match length field at the same bit
+position. A separate result follows the actual reserved-or-missing main
+entry to reason byte 0 and checks codec rejection.
+
+These results take the reached caller state, table backing and buffered
+reader facts from the common refill contract. Composition of successful slow literal and
+match continuations into a repeated symbols loop is open, as is end-to-end composition.

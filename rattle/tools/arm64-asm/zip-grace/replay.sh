@@ -108,6 +108,7 @@ printf 'pub mod DynamicFastLoopAfterMatch\npub mod DynamicFastMatchLoopStep\npub
 printf 'pub mod DynamicFastContinuation\npub mod DynamicFastFromMore\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicRefillAfterFast\npub mod DynamicFastRefillRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod SymbolsRefillRepeat\npub mod SymbolsFillLastSetup\npub mod SymbolsFillLastInit\npub mod SymbolsFillLastReturn\npub mod SymbolsFillLastFull\npub mod SymbolsFillLastCallsite\npub mod DynamicRefilledSymbols\npub mod DynamicReadAfterFast\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicSlowBlockEnd\npub mod DynamicSlowShortage\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastMatchLength\npub mod NativeFastDistanceSymbol\npub mod NativeFastMatchDistance\npub mod DynamicFastMatchNumbers\npub mod NativeFastMatchHistory\npub mod NativeFastDistanceConsume\npub mod NativeFastMatchPreload\npub mod DynamicFastMatchOutput\npub mod NativeFastCopySites\npub mod NativeFastCopyChunk\npub mod NativeFastBulkDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastTerminalReturn\npub mod NativeFastErrorReply\npub mod NativeFastErrorReturn\npub mod FixedSymbolsFastErrorToCaller\npub mod FixedSymbolsFastOuterContext\npub mod DynamicFastNonliteral\npub mod DynamicFastMainReject\npub mod NativeFastDistanceRoot\npub mod NativeFastDistanceLinked\npub mod DynamicFastDistance\npub mod DynamicFastMatchDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastNonliteralGate\npub mod NativeFastEndReply\npub mod NativeFastTerminalCopy\npub mod NativeFastEndReturn\npub mod DynamicFastDispatch\npub mod DynamicFastEnd\npub mod FixedSymbolsFastEndToCaller\npub mod DynamicFastBlockEnd\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -235,6 +236,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicLiteralReturn.returns_from_dynamic_reserved_entry \
+    --show ZipGraceChecksumBlock.DynamicSlowBlockEnd.finishes_refilled_dynamic_end \
+    --show ZipGraceChecksumBlock.DynamicSlowShortage.main_entry_shortage_follows_codec \
+    --show ZipGraceChecksumBlock.DynamicSlowShortage.rejects_refilled_dynamic_main_shortage \
+    --show ZipGraceChecksumBlock.DynamicSlowShortage.rejects_refilled_dynamic_unused_entry \
     --show ZipGraceChecksumBlock.SymbolsFillLastFull.fill_last \
     --show ZipGraceChecksumBlock.SymbolsFillLastCallsite.runs_symbols_short_refill \
     --show ZipGraceChecksumBlock.DynamicLengthShortMath.refines_short_reader_values \
@@ -2456,4 +2462,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicRefilledSymbols.reads_short_dynamic_symbols \
     --show ZipGraceChecksumBlock.DynamicRefilledSymbols.reads_selected_dynamic_symbols \
     --show ZipGraceChecksumBlock.DynamicReadAfterFast.reads_dynamic_symbols_after_fast_gate \
+    --show ZipGraceChecksumBlock.DynamicLiteralReturn.returns_from_dynamic_reserved_entry \
+    --show ZipGraceChecksumBlock.DynamicSlowBlockEnd.finishes_refilled_dynamic_end \
+    --show ZipGraceChecksumBlock.DynamicSlowShortage.main_entry_shortage_follows_codec \
+    --show ZipGraceChecksumBlock.DynamicSlowShortage.rejects_refilled_dynamic_main_shortage \
+    --show ZipGraceChecksumBlock.DynamicSlowShortage.rejects_refilled_dynamic_unused_entry \
     "$ANTT_CACHE_DIR"
