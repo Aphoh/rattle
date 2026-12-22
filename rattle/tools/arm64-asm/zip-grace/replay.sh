@@ -174,6 +174,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-stream-step.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-caller-memory.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-cached-block.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-allocated-block.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-block-process.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -281,6 +282,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicBlockProcess.lifts_linked_dynamic_stream_step \
+    --show ZipGraceChecksumBlock.DynamicBlockProcess.appends_linked_dynamic_stream_step \
+    --show ZipGraceChecksumBlock.DynamicBlockProcess.linked_dynamic_stream_step_prefix_has_no_syscalls \
+    --show ZipGraceChecksumBlock.DynamicBlockProcess.lifts_dynamic_dispatch_through_stream_step \
     --show ZipGraceChecksumBlock.DynamicAllocatedHeader.enters_dynamic_header_after_allocation_with_effect \
     --show ZipGraceChecksumBlock.DynamicMissHeaderFrame.restores_header_and_prefix_after_dynamic_allocation \
     --show ZipGraceChecksumBlock.DynamicHeapHeaderHandoff.starts_header_after_dynamic_heap_return_with_effect \
@@ -2932,4 +2937,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicMissHeaderFrame.restores_header_and_prefix_after_dynamic_allocation \
     --show ZipGraceChecksumBlock.DynamicHeapHeaderHandoff.starts_header_after_dynamic_heap_return_with_effect \
     --show ZipGraceChecksumBlock.DynamicAllocatedBlock.allocated_dynamic_block_refines_stream_step \
+    --show ZipGraceChecksumBlock.DynamicBlockProcess.lifts_linked_dynamic_stream_step \
+    --show ZipGraceChecksumBlock.DynamicBlockProcess.appends_linked_dynamic_stream_step \
+    --show ZipGraceChecksumBlock.DynamicBlockProcess.linked_dynamic_stream_step_prefix_has_no_syscalls \
+    --show ZipGraceChecksumBlock.DynamicBlockProcess.lifts_dynamic_dispatch_through_stream_step \
     "$ANTT_CACHE_DIR"

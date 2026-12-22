@@ -3441,3 +3441,16 @@ still has to establish the required wire, output window, and
 guard facts at that return. The recursive stream, cleanup, and
 process-wide thread exclusion are separate open parts of the
 fixed ELF goal.
+
+## Check process behavior during one dynamic block
+
+Both refill routes carry the actual running status on length-reader
+rejection. The block theorem now lifts success, malformed input,
+and insufficient output to a single-thread Linux process trace with
+no clone attempts. It can append to an already checked process
+prefix or lift a preceding host-free dispatch. Every native CPU
+prefix up to the checked block trace length remains host-free.
+
+This covers the block and its host-free dispatch under the recorded
+entry assumptions. Whole-process exclusion still needs the reachable
+allocator choices, all loop iterations, terminal paths, and cleanup.
