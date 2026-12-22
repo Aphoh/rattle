@@ -102,7 +102,12 @@ pub record tables-Tables : Type 0 where
 stage("common-runs", "Rattle.common.specs", {
     "Rattle.common.types": "../common-code-types",
     "Rattle.lemmas.specs": "../lemmas",
-}, common / "specs", ["Runs.antt", "Codes.antt"], "pub mod Runs\npub mod Codes\n")
+    "Rattle.format.specs": "../format",
+}, common / "specs", ["Runs.antt", "Codes.antt"], "pub mod Runs\npub mod Codes\npub mod Lemmas\n")
+stream = dest / "common-runs/src"
+(stream / "Lemmas").mkdir(exist_ok=True)
+write(stream / "Lemmas.antt", "pub mod Stream\n")
+write(stream / "Lemmas/Stream.antt", (common / "specs/Lemmas/Stream.antt").read_text(encoding="utf-8"))
 mounts = {
     "Rattle.common.specs": "../common-runs",
     "Rattle.common.types": "../common-code-types",

@@ -91,6 +91,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-symbols-abi-and-dyn
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-literal-root-lookup.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-symbol-step.patch"
 printf 'pub mod CodecEntryFields\npub mod CodecTableLookup\npub mod DynamicDistanceLookup\npub mod DynamicMatchNumbers\npub mod DynamicMatchOutput\npub mod DynamicMatchStart\npub mod DynamicMatchToCopy\npub mod DynamicNearMatch\npub mod NativeDistanceSubtable\npub mod SymbolsNearOutput\npub mod SymbolsNearResume\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicMatchStream\npub mod DynamicNearStream\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeLiteralSubtable\npub mod DynamicLiteralLookup\npub mod DynamicLiteralCount\npub mod DynamicLiteralStep\npub mod DynamicLiteralMirArithmetic\npub mod DynamicLiteralMirRequest\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicLiteralStore\npub mod DynamicLiteralWriteStep\npub mod DynamicLiteralStream\npub mod DynamicLiteralFrame\npub mod DynamicLiteralReturn\npub mod DynamicShortExhaustion\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -212,6 +213,8 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicMatchStream.dynamic_match_follows_codec \
+    --show ZipGraceChecksumBlock.DynamicNearStream.decodes_dynamic_near_from_root \
     --show ZipGraceChecksumBlock.FixedDecoderDistanceSelect.tests_distance_root_kind \
     --show ZipGraceChecksumBlock.NativeDistanceSubtable.loads_linked_distance_subtable \
     --show ZipGraceChecksumBlock.DynamicDistanceLookup.checks_dynamic_distance_lookup \
@@ -2103,4 +2106,6 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedDecoderMatchRepeat.resumes_first_fixed_repeat \
     --show ZipGraceChecksumBlock.SymbolsNearOutput.near_match_writes_codec_copy \
     --show ZipGraceChecksumBlock.DynamicNearMatch.copies_dynamic_near_from_root \
+    --show ZipGraceChecksumBlock.DynamicMatchStream.dynamic_match_follows_codec \
+    --show ZipGraceChecksumBlock.DynamicNearStream.decodes_dynamic_near_from_root \
     "$ANTT_CACHE_DIR"

@@ -2380,3 +2380,19 @@ and bit bounds as premises. It still needs the shared bit-stream
 interpretation of the two numeric fields. The far-copy and short-slack
 paths, error paths, successor dispatch, and whole decoder invariant
 remain open.
+
+## Dynamic near backreferences and the codec stream
+
+The near-copy theorem now applies the pinned codec's own length and
+distance stream lemmas to the two entries selected by native code.
+It relates the native numeric values to the input bits, advances the
+codec to the exact next bit position, and returns a `Buffered` witness
+over the reached machine reservoir and count. The updated output prefix
+is the next output in the codec's continuation. The proof uses the
+initial stream/reader agreement and the same near-copy backing,
+disjointness, and slack premises as the preceding theorem.
+
+The stream transition is independent of the physical copy method.
+The far-copy and short-slack loops can reuse it once their native effects
+are checked. This does not yet prove continuation through the next
+dispatch or the full decoder loop.
