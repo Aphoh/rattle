@@ -4319,3 +4319,19 @@ from reservation ownership to the simulation's sharing witness.
 This connects the reached whole-mapping unmap reply to one process
 step. The shared simulation still needs a Grace instance of the
 strengthened sharing laws and a dispatcher that selects the handler.
+
+### Tie the native table constructor to its original MIR unit
+
+The two complete MIR units select the same function that the table
+checker quoted from the compiler dump. Kernel reduction checks all
+function fields and the three relevant layouts using the linked type
+declarations. At a valid call, the actual MIR entry performs its frame
+and table reservations and yields the existing verified table value.
+
+A fixed-length symbolic runner can verify a fragment whose final PC is
+an arbitrary saved address. The native constructor's epilogue and
+return proof use that runner. The two original call sites use the same
+proof instantiated with their saved return addresses. The native proof
+still takes frame and output-placement premises. The reusable function
+certificate must discharge those through the calling convention and
+replay after a code-layout change.
