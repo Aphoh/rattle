@@ -144,6 +144,8 @@ printf 'pub mod DynamicSymbolsBlockDispatch\n' >> rattle/tools/arm64-asm/proofs/
 printf 'pub mod PureCallPermissions\npub mod DynamicCodeBlockNative\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedHistogramReturn\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DecodedSliceReturn\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-paired-decoded-code-measurements.patch"
+printf 'pub mod DecodedSlicePair\npub mod DecodedSliceBlock\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -251,6 +253,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_fill_measurements \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_fill_order \
+    --show ZipGraceChecksumBlock.DecodedSlicePair.returns_both_decoded_code_slices \
+    --show ZipGraceChecksumBlock.DecodedSliceBlock.runs_dynamic_block_from_literal_code_call_without_host_calls \
     --show ZipGraceChecksumBlock.DecodedCodeListingEntry.reaches_decoded_histogram_from_copied_slice_with_effects \
     --show ZipGraceChecksumBlock.DecodedHistogramLoop.finishes_decoded_histogram_with_effects \
     --show ZipGraceChecksumBlock.DecodedSliceReturn.returns_decoded_code_from_slice_call \
@@ -2568,4 +2574,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecodedCodeListingEntry.reaches_decoded_histogram_from_copied_slice_with_effects \
     --show ZipGraceChecksumBlock.DecodedHistogramLoop.finishes_decoded_histogram_with_effects \
     --show ZipGraceChecksumBlock.DecodedSliceReturn.returns_decoded_code_from_slice_call \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_fill_measurements \
+    --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_fill_order \
+    --show ZipGraceChecksumBlock.DecodedSlicePair.returns_both_decoded_code_slices \
+    --show ZipGraceChecksumBlock.DecodedSliceBlock.runs_dynamic_block_from_literal_code_call_without_host_calls \
     "$ANTT_CACHE_DIR"

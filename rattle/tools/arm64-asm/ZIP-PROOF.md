@@ -2997,3 +2997,11 @@ The complete native constructor now starts at `0x41f4c8` and checks copying the 
 The admitted entry includes the frame, readable source bytes and their bounds, backed code storage and the linked argument values. The caller still has to derive this entry evidence twice from the dynamic header, preserve the first constructor's measurements across the second call, and supply both results and the reader to the already-checked table guards and symbols loop.
 
 The integrated replay audits 244 distinct results with no axioms in both AnTT kernels on the same pinned ELF.
+
+### From the first decoded alphabet call through the native block
+
+The linked literal/length call now returns to the actual distance call, using the saved slice address, length and object pointer from the reached frame. The distance call preserves the first object's measured and sorted fields. The composed trace carries the caller's saved reader, buffer backing, and object permissions into the native table guards and symbols decoder. It reaches the next-block or trailer branch on End and the shared error branch on malformed input or insufficient output capacity.
+
+The proof starts at the first linked `Code::set` entry and checks the native span without host calls. Its premises include decoded length lists and readable slices, the live stack and table object, the original payload and window backing, and the reader's relationship to the input. The preceding dynamic-header proof still needs to supply those premises and connect the saved final bit to that header.
+
+The integrated replay audits 248 distinct results with no axioms in both AnTT kernels on the pinned ELF.
