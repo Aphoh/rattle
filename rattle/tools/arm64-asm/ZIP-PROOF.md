@@ -3670,3 +3670,25 @@ physical layout bound. The fixed specialization now uses its actual
 root load take the existing allocation, read-only data and stack facts.
 Lifting the rest of the slow and fast symbol loop to the fixed alphabet
 and proving its entry facts on every reachable path remain open.
+
+## Run both native Huffman alphabets through the shared symbol loop
+
+The fixed and dynamic callers use the same checked slow and fast symbol
+loop. The common proof uses the physical 288-slot capacity of each
+compiled code table. Dynamic header parsing retains its format bounds.
+The linked dispatch still rejects reserved literal, length and distance
+codes before reading the extra-bit arrays.
+
+The fixed entry theorem starts at the native table constructor at
+`0x419798`. It carries the original codec buffer and window through
+cache installation and the actual fixed call at `0x41e3e0`. It uses
+the same symbol-loop termination and outcome proof as the dynamic caller.
+The result covers end of block, malformed input and output exhaustion
+at the native caller return. This segment executes without a host call.
+
+The theorem takes the existing table allocation, read-only data, stack,
+buffer, and loop backing premises at constructor entry. It proves that
+the fixed call retains the input and output window's bytes when both
+ranges lie below the constructor stack region and are separate from the
+table pair. Cache hits, processing the caller's returned result, arbitrary
+block sequences and whole-process thread exclusion remain open.
