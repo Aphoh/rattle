@@ -3273,3 +3273,21 @@ entry and derives the resources at the length-loop exit itself. The
 proof from the first dynamic header refill still needs to carry those
 resources through the header stages into the fill entry. The allocator
 and stream-level premises recorded above also remain open.
+
+## Carry the dynamic block frame from the first refill
+
+The dynamic block now carries the same caller backing through either
+native refill, the header counts, the width loop and constructor, and
+the length loop. Each stage supplies a checked frame effect. The common
+transfer lemma uses it to retain the saved arguments, table holder, wire
+bytes, code and output backing, read-only tables and guarded stack.
+The native decoder proof then runs from the first refill test to the
+block outcome without a callback supplying resources at a later state.
+Header and length rejection still use the existing codec failure results.
+
+The theorem takes its initial frame and buffer resources at the first
+refill test. The allocator return establishes some of this backing
+through the checked installation path. The remaining work includes
+deriving the rest of the input, output and read-only memory resources
+from earlier reached states, covering the remaining allocator cases,
+and composing the whole stream and cleanup with thread exclusion.

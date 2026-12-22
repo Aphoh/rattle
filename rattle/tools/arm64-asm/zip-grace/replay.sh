@@ -164,6 +164,7 @@ printf 'pub mod HclenReachedBlockBacking\npub mod HclenReservedBlockHandoff\npub
 printf 'pub mod DynamicTablePair\npub mod DynamicTableMissFlow\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicMissHeaderFrame\npub mod DynamicAllocatedStorage\npub mod DynamicHeapHeaderHandoff\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod HclenLengthCallerBacking\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod HclenBlockCallerFrame\npub mod HclenHeaderCallerFrame\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -271,6 +272,14 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.HclenBlockCallerFrame.carries_block_caller_backing \
+    --show ZipGraceChecksumBlock.HclenHeaderCallerFrame.first_dynamic_refill_preserves_block_frame \
+    --show ZipGraceChecksumBlock.HclenHeaderCallerFrame.dynamic_counts_preserve_block_frame \
+    --show ZipGraceChecksumBlock.HclenHeaderCallerFrame.hclen_widths_preserve_block_frame \
+    --show ZipGraceChecksumBlock.ReservedCodeSetStack.carries_guarded_stack_reserve \
+    --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_after_resolved_header_with_caller \
+    --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_with_caller \
+    --show ZipGraceChecksumBlock.DynamicTripleFrame.then_triple_frame \
     --show ZipGraceChecksumBlock.DynamicHclenLoopFrame.kept_hclen_table_holder \
     --show ZipGraceChecksumBlock.DynamicHclenReservedEntry.reaches_literal_code_entry_with_reserved_frame \
     --show ZipGraceChecksumBlock.HclenLengthCallerBacking.hclen_lengths_preserve_block_caller \
@@ -2812,4 +2821,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_from_guarded_hclen_fill_with_frames \
     --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_with_fill_caller_backing \
     --show ZipGraceChecksumBlock.HclenReservedBlockHandoff.runs_dynamic_block_from_reached_hclen_fill \
+    --show ZipGraceChecksumBlock.HclenBlockCallerFrame.carries_block_caller_backing \
+    --show ZipGraceChecksumBlock.HclenHeaderCallerFrame.first_dynamic_refill_preserves_block_frame \
+    --show ZipGraceChecksumBlock.HclenHeaderCallerFrame.dynamic_counts_preserve_block_frame \
+    --show ZipGraceChecksumBlock.HclenHeaderCallerFrame.hclen_widths_preserve_block_frame \
+    --show ZipGraceChecksumBlock.ReservedCodeSetStack.carries_guarded_stack_reserve \
+    --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_after_resolved_header_with_caller \
+    --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_with_caller \
+    --show ZipGraceChecksumBlock.DynamicTripleFrame.then_triple_frame \
     "$ANTT_CACHE_DIR"
