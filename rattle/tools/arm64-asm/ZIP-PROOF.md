@@ -2563,3 +2563,23 @@ proofs. Its witness lacks raw thread-creation requests because its
 instructions are handled without syscalls. The whole-process
 thread exclusion and the complete decompression refinement are
 separate open theorems.
+
+## Fast direct and linked literal loop
+
+The fast Huffman lookup now uses the live table ownership proof
+for both the cached direct entry and the four-byte linked entry.
+It reuses the slow decoder's table slot calculation and the
+shared codec lookup theorem. Both cases join the same native
+byte store, input reader update and next root preload. The proof
+relates the emitted byte and updated input position to the shared
+codec and rebuilds the native loop invariant.
+
+The prefix theorem follows consecutive literals through either
+lookup path. It stops at the fast loop header when the input
+or output budget is exhausted or the decoded entry is outside
+the literal range. It takes a live stack, input, window and
+dynamic table state, the corresponding padded codec input
+view, and the existing fast caller context as premises. Fast
+match and end-of-block branches, return to the surrounding
+slow loop, and whole-process decompression and thread exclusion
+remain open.
