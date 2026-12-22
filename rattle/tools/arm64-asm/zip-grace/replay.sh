@@ -239,6 +239,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-warm-placement-and-occupie
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-occupied-page-search.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-live-page-extension.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-linux-unmap-dispatch.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/whole-mapping-evidence.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -333,6 +334,17 @@ jobs=${ANTT_JOBS:-4}
     printf '%s\n' 'pub from Rattle.linux.specs.Lemmas.Executable use is_executable' 'pub from Rattle.linux.specs.Lemmas.Follows.Mapping.Map use provides_mmap' > src/MappingAudit.antt
     antt check -j "$jobs" src/MappingAudit.antt
 )
+(
+    cd rattle/logic/sep
+    printf '%s\n' 'pub mod WholeMappingAudit' >> src/Lib.antt
+    printf '%s\n' 'mod WholeMappingAudit {𝓁} where' \
+        'pub from RattleSep.State.Allocating {𝓁} use allocation_names_whole_mapping' > src/WholeMappingAudit.antt
+    antt check -j "$jobs" src/WholeMappingAudit.antt
+)
+(
+    cd rattle/compiler/backend/passes/common/theory
+    antt check -j "$jobs" src/Proofs/Programs/Theorem.antt
+)
 for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimizer-check zip-native-attempt-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
     zip-process-main-tail-check zip-launch-main-check zip-deterministic-startup-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
@@ -352,6 +364,18 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show RattleThreads.Mapping.rounded_span \
+    --show RattleThreads.Mapping.source_span_in_host \
+    --show RattleThreads.Mapping.logical_bytes_in_host \
+    --show RattleThreads.Proofs.Sharing.Cutting.retires_whole_mapping \
+    --show RattleSep.State.Allocating.allocation_names_whole_mapping \
+    --show RattleMirOptimizer.Proofs.Hiding.Memories.whole_mapping_kept \
+    --show RattleMirOptimizer.Proofs.Programs.Needing.whole_request_too \
+    --show RattleMirOptimizer.Proofs.Programs.Theorem.whole_mapping_as_told \
+    --show RattleMirOptimizer.Proofs.Programs.Theorem.whole_mapping_in_general_at \
+    --show Arm64Refinement.A64PageTests.grace_whole_allocation_spans \
+    --show Arm64Refinement.A64PageTests.grace_whole_source_release \
+    --show Arm64Refinement.A64PageTests.rejects_grace_partial_release \
     --show RattleThreads.Mapping.release_mapping \
     --show RattleThreads.Mapping.retain_mapping \
     --show Mounted_linux.specs.Lemmas.Follows.Mapping.Unmap.provides_munmap \
@@ -3663,4 +3687,16 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show Arm64Refinement.A64MapSim.reached_munmap_reply_at \
     --show Arm64Refinement.A64MapSim.reached_invalid_munmap_at \
     --show Arm64Refinement.A64PageTests.grace_reached_unmap_rounds_and_preserves_neighbor \
+    --show RattleThreads.Mapping.rounded_span \
+    --show RattleThreads.Mapping.source_span_in_host \
+    --show RattleThreads.Mapping.logical_bytes_in_host \
+    --show RattleThreads.Proofs.Sharing.Cutting.retires_whole_mapping \
+    --show RattleSep.State.Allocating.allocation_names_whole_mapping \
+    --show RattleMirOptimizer.Proofs.Hiding.Memories.whole_mapping_kept \
+    --show RattleMirOptimizer.Proofs.Programs.Needing.whole_request_too \
+    --show RattleMirOptimizer.Proofs.Programs.Theorem.whole_mapping_as_told \
+    --show RattleMirOptimizer.Proofs.Programs.Theorem.whole_mapping_in_general_at \
+    --show Arm64Refinement.A64PageTests.grace_whole_allocation_spans \
+    --show Arm64Refinement.A64PageTests.grace_whole_source_release \
+    --show Arm64Refinement.A64PageTests.rejects_grace_partial_release \
     "$ANTT_CACHE_DIR"
