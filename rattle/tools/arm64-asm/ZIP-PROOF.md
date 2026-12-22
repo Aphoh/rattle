@@ -4248,3 +4248,17 @@ with the new page write still held. Applying these rules to Grace still
 requires connecting them to the operational dispatcher and preserving
 their premise through nonmapping steps. The exact lean-zip source verdict
 and linked program proof remain open.
+
+### Preserve reservations during ordinary machine steps
+
+The shared proof preserves the same reservation owners and host-page
+alignment through trace and sleeper changes, idle instructions, normal
+instructions, cache instructions, and both ordinary and early store
+buffer landings. These lemmas refer to the shared witnesses returned by
+the existing instruction proofs.
+
+Changes to block contents that preserve the block shape and changes to
+blocks of other kinds use reusable replacement lemmas. The remap proof
+uses the shape lemma for its copy step. The remaining extensions need
+to carry reservations through source stack/TLS and transfer rules, and
+then use the strengthened shared witness in the actual process dispatcher.
