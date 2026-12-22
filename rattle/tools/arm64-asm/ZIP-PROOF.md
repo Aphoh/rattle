@@ -3765,3 +3765,19 @@ These checks take the saved header, buffer geometry and stack backing
 at the stored dispatch as premises. The individual stored outcomes must
 still be packaged into the enclosing block loop with caller and allocator
 state carried across successive blocks.
+
+## Derive the stored length wire fields from the native input buffer
+
+The stored reader's two native halfwords now agree with the codec's
+four-byte length prefix directly from the input buffer relation. The
+proof calculates both linked addresses, derives their read backing
+below the caller frame, and relates the bytes and endianness to the
+same original list consumed by the Deflate parser. It also relates the
+payload address to the exact source slice.
+
+The checked native LEN/NLEN comparison takes these derived witnesses.
+For a mismatched complement, the proof follows the actual malformed
+branch, writes the decoder error result, and proves rejection by the
+shared stream specification. It requires the full four-byte header and
+the recorded buffer and stack backing. The general decoder still has to
+carry those backing premises through every reached block and host call.

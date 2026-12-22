@@ -194,6 +194,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-caller-and-fixed-stream.pa
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-warm-fixed-stream.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-payload-guards.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-short-length-and-empty.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-native-input-fields.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -301,6 +302,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.StoredInputFields.stored_input_halfword \
+    --show ZipGraceChecksumBlock.StoredInputFields.stored_length_fields_from_input \
+    --show ZipGraceChecksumBlock.StoredInputFields.stored_payload_bytes_from_input \
+    --show ZipGraceChecksumBlock.StoredInputFields.checks_stored_lengths_from_input \
+    --show ZipGraceChecksumBlock.StoredInputFields.native_bad_stored_complement_from_input_reaches_error \
     --show ZipGraceChecksumBlock.StoredLengthEntry.checks_stored_length_availability \
     --show ZipGraceChecksumBlock.StoredLengthEntry.records_truncated_stored_length \
     --show ZipGraceChecksumBlock.StoredLengthStream.native_truncated_stored_lengths_reach_decoder_error \
@@ -3146,4 +3152,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredPayloadEmpty.valid_empty_lengths_keep_buffers \
     --show ZipGraceChecksumBlock.StoredBlockComplete.completes_dispatched_empty_stored_block \
     --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_empty_stored_block_refines_stream \
+    --show ZipGraceChecksumBlock.StoredInputFields.stored_input_halfword \
+    --show ZipGraceChecksumBlock.StoredInputFields.stored_length_fields_from_input \
+    --show ZipGraceChecksumBlock.StoredInputFields.stored_payload_bytes_from_input \
+    --show ZipGraceChecksumBlock.StoredInputFields.checks_stored_lengths_from_input \
+    --show ZipGraceChecksumBlock.StoredInputFields.native_bad_stored_complement_from_input_reaches_error \
     "$ANTT_CACHE_DIR"
