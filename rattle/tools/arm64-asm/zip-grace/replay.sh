@@ -236,6 +236,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-owned-mir-table
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-later-cache-native-stream-transitions.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-reached-initial-warm-allocation.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-warm-placement-and-occupied-bin.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-occupied-page-search.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -349,6 +350,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedPageDrainCall.page_bin_calls_drain_at \
+    --show ZipGraceChecksumBlock.FixedPageBinMiss.allocator_calls_page_search_at \
+    --show ZipGraceChecksumBlock.FixedPageEntryMiss.allocator_enters_occupied_search_at \
+    --show ZipGraceChecksumBlock.FixedOccupiedPageSearch.scans_quiet_page_head \
+    --show ZipGraceChecksumBlock.FixedOccupiedPageSearch.allocator_reaches_quiet_head \
     --show ZipGraceChecksumBlock.MixedWarmLaunchResources.warm_allocator_premises_at_first_fixed_header \
     --show ZipGraceChecksumBlock.ColdCacheTableReturn.reached_medium_table_leaves_bin_nonempty \
     --show ZipGraceChecksumBlock.WarmCacheTableReturn.queued_medium_page_preserved_below \
@@ -3628,4 +3634,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedWarmLaunchResources.first_fixed_header_inherits_cold_allocation \
     --show ZipGraceChecksumBlock.MixedWarmLaunchResources.warm_allocator_premises_at_first_fixed_header \
     --show ZipGraceChecksumBlock.ColdCacheTableReturn.reached_medium_table_leaves_bin_nonempty \
+    --show ZipGraceChecksumBlock.FixedPageDrainCall.page_bin_calls_drain_at \
+    --show ZipGraceChecksumBlock.FixedPageBinMiss.allocator_calls_page_search_at \
+    --show ZipGraceChecksumBlock.FixedPageEntryMiss.allocator_enters_occupied_search_at \
+    --show ZipGraceChecksumBlock.FixedOccupiedPageSearch.scans_quiet_page_head \
+    --show ZipGraceChecksumBlock.FixedOccupiedPageSearch.allocator_reaches_quiet_head \
     "$ANTT_CACHE_DIR"
