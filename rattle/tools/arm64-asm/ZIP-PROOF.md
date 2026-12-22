@@ -2989,3 +2989,11 @@ The same theorem now starts with a completed native length histogram and checks 
 This theorem takes the completed histogram, copied bytes and count, reverse-table backing, and saved frame as premises. Earlier header and copy code still needs to establish those facts at each call. The previous proof uses the reached distance-code return to run the native table guards, fills, symbols loop, and block dispatch.
 
 The integrated replay audits 241 distinct results with no axioms in both AnTT kernels for the same ELF.
+
+### A decoded alphabet constructor from the actual Code::set call
+
+The complete native constructor now starts at `0x41f4c8` and checks copying the caller's decoded alphabet, listing symbols, the histogram, the cumulative bins, the sorted-code capacity decision, and the appropriate linked return. The same proof handles the literal/length and distance alphabets. It carries the saved frame and code lengths through the shared instructions and derives permissions and unchanged memory outside the callee frame and output object.
+
+The admitted entry includes the frame, readable source bytes and their bounds, backed code storage and the linked argument values. The caller still has to derive this entry evidence twice from the dynamic header, preserve the first constructor's measurements across the second call, and supply both results and the reader to the already-checked table guards and symbols loop.
+
+The integrated replay audits 244 distinct results with no axioms in both AnTT kernels on the same pinned ELF.
