@@ -3093,3 +3093,18 @@ The statement starts after the 14 count-field bits have been read. It assumes
 the reached wire allocation, stack reserve and writable code object. Joining
 those facts to the earlier block tag and allocator, and joining the table-fill
 call to the later stream and process proof, remain open.
+
+## Dynamic-header counts through the HCLEN constructor
+
+The linked trace now starts at the buffered header at `0x41a2a4`. It reads
+the literal/length, distance and HCLEN counts, advances the reader by 14
+bits, and carries the resulting frame, wire and object facts into the HCLEN
+width loop and `Code::set`. The result relates the parser transition to
+`header` in the existing codec and preserves its success and failure
+outcomes for width construction.
+
+The theorem assumes the entry reader contains at least 14 bits and the
+literal/length and distance counts are within the format bounds. It also
+needs the reached backing for the reader, stack and writable code object.
+The initial native refill and the out-of-range count branches still need
+to be joined. The complete decoder loop and process conclusion remain open.

@@ -154,6 +154,7 @@ printf 'pub mod DynamicTripleShortCall\n' >> rattle/tools/arm64-asm/proofs/zip-c
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-short-refill-shared-computation.patch"
 printf 'pub mod FillLastCore\npub mod FillLastScratchInput\npub mod FillLastScratchSetup\npub mod DynamicTripleFillLastEntry\npub mod DynamicTripleFillLastReturn\npub mod DynamicTripleFillLastFull\npub mod DynamicTripleShortNative\npub mod DynamicTripleShortDecision\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicTripleFrame\npub mod DynamicTripleMixedRefill\npub mod DynamicTriplesMixedLoop\npub mod DynamicHclenWidthHeader\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicHclenCountHeader\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -261,6 +262,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicHeaderAccepted.accepted_dynamic_header_with_effects \
+    --show ZipGraceChecksumBlock.DynamicHeaderBuffered.native_reads_dynamic_fields_with_effects \
+    --show ZipGraceChecksumBlock.DynamicHclenCountHeader.carries_dynamic_header_backing \
+    --show ZipGraceChecksumBlock.DynamicHclenCountHeader.reads_count_fields_through_hclen_constructor \
     --show ZipGraceChecksumBlock.DynamicHclenShortBacking.exact_hclen_wire_suffix \
     --show ZipGraceChecksumBlock.DynamicTripleWideRefill.wide_triple_refill_with_effects \
     --show ZipGraceChecksumBlock.DynamicTriplesIndexedIteration.advances_hclen_iteration_with_effects \
@@ -2668,4 +2673,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicTriplesMixedLoop.finishes_hclen_widths_from_wire \
     --show ZipGraceChecksumBlock.DynamicTriplesMixedLoop.initializes_and_reads_hclen_widths \
     --show ZipGraceChecksumBlock.DynamicHclenWidthHeader.reads_hclen_widths_through_constructor \
+    --show ZipGraceChecksumBlock.DynamicHeaderAccepted.accepted_dynamic_header_with_effects \
+    --show ZipGraceChecksumBlock.DynamicHeaderBuffered.native_reads_dynamic_fields_with_effects \
+    --show ZipGraceChecksumBlock.DynamicHclenCountHeader.carries_dynamic_header_backing \
+    --show ZipGraceChecksumBlock.DynamicHclenCountHeader.reads_count_fields_through_hclen_constructor \
     "$ANTT_CACHE_DIR"
