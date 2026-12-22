@@ -3174,3 +3174,18 @@ are checked on either side of the allocator. The intervening allocator
 execution still needs to establish the returned backing from the reached
 allocator state. The completed header also needs to pass its frame and
 table into the remaining block, stream and runtime proof.
+
+## HCLEN constructor handoff into the length decoder
+
+The HCLEN width proof now carries its bounded width array, saved input
+registers and reader, and the caller's memory footprint through the linked
+constructor to the fill call. The handoff derives the reader and stack
+arguments, read permissions, and exact bytes for the downstream HCLEN
+length loop. The native loop then either reaches the literal-code constructor
+with the decoded lengths or rejects the length stream.
+
+The statement assumes the reached writable table allocation, its separation
+from the wire and stack, and the HCLEN constants before the width loop.
+The remaining work is to connect those allocation facts to the reached
+allocator, carry the resulting literal and distance codes through the block
+and stream, and close the process and cleanup proof.

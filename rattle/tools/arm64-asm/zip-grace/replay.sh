@@ -158,6 +158,7 @@ printf 'pub mod DynamicHclenCountHeader\n' >> rattle/tools/arm64-asm/proofs/zip-
 printf 'pub mod CountedPureSteps\npub mod ReadOnlyInstruction\npub mod ReadOnlyTraceReplay\npub mod DynamicHeaderRefillEntry\npub mod DynamicHeaderWideCommit\npub mod DynamicHeaderWideLoad\npub mod DynamicHeaderWideRefill\npub mod DynamicHeaderFailure\npub mod DynamicHeaderResolution\npub mod DynamicHeaderShortCall\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod ShortFillCaller\npub mod DynamicHeaderShortRefill\npub mod DynamicTableDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicCachedHeader\npub mod DynamicAllocatedHeader\npub mod DynamicTableInstall\npub mod DynamicHeaderProcess\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod HclenHeaderHandoff\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -265,6 +266,8 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.HclenHeaderHandoff.carries_hclen_fill_entry \
+    --show ZipGraceChecksumBlock.HclenHeaderHandoff.runs_hclen_lengths_after_header \
     --show ZipGraceChecksumBlock.DynamicHclenCountHeader.carries_dynamic_header_resources \
     --show ZipGraceChecksumBlock.DynamicCachedHeader.carries_block_reader \
     --show ZipGraceChecksumBlock.DynamicCachedHeader.enters_cached_dynamic_header \
@@ -2740,4 +2743,6 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicAllocatedHeader.enters_dynamic_header_after_allocation \
     --show ZipGraceChecksumBlock.DynamicAllocatedHeader.resolves_dynamic_header_after_allocation \
     --show ZipGraceChecksumBlock.DynamicHeaderProcess.dynamic_header_process_has_no_clone_attempts \
+    --show ZipGraceChecksumBlock.HclenHeaderHandoff.carries_hclen_fill_entry \
+    --show ZipGraceChecksumBlock.HclenHeaderHandoff.runs_hclen_lengths_after_header \
     "$ANTT_CACHE_DIR"
