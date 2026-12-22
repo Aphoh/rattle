@@ -3364,3 +3364,20 @@ this word to the actual native block decision.
 The slow symbol-loop backedge combines the same caller-cell guarantee
 with the reloop footprint. The replay applies these changes after the
 historical patches that define the original symbol-call effects.
+
+## Connect the saved header to the actual dynamic block decision
+
+The shared symbol-call context now remembers the original three-bit
+header alongside the saved registers and result pointer. Native
+refills, matches, symbol-loop backedges and successful returns carry
+the context. The fixed and dynamic callers use the same return
+context. The proof relates the returned header word to the first
+dynamic refill through HCLEN, both code calls and the table fills, so
+the actual native decision uses the original saved final bit on the
+successful dynamic route.
+
+The result still starts at the first dynamic refill with the admitted
+live block backing. Full stream composition must recover that
+backing from actual earlier states and carry reader, tables and
+output to the next block or to the final stream result. The complete
+allocator, cleanup and single-threaded process claims remain open.
