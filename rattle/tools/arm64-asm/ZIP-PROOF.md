@@ -4200,3 +4200,18 @@ live reservation keeps its owner and alignment. The linked stub skips
 the SVC in this case. The frozen ELF still needs a composed operational
 simulation that supplies the no-spawn and whole-allocation evidence at the
 actual instructions and carries the reservation invariant across all paths.
+
+### Cover every modeled reply to a reached ARM64 unmap
+
+The proof now derives the end of the rounded native request from the
+mapped address space at the reached syscall. That bound places the
+request in the modeled Linux syscall relation for the selected page
+profile. The existing 4 KiB ARM64 dispatch uses the same argument.
+
+The reply proof covers the native success and ENOMEM branches from that
+reached state. Success removes the full rounded span and preserves
+unrelated bytes. ENOMEM leaves the mapping and native memory intact and
+charges the attempt. EINVAL for a zero length or unaligned base
+contradicts the admitted service. This local proof uses a maintained
+source-refinement witness at syscall entry. Applying it to every frozen
+lean-zip execution still requires the operational simulation.
