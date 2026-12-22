@@ -4068,3 +4068,9 @@ This is a per-block theorem from a parsed native header and a matching allocatio
 The cold output allocation now supplies the warm allocator's TLS slot, arena inputs, and queued second page from recorded native effects. The proof derives page alignment, writable segment and table backing, the allocator counters and flags, and heap separation from the guarded stack. It then carries those facts through decoder initialization and the first fixed-header read on the existing mixed launch path. This prefix covers the recorded mixed input. The per-block theorems keep their explicit allocation and buffer premises for the general stream proof.
 
 The next obligation is to carry allocator state through cache installation, later allocations and output growth so the remaining parsed-header premises can be derived on each reached path.
+
+#### Derive buffer placement and expose the occupied-bin return
+
+The check on the recorded mixed first-header path now derives the complete warm allocation premises for its decoder configuration, including separation of the new table from the input and output buffers. The proof uses the reached cold output allocation, the guarded reserve, and the fixed configuration values.
+
+The checked native table return also records that the allocator bin head points to the attached page after the constructor copies its tables and returns. The resulting bin is occupied. The empty-bin premise of the checked later-miss transition therefore cannot be passed directly from that return. The next allocator proof must follow the occupied-bin path and derive the applicable page reuse, refill, or later empty-bin state from the reached machine execution.
