@@ -193,6 +193,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-fixed-symbol-loop.p
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-caller-and-fixed-stream.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-warm-fixed-stream.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-payload-guards.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-short-length-and-empty.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -300,6 +301,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.StoredLengthEntry.checks_stored_length_availability \
+    --show ZipGraceChecksumBlock.StoredLengthEntry.records_truncated_stored_length \
+    --show ZipGraceChecksumBlock.StoredLengthStream.native_truncated_stored_lengths_reach_decoder_error \
+    --show ZipGraceChecksumBlock.StoredPayloadEmpty.valid_empty_lengths_keep_buffers \
+    --show ZipGraceChecksumBlock.StoredBlockComplete.completes_dispatched_empty_stored_block \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_empty_stored_block_refines_stream \
     --show ZipGraceChecksumBlock.StoredPayloadBounds.checks_stored_payload_bounds \
     --show ZipGraceChecksumBlock.StoredPayloadBounds.records_invalid_stored_payload \
     --show ZipGraceChecksumBlock.StoredBoundsStream.stored_bounds_decision_matches_stream \
@@ -3133,4 +3140,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredBoundsStream.stored_bounds_decision_matches_stream \
     --show ZipGraceChecksumBlock.StoredBoundsStream.native_stored_payload_guards_refine_stream \
     --show ZipGraceChecksumBlock.StoredBoundsStream.native_short_stored_payload_reaches_decoder_error \
+    --show ZipGraceChecksumBlock.StoredLengthEntry.checks_stored_length_availability \
+    --show ZipGraceChecksumBlock.StoredLengthEntry.records_truncated_stored_length \
+    --show ZipGraceChecksumBlock.StoredLengthStream.native_truncated_stored_lengths_reach_decoder_error \
+    --show ZipGraceChecksumBlock.StoredPayloadEmpty.valid_empty_lengths_keep_buffers \
+    --show ZipGraceChecksumBlock.StoredBlockComplete.completes_dispatched_empty_stored_block \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_empty_stored_block_refines_stream \
     "$ANTT_CACHE_DIR"

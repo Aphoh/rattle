@@ -3747,3 +3747,21 @@ their valid complement. It takes the actual input bytes, the byte-aligned
 header, and a backed caller frame as premises. Truncated length fields,
 joining the copy and tail paths for every block, and the whole-process
 theorem remain open.
+
+## Check truncated lengths and empty stored blocks at the native dispatch
+
+The stored reader now shares the native LEN/NLEN availability comparison
+between the path that reads four bytes and the path that rejects early.
+The latter writes the malformed-input tag before joining the normal
+decoder error path at `0x41b778`. The stream theorem checks that an
+aligned short length field is rejected by the existing parser.
+
+A dispatched empty stored block follows the native copy bypass. It
+advances the input by the four length bytes, preserves the output window,
+and chooses the next header or trailer using the saved final bit. The
+stream proof uses the same stored block equation as the positive copy.
+
+These checks take the saved header, buffer geometry and stack backing
+at the stored dispatch as premises. The individual stored outcomes must
+still be packaged into the enclosing block loop with caller and allocator
+state carried across successive blocks.
