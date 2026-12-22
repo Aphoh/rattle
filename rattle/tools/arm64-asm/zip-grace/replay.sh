@@ -258,6 +258,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/release-protocol-width.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/linked-page-replies.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/release-reply-simulation.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/table-constructor-binding.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/table-caller-slot.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt

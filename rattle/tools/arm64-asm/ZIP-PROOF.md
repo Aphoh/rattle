@@ -4335,3 +4335,19 @@ proof instantiated with their saved return addresses. The native proof
 still takes frame and output-placement premises. The reusable function
 certificate must discharge those through the calling convention and
 replay after a code-layout change.
+
+### Use the real caller result slot in the native table refinement
+
+The native checker now needs permissions only in the callee frame and
+the caller's result slot. The copy proof checks permissions on those
+two explicit ranges. The
+existing caller proofs supply the narrower facts from their current
+frame witnesses. The shared AArch64 calling convention gives an x8
+result slot of exactly 28,176 bytes for the linked Table::new type.
+
+The native constructor result is now related to the encoding computed
+from the original linked type declarations and the actual linked MIR
+entry. The theorem still needs an adapter from the shared call and
+instruction simulation to the native entry facts. The remaining obligations include
+the pre-entry frame guard and ABI return register preservation for all
+callers.
