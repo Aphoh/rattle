@@ -3258,3 +3258,18 @@ guard bound are still premises at the allocator return. The full process
 proof must carry them from the reached pre-allocation state, cover other
 allocator routes, and compose the reader with the remaining block,
 stream and cleanup proofs.
+
+## Carry the dynamic block caller through the length loop
+
+The HCLEN fill and the wide and short length iterations now prove they
+preserve the table cache holder and the saved caller arguments. The
+successful length loop carries the input bytes, output capacity and
+locations, code-table memory, read-only constants and guarded stack
+permissions into the literal-code call. The same proof covers length
+rejection with the existing codec failure result.
+
+The block theorem now takes the live caller backing at the reached fill
+entry and derives the resources at the length-loop exit itself. The
+proof from the first dynamic header refill still needs to carry those
+resources through the header stages into the fill entry. The allocator
+and stream-level premises recorded above also remain open.
