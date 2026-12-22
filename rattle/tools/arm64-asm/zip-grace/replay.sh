@@ -260,6 +260,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/release-reply-simulation.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/table-constructor-binding.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/table-caller-slot.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/copy-functions-reaches.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/inline-stack-overflow.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -386,6 +387,12 @@ jobs=${ANTT_JOBS:-4}
         'pub from RattlePruning.Proofs.Theorem use pruning_preserves_whole_releases, pruning_explains_at' \
         'pub from RattlePruning.Proofs.Checking use pruned_by_list' > src/WholeReleasePruningAudit.antt
     antt check -j "$jobs" src/WholeReleasePruningAudit.antt
+)
+(
+    cd rattle/build/mounts/runtime_theory
+    printf '%s\n' 'pub mod RuntimeAudit' >> src/Lib.antt
+    printf '%s\n' 'pub from Rattle.runtime_theory.specs.Lemmas.Routines use runtime_has_stubs' > src/RuntimeAudit.antt
+    antt check -j "$jobs" src/RuntimeAudit.antt
 )
 for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimizer-check zip-native-attempt-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
     zip-process-main-tail-check zip-launch-main-check zip-deterministic-startup-check zip-launch-first-call-check \

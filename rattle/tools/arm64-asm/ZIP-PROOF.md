@@ -4373,3 +4373,22 @@ The follow-up function certificate must establish the memory agreement
 at each call and join these fragments with the frame guard and the
 rest of the constructor. The checked whole-process release handler
 still needs to be used by the Grace dispatcher.
+
+### Verify the inline AArch64 stack overflow path
+
+Function and thread refinement share one overflow-site interface. x86
+and the test processor identify their linked overflow routine. The
+AArch64 backend can also identify an aligned `brk #0` anywhere in
+executable image bytes. The ARM service classifier recognizes this
+outcome at both mapping widths.
+
+The frozen Table::new prologue writes its saved frame pointer and link
+register before testing the 58,000-byte frame. The low-stack proof
+requires only that 16-byte save area to be writable. It follows the
+actual fall-through at `0x4219cc` in the 64 KiB ELF and proves a
+shared overflow outcome paired with the first reservation in the
+captured MIR. The shared proof takes the caller's MIR entry, image
+byte agreement at the trap, initial machine memory agreement, and
+the low-stack inequality. The complete linked certificate still has
+to establish these from the reached state and compose the successful
+path.
