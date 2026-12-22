@@ -4351,3 +4351,25 @@ entry. The theorem still needs an adapter from the shared call and
 instruction simulation to the native entry facts. The remaining obligations include
 the pre-entry frame guard and ABI return register preservation for all
 callers.
+
+### Lift verified copy and repeat code into the shared instruction proof
+
+A running trace with an unchanged singleton exclusive-store oracle
+executes no exclusive stores. An instruction that consumes the choice
+leaves the oracle empty, and subsequent instructions cannot replenish
+it in a trace without syscalls. The shared refinement erases the
+unchanged choice and replays each instruction under its real rights.
+
+The existing native copy and repeat results now give shared
+instruction continuations. They retain exact written bytes, preserved
+registers, and bytes outside the allowed writes. They take an initial
+memory agreement and the copy or repeat entry requirements. The
+constructor epilogue also checks as a shared instruction fragment
+with an arbitrary saved return address. Its first source reservation
+is now checked even when the call's types or arguments are invalid,
+provided instance dispatch selects the captured function.
+
+The follow-up function certificate must establish the memory agreement
+at each call and join these fragments with the frame guard and the
+rest of the constructor. The checked whole-process release handler
+still needs to be used by the Grace dispatcher.
