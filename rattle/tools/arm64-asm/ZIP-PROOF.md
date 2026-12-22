@@ -4392,3 +4392,20 @@ byte agreement at the trap, initial machine memory agreement, and
 the low-stack inequality. The complete linked certificate still has
 to establish these from the reached state and compose the successful
 path.
+
+### Compose the complete successful Table::new trace
+
+The existing symbolic fragments now carry preservation of x19 through
+x28 and of the exclusive-store oracle. The return proof restores x29
+using its saved stack word. The full trace can also be replayed in the
+shared function simulation, starting at the frozen constructor entry
+and ending at the caller's return address. It takes the applicable
+stack and result-slot permissions and initial agreement between the
+native and shared machine states.
+
+A shared lemma consumes the frame and table reservations from the
+actual linked MIR entry and leaves the denoted table ready to return.
+The continuation receives the real result encoding, machine and MIR
+states, and ownership of the framing proof. It still needs to
+construct the standard function exit from these facts and derive the
+entry premises from the reached caller.
