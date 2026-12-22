@@ -205,6 +205,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-cache-reent
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-header-reentry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-cache-and-heap-reentry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-linked-header-refill-backing.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-coded-locals-and-following-header.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -312,6 +313,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndToCaller.keeps_decoder_locals_on_symbol_return \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.keeps_coded_decoder_local_after_symbol_return \
+    --show ZipGraceChecksumBlock.LinkedCodedReentry.coded_commit_preserves_header_scratch \
+    --show ZipGraceChecksumBlock.LinkedCodedReentry.coded_commit_refills_next_header \
+    --show ZipGraceChecksumBlock.CachedFixedRefillTransition.cached_fixed_stream_step_refills_following_header \
     --show ZipGraceChecksumBlock.LinkedHeaderRefill.linked_next_header_refills_and_preserves_backing \
     --show ZipGraceChecksumBlock.LinkedHeaderRefill.next_header_keeps_decoder_word \
     --show ZipGraceChecksumBlock.LinkedHeaderRefill.lifts_linked_next_header_refill \
@@ -3277,4 +3283,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LinkedHeaderRefill.linked_next_header_refills_and_preserves_backing \
     --show ZipGraceChecksumBlock.LinkedHeaderRefill.next_header_keeps_decoder_word \
     --show ZipGraceChecksumBlock.LinkedHeaderRefill.lifts_linked_next_header_refill \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndToCaller.keeps_decoder_locals_on_symbol_return \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.keeps_coded_decoder_local_after_symbol_return \
+    --show ZipGraceChecksumBlock.LinkedCodedReentry.coded_commit_preserves_header_scratch \
+    --show ZipGraceChecksumBlock.LinkedCodedReentry.coded_commit_refills_next_header \
+    --show ZipGraceChecksumBlock.CachedFixedRefillTransition.cached_fixed_stream_step_refills_following_header \
     "$ANTT_CACHE_DIR"

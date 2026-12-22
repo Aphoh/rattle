@@ -3886,3 +3886,9 @@ The constructor-return theorem starts with the reached encoded heap-table result
 One theorem follows either linked header refill from 0x418c48. A decoded header reaches 0x4193c0 with the existing header contract, live input and output backing, the source pointer, and the backed frame and short-refill scratch. Both native refill paths expose their memory effects. The same proof reads unchanged caller words below the first native header spill and above the last one, including the fixed and dynamic cache words. A truncated short refill reaches 0x418e94 and agrees with the codec's malformed-stream result.
 
 Both outcomes lift to the Linux process with no clone attempts on this segment. The proof takes the reached reader, source slot, writable frame, scratch, and input and output bounds as premises. The fixed ELF is unchanged.
+
+#### Execute the following header read after a successful coded block
+
+The symbols and decoder-commit proofs now preserve the stack guard and the decoder locals below offset 176. Those checked effects retain the source pointer at offset 136 and the writable short-refill frame. With the native next reader and live regions, the checked continuation executes the next wide or short header read.
+
+The warm fixed route from 0x41972c now composes the symbol call, nonfinal commit, and following header refill into one native trace. The previous block's Deflate stream equation and the following header refer to the same intermediate reader and output. The proof includes the next header's native truncation rejection and takes the live cache, buffer geometry, and stack backing as premises. Cold branches and the whole stream induction still need composition.
