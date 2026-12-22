@@ -3880,3 +3880,9 @@ The result takes live input permissions, a backed caller frame, and the recorded
 The linked warm dynamic cache route at 0x4193c0 and the linked dynamic constructor return both supply the same proof at the first refill. The warm route transports the live frame and input permissions through the cache branch. The constructor-return route recovers the original input registers and the frame permissions at every backed decoder slot from the checked allocator return. Both routes carry the existing stream equation and next-header result under the recorded memory and guard premises.
 
 The constructor-return theorem starts with the reached encoded heap-table result and the low input allocation. It leaves the preceding allocator route and the whole stream induction open. This checkpoint uses the same fixed ELF and Grace fixtures.
+
+#### Carry the caller backing through the next outer header
+
+One theorem follows either linked header refill from 0x418c48. A decoded header reaches 0x4193c0 with the existing header contract, live input and output backing, the source pointer, and the backed frame and short-refill scratch. Both native refill paths expose their memory effects. The same proof reads unchanged caller words below the first native header spill and above the last one, including the fixed and dynamic cache words. A truncated short refill reaches 0x418e94 and agrees with the codec's malformed-stream result.
+
+Both outcomes lift to the Linux process with no clone attempts on this segment. The proof takes the reached reader, source slot, writable frame, scratch, and input and output bounds as premises. The fixed ELF is unchanged.

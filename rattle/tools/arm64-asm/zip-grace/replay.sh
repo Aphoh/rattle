@@ -204,6 +204,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-fixed-native-reentry
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-cache-reentry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-header-reentry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-cache-and-heap-reentry.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-linked-header-refill-backing.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -311,6 +312,9 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.LinkedHeaderRefill.linked_next_header_refills_and_preserves_backing \
+    --show ZipGraceChecksumBlock.LinkedHeaderRefill.next_header_keeps_decoder_word \
+    --show ZipGraceChecksumBlock.LinkedHeaderRefill.lifts_linked_next_header_refill \
     --show ZipGraceChecksumBlock.DynamicPrefixReentry.dynamic_stream_reentry_from_memory \
     --show ZipGraceChecksumBlock.DynamicCachedBlock.prepares_cached_dynamic_refill \
     --show ZipGraceChecksumBlock.DynamicCachedBlock.cached_dynamic_block_supplies_next_header \
@@ -3270,4 +3274,7 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicCachedBlock.cached_dynamic_block_supplies_next_header \
     --show ZipGraceChecksumBlock.DynamicAllocatedBlock.prepares_allocated_dynamic_refill \
     --show ZipGraceChecksumBlock.DynamicAllocatedBlock.allocated_dynamic_block_supplies_next_header \
+    --show ZipGraceChecksumBlock.LinkedHeaderRefill.linked_next_header_refills_and_preserves_backing \
+    --show ZipGraceChecksumBlock.LinkedHeaderRefill.next_header_keeps_decoder_word \
+    --show ZipGraceChecksumBlock.LinkedHeaderRefill.lifts_linked_next_header_refill \
     "$ANTT_CACHE_DIR"
