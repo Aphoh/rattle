@@ -3964,3 +3964,9 @@ The stream theorem is instantiated with native parser and terminal states. Its r
 The dynamic codec outcome now carries a checked correspondence with its actual native result. Its end word and bit position agree with the native block commit, and a native table or header rejection is distinct from an exhausted output window. This supplies the dynamic transition of the shared stream induction from the reached warm dynamic entry. A nonfinal success carries the live dynamic table and the empty or live fixed cache into the next iteration. Final success supplies the native trailer state. The exact trace retains the no-clone-attempt result on this pure segment.
 
 All four header types now have stream-transition proofs. The coded cache-miss branches still need their reached allocator states, and the process theorem needs to join the decoder result to Linux cleanup and exit.
+
+#### Run the decoder induction across arbitrary block sequences
+
+The native decoder step now uses both cache words and the heap layout as part of the state carried between blocks. The stored, cached fixed, cached dynamic, and reserved branches discharge their own step obligations. The shared Deflate stream theorem then iterates those steps with a fuel bound derived from bit progress, preserving the reached Linux trace and its no-clone-attempt condition.
+
+The theorem starts at a parsed native header. It takes two explicit step proofs as premises for a fixed or dynamic cache miss. Those premises must account for the reached allocator and produce the same continuation or terminal state. Linking this decoder result to launch, checksum and Linux cleanup remains open.
