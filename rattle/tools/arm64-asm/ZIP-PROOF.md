@@ -2759,3 +2759,17 @@ The theorem takes a reached More state and its memory, reader, ABI,
 stack and table premises. The continuation is available for an
 induction over the entire symbols loop. That induction and the block
 and process composition are still open.
+
+## The slow refill selected after fast budget exhaustion
+
+The linked fast branch now follows a budget return through the native
+wide-or-short refill decision. The existing slow edge and the fast
+return use the same checked gate. The proof carries the logical reader
+position and buffer, the saved symbols caller frame, the live Huffman
+tables, and the input and window backing through the gate. Its
+memory-preservation proof keeps the previously checked codec prefix.
+End and malformed-input outcomes still reach the block caller directly.
+
+The theorem starts at a reached More branch with the recorded native
+frame, table and buffer facts. Both selected refill sites still need
+to feed the same complete symbols loop theorem.
