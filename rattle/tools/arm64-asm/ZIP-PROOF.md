@@ -3425,3 +3425,19 @@ The cache-hit theorem takes the reached block header, writable window
 and table, nonoverlapping memory ranges, linked cells and guarded
 stack at dispatch. The cache miss across the allocator and the
 recursive stream, cleanup and whole-process thread proofs remain open.
+
+## Continue from the linked dynamic allocator return
+
+The checked path restores the original saved header and caller
+arguments, installs the heap table, and derives the guard, table
+permissions, and input and output extents for the dynamic stream
+step. The constructor's checked return and the cache-install
+trace preserve the required read-only ELF cells. The checked
+output still agrees byte by byte with the window at the allocator
+return before decoding starts.
+
+This begins at the linked constructor return. The allocator path
+still has to establish the required wire, output window, and
+guard facts at that return. The recursive stream, cleanup, and
+process-wide thread exclusion are separate open parts of the
+fixed ELF goal.
