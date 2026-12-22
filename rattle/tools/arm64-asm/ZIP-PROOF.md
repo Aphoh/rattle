@@ -4006,3 +4006,11 @@ The allocation shape, queue, and buffer separation remain explicit. The whole de
 The native fixed-table return now supplies the original fixed block theorem, including the symbols loop, commit, and refill of the next header on a nonfinal success. The caller slots, fixed tables, allocator bounds and protected input and output buffers come from the reached constructor result. The checked block exposes the codec equation and shares the existing fixed decoder proof used by the earlier first-allocation route.
 
 The common stream induction now accepts an invariant indexed by the reached machine state. The caller supplies the invariant at the first header and proves it at any header returned by the chosen transition. The same induction and terminal result apply without reference to a hardware instruction set. For the Grace proof, the allocator invariant still needs a concrete implementation that covers every reached runtime route. Both first-block continuations must also restore the full cache and heap invariant needed by the native transition.
+
+#### Use one native fixed-block transition for both constructor paths
+
+The first fixed block and the cached fixed block now use the same native stream-transition proof. The proof accepts the reached Linux trace and decodes a final success, malformed stream, or output-capacity failure using the existing codec equation. A nonfinal success keeps the trace through the following header and asks for the full decoder invariant only when that header parses. The premise refers to the state reached by the chosen native first-block proof.
+
+The cached path supplies that invariant in the replay. The first-block adapter exposes the remaining obligation for a successful next header under the stated allocator and buffer premises. The process proof must still derive the native allocator invariant from launch and through cleanup.
+
+The named replay uses AnTT’s content-hash display for proof terms. Both kernels still check the full imported closure, and each named result includes its axiom audit.
