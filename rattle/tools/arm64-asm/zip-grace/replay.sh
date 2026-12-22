@@ -254,6 +254,9 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/reached-runtime-services.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/reached-host-pages.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/ordinary-step-reservations.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/local-use-reservations.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/release-protocol-width.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/linked-page-replies.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/release-reply-simulation.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -348,6 +351,12 @@ jobs=${ANTT_JOBS:-4}
     printf '%s\n' 'pub from Rattle.linux.specs.Lemmas.Executable use is_executable' 'pub from Rattle.linux.specs.Lemmas.Follows.Mapping.Map use provides_mmap' > src/MappingAudit.antt
     printf '%s\n' 'pub from RattleThreads.Proofs.Steps.HostPages use grants_at, releases_at, retires_empty_at, remaps_at' >> src/MappingAudit.antt
     printf '%s\n' 'pub from RattleThreads.Proofs.Sharing.Storage use on_local_keeping' 'pub from RattleThreads.Proofs.Sharing.Transfers use on_send_keeping, on_fill_keeping' >> src/MappingAudit.antt
+    printf '%s\n' 'pub from RattleThreads.Proofs.Solo.Obeys use has_protocol' >> src/MappingAudit.antt
+    printf '%s\n' 'pub from RattleThreads.Proofs.Solo.Routines use unmap_plan' >> src/MappingAudit.antt
+    printf '%s\n' 'pub from RattleThreads.Proofs.Steps.Settle use settle' >> src/MappingAudit.antt
+    printf '%s\n' 'pub from RattleThreads.Proofs.Steps.HostPages use reservation_alignment, grant_reply_at, release_reply_at, remap_reply_at' >> src/MappingAudit.antt
+    printf '%s\n' 'pub from RattleThreads.Proofs.Steps.Pages use follows_whole_release_at' >> src/MappingAudit.antt
+    printf '%s\n' 'pub from RattleThreads.Proofs.SharingLaws use without_pages_at' >> src/MappingAudit.antt
     antt check -j "$jobs" src/MappingAudit.antt
 )
 (

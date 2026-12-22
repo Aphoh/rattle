@@ -4276,3 +4276,46 @@ The previous sharing-law entry points project the original witness.
 The stronger entry points are available to the page-aware dispatcher.
 The frozen ELF still needs the full simulation that uses those entry
 points at reached steps.
+
+### Carry the release page size through the shared call plan
+
+The stub proof, Solo call plan, and process settlement use the same
+page size when deciding whether a positive-size release is aligned.
+The native ARM64 unmap proof provides the indexed stub contract directly.
+The existing x86 theorem continues to use the 4096-byte instantiation
+and its original partial-release proof. In whole-map mode a rejected
+alignment test is discharged from the actual reached MIR request,
+the source whole-mapping verdict, and ownership in the current chart.
+A zero-size release still follows the no-syscall path.
+
+This indexes the alignment decision. The shared syscall-response
+dispatcher still needs page-aware effects and accounting, with
+reservation preservation in the full running invariant.
+
+### Match reached mapping replies to the shared MIR effects
+
+The machine witnesses that grant, release, retain, or move the physical
+pages feed the shared source transition and ownership proofs directly.
+Each result carries a source-operation witness and a reservation
+invariant for the actual post-step process. The grant and remap rules
+recover allocation checks from the kernel transition. The release rule
+handles both outcomes with the same logical release.
+
+The release and remap rules require the reached source's whole-mapping
+verdict. A remap grant also requires that the request grow the
+allocation. The complete process simulation still needs to invoke
+these reply rules at each reachable service.
+
+### Match a direct release reply in the process simulation
+
+The existing x86 partial-unmap handler and the whole-mapping handler
+now use the same source-step and resumption proof. The whole-mapping
+handler accepts the actual kernel transition. On successful release it
+restricts every task's stable addresses over the host reservation.
+On a retained mapping it still consumes the original logical release
+and resumes using the observed result. The handler takes a conversion
+from reservation ownership to the simulation's sharing witness.
+
+This connects the reached whole-mapping unmap reply to one process
+step. The shared simulation still needs a Grace instance of the
+strengthened sharing laws and a dispatcher that selects the handler.
