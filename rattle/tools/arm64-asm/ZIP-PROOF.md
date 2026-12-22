@@ -3842,3 +3842,11 @@ Preserving the decoder's saved cache words, lifting the effect through
 the enclosing block dispatch, and the launch-to-exit composition
 remain open. The checked effect in this checkpoint concerns successful
 coded returns.
+
+#### Preserve decoder caches through a successful coded block
+
+The linked fixed and dynamic callers now preserve their upper stack bytes through successful symbols execution and the shared block decision. The proof follows the slow decoder, fast budget reentry, and both successful symbol returns. It covers the saved cache words at offsets 3120 and 3128 from the decoder stack pointer. The checked write ranges bound the claim to offsets 3056 and above. The symbols callee uses the corresponding offset 4704 after allocating its 1648-byte frame.
+
+For a reached nonfinal fixed or dynamic block, the same success proof supplies the next native reader and output cursor at 0x418c48. The reentry theorem carries the buffered bit position, backed decoder stack, input bytes, output permissions, and the composed memory preservation fact. It takes live input and output regions, their separation, and the input's clearance from native scratch as premises. The same memory relation preserves disjoint Huffman table bytes across the result commit.
+
+Cache construction and the allocator still need to establish the backing used to enter and repeat this step. The ELF bytes and Grace fixture results are unchanged.
