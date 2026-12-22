@@ -199,6 +199,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-complete-stored-dispatch.p
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-header-and-cache-continuation.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-coded-symbol-exit-memory.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-coded-next-header-backing.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-linked-fixed-cache-reentry.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -306,6 +307,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicSymbolsLoop.transports_finished_symbols_witness \
+    --show ZipGraceChecksumBlock.DynamicSymbolsBlockDispatch.dispatches_symbols_terminal_with_success_witness \
+    --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.commits_fixed_symbols_to_decoder_with_success_witness \
+    --show ZipGraceChecksumBlock.LinkedCodedReentry.coded_block_restores_header_with_memory \
+    --show ZipGraceChecksumBlock.CachedFixedSymbols.cached_fixed_stream_step_keeps_memory \
+    --show ZipGraceChecksumBlock.CachedFixedSymbols.cached_fixed_stream_step_supplies_next_header \
     --show ZipGraceChecksumBlock.FixedSymbolsEndToCaller.symbols_result_before_cache \
     --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.keeps_coded_cache_word_after_symbol_return \
     --show ZipGraceChecksumBlock.LinkedCodedReentry.keeps_coded_memory_through_block_decision \
@@ -3211,4 +3218,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LinkedCodedReentry.keeps_coded_memory_through_block_decision \
     --show ZipGraceChecksumBlock.LinkedCodedReentry.retains_coded_buffer_regions \
     --show ZipGraceChecksumBlock.LinkedCodedReentry.nonfinal_coded_block_restores_header \
+    --show ZipGraceChecksumBlock.DynamicSymbolsLoop.transports_finished_symbols_witness \
+    --show ZipGraceChecksumBlock.DynamicSymbolsBlockDispatch.dispatches_symbols_terminal_with_success_witness \
+    --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.commits_fixed_symbols_to_decoder_with_success_witness \
+    --show ZipGraceChecksumBlock.LinkedCodedReentry.coded_block_restores_header_with_memory \
+    --show ZipGraceChecksumBlock.CachedFixedSymbols.cached_fixed_stream_step_keeps_memory \
+    --show ZipGraceChecksumBlock.CachedFixedSymbols.cached_fixed_stream_step_supplies_next_header \
     "$ANTT_CACHE_DIR"

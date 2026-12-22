@@ -3850,3 +3850,9 @@ The linked fixed and dynamic callers now preserve their upper stack bytes throug
 For a reached nonfinal fixed or dynamic block, the same success proof supplies the next native reader and output cursor at 0x418c48. The reentry theorem carries the buffered bit position, backed decoder stack, input bytes, output permissions, and the composed memory preservation fact. It takes live input and output regions, their separation, and the input's clearance from native scratch as premises. The same memory relation preserves disjoint Huffman table bytes across the result commit.
 
 Cache construction and the allocator still need to establish the backing used to enter and repeat this step. The ELF bytes and Grace fixture results are unchanged.
+
+#### Rejoin the next header from a live fixed-table cache hit
+
+The linked native fixed-cache check now carries the memory invariant from 0x41972c through the actual symbol call and the result commit. On a successful nonfinal block, the existing Deflate stream equation and the next header at 0x418c48 refer to the same native result. The reader, decoder stack, input bytes, output backing, and saved cache slots are available at reentry under the live-cache and stated memory premises.
+
+The shared reply dispatch now carries a success witness through the returned result without changing the decoded, malformed, or capacity cases. The proofs about the caller use the linked preservation of the input base and limit registers. This checkpoint supplies the warm fixed branch. The first fixed construction, full dynamic header and table prefix, and allocator still need to establish the corresponding next-iteration invariant.
