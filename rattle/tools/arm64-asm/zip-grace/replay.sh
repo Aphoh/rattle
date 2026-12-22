@@ -146,6 +146,7 @@ printf 'pub mod DecodedHistogramReturn\n' >> rattle/tools/arm64-asm/proofs/zip-c
 printf 'pub mod DecodedSliceReturn\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-paired-decoded-code-measurements.patch"
 printf 'pub mod DecodedSlicePair\npub mod DecodedSliceBlock\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicHclenSliceFacts\npub mod DynamicHclenPairInput\npub mod DynamicHclenBlockFromLengths\npub mod DynamicHclenBlockNative\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -253,6 +254,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicHclenSliceFacts.hclen_success_gives_slice_bounds \
+    --show ZipGraceChecksumBlock.DynamicHclenSliceFacts.actual_hclen_code_entry_facts \
+    --show ZipGraceChecksumBlock.DynamicHclenPairInput.hclen_code_entry_supplies_pair_input \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockFromLengths.runs_dynamic_block_after_hclen_lengths_without_host_calls \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_from_hclen_fill_without_host_calls \
     --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_fill_measurements \
     --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_fill_order \
     --show ZipGraceChecksumBlock.DecodedSlicePair.returns_both_decoded_code_slices \
@@ -2578,4 +2584,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DecodedDistanceFillStart.keeps_decoded_fill_order \
     --show ZipGraceChecksumBlock.DecodedSlicePair.returns_both_decoded_code_slices \
     --show ZipGraceChecksumBlock.DecodedSliceBlock.runs_dynamic_block_from_literal_code_call_without_host_calls \
+    --show ZipGraceChecksumBlock.DynamicHclenSliceFacts.hclen_success_gives_slice_bounds \
+    --show ZipGraceChecksumBlock.DynamicHclenSliceFacts.actual_hclen_code_entry_facts \
+    --show ZipGraceChecksumBlock.DynamicHclenPairInput.hclen_code_entry_supplies_pair_input \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockFromLengths.runs_dynamic_block_after_hclen_lengths_without_host_calls \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_from_hclen_fill_without_host_calls \
     "$ANTT_CACHE_DIR"

@@ -3005,3 +3005,11 @@ The linked literal/length call now returns to the actual distance call, using th
 The proof starts at the first linked `Code::set` entry and checks the native span without host calls. Its premises include decoded length lists and readable slices, the live stack and table object, the original payload and window backing, and the reader's relationship to the input. The preceding dynamic-header proof still needs to supply those premises and connect the saved final bit to that header.
 
 The integrated replay audits 248 distinct results with no axioms in both AnTT kernels on the pinned ELF.
+
+### From the accepted HCLEN fill into the dynamic block
+
+The native HCLEN length reader now composes with both decoded alphabets and the dynamic block. The existing codec proof supplies the widths and counts of the decoded letters, and the linked handoff supplies the real argument slots and the bit reader's position. On a successful read the checked trace runs both `Code::set` calls, format guards and table fills, then the linked symbols loop and its enclosing block dispatch. Malformed length sequences reach the actual early error branch at `0x41b000`. The whole span has a checked trace with no host calls.
+
+The proof takes the accepted HCLEN fill entry and its backed reader. It also takes a premise that any reached literal constructor entry from the length reader has the decoder frame, table storage, and input and output backing stated by `HclenBlockMemory`. Establishing that premise from the earlier dynamic header and allocator is still open. The repeated block loop, trailer and runtime composition, and universal thread exclusion also remain open.
+
+Both AnTT kernels replay 253 distinct audited results with no axioms on the same ELF.
