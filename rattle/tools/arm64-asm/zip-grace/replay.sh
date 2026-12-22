@@ -195,6 +195,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-warm-fixed-stream.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-payload-guards.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-short-length-and-empty.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-native-input-fields.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-complete-stored-dispatch.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -302,6 +303,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.stored_copy_access_from_regions \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.stored_input_region_supplies_bytes \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.copied_stored_prefix_matches_window \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.native_positive_stored_block_from_regions_refines_stream \
+    --show ZipGraceChecksumBlock.LinkedStoredStep.linked_stored_dispatch_refines_stream \
+    --show ZipGraceChecksumBlock.LinkedStoredStep.lifts_linked_stored_stream_step \
     --show ZipGraceChecksumBlock.StoredInputFields.stored_input_halfword \
     --show ZipGraceChecksumBlock.StoredInputFields.stored_length_fields_from_input \
     --show ZipGraceChecksumBlock.StoredInputFields.stored_payload_bytes_from_input \
@@ -3157,4 +3164,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredInputFields.stored_payload_bytes_from_input \
     --show ZipGraceChecksumBlock.StoredInputFields.checks_stored_lengths_from_input \
     --show ZipGraceChecksumBlock.StoredInputFields.native_bad_stored_complement_from_input_reaches_error \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.stored_copy_access_from_regions \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.stored_input_region_supplies_bytes \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.copied_stored_prefix_matches_window \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.native_positive_stored_block_from_regions_refines_stream \
+    --show ZipGraceChecksumBlock.LinkedStoredStep.linked_stored_dispatch_refines_stream \
+    --show ZipGraceChecksumBlock.LinkedStoredStep.lifts_linked_stored_stream_step \
     "$ANTT_CACHE_DIR"

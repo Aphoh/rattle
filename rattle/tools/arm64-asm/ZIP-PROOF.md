@@ -3781,3 +3781,25 @@ branch, writes the decoder error result, and proves rejection by the
 shared stream specification. It requires the full four-byte header and
 the recorded buffer and stack backing. The general decoder still has to
 carry those backing premises through every reached block and host call.
+
+## Check every stored outcome from the linked stored dispatch
+
+One theorem starts at the native stored dispatch at `0x4193e4`. It
+derives the aligned input cursor, reads the length bytes when present,
+and chooses the checked native path for a nonempty copy, an empty
+block, missing length or payload bytes, an invalid complement, or an
+insufficient output window.
+
+For a valid copy the native memory footprint and byte values come from
+the original input and output regions. The theorem proves that the
+committed output prefix is exactly the previous prefix with the payload
+appended, and checks the next bit position and final-block decision.
+Malformed results agree with the codec, and capacity errors bound every
+successful completion of the input stream.
+
+The theorem is lifted into the single-thread Linux process model.
+This segment has no host calls or clone attempts. It takes the
+decoded stored header, live stack and disjoint input and output
+regions at dispatch as premises. Carrying those premises and the
+live caches between arbitrary blocks remains part of the end-to-end
+proof.
