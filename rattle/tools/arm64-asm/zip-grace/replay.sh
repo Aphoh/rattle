@@ -62,6 +62,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-passes.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-predecessor.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-callee.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-postguard.patch"
+cp -R "$bundle/shared-refill-overlay/proofs/." rattle/tools/arm64-asm/proofs/
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-frame-exit.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/refill-catalog.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-sigpipe-at.patch"
@@ -106,6 +107,7 @@ printf 'pub mod NativeFastFarEdges\npub mod NativeFastFarSpillPrelude\npub mod N
 printf 'pub mod DynamicFastLoopAfterMatch\npub mod DynamicFastMatchLoopStep\npub mod DynamicFastSymbols\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastContinuation\npub mod DynamicFastFromMore\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicRefillAfterFast\npub mod DynamicFastRefillRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod SymbolsRefillRepeat\npub mod SymbolsFillLastSetup\npub mod SymbolsFillLastInit\npub mod SymbolsFillLastReturn\npub mod SymbolsFillLastFull\npub mod SymbolsFillLastCallsite\npub mod DynamicRefilledSymbols\npub mod DynamicReadAfterFast\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastMatchLength\npub mod NativeFastDistanceSymbol\npub mod NativeFastMatchDistance\npub mod DynamicFastMatchNumbers\npub mod NativeFastMatchHistory\npub mod NativeFastDistanceConsume\npub mod NativeFastMatchPreload\npub mod DynamicFastMatchOutput\npub mod NativeFastCopySites\npub mod NativeFastCopyChunk\npub mod NativeFastBulkDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastTerminalReturn\npub mod NativeFastErrorReply\npub mod NativeFastErrorReturn\npub mod FixedSymbolsFastErrorToCaller\npub mod FixedSymbolsFastOuterContext\npub mod DynamicFastNonliteral\npub mod DynamicFastMainReject\npub mod NativeFastDistanceRoot\npub mod NativeFastDistanceLinked\npub mod DynamicFastDistance\npub mod DynamicFastMatchDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastNonliteralGate\npub mod NativeFastEndReply\npub mod NativeFastTerminalCopy\npub mod NativeFastEndReturn\npub mod DynamicFastDispatch\npub mod DynamicFastEnd\npub mod FixedSymbolsFastEndToCaller\npub mod DynamicFastBlockEnd\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -233,6 +235,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.SymbolsFillLastFull.fill_last \
+    --show ZipGraceChecksumBlock.SymbolsFillLastCallsite.runs_symbols_short_refill \
+    --show ZipGraceChecksumBlock.DynamicLengthShortMath.refines_short_reader_values \
+    --show ZipGraceChecksumBlock.DynamicRefilledSymbols.reads_wide_dynamic_symbols \
+    --show ZipGraceChecksumBlock.DynamicRefilledSymbols.reads_short_dynamic_symbols \
+    --show ZipGraceChecksumBlock.DynamicRefilledSymbols.reads_selected_dynamic_symbols \
+    --show ZipGraceChecksumBlock.DynamicReadAfterFast.reads_dynamic_symbols_after_fast_gate \
     --show ZipGraceChecksumBlock.DynamicFastSlowHandoff.rejoins_dynamic_slow_after_fast_budget_with_reader \
     --show ZipGraceChecksumBlock.DynamicSlowReloop.selects_dynamic_refill_at_header \
     --show ZipGraceChecksumBlock.DynamicRefillAfterFast.selects_dynamic_refill_after_fast_budget \
@@ -2440,4 +2449,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicRefillAfterFast.selects_dynamic_refill_after_fast_budget \
     --show ZipGraceChecksumBlock.DynamicRefillAfterFast.continues_dynamic_fast_to_refill_or_return \
     --show ZipGraceChecksumBlock.DynamicFastRefillRun.runs_dynamic_fast_to_refill_or_return_from_more \
+    --show ZipGraceChecksumBlock.SymbolsFillLastFull.fill_last \
+    --show ZipGraceChecksumBlock.SymbolsFillLastCallsite.runs_symbols_short_refill \
+    --show ZipGraceChecksumBlock.DynamicLengthShortMath.refines_short_reader_values \
+    --show ZipGraceChecksumBlock.DynamicRefilledSymbols.reads_wide_dynamic_symbols \
+    --show ZipGraceChecksumBlock.DynamicRefilledSymbols.reads_short_dynamic_symbols \
+    --show ZipGraceChecksumBlock.DynamicRefilledSymbols.reads_selected_dynamic_symbols \
+    --show ZipGraceChecksumBlock.DynamicReadAfterFast.reads_dynamic_symbols_after_fast_gate \
     "$ANTT_CACHE_DIR"

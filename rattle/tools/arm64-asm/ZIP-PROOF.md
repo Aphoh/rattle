@@ -2773,3 +2773,24 @@ End and malformed-input outcomes still reach the block caller directly.
 The theorem starts at a reached More branch with the recorded native
 frame, table and buffer facts. Both selected refill sites still need
 to feed the same complete symbols loop theorem.
+
+## A common decoded reader after either slow refill
+
+The wide and short reads now give the symbols decoder the same live
+table, ABI frame, input and output state at its native root lookup.
+The native short read uses the existing fill-last proof specialized
+to the symbols caller's reader and result slots. Both proofs check the
+stream position and buffered lookahead, and the short read proves
+that an unavailable symbol of at most 56 bits is truly at EOF.
+
+The integrated replay checks the linked short and wide reads together.
+The archival isolated short replay still uses the prepared Stage225
+project, before the shared fill-last modules entered the integrated
+closure. Both replays use the same fixed ELF. The normal reproduction
+procedure for the common reader is the integrated replay.
+
+The fast budget continuation can now execute either selected refill.
+It carries the accumulated codec prefix across the actual unchanged
+output window and reaches the root lookup with the full reader
+invariant. This proof takes reached frame and buffer premises.
+The repeated slow and fast symbol loop and whole program remain open.
