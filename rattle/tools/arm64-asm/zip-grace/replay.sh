@@ -183,6 +183,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-release-stores.patc
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-quiet-retirement.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-trailer-exit.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-both-cache-release-and-stream.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-reject-coded-trailer.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -290,6 +291,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.CodedDecoderReturn.prepares_coded_trailer_with_comparison \
+    --show ZipGraceChecksumBlock.DecoderRejectedTrailer.routes_bad_coded_trailer_to_output_release \
+    --show ZipGraceChecksumBlock.EmptyResult.stores_null_result_after_output_release \
+    --show ZipGraceChecksumBlock.EmptyDecodeReturn.returns_none_after_output_release \
+    --show ZipGraceChecksumBlock.DecoderRejectedTrailer.returns_none_when_bad_trailer_has_no_output_allocation \
+    --show ZipGraceChecksumBlock.DecoderRejectedLargeDrop.releases_large_rejected_output_and_returns_none \
     --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.releases_chosen_quiet_fixed_table \
     --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.releases_quiet_fixed_table_from_fixed_check \
     --show ZipGraceChecksumBlock.DecoderReleaseCachePair.releases_fixed_cache_after_quiet_dynamic_release \
@@ -3015,4 +3022,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedQuietReleaseJoin.releases_quiet_fixed_table_from_fixed_check \
     --show ZipGraceChecksumBlock.DecoderReleaseCachePair.releases_fixed_cache_after_quiet_dynamic_release \
     --show ZipGraceChecksumBlock.DecoderStreamComposition.completes_stream_from_block_steps \
+    --show ZipGraceChecksumBlock.CodedDecoderReturn.prepares_coded_trailer_with_comparison \
+    --show ZipGraceChecksumBlock.DecoderRejectedTrailer.routes_bad_coded_trailer_to_output_release \
+    --show ZipGraceChecksumBlock.EmptyResult.stores_null_result_after_output_release \
+    --show ZipGraceChecksumBlock.EmptyDecodeReturn.returns_none_after_output_release \
+    --show ZipGraceChecksumBlock.DecoderRejectedTrailer.returns_none_when_bad_trailer_has_no_output_allocation \
+    --show ZipGraceChecksumBlock.DecoderRejectedLargeDrop.releases_large_rejected_output_and_returns_none \
     "$ANTT_CACHE_DIR"

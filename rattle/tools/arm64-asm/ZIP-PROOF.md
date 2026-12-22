@@ -3578,3 +3578,18 @@ specification by decreasing its existing fuel. It preserves success,
 malformed-input and output-capacity results and uses only the architecture's
 trace composition and state predicates. Instantiating its zero-fuel and
 single-block premises for all reachable decoder states remains open.
+
+## Follow coded trailer rejection to the native null return
+
+The accepting and rejecting tails share reader packaging and the checksum
+comparison. A rejected trailer selects the real decoder error branch;
+that branch skips a zero-capacity output or calls the same native release
+routine as the other allocator proofs. The return preserves the caller
+frame, writes the null tag through the caller's result pointer, and takes
+the linked return at `0x412a7c`.
+
+The no-output case checks the path from the trailer entry to the null
+return. The large-output continuation checks a locally absorbed release
+from the native error-release call under its supplied allocator and
+stack facts. The displaced-map and small-output cases, and the connection
+from this return through the main diagnostic exit, remain open.
