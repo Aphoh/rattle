@@ -4044,3 +4044,9 @@ On the fixed ELF, the medium-page activation proof now covers both the second an
 The checked warm page setup now uses the same descriptor lookup, payload offset, capacity computation, and metadata reset for the second and third medium pages. The composed third-page theorem starts at the linked allocator entry with two occupied pages, takes the third descriptor, and reaches the next queue stage with initialized block metadata. It preserves memory outside the allocator stack frame, the segment count and the chosen descriptor. This includes the two earlier descriptors and their payloads when their byte ranges are disjoint from those writes.
 
 The theorem takes the arena placement, backing and page marks at the allocator entry as premises. Returning a new owned table also requires the queue and bin operations and the allocator caller's return.
+
+#### Return the attached page through one native queue and bin proof
+
+The warm attach proof now checks both the second and third descriptors through queue entry, linking into the empty queue and bin, and the native return to its caller. It preserves the earlier descriptors and leaves the newly attached page with initialized block metadata. The proof retains premises for the empty lists, valid segment and arena metadata, and backing at the native entry. The allocator still has to refill the free list and return an owned block to the table constructor before this path can discharge the later cache-miss premise.
+
+The replay also audits the existing x86 `is_executable` theorem after the shared mapping change. The Grace bridge and the x86 executable theorem both check against the shared process model.

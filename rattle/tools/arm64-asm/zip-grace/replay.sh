@@ -231,6 +231,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-cache-miss-st
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-next-medium-page-scan.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-mapping-and-next-page-activation.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-geometry-and-reset.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-queue-and-attach-return.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -322,7 +323,7 @@ jobs=${ANTT_JOBS:-4}
 (
     cd rattle/build/mounts/linux
     printf '%s\n' 'pub mod MappingAudit' >> src/Lib.antt
-    printf '%s\n' 'pub from Rattle.linux.specs.Lemmas.Follows.Mapping.Map use provides_mmap' > src/MappingAudit.antt
+    printf '%s\n' 'pub from Rattle.linux.specs.Lemmas.Executable use is_executable' 'pub from Rattle.linux.specs.Lemmas.Follows.Mapping.Map use provides_mmap' > src/MappingAudit.antt
     antt check -j "$jobs" src/MappingAudit.antt
 )
 for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimizer-check zip-native-attempt-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
@@ -344,6 +345,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show Mounted_linux.specs.Lemmas.Executable.is_executable \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_next_blank_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageQueue.warm_medium_segment_is_unfilled \
+    --show ZipGraceChecksumBlock.MixedWarmSecondQueueEntry.warm_medium_page_enters_unfilled_queue \
+    --show ZipGraceChecksumBlock.MixedWarmSecondQueueReturn.warm_medium_page_returns_from_queue \
+    --show ZipGraceChecksumBlock.MixedWarmSecondAttachFinish.completes_warm_medium_page_attach \
+    --show ZipGraceChecksumBlock.MixedWarmSecondAttach.returns_warm_medium_page \
     --show ZipGraceChecksumBlock.MixedWarmSecondCapacity.masks_medium_page_pointer_to_segment \
     --show ZipGraceChecksumBlock.MixedWarmSecondCapacity.computes_warm_medium_page_bytes \
     --show ZipGraceChecksumBlock.MixedWarmSecondGeometryFlow.warm_medium_page_reaches_initialization \
@@ -3567,4 +3575,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedWarmSecondGeometryFlow.warm_medium_page_reaches_initialization \
     --show ZipGraceChecksumBlock.MixedWarmSecondResetFlow.resets_warm_medium_page \
     --show ZipGraceChecksumBlock.MixedWarmSecondAttach.initializes_third_warm_medium_page \
+    --show Mounted_linux.specs.Lemmas.Executable.is_executable \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_next_blank_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageQueue.warm_medium_segment_is_unfilled \
+    --show ZipGraceChecksumBlock.MixedWarmSecondQueueEntry.warm_medium_page_enters_unfilled_queue \
+    --show ZipGraceChecksumBlock.MixedWarmSecondQueueReturn.warm_medium_page_returns_from_queue \
+    --show ZipGraceChecksumBlock.MixedWarmSecondAttachFinish.completes_warm_medium_page_attach \
+    --show ZipGraceChecksumBlock.MixedWarmSecondAttach.returns_warm_medium_page \
     "$ANTT_CACHE_DIR"
