@@ -4505,3 +4505,18 @@ AArch64 instruction semantics and 64 KiB host reservations use the
 separate native processor and mapping interfaces. The prepared entry
 still needs linked function and runtime certificates for the full ELF
 and a 64 KiB transition proof from that entry.
+
+### Bind runtime symbols and use source reachability at a call
+
+The shared planner accepts either a routine behavior proof or proof
+that its source operation is unreachable. It discharges the latter
+from the current MIR thread and the reached-state invariant before
+the kernel call. The existing strict x86 stubs enter this interface
+through a wrapper that forwards their behavior proofs.
+
+The frozen ELF still contains __rt_spawn at 0x410660, along with the
+checked map, unmap, remap, wait, wake, read, write and report entries.
+The source evidence excludes use of the spawn stub when the linked
+source agrees with the exact captured optimized MIR. Exclusion of
+every native thread-creation attempt additionally requires the
+reached Linux instruction and syscall proof.
