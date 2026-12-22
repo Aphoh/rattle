@@ -4262,3 +4262,17 @@ blocks of other kinds use reusable replacement lemmas. The remap proof
 uses the shape lemma for its copy step. The remaining extensions need
 to carry reservations through source stack/TLS and transfer rules, and
 then use the strengthened shared witness in the actual process dispatcher.
+
+### Preserve reservations during local MIR and buffer operations
+
+A local step returns the existing operation witness and a proof that the
+new chart owns the physical reservations corresponding to its live
+logical mappings. Stack allocation and cleanup reuse the law for
+replacing a non-mapping block. Loads, stores, exposure, and static
+lookup preserve the shape of every mapping. Buffer send and fill use
+the same argument inductively over the actual plain loads and stores.
+
+The previous sharing-law entry points project the original witness.
+The stronger entry points are available to the page-aware dispatcher.
+The frozen ELF still needs the full simulation that uses those entry
+points at reached steps.
