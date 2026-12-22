@@ -3976,3 +3976,9 @@ The theorem starts at a parsed native header. It takes two explicit step proofs 
 An empty fixed or dynamic Huffman cache at a parsed native header now takes its actual native dispatch and executes the corresponding MIR-checked table constructors. Both callers use the same native code to stage the pair, classify the request, and enter the warm allocator at 0x4221a0. The proof derives both nested frames from the guarded reserve and carries the input operands, saved return slots and permissions. The existing warm arena and TLS facts transfer across the dispatch. The resulting Linux trace carries an explicit proof that it makes no clone attempts.
 
 This checkpoint ends at the allocator entry. It requires the measured warm arena shape and a 170,816-byte guarded reserve. Allocation, installation and return into the block induction still require reached heap metadata and the remainder of the native allocator trace.
+
+#### Share the reached allocator handoff and table return
+
+The warm allocator handoff now takes either decoder caller. It derives the queue-unlink stack and the saved constructor operands from the same reached allocator call and guarded reserve. Both cache misses run to the exact queue-unlink entry with their own decoder caller and a checked no-clone-attempt trace. The mixed fixture uses the same handoff.
+
+The queue-unlink and native copy lemmas now compose through either linked return address when given the mapped segment and queued-page metadata at unlink. The returned state has the table pointer, restored decoder stack and input registers, and the allocator's ownership of the table. The proof still needs to establish that metadata from launch and to carry the MIR table encodings and cache installation into the decoder loop.

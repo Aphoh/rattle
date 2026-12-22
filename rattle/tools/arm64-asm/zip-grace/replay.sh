@@ -220,6 +220,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-stream-transitions.
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-native-stream-transition.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-decoder-block-induction.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-cache-allocator-entry.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-warm-cache-table-return.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -327,6 +328,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.MixedWarmDecoderEntry.warm_allocator_enters_unlink \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.fixed_cache_miss_enters_warm_unlink \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.dynamic_cache_miss_enters_warm_unlink \
+    --show ZipGraceChecksumBlock.MixedWarmTableCopyReturn.warm_table_copy_and_return_to_caller \
+    --show ZipGraceChecksumBlock.MixedWarmTableOwnership.keeps_warm_table_owner_and_use_for_caller \
+    --show ZipGraceChecksumBlock.WarmCacheTableReturn.warm_unlink_restores_either_table_caller \
     --show ZipGraceChecksumBlock.MixedWarmDecoderEntry.table_pair_calls_warm_allocator \
     --show ZipGraceChecksumBlock.ColdCacheFromHeader.table_constructors_use_guarded_reserve \
     --show ZipGraceChecksumBlock.ColdCacheFromHeader.fixed_cache_miss_builds_tables_from_parsed_header \
@@ -3440,4 +3447,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.ColdCacheFromHeader.dispatch_preserves_warm_allocator_inputs \
     --show ZipGraceChecksumBlock.ColdCacheFromHeader.fixed_cache_miss_calls_warm_allocator \
     --show ZipGraceChecksumBlock.ColdCacheFromHeader.dynamic_cache_miss_calls_warm_allocator \
+    --show ZipGraceChecksumBlock.MixedWarmDecoderEntry.warm_allocator_enters_unlink \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.fixed_cache_miss_enters_warm_unlink \
+    --show ZipGraceChecksumBlock.ColdCacheFromHeader.dynamic_cache_miss_enters_warm_unlink \
+    --show ZipGraceChecksumBlock.MixedWarmTableCopyReturn.warm_table_copy_and_return_to_caller \
+    --show ZipGraceChecksumBlock.MixedWarmTableOwnership.keeps_warm_table_owner_and_use_for_caller \
+    --show ZipGraceChecksumBlock.WarmCacheTableReturn.warm_unlink_restores_either_table_caller \
     "$ANTT_CACHE_DIR"
