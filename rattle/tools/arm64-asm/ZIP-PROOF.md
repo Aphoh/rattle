@@ -3803,3 +3803,23 @@ decoded stored header, live stack and disjoint input and output
 regions at dispatch as premises. Carrying those premises and the
 live caches between arbitrary blocks remains part of the end-to-end
 proof.
+
+## Carry stored blocks and live caches into the next native header
+
+A successful stored dispatch now supplies one memory-effect contract
+for both empty and positive payloads. It preserves the caller's
+permissions, stack pointer, saved registers and untouched slots,
+and describes changes outside the output slice. The positive copy and
+the zero-length bypass feed the same result interface.
+
+From those effects, the nonfinal stored result supplies the shared
+next-header reader entry with a cleared reservoir, the exact advanced
+cursor, and the live input and output regions. Shared footprint proofs
+also preserve any disjoint native Huffman table pair and saved caller
+cache words across the stored step. Those proofs use the original
+region separation and stack backing as premises.
+
+This composes the stored result with the next native reader. Carrying
+the corresponding footprint through the coded-symbol loop and through
+the allocator and host transitions remains necessary for the entire
+decoder theorem.

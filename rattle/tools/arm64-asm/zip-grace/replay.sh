@@ -196,6 +196,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-payload-guards.patc
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-short-length-and-empty.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-native-input-fields.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-complete-stored-dispatch.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-header-and-cache-continuation.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -303,6 +304,15 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.StoredPayloadEmpty.valid_empty_lengths_keep_caller \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_empty_stored_block_keeps_stream \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.native_positive_stored_block_keeps_caller_from_regions \
+    --show ZipGraceChecksumBlock.StoredBlockLoop.restores_stored_reader_with_exact_input \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.retains_stored_buffer_regions \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.retains_cached_tables_across_stored_block \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.keeps_cached_decoder_word_across_stored_block \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.resumed_stored_block_supplies_header \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.nonfinal_stored_dispatch_restores_header \
     --show ZipGraceChecksumBlock.StoredCopyFromRegions.stored_copy_access_from_regions \
     --show ZipGraceChecksumBlock.StoredCopyFromRegions.stored_input_region_supplies_bytes \
     --show ZipGraceChecksumBlock.StoredCopyFromRegions.copied_stored_prefix_matches_window \
@@ -3170,4 +3180,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredCopyFromRegions.native_positive_stored_block_from_regions_refines_stream \
     --show ZipGraceChecksumBlock.LinkedStoredStep.linked_stored_dispatch_refines_stream \
     --show ZipGraceChecksumBlock.LinkedStoredStep.lifts_linked_stored_stream_step \
+    --show ZipGraceChecksumBlock.StoredPayloadEmpty.valid_empty_lengths_keep_caller \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_empty_stored_block_keeps_stream \
+    --show ZipGraceChecksumBlock.StoredCopyFromRegions.native_positive_stored_block_keeps_caller_from_regions \
+    --show ZipGraceChecksumBlock.StoredBlockLoop.restores_stored_reader_with_exact_input \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.retains_stored_buffer_regions \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.retains_cached_tables_across_stored_block \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.keeps_cached_decoder_word_across_stored_block \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.resumed_stored_block_supplies_header \
+    --show ZipGraceChecksumBlock.LinkedStoredReentry.nonfinal_stored_dispatch_restores_header \
     "$ANTT_CACHE_DIR"
