@@ -2810,3 +2810,19 @@ entry to reason byte 0 and checks codec rejection.
 These results take the reached caller state, table backing and buffered
 reader facts from the common refill contract. Composition of successful slow literal and
 match continuations into a repeated symbols loop is open, as is end-to-end composition.
+
+## A slow literal reaches the next symbols lookup
+
+The native byte store and next-root preload now produce a common state for
+the symbols wrapper's More result. The proof carries the decoded output
+prefix, bit position, padded lookahead, saved caller frame, live tables, and
+input and output backing. It checks which native stack bytes can change
+and that the rest of the window is preserved.
+
+When the native wrapper selects the slow backedge, the same More state
+takes either the wide read or the linked short refill back to the next root
+lookup. The composed result advances the codec by one literal and
+reestablishes the invariant at the next lookup. The slow-backedge and
+short-stack backing premises are part of the theorem. Integrating the
+successful match path and the fast-call edge with this state and proving
+iteration to a terminal result remain open.
