@@ -3047,3 +3047,17 @@ those premises from the earlier block header and allocation, then pass the resul
 input and output backing to the decoder continuation. Block-stream composition,
 cleanup, and whole-process thread exclusion remain open. The executable and the 18
 Grace fixture results are unchanged.
+
+## Native HCLEN widths and the short-refill ABI
+
+The reached HCLEN loop now supplies the width bounds to `Code::set`. The native
+array begins with zero widths and an indexed step writes a value modulo eight.
+AnTT carries the bound through the loop guard and the wide refill, and the
+constructor consumes that invariant directly.
+
+The short route from `0x41a404` reaches the existing `Bits::fill_last` helper
+at `0x41c554`. The caller passes the reader at SP+1360 and receives the result
+at SP+1384. The return at `0x41a5e0` copies the result to the common join at
+`0x41a604`. These are checked native ABI boundaries. Connecting the helper's
+machine-code proof at this call site and proving the short-input exhaustion
+branch remain open, along with the earlier runtime and whole-process obligations.

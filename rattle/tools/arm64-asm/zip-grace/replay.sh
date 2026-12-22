@@ -150,6 +150,7 @@ printf 'pub mod DynamicHclenSliceFacts\npub mod DynamicHclenPairInput\npub mod D
 printf 'pub mod DynamicHclenCallerStorage\npub mod DynamicHclenTableFrame\npub mod HclenCodeFrameStorage\npub mod DynamicHclenBlockBacking\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicHclenReservedEntry\npub mod ReservedCodeSetStack\npub mod PureTracePrefixes\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicHclenHistogramReturn\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicTripleShortCall\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -257,6 +258,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicTriplesModel.widths_after_one_triple \
+    --show ZipGraceChecksumBlock.DynamicTripleShortCall.enters_triple_short_refill \
+    --show ZipGraceChecksumBlock.DynamicTripleShortCall.calls_triple_short_refill \
+    --show ZipGraceChecksumBlock.DynamicTripleShortCall.joins_triple_short_refill \
     --show ZipGraceChecksumBlock.DynamicHistogramLoop.histogram_code_frame \
     --show ZipGraceChecksumBlock.DynamicCumulativeRun.finishes_dynamic_cumulative_scan_with_slice \
     --show ZipGraceChecksumBlock.DynamicHclenHistogramReturn.returns_hclen_code_after_histogram \
@@ -2624,4 +2629,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenHistogramReturn.hclen_code_entry_reaches_fill_or_header_failure \
     --show ZipGraceChecksumBlock.DynamicHclenHistogramReturn.hclen_entry_preserves_first_lengths_reader \
     --show ZipGraceChecksumBlock.DynamicHclenHistogramReturn.hclen_loop_result_reaches_fill_or_header_failure \
+    --show ZipGraceChecksumBlock.DynamicTriplesModel.widths_after_one_triple \
+    --show ZipGraceChecksumBlock.DynamicTripleShortCall.enters_triple_short_refill \
+    --show ZipGraceChecksumBlock.DynamicTripleShortCall.calls_triple_short_refill \
+    --show ZipGraceChecksumBlock.DynamicTripleShortCall.joins_triple_short_refill \
     "$ANTT_CACHE_DIR"
