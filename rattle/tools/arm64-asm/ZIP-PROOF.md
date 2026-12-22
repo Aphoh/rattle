@@ -3061,3 +3061,19 @@ at SP+1384. The return at `0x41a5e0` copies the result to the common join at
 `0x41a604`. These are checked native ABI boundaries. Connecting the helper's
 machine-code proof at this call site and proving the short-input exhaustion
 branch remain open, along with the earlier runtime and whole-process obligations.
+
+## Short HCLEN width refill through the linked helper
+
+The native short branch calls the linked `Bits::fill_last` at `0x41c554`. The
+proof checks the reader copy at callee SP+1664 and the result writes at SP+1688.
+The prologue, seven-byte scratch zeroing, padded input copy, byte packing and
+reader update reuse the same checked helper steps as the other refill callers.
+
+The common width decision now uses the reached short reader. With three bits
+available it gives the native loop a buffered width and the next cursor. At
+exhaustion it reaches the header-failure tag at `0x41b06c` and proves that the
+codec cannot read another width. These statements take the reached readable
+suffix and stack reservation as premises. The full width-loop induction still
+needs to derive those premises for each refill and pass the completed header
+to the constructor. Runtime, whole-stream and process-wide thread obligations
+remain open.
