@@ -172,6 +172,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-symbols-header-frames.patc
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-final-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-stream-step.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-caller-memory.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-cached-block.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -279,6 +280,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.enters_cached_dynamic_header_with_effect \
+    --show ZipGraceChecksumBlock.DynamicHclenRunResolve.keeps_hclen_bases_in_loaded_data \
+    --show ZipGraceChecksumBlock.HclenFillFromMemory.hclen_fill_from_loaded_memory \
+    --show ZipGraceChecksumBlock.DynamicCachedBlock.cached_dynamic_block_refines_stream_step \
     --show ZipGraceChecksumBlock.SymbolsBackingFromReserve.symbols_frame_from_guarded_reserve \
     --show ZipGraceChecksumBlock.SymbolsBackingFromReserve.symbols_loop_from_guarded_reserve \
     --show ZipGraceChecksumBlock.FixedSymbolsBases.keeps_fixed_bases_in_loaded_data \
@@ -2914,4 +2919,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedDecoderHandoff.fixed_readers \
     --show ZipGraceChecksumBlock.DynamicBlockCallerFromMemory.dynamic_block_caller_from_memory \
     --show ZipGraceChecksumBlock.DynamicStreamCodec.linked_dynamic_stream_step_from_memory \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.enters_cached_dynamic_header_with_effect \
+    --show ZipGraceChecksumBlock.DynamicHclenRunResolve.keeps_hclen_bases_in_loaded_data \
+    --show ZipGraceChecksumBlock.HclenFillFromMemory.hclen_fill_from_loaded_memory \
+    --show ZipGraceChecksumBlock.DynamicCachedBlock.cached_dynamic_block_refines_stream_step \
     "$ANTT_CACHE_DIR"

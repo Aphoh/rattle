@@ -3411,3 +3411,17 @@ The result starts at the first dynamic refill. The process proof
 still needs to establish those memory extents and saved arguments
 along the cache-hit and allocator paths, and compose all blocks,
 cleanup and thread exclusion.
+
+## Check the dynamic cache hit through one stream step
+
+From the decoded block dispatch with a live cached table, the native
+path carries the stack reservation, reader, saved arguments and
+original output window into the dynamic refill. The HCLEN fill
+derives its base and extra-bit data from the checked read-only ELF
+cells and its backing from the admitted heap and input extents.
+The block proof then invokes the same shared stream step.
+
+The cache-hit theorem takes the reached block header, writable window
+and table, nonoverlapping memory ranges, linked cells and guarded
+stack at dispatch. The cache miss across the allocator and the
+recursive stream, cleanup and whole-process thread proofs remain open.
