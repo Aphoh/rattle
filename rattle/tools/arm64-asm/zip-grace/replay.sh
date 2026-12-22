@@ -210,6 +210,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-linked-header-dispatch-and
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-following-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-fixed-following-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-live-caches.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-to-fixed-blocks.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -317,6 +318,14 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DecoderStaticSlots.keeps_decoder_static_slots \
+    --show ZipGraceChecksumBlock.DecoderStaticSlots.next_header_keeps_decoder_static_slots \
+    --show ZipGraceChecksumBlock.DynamicCachesAtFollowingHeader.header_refill_retains_decoder_continuation \
+    --show ZipGraceChecksumBlock.DynamicCachesAtFollowingHeader.header_refill_retains_decoder_bounds \
+    --show ZipGraceChecksumBlock.FixedBranchFromHeader.prepares_warm_fixed_from_parsed_header \
+    --show ZipGraceChecksumBlock.FixedBranchFromHeader.parsed_header_runs_cached_fixed_block \
+    --show ZipGraceChecksumBlock.ResumedFixedFromHeader.runs_cached_fixed_after_linked_header \
+    --show ZipGraceChecksumBlock.DynamicThenCachedFixed.native_dynamic_continues_into_cached_fixed \
     --show ZipGraceChecksumBlock.DynamicRetainsInactiveCache.dynamic_retains_inactive_cache \
     --show ZipGraceChecksumBlock.DynamicRetainsInactiveCache.retained_fixed_cache_is_native \
     --show ZipGraceChecksumBlock.LinkedCodedReentry.coded_commit_preserves_header_stack \
@@ -3322,4 +3331,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LinkedCachePreservation.header_refill_retains_live_decoder_cache \
     --show ZipGraceChecksumBlock.LinkedCachePreservation.linked_header_retains_live_decoder_cache \
     --show ZipGraceChecksumBlock.DynamicCachesAtFollowingHeader.dynamic_following_header_retains_both_caches \
+    --show ZipGraceChecksumBlock.DecoderStaticSlots.keeps_decoder_static_slots \
+    --show ZipGraceChecksumBlock.DecoderStaticSlots.next_header_keeps_decoder_static_slots \
+    --show ZipGraceChecksumBlock.DynamicCachesAtFollowingHeader.header_refill_retains_decoder_continuation \
+    --show ZipGraceChecksumBlock.DynamicCachesAtFollowingHeader.header_refill_retains_decoder_bounds \
+    --show ZipGraceChecksumBlock.FixedBranchFromHeader.prepares_warm_fixed_from_parsed_header \
+    --show ZipGraceChecksumBlock.FixedBranchFromHeader.parsed_header_runs_cached_fixed_block \
+    --show ZipGraceChecksumBlock.ResumedFixedFromHeader.runs_cached_fixed_after_linked_header \
+    --show ZipGraceChecksumBlock.DynamicThenCachedFixed.native_dynamic_continues_into_cached_fixed \
     "$ANTT_CACHE_DIR"

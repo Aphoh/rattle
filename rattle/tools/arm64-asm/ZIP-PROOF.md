@@ -3916,3 +3916,9 @@ The first fixed proof starts with a reached constructor entry and the stated wri
 The proof carries the fixed cache word through the native dynamic header, HCLEN loop, and both Code calls. The framed memory effects also preserve the disjoint fixed table through construction of the dynamic tables, symbol decoding, and result commit. A successful nonfinal dynamic block now leaves both live tables at the next parsed header, with their actual decoder cache words, table bytes and write permissions.
 
 This continuation starts at the first dynamic refill and assumes an existing live fixed cache, disjoint table and output ranges, and the stated stack and memory backing. The header-refill cache lemma applies to either slot. Allocation paths and arbitrary stream iteration remain open.
+
+#### Run a cached fixed block after a nonfinal dynamic block
+
+The native dynamic continuation carries the original caller slots, guarded stack reserve, linked constants, buffer bounds, and both table caches through the following header read. If the next parsed block is fixed, the actual native dispatch enters the warm fixed cache branch. The fixed symbols proof then runs using that same reached caller state and cache. The input reader and output window agree across the handoff, and the fixed stream contract holds for those bytes and the measured bit position.
+
+This proves a native dynamic-to-fixed trace starting at the framed dynamic refill under the stated live cache, allocation, and memory premises. Truncation has its separately checked codec rejection. The full stream induction, reached allocator states, and Linux exit composition remain open.
