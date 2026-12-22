@@ -2449,3 +2449,20 @@ The theorem takes the native table, stack, input reservoir, output
 position and fixed base table premises in its statement. Error propagation
 through the outer decoder, malformed distance paths, and the whole-process
 contract remain separate obligations.
+
+## Dynamic match rejection paths
+
+The linked match routine returns to its caller with reason byte 0 for a
+reserved or missing distance symbol, a truncated distance field, or a
+distance before the start of the output history. The native proof shares
+the length computation, saved frame and caller return with the successful
+and output-capacity paths. The theorem `handles_dynamic_match_rejection`
+applies the original codec's length, distance, and invalid-entry stream
+rules and proves codec failure at the same input position.
+
+The theorem requires agreement between 15 bits of the shifted reservoir
+and the input, the native table and frame facts in its statement, and
+input exhaustion for the truncated distance case. Its return cut is
+the symbols caller. The outer decoder still needs to derive these
+premises, propagate the result, and compose the repeated symbol and block
+loops.

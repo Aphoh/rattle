@@ -95,6 +95,7 @@ printf 'pub mod DynamicMatchStream\npub mod DynamicNearStream\n' >> rattle/tools
 printf 'pub mod NativeScalarMatchGuard\npub mod NativeScalarMatchByte\npub mod ScalarMatchHistory\npub mod NativeScalarMatchLoop\npub mod NativeScalarMatchEdges\npub mod SymbolsScalarResume\npub mod DynamicMatchFrame\npub mod DynamicNativeStream\npub mod DynamicScalarMatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFarCopySites\npub mod NativeFarCopyChunk\npub mod NativeFarSpillPrelude\npub mod NativeFarWritePrelude\npub mod NativeFarCopyHalf\npub mod NativeFarMatchEdges\npub mod FarMatchHistory\npub mod NativeFarMatchLap\npub mod NativeFarMatchLoop\npub mod SymbolsFarResume\npub mod SymbolsWindowCopyResume\npub mod DynamicMatchDecode\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicMatchReturn\npub mod DynamicMatchFull\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicMatchBadHistory\npub mod DynamicDistanceRejection\npub mod DynamicMatchCodecReject\npub mod DynamicMatchReject\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeLiteralSubtable\npub mod DynamicLiteralLookup\npub mod DynamicLiteralCount\npub mod DynamicLiteralStep\npub mod DynamicLiteralMirArithmetic\npub mod DynamicLiteralMirRequest\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicLiteralStore\npub mod DynamicLiteralWriteStep\npub mod DynamicLiteralStream\npub mod DynamicLiteralFrame\npub mod DynamicLiteralReturn\npub mod DynamicShortExhaustion\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -216,6 +217,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicMatchBadHistory.returns_from_dynamic_match_before_history \
+    --show ZipGraceChecksumBlock.DynamicDistanceRejection.returns_from_dynamic_distance_rejection \
+    --show ZipGraceChecksumBlock.DynamicMatchCodecReject.dynamic_match_rejection_follows_codec \
+    --show ZipGraceChecksumBlock.DynamicMatchReject.handles_dynamic_match_rejection \
+    --show ZipGraceChecksumBlock.DynamicMatchNumbers.computes_dynamic_match_length \
+    --show ZipGraceChecksumBlock.DynamicMatchStream.dynamic_match_length_follows_codec \
     --show ZipGraceChecksumBlock.DynamicMatchReturn.returns_from_dynamic_match_full \
     --show ZipGraceChecksumBlock.DynamicMatchFull.handles_dynamic_match_full \
     --show ZipGraceChecksumBlock.NativeFarCopySites.far_copy_linked \
@@ -2167,4 +2174,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicScalarMatch.decodes_dynamic_window_from_root \
     --show ZipGraceChecksumBlock.DynamicMatchReturn.returns_from_dynamic_match_full \
     --show ZipGraceChecksumBlock.DynamicMatchFull.handles_dynamic_match_full \
+    --show ZipGraceChecksumBlock.DynamicMatchBadHistory.returns_from_dynamic_match_before_history \
+    --show ZipGraceChecksumBlock.DynamicDistanceRejection.returns_from_dynamic_distance_rejection \
+    --show ZipGraceChecksumBlock.DynamicMatchCodecReject.dynamic_match_rejection_follows_codec \
+    --show ZipGraceChecksumBlock.DynamicMatchReject.handles_dynamic_match_rejection \
+    --show ZipGraceChecksumBlock.DynamicMatchNumbers.computes_dynamic_match_length \
+    --show ZipGraceChecksumBlock.DynamicMatchStream.dynamic_match_length_follows_codec \
     "$ANTT_CACHE_DIR"
