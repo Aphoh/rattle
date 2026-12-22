@@ -197,6 +197,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-short-length-and-em
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-native-input-fields.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-complete-stored-dispatch.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-header-and-cache-continuation.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-coded-symbol-exit-memory.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -304,6 +305,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicSymbolsLoop.runs_dynamic_symbols_to_block_return_keeps_memory \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_symbols_invocation_keeps_memory \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_dynamic_symbols_invocation_keeps_memory \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_fixed_symbols_invocation_keeps_memory \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.keeps_coded_tables_after_symbol_return \
     --show ZipGraceChecksumBlock.StoredPayloadEmpty.valid_empty_lengths_keep_caller \
     --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_empty_stored_block_keeps_stream \
     --show ZipGraceChecksumBlock.StoredCopyFromRegions.native_positive_stored_block_keeps_caller_from_regions \
@@ -3189,4 +3195,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.LinkedStoredReentry.keeps_cached_decoder_word_across_stored_block \
     --show ZipGraceChecksumBlock.LinkedStoredReentry.resumed_stored_block_supplies_header \
     --show ZipGraceChecksumBlock.LinkedStoredReentry.nonfinal_stored_dispatch_restores_header \
+    --show ZipGraceChecksumBlock.DynamicSymbolsLoop.runs_dynamic_symbols_to_block_return_keeps_memory \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_symbols_invocation_keeps_memory \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_dynamic_symbols_invocation_keeps_memory \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_fixed_symbols_invocation_keeps_memory \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.keeps_coded_tables_after_symbol_return \
     "$ANTT_CACHE_DIR"

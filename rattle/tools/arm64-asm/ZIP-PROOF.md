@@ -3823,3 +3823,22 @@ This composes the stored result with the next native reader. Carrying
 the corresponding footprint through the coded-symbol loop and through
 the allocator and host transitions remains necessary for the entire
 decoder theorem.
+
+## Preserve memory across the successful coded-symbol loop
+
+The common symbol proof now keeps an explicit memory effect on a
+successful return. The fast and slow endings preserve the bytes below
+their linked scratch region outside the output window. The loop
+carries that fact through consecutive literals, matches and refills,
+and carries it through the prologue for both native symbol callers.
+
+The native fixed and dynamic call theorems supply this effect from
+their linked entry. A shared proof uses it to keep all live bytes and
+permissions of a disjoint Huffman table pair below the complete
+symbol scratch region. The proof uses a 2336-byte reserve at the
+symbol loop and a 3984-byte reserve from the original callee entry.
+
+Preserving the decoder's saved cache words, lifting the effect through
+the enclosing block dispatch, and the launch-to-exit composition
+remain open. The checked effect in this checkpoint concerns successful
+coded returns.
