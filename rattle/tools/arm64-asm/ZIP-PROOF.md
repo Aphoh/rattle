@@ -3154,3 +3154,23 @@ saved reader at the initial short-call slot. Those premises still need to
 be derived across the earlier block dispatch and allocator return. Passing
 the reached code construction into the downstream table-fill and process
 proof remains open.
+
+## Dynamic table cache hit and constructor return
+
+The cache-hit trace now starts at the decoded native block type at
+`0x4193c0`. It follows the linked dispatch and table staging, derives both
+saved copies of the buffered reader, and runs the dynamic-header theorem.
+It assumes the non-null cached table, its existing writable backing, the
+parsed reader position, and the reached wire and stack.
+
+The constructor-return trace starts at `0x419d78`, with the returned non-null
+table in the actual result register and the old holder still empty. It
+checks installing the new table and stages the same header backing. Both
+paths use the same frame-preservation and reader lemmas. The process
+projection proves no clone attempts in these pure header traces.
+
+The cache-miss branch into the constructor and the return-to-header path
+are checked on either side of the allocator. The intervening allocator
+execution still needs to establish the returned backing from the reached
+allocator state. The completed header also needs to pass its frame and
+table into the remaining block, stream and runtime proof.

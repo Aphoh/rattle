@@ -157,6 +157,7 @@ printf 'pub mod DynamicTripleFrame\npub mod DynamicTripleMixedRefill\npub mod Dy
 printf 'pub mod DynamicHclenCountHeader\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod CountedPureSteps\npub mod ReadOnlyInstruction\npub mod ReadOnlyTraceReplay\npub mod DynamicHeaderRefillEntry\npub mod DynamicHeaderWideCommit\npub mod DynamicHeaderWideLoad\npub mod DynamicHeaderWideRefill\npub mod DynamicHeaderFailure\npub mod DynamicHeaderResolution\npub mod DynamicHeaderShortCall\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod ShortFillCaller\npub mod DynamicHeaderShortRefill\npub mod DynamicTableDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicCachedHeader\npub mod DynamicAllocatedHeader\npub mod DynamicTableInstall\npub mod DynamicHeaderProcess\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -264,6 +265,15 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicHclenCountHeader.carries_dynamic_header_resources \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.carries_block_reader \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.enters_cached_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.resolves_cached_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicTableInstall.installs_dynamic_constructor_return \
+    --show ZipGraceChecksumBlock.DynamicTableInstall.stages_dynamic_constructor_return \
+    --show ZipGraceChecksumBlock.DynamicAllocatedHeader.enters_dynamic_header_after_allocation \
+    --show ZipGraceChecksumBlock.DynamicAllocatedHeader.resolves_dynamic_header_after_allocation \
+    --show ZipGraceChecksumBlock.DynamicHeaderProcess.dynamic_header_process_has_no_clone_attempts \
     --show ZipGraceChecksumBlock.DynamicTripleFillLastEntry.prepares_short_scratch \
     --show ZipGraceChecksumBlock.DynamicTripleFillLastReturn.returns_short_result \
     --show ZipGraceChecksumBlock.DynamicTripleFillLastFull.fills_last_at_dynamic_caller \
@@ -2721,4 +2731,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHeaderResolution.resolves_first_dynamic_header \
     --show ZipGraceChecksumBlock.DynamicTableDispatch.dispatches_dynamic_table \
     --show ZipGraceChecksumBlock.DynamicTableDispatch.stages_cached_dynamic_table \
+    --show ZipGraceChecksumBlock.DynamicHclenCountHeader.carries_dynamic_header_resources \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.carries_block_reader \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.enters_cached_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.resolves_cached_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicTableInstall.installs_dynamic_constructor_return \
+    --show ZipGraceChecksumBlock.DynamicTableInstall.stages_dynamic_constructor_return \
+    --show ZipGraceChecksumBlock.DynamicAllocatedHeader.enters_dynamic_header_after_allocation \
+    --show ZipGraceChecksumBlock.DynamicAllocatedHeader.resolves_dynamic_header_after_allocation \
+    --show ZipGraceChecksumBlock.DynamicHeaderProcess.dynamic_header_process_has_no_clone_attempts \
     "$ANTT_CACHE_DIR"
