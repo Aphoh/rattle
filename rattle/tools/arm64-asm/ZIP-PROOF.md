@@ -4032,3 +4032,9 @@ Both first-miss theorems start at the parsed native header. Each derives the mat
 The same native medium-page scan now checks both relevant selections. With the output page occupied, it selects the second page as before. With the output page and one Huffman table page occupied, it skips both and selects the third page. Both cases share the linked entry, guarded stack, saved caller registers and the instruction proofs for skipping an occupied page and selecting a vacant one. The scan preserves memory and identifies the exact selected descriptor.
 
 This checkpoint stops at the selected page. The later allocation still needs the native page activation, payload initialization and owned table return, with the preceding live table intact.
+
+#### Share the mapping proof and activate the next vacant page
+
+The x86 Linux `mmap` proof and the AArch64 Linux mapping bridge use the same checked reservation, refusal and page-grant lemmas from `RattleThreads.Mapping`. They share the accounting update and the rounded range of mapped, zero-filled bytes. The Linux model adapters supply each host's register and placement facts. The page geometry comes from the shared model's mapping budget, with 4 KiB in this x86 model and 64 KiB for the fixed Grace ELF. The replay audits the existing x86 `provides_mmap` theorem and both linked Grace mapping outcomes against the same lemmas.
+
+On the fixed ELF, the medium-page activation proof now covers both the second and third pages. It sets the selected page flags, increments the segment's live-page count and proves that bytes outside the stack and those metadata writes retain their values. The third-page result starts from the checked scan with two occupied pages. It still needs to be composed with payload initialization and an owned table return from the reached allocator state. The decoder builds on the existing Rattle heap contracts for allocation and release.

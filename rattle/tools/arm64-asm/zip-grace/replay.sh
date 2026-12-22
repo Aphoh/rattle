@@ -229,6 +229,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-fixed-cold-transiti
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-fixed-decoder-invariant.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-cache-miss-stream-steps.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-next-medium-page-scan.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-mapping-and-next-page-activation.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -317,6 +318,12 @@ fi
 ANTT_CACHE_DIR="$cache"
 export ANTT_CACHE_DIR
 jobs=${ANTT_JOBS:-4}
+(
+    cd rattle/build/mounts/linux
+    printf '%s\n' 'pub mod MappingAudit' >> src/Lib.antt
+    printf '%s\n' 'pub from Rattle.linux.specs.Lemmas.Follows.Mapping.Map use provides_mmap' > src/MappingAudit.antt
+    antt check -j "$jobs" src/MappingAudit.antt
+)
 for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimizer-check zip-native-attempt-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
     zip-process-main-tail-check zip-launch-main-check zip-deterministic-startup-check zip-launch-first-call-check \
     zip-probe-span-check zip-process-early-prefix-check zip-main-mir-prefix-check \
@@ -336,6 +343,16 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show RattleThreads.Mapping.reserve_mapping \
+    --show RattleThreads.Mapping.refuse_mapping \
+    --show RattleThreads.Mapping.grant_mapping \
+    --show RattleThreads.Mapping.granted_byte \
+    --show Mounted_linux.specs.Lemmas.Follows.Mapping.Map.provides_mmap \
+    --show Arm64Refinement.A64MapSim.mmap_case_with_pages_at \
+    --show Arm64Refinement.A64MapSim.mmap_refused_case_at \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_selected_blank_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_second_blank_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_third_blank_medium_page \
     --show ZipGraceChecksumBlock.WarmMediumPageScan.skips_occupied_warm_medium_page \
     --show ZipGraceChecksumBlock.WarmMediumPageScan.selects_vacant_warm_medium_page \
     --show ZipGraceChecksumBlock.WarmMediumPageScan.selects_warm_third_medium_page_from_scan \
@@ -3529,4 +3546,14 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.WarmMediumPageScan.selects_warm_third_medium_page_from_scan \
     --show ZipGraceChecksumBlock.MixedWarmSecondPageSelect.warm_medium_attach_enters_scan \
     --show ZipGraceChecksumBlock.MixedWarmSecondPageSelect.selects_warm_third_medium_page \
+    --show RattleThreads.Mapping.reserve_mapping \
+    --show RattleThreads.Mapping.refuse_mapping \
+    --show RattleThreads.Mapping.grant_mapping \
+    --show RattleThreads.Mapping.granted_byte \
+    --show Mounted_linux.specs.Lemmas.Follows.Mapping.Map.provides_mmap \
+    --show Arm64Refinement.A64MapSim.mmap_case_with_pages_at \
+    --show Arm64Refinement.A64MapSim.mmap_refused_case_at \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_selected_blank_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_second_blank_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_third_blank_medium_page \
     "$ANTT_CACHE_DIR"
