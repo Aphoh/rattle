@@ -184,6 +184,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-quiet-retirement.pa
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-trailer-exit.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-both-cache-release-and-stream.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-reject-coded-trailer.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-rejected-input-exit.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -291,6 +292,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.MainReject.calls_drop_after_rejection_at \
+    --show ZipGraceChecksumBlock.MainRejectFinish.releases_rejected_input_with_exit_trace \
+    --show ZipGraceChecksumBlock.MainRejectedDecoderResult.recovers_main_after_decoder_none \
+    --show ZipGraceChecksumBlock.MainRejectedDecoderResult.exits_after_native_decoder_rejects \
+    --show ZipGraceChecksumBlock.MainRejectedDecoderResult.exits_with_audited_decoder_rejection \
     --show ZipGraceChecksumBlock.CodedDecoderReturn.prepares_coded_trailer_with_comparison \
     --show ZipGraceChecksumBlock.DecoderRejectedTrailer.routes_bad_coded_trailer_to_output_release \
     --show ZipGraceChecksumBlock.EmptyResult.stores_null_result_after_output_release \
@@ -3028,4 +3034,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.EmptyDecodeReturn.returns_none_after_output_release \
     --show ZipGraceChecksumBlock.DecoderRejectedTrailer.returns_none_when_bad_trailer_has_no_output_allocation \
     --show ZipGraceChecksumBlock.DecoderRejectedLargeDrop.releases_large_rejected_output_and_returns_none \
+    --show ZipGraceChecksumBlock.MainReject.calls_drop_after_rejection_at \
+    --show ZipGraceChecksumBlock.MainRejectFinish.releases_rejected_input_with_exit_trace \
+    --show ZipGraceChecksumBlock.MainRejectedDecoderResult.recovers_main_after_decoder_none \
+    --show ZipGraceChecksumBlock.MainRejectedDecoderResult.exits_after_native_decoder_rejects \
+    --show ZipGraceChecksumBlock.MainRejectedDecoderResult.exits_with_audited_decoder_rejection \
     "$ANTT_CACHE_DIR"

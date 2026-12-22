@@ -3593,3 +3593,18 @@ return. The large-output continuation checks a locally absorbed release
 from the native error-release call under its supplied allocator and
 stack facts. The displaced-map and small-output cases, and the connection
 from this return through the main diagnostic exit, remain open.
+
+## Exit after a native decoder rejection
+
+The native main rejection branch now takes the reached nonzero input
+capacity as a parameter. It follows the encoded conditional select,
+passes that capacity to the allocator, and retains the existing fixture
+specialization. The null decoder return supplies the main frame, saved
+registers, and input-buffer words through the caller preservation proof.
+
+Under the large-input and cache-absorbed release premises, the joined trace
+ends with exit status 2 and preserves modeled stdout. The trace proof
+checks the pure decoder and cleanup steps and the linked exit syscall and
+rules out clone attempts on this path. Reachability for the required caller
+and heap facts, alternate release paths, and whole-process thread exclusion
+remain open.
