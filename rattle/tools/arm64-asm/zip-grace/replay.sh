@@ -230,6 +230,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-fixed-decoder
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-cache-miss-stream-steps.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-next-medium-page-scan.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-mapping-and-next-page-activation.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-geometry-and-reset.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -343,6 +344,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.MixedWarmSecondCapacity.masks_medium_page_pointer_to_segment \
+    --show ZipGraceChecksumBlock.MixedWarmSecondCapacity.computes_warm_medium_page_bytes \
+    --show ZipGraceChecksumBlock.MixedWarmSecondGeometryFlow.warm_medium_page_reaches_initialization \
+    --show ZipGraceChecksumBlock.MixedWarmSecondResetFlow.resets_warm_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondAttach.initializes_third_warm_medium_page \
     --show RattleThreads.Mapping.reserve_mapping \
     --show RattleThreads.Mapping.refuse_mapping \
     --show RattleThreads.Mapping.grant_mapping \
@@ -3556,4 +3562,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_selected_blank_medium_page \
     --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_second_blank_medium_page \
     --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_third_blank_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondCapacity.masks_medium_page_pointer_to_segment \
+    --show ZipGraceChecksumBlock.MixedWarmSecondCapacity.computes_warm_medium_page_bytes \
+    --show ZipGraceChecksumBlock.MixedWarmSecondGeometryFlow.warm_medium_page_reaches_initialization \
+    --show ZipGraceChecksumBlock.MixedWarmSecondResetFlow.resets_warm_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondAttach.initializes_third_warm_medium_page \
     "$ANTT_CACHE_DIR"
