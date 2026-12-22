@@ -2949,3 +2949,11 @@ One call-site argument chooses the result buffer and the return address.
 The fixed-layout lemmas specialize the same implementations. The complete
 iteration and loop still need to use the appropriate call-site argument
 from the invocation.
+
+### Dynamic symbols from the linked call
+
+The symbols loop now uses the same return proof for both linked callers. The dynamic call enters at `0x41e3e0`, reaches either initial refill, and carries its saved return address `0x41b0fc` and its result slot at caller `sp + 2304` through the repeated fast and slow paths. The loop returns the existing codec outcome and the matching native result. The replay checks a trace with no host calls from this entry to the caller.
+
+The accepted native table fills now compose with that actual call. The proof obtains the literal/length and distance table witnesses from the executed constructors, preserves the live input and output backing, and uses those witnesses in the loop. This theorem starts with the state at the accepted constructor call and the established code lengths, bit-reader state, and frame and buffer backing. It covers end of block, codec rejection, and insufficient output capacity from that state. The native block dispatcher still needs to establish these premises from the dynamic header and consume the returned result.
+
+The integrated receipt records 228 distinct audited results with no axioms. Both AnTT kernels replay against the same fixed ELF hash listed above. The existing standalone short-refill and mixed Linux receipts are preserved.

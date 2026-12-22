@@ -137,6 +137,8 @@ printf 'pub mod DecodedTableGuardContract\npub mod DecodedTablesFromReturn\n' >>
 printf 'pub mod DynamicTablesRejected\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicSymbolsRefillEntry\npub mod DecodedTablesToRefill\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicSymbolsWideRoot\npub mod DynamicLiteralRootKind\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-decoded-symbols-effects.patch"
+printf 'pub mod DynamicSymbolsInvocation\npub mod DecodedPairSymbolsBlock\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -244,6 +246,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_dynamic_symbols_invocation \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_dynamic_symbols_invocation_without_host_calls \
+    --show ZipGraceChecksumBlock.DecodedPairToSymbols.fills_and_passes_decoded_pair_to_symbols_with_effects \
+    --show ZipGraceChecksumBlock.DecodedPairSymbolsBlock.runs_symbols_after_accepted_table_fills \
+    --show ZipGraceChecksumBlock.DecodedPairSymbolsBlock.runs_symbols_after_accepted_table_fills_without_host_calls \
     --show ZipGraceChecksumBlock.FixedSymbolsEndToCaller.returns_symbols_end_to_caller_at \
     --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_symbols_error_to_caller_at \
     --show ZipGraceChecksumBlock.FixedSymbolsFastEndToCaller.returns_fast_end_through_symbols_at \
@@ -2519,4 +2526,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_symbols_error_to_caller_at \
     --show ZipGraceChecksumBlock.FixedSymbolsFastEndToCaller.returns_fast_end_through_symbols_at \
     --show ZipGraceChecksumBlock.FixedSymbolsFastErrorToCaller.returns_fast_error_through_symbols_at \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_dynamic_symbols_invocation \
+    --show ZipGraceChecksumBlock.DynamicSymbolsInvocation.runs_dynamic_symbols_invocation_without_host_calls \
+    --show ZipGraceChecksumBlock.DecodedPairToSymbols.fills_and_passes_decoded_pair_to_symbols_with_effects \
+    --show ZipGraceChecksumBlock.DecodedPairSymbolsBlock.runs_symbols_after_accepted_table_fills \
+    --show ZipGraceChecksumBlock.DecodedPairSymbolsBlock.runs_symbols_after_accepted_table_fills_without_host_calls \
     "$ANTT_CACHE_DIR"
