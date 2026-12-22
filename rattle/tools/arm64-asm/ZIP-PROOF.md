@@ -2640,3 +2640,24 @@ and table facts. Fast numeric fields, distance validity,
 copy paths and subsequent symbols still need composition.
 The full block and process refinement and universal thread
 exclusion remain open.
+
+## Fast match numbers and copy preparation
+
+After the live fast distance lookup, the native proof computes
+the length and distance using the existing length and distance
+bases, checks the distance against the output history, consumes
+the distance bits, and preloads the next literal/length root.
+The codec state has the same remaining bits and its next
+transition is the corresponding backreference copy. For a
+valid match the proof derives a run of 3 through 258 bytes,
+a nonzero distance within the history, and at least 64 bytes
+of slack beyond the output.
+
+The exact six 32-byte transfers in the fast copy paths now
+use the same LDP/STP step theorem as the slow far loop. A
+separate guard proof checks the choice between the fast near
+helper and far loop. The call, surrounding scratch setup,
+output copy composition, and fast loop backedge remain open.
+The preparation theorem assumes live backing, the current
+tables, the caller context, the base table contents, and a
+valid length and distance with enough output budget.

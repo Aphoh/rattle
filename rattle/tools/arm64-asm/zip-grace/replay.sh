@@ -99,6 +99,7 @@ printf 'pub mod DynamicMatchBadHistory\npub mod DynamicDistanceRejection\npub mo
 printf 'pub mod DynamicSlowReloop\npub mod DynamicFastEntry\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastLiteral\npub mod DynamicLiteralCodec\npub mod DynamicFastLiteralStream\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastSetup\npub mod DynamicFastLoop\npub mod DynamicFastRun\npub mod DynamicFastCallRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod NativeFastMatchLength\npub mod NativeFastDistanceSymbol\npub mod NativeFastMatchDistance\npub mod DynamicFastMatchNumbers\npub mod NativeFastMatchHistory\npub mod NativeFastDistanceConsume\npub mod NativeFastMatchPreload\npub mod DynamicFastMatchOutput\npub mod NativeFastCopySites\npub mod NativeFastCopyChunk\npub mod NativeFastBulkDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastTerminalReturn\npub mod NativeFastErrorReply\npub mod NativeFastErrorReturn\npub mod FixedSymbolsFastErrorToCaller\npub mod FixedSymbolsFastOuterContext\npub mod DynamicFastNonliteral\npub mod DynamicFastMainReject\npub mod NativeFastDistanceRoot\npub mod NativeFastDistanceLinked\npub mod DynamicFastDistance\npub mod DynamicFastMatchDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastNonliteralGate\npub mod NativeFastEndReply\npub mod NativeFastTerminalCopy\npub mod NativeFastEndReturn\npub mod DynamicFastDispatch\npub mod DynamicFastEnd\npub mod FixedSymbolsFastEndToCaller\npub mod DynamicFastBlockEnd\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastSlowHandoff\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -225,6 +226,18 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.NativeFastMatchLength.computes_fast_match_length \
+    --show ZipGraceChecksumBlock.NativeFastDistanceSymbol.tests_fast_distance_symbol \
+    --show ZipGraceChecksumBlock.NativeFastMatchDistance.computes_fast_match_distance \
+    --show ZipGraceChecksumBlock.DynamicFastMatchNumbers.computes_dynamic_fast_match_numbers \
+    --show ZipGraceChecksumBlock.NativeFastMatchHistory.checks_fast_match_history \
+    --show ZipGraceChecksumBlock.NativeFastDistanceConsume.consumes_fast_distance_bits \
+    --show ZipGraceChecksumBlock.NativeFastMatchPreload.preloads_fast_match_root \
+    --show ZipGraceChecksumBlock.DynamicFastMatchOutput.prepares_dynamic_fast_match_copy \
+    --show ZipGraceChecksumBlock.NativeFarCopySites.transfers_linked \
+    --show ZipGraceChecksumBlock.NativeFastCopySites.fast_copy_linked \
+    --show ZipGraceChecksumBlock.NativeFastCopyChunk.moves_fast_match_chunk \
+    --show ZipGraceChecksumBlock.NativeFastBulkDispatch.dispatches_fast_match_bulk \
     --show ZipGraceChecksumBlock.NativeFastNonliteralGate.chooses_fast_reserved_or_match \
     --show ZipGraceChecksumBlock.CodecTableLookup.codec_lookup_excludes_lower_symbols \
     --show ZipGraceChecksumBlock.DynamicMatchCodecReject.dynamic_main_rejection_follows_codec \
@@ -2320,4 +2333,16 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.NativeFastDistanceLinked.loads_fast_linked_distance_subtable \
     --show ZipGraceChecksumBlock.DynamicFastDistance.checks_fast_dynamic_distance_lookup \
     --show ZipGraceChecksumBlock.DynamicFastMatchDispatch.reaches_dynamic_fast_match_fields \
+    --show ZipGraceChecksumBlock.NativeFastMatchLength.computes_fast_match_length \
+    --show ZipGraceChecksumBlock.NativeFastDistanceSymbol.tests_fast_distance_symbol \
+    --show ZipGraceChecksumBlock.NativeFastMatchDistance.computes_fast_match_distance \
+    --show ZipGraceChecksumBlock.DynamicFastMatchNumbers.computes_dynamic_fast_match_numbers \
+    --show ZipGraceChecksumBlock.NativeFastMatchHistory.checks_fast_match_history \
+    --show ZipGraceChecksumBlock.NativeFastDistanceConsume.consumes_fast_distance_bits \
+    --show ZipGraceChecksumBlock.NativeFastMatchPreload.preloads_fast_match_root \
+    --show ZipGraceChecksumBlock.DynamicFastMatchOutput.prepares_dynamic_fast_match_copy \
+    --show ZipGraceChecksumBlock.NativeFarCopySites.transfers_linked \
+    --show ZipGraceChecksumBlock.NativeFastCopySites.fast_copy_linked \
+    --show ZipGraceChecksumBlock.NativeFastCopyChunk.moves_fast_match_chunk \
+    --show ZipGraceChecksumBlock.NativeFastBulkDispatch.dispatches_fast_match_bulk \
     "$ANTT_CACHE_DIR"
