@@ -2940,3 +2940,12 @@ return context when given the caller's writable stack bound. The
 published loop still instantiates the fixed return context. Specializing
 the loop's terminal branches and connecting the actual dynamic entry to
 the first refill remain explicit proof steps.
+
+## Terminal branches share the call-site ABI
+
+The linked slow End and Error branches and fast End and Error replies
+now use the common symbols result copy and epilogue for either caller.
+One call-site argument chooses the result buffer and the return address.
+The fixed-layout lemmas specialize the same implementations. The complete
+iteration and loop still need to use the appropriate call-site argument
+from the invocation.

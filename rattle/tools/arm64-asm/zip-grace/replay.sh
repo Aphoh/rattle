@@ -244,6 +244,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndToCaller.returns_symbols_end_to_caller_at \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_symbols_error_to_caller_at \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastEndToCaller.returns_fast_end_through_symbols_at \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastErrorToCaller.returns_fast_error_through_symbols_at \
     --show ZipGraceChecksumBlock.FixedSymbolsReturn.returns_to_symbols_caller \
     --show ZipGraceChecksumBlock.SymbolsCallerCopy.copies_symbols_reply_to_caller_slot \
     --show ZipGraceChecksumBlock.SymbolsCallerReturn.copies_and_returns_symbols_reply \
@@ -2511,4 +2515,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.SymbolsCallerCopy.copies_symbols_reply_to_caller_slot \
     --show ZipGraceChecksumBlock.SymbolsCallerReturn.copies_and_returns_symbols_reply \
     --show ZipGraceChecksumBlock.FixedSymbolsReturnContext.dynamic_symbols_refill_return_context \
+    --show ZipGraceChecksumBlock.FixedSymbolsEndToCaller.returns_symbols_end_to_caller_at \
+    --show ZipGraceChecksumBlock.FixedSymbolsErrorToCaller.returns_symbols_error_to_caller_at \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastEndToCaller.returns_fast_end_through_symbols_at \
+    --show ZipGraceChecksumBlock.FixedSymbolsFastErrorToCaller.returns_fast_error_through_symbols_at \
     "$ANTT_CACHE_DIR"
