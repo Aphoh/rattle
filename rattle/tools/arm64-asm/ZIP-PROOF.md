@@ -3982,3 +3982,9 @@ This checkpoint ends at the allocator entry. It requires the measured warm arena
 The warm allocator handoff now takes either decoder caller. It derives the queue-unlink stack and the saved constructor operands from the same reached allocator call and guarded reserve. Both cache misses run to the exact queue-unlink entry with their own decoder caller and a checked no-clone-attempt trace. The mixed fixture uses the same handoff.
 
 The queue-unlink and native copy lemmas now compose through either linked return address when given the mapped segment and queued-page metadata at unlink. The returned state has the table pointer, restored decoder stack and input registers, and the allocator's ownership of the table. The proof still needs to establish that metadata from launch and to carry the MIR table encodings and cache installation into the decoder loop.
+
+#### Return both MIR-encoded table pairs to the parsed decoder
+
+The warm allocator path now carries the two encoded MIR Table::new results from the native constructor stack through queue unlink and the native copy into the allocated heap pair. The same byte-transport lemma serves the existing first-allocation path. Queue-page metadata assumed at the parsed header is carried to the actual unlink call. The proof checks both native constructor returns on one trace from the parsed header through dispatch, allocation and copy. It retains the parser's stack and caller words, both input operands, unaffected heap cells, the new table's allocation owner and a proof of no clone attempts along that trace.
+
+This checkpoint applies when the parsed header has the stated warm arena, queued page, and guarded reserve. The decoder still needs the table installation and continuation at these return boundaries. The process proof must supply the allocator invariant from launch, including each reachable allocator route, and close the trailer, cleanup and exit paths.
