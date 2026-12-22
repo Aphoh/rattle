@@ -4232,3 +4232,19 @@ excludes entry to the thread-creation service before any result is
 returned. This uses the source no-spawn proof and the reached shared
 invariant. The final executable still needs the operational simulation
 connecting those premises to every linked instruction.
+
+### Use reached MIR mapping requests in the shared page proof
+
+The shared map, unmap, and remap rules now take the existing synchronized
+MIR state as input. The host unmap and remap rules derive whole-allocation
+evidence from the exact pending request and the source verdict. The unmap
+rule also derives host-page alignment from the live reservation. A
+zero-size unmap uses its logical-only path.
+
+Returning a result carries the reservation invariant in the same
+shared witness as the usual memory and synchronization proof. The grant
+and remap laws cover both the ordinary returned chart and the chart
+with the new page write still held. Applying these rules to Grace still
+requires connecting them to the operational dispatcher and preserving
+their premise through nonmapping steps. The exact lean-zip source verdict
+and linked program proof remain open.

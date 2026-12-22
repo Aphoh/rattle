@@ -251,6 +251,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/process-mapping-budget.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-runtime-step-obligations.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/reached-munmap-replies.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/reached-runtime-services.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/reached-host-pages.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -343,6 +344,7 @@ jobs=${ANTT_JOBS:-4}
     cd rattle/build/mounts/linux
     printf '%s\n' 'pub mod MappingAudit' >> src/Lib.antt
     printf '%s\n' 'pub from Rattle.linux.specs.Lemmas.Executable use is_executable' 'pub from Rattle.linux.specs.Lemmas.Follows.Mapping.Map use provides_mmap' > src/MappingAudit.antt
+    printf '%s\n' 'pub from RattleThreads.Proofs.Steps.HostPages use grants_at, releases_at, retires_empty_at, remaps_at' >> src/MappingAudit.antt
     antt check -j "$jobs" src/MappingAudit.antt
 )
 (
