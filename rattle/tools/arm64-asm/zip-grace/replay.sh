@@ -208,6 +208,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-linked-header-refill-backi
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-coded-locals-and-following-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-linked-header-dispatch-and-stored-continuation.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-following-header.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-fixed-following-header.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -315,6 +316,8 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.LinkedCodedReentry.backed_coded_commit_refills_next_header \
+    --show ZipGraceChecksumBlock.FirstFixedFollowingHeader.first_fixed_stream_step_refills_following_header \
     --show ZipGraceChecksumBlock.DynamicFollowingHeader.dynamic_prefix_refills_following_header \
     --show ZipGraceChecksumBlock.DynamicFollowingHeader.dynamic_stream_reentry_refills_following_header \
     --show ZipGraceChecksumBlock.FixedHeaderDispatch.header_enters_native_block_branch \
@@ -3304,4 +3307,6 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredFollowingHeader.stored_step_refills_following_header \
     --show ZipGraceChecksumBlock.DynamicFollowingHeader.dynamic_prefix_refills_following_header \
     --show ZipGraceChecksumBlock.DynamicFollowingHeader.dynamic_stream_reentry_refills_following_header \
+    --show ZipGraceChecksumBlock.LinkedCodedReentry.backed_coded_commit_refills_next_header \
+    --show ZipGraceChecksumBlock.FirstFixedFollowingHeader.first_fixed_stream_step_refills_following_header \
     "$ANTT_CACHE_DIR"

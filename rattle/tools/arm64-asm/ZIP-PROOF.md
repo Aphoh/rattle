@@ -3904,3 +3904,9 @@ A separate linked proof takes a reached stored branch at 0x4193e4 through its ex
 The dynamic block proof now carries the original source slot through the two native Code builds and the actual call to the decoder's shared symbols loop. The committed block preserves the live input, output, stack permissions, and guard. A successful nonfinal block supplies the exact saved reader state to the following native header read, including both refill routes and truncated input. The header result and the stream equation describe the same trace.
 
 This continuation can start at the first dynamic refill or consume the checked result from the warm cache and post-allocation constructor paths. The measured dynamic tables, backed decoder stack, disjoint input and output, and recorded input clearances remain premises of the respective entry lemmas.
+
+#### Run the following header reader after first fixed-table construction
+
+The first fixed-table path now carries the original input pointer, caller stack, guard, and permissions through the compiled table constructor, shared symbols loop, and nonfinal commit. Its successful outcome supplies the next native header read and the existing stream equation from the same trace. Both refill routes use the same coded commit lemma as warm fixed and dynamic blocks.
+
+The first fixed proof starts with a reached constructor entry and the stated writable table, guarded stack, input and output memory. The whole executable still needs to derive those premises through its allocator and entry path.
