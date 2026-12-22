@@ -2583,3 +2583,22 @@ view, and the existing fast caller context as premises. Fast
 match and end-of-block branches, return to the surrounding
 slow loop, and whole-process decompression and thread exclusion
 remain open.
+
+## Return from the fast literal run to the slow decoder
+
+The linked call now reaches the repeated literal proof with
+either direct or linked entries. The fast loop preserves
+memory outside its callee frame and output window and
+preserves all permissions. These facts derive the slow
+caller's saved input and output descriptors after the fast
+return from an input or output budget stop.
+
+The proof checks the actual fast return and slow wrapper
+through 0x41e490. It carries the packed reader state, output
+prefix admitted by the codec, live table pair and buffer
+backing into the slow loop. It takes the caller's stack and
+descriptors, the live native tables and buffer memory, and the
+codec reader invariant as premises. The return theorem applies
+when the fast run exhausts a budget. The fast match and
+terminal branches and the complete block and process
+refinement remain open.
