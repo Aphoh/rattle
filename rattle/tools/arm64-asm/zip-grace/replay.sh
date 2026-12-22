@@ -99,6 +99,7 @@ printf 'pub mod DynamicMatchBadHistory\npub mod DynamicDistanceRejection\npub mo
 printf 'pub mod DynamicSlowReloop\npub mod DynamicFastEntry\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastLiteral\npub mod DynamicLiteralCodec\npub mod DynamicFastLiteralStream\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicFastSetup\npub mod DynamicFastLoop\npub mod DynamicFastRun\npub mod DynamicFastCallRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod NativeFastShortDispatch\npub mod FastSymbolsRepeatCall\npub mod FastSymbolsRepeatResume\npub mod FastSymbolsRepeatLeaf\npub mod NativeFastMatchResume\npub mod DynamicFastNearMatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastMatchLength\npub mod NativeFastDistanceSymbol\npub mod NativeFastMatchDistance\npub mod DynamicFastMatchNumbers\npub mod NativeFastMatchHistory\npub mod NativeFastDistanceConsume\npub mod NativeFastMatchPreload\npub mod DynamicFastMatchOutput\npub mod NativeFastCopySites\npub mod NativeFastCopyChunk\npub mod NativeFastBulkDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastTerminalReturn\npub mod NativeFastErrorReply\npub mod NativeFastErrorReturn\npub mod FixedSymbolsFastErrorToCaller\npub mod FixedSymbolsFastOuterContext\npub mod DynamicFastNonliteral\npub mod DynamicFastMainReject\npub mod NativeFastDistanceRoot\npub mod NativeFastDistanceLinked\npub mod DynamicFastDistance\npub mod DynamicFastMatchDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastNonliteralGate\npub mod NativeFastEndReply\npub mod NativeFastTerminalCopy\npub mod NativeFastEndReturn\npub mod DynamicFastDispatch\npub mod DynamicFastEnd\npub mod FixedSymbolsFastEndToCaller\npub mod DynamicFastBlockEnd\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -226,6 +227,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.NativeFastShortDispatch.dispatches_fast_short_match \
+    --show ZipGraceChecksumBlock.FastSymbolsRepeatCall.calls_fast_symbols_repeat \
+    --show ZipGraceChecksumBlock.FastSymbolsRepeatResume.resumes_fast_symbols_repeat \
+    --show ZipGraceChecksumBlock.FastSymbolsRepeatLeaf.runs_fast_symbols_repeat_leaf \
+    --show ZipGraceChecksumBlock.NativeFastMatchResume.packs_fast_match_iteration \
+    --show ZipGraceChecksumBlock.SymbolsNearOutput.repeat_return_writes_codec_copy \
+    --show ZipGraceChecksumBlock.DynamicFastNearMatch.copies_and_reloops_dynamic_fast_near_match \
     --show ZipGraceChecksumBlock.NativeFastMatchLength.computes_fast_match_length \
     --show ZipGraceChecksumBlock.NativeFastDistanceSymbol.tests_fast_distance_symbol \
     --show ZipGraceChecksumBlock.NativeFastMatchDistance.computes_fast_match_distance \
@@ -2345,4 +2353,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.NativeFastCopySites.fast_copy_linked \
     --show ZipGraceChecksumBlock.NativeFastCopyChunk.moves_fast_match_chunk \
     --show ZipGraceChecksumBlock.NativeFastBulkDispatch.dispatches_fast_match_bulk \
+    --show ZipGraceChecksumBlock.NativeFastShortDispatch.dispatches_fast_short_match \
+    --show ZipGraceChecksumBlock.FastSymbolsRepeatCall.calls_fast_symbols_repeat \
+    --show ZipGraceChecksumBlock.FastSymbolsRepeatResume.resumes_fast_symbols_repeat \
+    --show ZipGraceChecksumBlock.FastSymbolsRepeatLeaf.runs_fast_symbols_repeat_leaf \
+    --show ZipGraceChecksumBlock.NativeFastMatchResume.packs_fast_match_iteration \
+    --show ZipGraceChecksumBlock.SymbolsNearOutput.repeat_return_writes_codec_copy \
+    --show ZipGraceChecksumBlock.DynamicFastNearMatch.copies_and_reloops_dynamic_fast_near_match \
     "$ANTT_CACHE_DIR"

@@ -2661,3 +2661,17 @@ output copy composition, and fast loop backedge remain open.
 The preparation theorem assumes live backing, the current
 tables, the caller context, the base table contents, and a
 valid length and distance with enough output budget.
+
+## Repeat-copy backreferences in the fast decoder
+
+For distances 1 through 31 and a run longer than the distance,
+the fast match enters the same repeat routine as the slow path.
+The proof checks the actual fast call and return, uses the
+existing repeat routine proof, and joins the shared fast loop
+backedge after restoring the reader and next Huffman entry.
+The output agrees with the shared codec's backreference copy.
+
+The result starts with the prepared native match state and
+takes the live repeat scratch frame and output window as
+premises. The inline single-chunk and far-loop paths and the
+composition of successive matches and literals remain open.
