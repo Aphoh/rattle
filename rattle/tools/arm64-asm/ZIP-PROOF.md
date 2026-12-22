@@ -2965,3 +2965,11 @@ One theorem now starts at the linked distance `Code::set` return with both nativ
 The premises include the measured code lengths and caller frame, saved reader slots, and bounds and backing for the input and output. The dynamic header before the code return still needs to establish those premises. The outer block dispatcher still needs to consume a successful or failed symbols reply. This proof covers the guard-through-symbols span for the pinned ELF.
 
 The integrated replay audits 231 distinct results with no axioms in both AnTT kernels. The standalone short-refill and mixed Linux receipts still apply to the same ELF hash.
+
+### The dynamic caller consumes the symbols result
+
+The two linked callers now share the proofs for selecting and consuming End and Err. Their native code and temporary stack slots are checked at each call site. End rejoins the common commit at `0x41b240`, restores the reader and output words, and passes the final-block decision. The proof carries the resulting reader and output to either the next block or the trailer path, with the output window preserved. Invalid input and exhausted capacity both reach the shared decoder error branch at `0x41b778`, with their distinct reason values and codec conditions preserved.
+
+This theorem starts at the real symbols return with its checked native result and takes the reached caller frame, the final bit in the saved header word, and the window below the stack as premises. It has a trace that requires no host calls over that interval. Discharging these reached-state premises and composing stored, fixed, and dynamic blocks with the trailer and runtime remains open.
+
+The complete integrated closure replays 237 named results without axioms. The fixture bytes and the standalone short-refill and mixed Linux replay receipts remain the same.
