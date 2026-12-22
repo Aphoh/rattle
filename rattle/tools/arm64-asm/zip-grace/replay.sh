@@ -214,6 +214,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-to-fixed-blocks.pa
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-from-parsed-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-from-parsed-header.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-loop-from-parsed-header.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-optional-fixed-cache.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -321,6 +322,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicCachesAtFollowingHeader.dynamic_following_header_retains_inactive_cache \
+    --show ZipGraceChecksumBlock.DynamicOptionalFixedCache.dynamic_commit_retains_optional_fixed_cache \
+    --show ZipGraceChecksumBlock.DynamicOptionalFixedCache.dynamic_following_header_retains_optional_fixed_cache \
+    --show ZipGraceChecksumBlock.DynamicBranchFromHeader.cached_dynamic_from_parsed_header_with_inactive_cache \
+    --show ZipGraceChecksumBlock.DynamicBranchFromHeader.cached_dynamic_from_parsed_header_preserves_optional_cache \
     --show ZipGraceChecksumBlock.FixedLoopContinuation.coded_commit_retains_decoder_cache \
     --show ZipGraceChecksumBlock.FixedLoopContinuation.fixed_following_header_retains_decoder_state \
     --show ZipGraceChecksumBlock.FixedBranchFromHeader.fixed_from_parsed_header_preserves_decoder_state \
@@ -3368,4 +3374,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedLoopContinuation.coded_commit_retains_decoder_cache \
     --show ZipGraceChecksumBlock.FixedLoopContinuation.fixed_following_header_retains_decoder_state \
     --show ZipGraceChecksumBlock.FixedBranchFromHeader.fixed_from_parsed_header_preserves_decoder_state \
+    --show ZipGraceChecksumBlock.DynamicCachesAtFollowingHeader.dynamic_following_header_retains_inactive_cache \
+    --show ZipGraceChecksumBlock.DynamicOptionalFixedCache.dynamic_commit_retains_optional_fixed_cache \
+    --show ZipGraceChecksumBlock.DynamicOptionalFixedCache.dynamic_following_header_retains_optional_fixed_cache \
+    --show ZipGraceChecksumBlock.DynamicBranchFromHeader.cached_dynamic_from_parsed_header_with_inactive_cache \
+    --show ZipGraceChecksumBlock.DynamicBranchFromHeader.cached_dynamic_from_parsed_header_preserves_optional_cache \
     "$ANTT_CACHE_DIR"

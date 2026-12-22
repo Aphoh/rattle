@@ -3940,3 +3940,9 @@ This gives the stored case of the loop from a framed parsed header through its n
 A reached fixed header and live fixed cache now carry the same decoder state through the existing native symbol loop, result commit, and following header read. The dynamic cache may be empty or live. The proofs retain the caller's geometry, stack reserve, slots, constant data, both cache words, and any live table bytes under the stated disjointness premises.
 
 This gives a repeatable cached fixed transition from parsed header to parsed header. The original native trace and its stream equation are returned together with the continuation state. First allocation, the full stream induction, and process completion remain open.
+
+#### Continue warm dynamic blocks with either fixed-cache state
+
+The dynamic continuation now uses one proof for the inactive fixed cache. The checked path preserves an empty fixed slot or the live fixed table, together with the newly built dynamic table, caller words, guarded stack, linked constants, and buffer bounds. This covers consecutive dynamic blocks in streams that have yet to build a fixed table.
+
+The previously checked dynamic-to-fixed proof uses the live-cache instance of the same continuation. Both variants assume the recorded warm table, guarded memory and separated buffers. Cold construction and the whole-stream and process theorems remain open.
