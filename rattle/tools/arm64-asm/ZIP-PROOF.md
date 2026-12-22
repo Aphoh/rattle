@@ -2897,3 +2897,31 @@ the selected wrapper branch. The ongoing induction must prove that
 each continuing iteration preserves the caller, input, output, and stack
 premises needed for the next one. The block and process proofs can then
 reuse the loop result.
+
+## The native dynamic symbols loop under the shared return context
+
+From a reached dynamic Huffman lookup, induction on remaining input bits
+follows any number of linked slow and fast iterations. The result is a
+checked return to the block caller. End of block carries the returned
+reader, decoded output prefix, and codec result. Malformed input agrees
+with codec rejection. For output exhaustion, any successful codec result
+would exceed the current capacity.
+
+The induction preserves the caller frame, tables, input bytes, output
+window, stack guard, scratch permissions, and read-only numeric bases
+needed by the next iteration. It requires these backing facts and
+the initial refilled state. The proof also replays with an empty host
+transition relation, so its constructed trace from that state to the
+caller performs no host calls. This supplies a local no-syscall proof
+for the loop.
+
+The terminal proof still uses the shared fixed-Huffman return layout.
+Its context requires return address `0x419b8c` and a result at caller
+`sp + 888`. The linked dynamic call instead sets `0x41b0fc` and caller
+`sp + 2304`. The repeated-symbol theorem requires the former premise.
+Generalizing the shared epilogue and result-copy proofs is needed to
+apply the theorem to the actual dynamic caller.
+
+Remaining work includes establishing the loop premises from the actual
+block caller, reusing the result for the block and process proofs, and
+ruling out thread-creation attempts over the complete admitted execution.
