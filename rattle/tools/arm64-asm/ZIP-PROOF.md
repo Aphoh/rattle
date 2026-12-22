@@ -4050,3 +4050,9 @@ The theorem takes the arena placement, backing and page marks at the allocator e
 The warm attach proof now checks both the second and third descriptors through queue entry, linking into the empty queue and bin, and the native return to its caller. It preserves the earlier descriptors and leaves the newly attached page with initialized block metadata. The proof retains premises for the empty lists, valid segment and arena metadata, and backing at the native entry. The allocator still has to refill the free list and return an owned block to the table constructor before this path can discharge the later cache-miss premise.
 
 The replay also audits the existing x86 `is_executable` theorem after the shared mapping change. The Grace bridge and the x86 executable theorem both check against the shared process model.
+
+#### Return a MIR-encoded table through the third-page path
+
+The fixed and dynamic cache-miss proofs now use the same implementation for the second or third page. From the parsed header and the recorded allocator entry premises, the linked path unlinks the queued segment, attaches the chosen page, refills and returns an owned block, copies both MIR-encoded tables, and restores the decoder caller. On the third-page path, the occupied descriptors stay intact. The result proves that heap bytes outside the arena, descriptor area, and new table are unchanged. It also carries a no-clone-attempt decoder trace over the covered constructor path.
+
+The earlier live table can share the segment when its bytes are disjoint from the writes recorded by the allocation theorem. The remaining obligations include deriving the queued-page and buffer premises from reached states, installing the new table in the full decoder transition while preserving the other live table, and proving the whole-process result.

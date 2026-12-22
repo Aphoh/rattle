@@ -232,6 +232,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-next-medium-page-sc
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-shared-mapping-and-next-page-activation.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-geometry-and-reset.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-queue-and-attach-return.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-owned-mir-table-return.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -345,6 +346,15 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.MixedWarmSecondConstructorReturn.returns_warm_medium_page_to_refill \
+    --show ZipGraceChecksumBlock.MixedWarmTableBlockReturn.warm_medium_table_block_returns_and_is_saved \
+    --show ZipGraceChecksumBlock.MixedWarmSecondTableFlow.returns_warm_medium_table \
+    --show ZipGraceChecksumBlock.MixedWarmUnlinkToTable.warm_unlink_returns_owned_medium_table \
+    --show ZipGraceChecksumBlock.MixedWarmTableOwnership.keeps_medium_table_owner_and_use_for_caller \
+    --show ZipGraceChecksumBlock.WarmCacheTableReturn.queued_warm_medium_page_reaches_unlink \
+    --show ZipGraceChecksumBlock.WarmCacheTableReturn.warm_medium_unlink_returns_mir_encoded_tables \
+    --show ZipGraceChecksumBlock.ColdCacheTableReturn.fixed_medium_cache_miss_returns_mir_tables \
+    --show ZipGraceChecksumBlock.ColdCacheTableReturn.dynamic_medium_cache_miss_returns_mir_tables \
     --show Mounted_linux.specs.Lemmas.Executable.is_executable \
     --show ZipGraceChecksumBlock.MixedWarmSecondPageTake.takes_next_blank_medium_page \
     --show ZipGraceChecksumBlock.MixedWarmSecondPageQueue.warm_medium_segment_is_unfilled \
@@ -3582,4 +3592,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MixedWarmSecondQueueReturn.warm_medium_page_returns_from_queue \
     --show ZipGraceChecksumBlock.MixedWarmSecondAttachFinish.completes_warm_medium_page_attach \
     --show ZipGraceChecksumBlock.MixedWarmSecondAttach.returns_warm_medium_page \
+    --show ZipGraceChecksumBlock.MixedWarmSecondConstructorReturn.returns_warm_medium_page_to_refill \
+    --show ZipGraceChecksumBlock.MixedWarmTableBlockReturn.warm_medium_table_block_returns_and_is_saved \
+    --show ZipGraceChecksumBlock.MixedWarmSecondTableFlow.returns_warm_medium_table \
+    --show ZipGraceChecksumBlock.MixedWarmUnlinkToTable.warm_unlink_returns_owned_medium_table \
+    --show ZipGraceChecksumBlock.MixedWarmTableOwnership.keeps_medium_table_owner_and_use_for_caller \
+    --show ZipGraceChecksumBlock.WarmCacheTableReturn.queued_warm_medium_page_reaches_unlink \
+    --show ZipGraceChecksumBlock.WarmCacheTableReturn.warm_medium_unlink_returns_mir_encoded_tables \
+    --show ZipGraceChecksumBlock.ColdCacheTableReturn.fixed_medium_cache_miss_returns_mir_tables \
+    --show ZipGraceChecksumBlock.ColdCacheTableReturn.dynamic_medium_cache_miss_returns_mir_tables \
     "$ANTT_CACHE_DIR"
