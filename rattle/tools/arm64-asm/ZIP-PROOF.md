@@ -3488,3 +3488,18 @@ The proof takes the stated input and stack backing at the native
 loop edge. Returning from the truncated-header handler through
 cleanup, composing arbitrary sequences of blocks, and establishing
 the whole-process theorem remain open.
+
+## Share the two table release entries
+
+The fixed and dynamic cache release sites share one checked
+setup proof. Each site supplies its linked instruction and
+stack offsets. The successful final dynamic block now runs
+the cache selection and the actual non-null TLS cache route.
+It carries the physical footer values and output window to
+the next release instruction.
+
+The proof starts with the recorded live table, TLS and stack
+facts at the final native decision. It covers the cache setup
+through (0x41b348) for the dynamic table. The local bin release,
+other allocator outcomes, checksum and process exit still need
+composition for this path.
