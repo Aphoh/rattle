@@ -4460,3 +4460,21 @@ grant as well as the logical sharing invariant. Generic kernel housekeeping
 is handled separately by its dispatcher. The full 64 KiB process invariant
 still needs whole-release and remap integration, entry-state construction,
 and proofs for the real linked allocator paths.
+
+### Carry the reservation chart through a whole-mapping release
+
+The shared function that renews a thread after a service now exposes the
+exact renewed local state. Whole-release uses that equality to retain
+the host reservation chart when the kernel keeps a mapping and to retire
+the mapped extent when the kernel removes it. The proof takes the actual
+kernel result and the corresponding reached MIR continuation. The
+solo-thread stable-rights update follows from the no-spawn source fact
+and an in-kernel task. No instruction is executing during that update.
+The existing x86 release proof calls the same renewal function.
+
+The x86 initial process proof now uses a width-parametric construction of
+the initial CoreAt. The ELF boot proof can supply the same initial-memory
+witness to build the host reservation chart for that state. The stock
+whole-program proof still uses the 4 KiB dispatcher. The 64 KiB proof
+needs the remaining reached transitions, binding of the whole-release
+source verdict, and a complete path from the frozen ELF entry.
