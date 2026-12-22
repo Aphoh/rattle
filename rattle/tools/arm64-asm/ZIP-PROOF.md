@@ -2835,3 +2835,18 @@ proof checks that the successful codec continuation from the same Huffman
 entry would have an output strictly longer than capacity. It reuses the
 shared symbols return code and the codec's output-prefix theorem. The
 refilled reader, live tables, and caller frame are explicit premises.
+
+## A slow match reaches the next symbols lookup
+
+The scalar, near and far copies now return the same More state as a
+successful literal. Each path carries the saved caller frame and the
+unchanged input and table backing. One common write boundary covers the
+copy's output window, its stack locals and the near helper's scratch.
+The proof reuses the native copy lemmas and the existing codec transition.
+
+The composed backedge follows the native wrapper from the copy through
+either refill and checks the next root lookup. It preserves the logical
+stream and output prefix. It takes a reached frame, live tables, a valid
+in-window match, and bounds keeping the input and tables below the copy
+scratch. It also takes the existing slow-backedge and refill premises.
+The dispatch and repeated-loop theorems still need composition.
