@@ -167,6 +167,8 @@ printf 'pub mod HclenLengthCallerBacking\n' >> rattle/tools/arm64-asm/proofs/zip
 printf 'pub mod HclenBlockCallerFrame\npub mod HclenHeaderCallerFrame\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicBlockCodec\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicStreamCodec\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DecodedFinalHeader\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-symbols-header-frames.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -274,6 +276,8 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DecodedFinalHeader.decoded_code_pair_preserves_final_header \
+    --show ZipGraceChecksumBlock.DecodedFinalHeader.first_symbols_refill_preserves_final_header \
     --show ZipGraceChecksumBlock.HclenLengthCallerBacking.hclen_lengths_keep_saved_header_word \
     --show ZipGraceChecksumBlock.HclenReachedBlockBacking.hclen_literal_call_keeps_saved_header_word \
     --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_with_fill_window_and_header \
@@ -2871,4 +2875,6 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_with_fill_window_and_header \
     --show ZipGraceChecksumBlock.HclenReservedBlockHandoff.runs_dynamic_block_from_reached_hclen_fill_with_window_and_header \
     --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_tracks_header_and_output \
+    --show ZipGraceChecksumBlock.DecodedFinalHeader.decoded_code_pair_preserves_final_header \
+    --show ZipGraceChecksumBlock.DecodedFinalHeader.first_symbols_refill_preserves_final_header \
     "$ANTT_CACHE_DIR"

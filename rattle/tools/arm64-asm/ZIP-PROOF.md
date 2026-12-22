@@ -3349,3 +3349,18 @@ memory relation equates the entire word at these slots.
 The stream proof needs that word at the final native block decision.
 Code return, table fills and the symbols loop still need to carry
 this slot from the reached literal-code entry through that decision.
+
+## Preserve the saved header through the early symbol reads
+
+Both native code slices preserve the saved block header. The table
+fill and call effects carry that word into the symbols routine.
+Both first-refill paths in the symbols routine keep the caller's
+saved word while initializing the bit reader. The proof exposes the
+word at offset 2088 in the reached symbols frame.
+
+The symbol loop and the final symbols return still need to carry
+this word to the actual native block decision.
+
+The slow symbol-loop backedge combines the same caller-cell guarantee
+with the reloop footprint. The replay applies these changes after the
+historical patches that define the original symbol-call effects.
