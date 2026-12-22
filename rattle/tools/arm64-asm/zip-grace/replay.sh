@@ -234,6 +234,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-geometry-and-re
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-queue-and-attach-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-third-page-owned-mir-table-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-later-cache-native-stream-transitions.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-reached-initial-warm-allocation.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -347,6 +348,9 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.WarmCacheTableReturn.queued_medium_page_preserved_below \
+    --show ZipGraceChecksumBlock.MixedWarmLaunchResources.cold_output_establishes_first_warm_allocation \
+    --show ZipGraceChecksumBlock.MixedWarmLaunchResources.first_fixed_header_inherits_cold_allocation \
     --show ZipGraceChecksumBlock.ColdCacheInstall.keeps_decoder_cache_across_medium_allocation \
     --show ZipGraceChecksumBlock.ColdDynamicRefill.medium_dynamic_refill_runs_shared_stream_step \
     --show ZipGraceChecksumBlock.ColdFixedStream.medium_fixed_return_runs_shared_stream_step \
@@ -3616,4 +3620,7 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.ColdFixedTransition.medium_fixed_transition_preserves_dynamic_cache \
     --show ZipGraceChecksumBlock.FirstColdCacheStep.fixed_medium_cache_miss_is_native_stream_step \
     --show ZipGraceChecksumBlock.FirstColdCacheStep.dynamic_medium_cache_miss_is_native_stream_step \
+    --show ZipGraceChecksumBlock.WarmCacheTableReturn.queued_medium_page_preserved_below \
+    --show ZipGraceChecksumBlock.MixedWarmLaunchResources.cold_output_establishes_first_warm_allocation \
+    --show ZipGraceChecksumBlock.MixedWarmLaunchResources.first_fixed_header_inherits_cold_allocation \
     "$ANTT_CACHE_DIR"

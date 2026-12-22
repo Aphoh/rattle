@@ -4062,3 +4062,9 @@ The earlier live table can share the segment when its bytes are disjoint from th
 The fixed and dynamic miss proofs now extend the shared native allocator and MIR table return through cache installation, block decoding, and the following header. They keep the other cache's pointer and native table contents when the recorded placement facts put its bytes outside the allocator and decoder writes. This applies to the second and third medium pages. On a successful nonfinal transition the following header carries both cache invariants, the linked constants, the guarded frame, and the updated stream bounds.
 
 This is a per-block theorem from a parsed native header and a matching allocation state. The whole-process proof still needs to establish and maintain the allocator entry state from the reached execution, compose the decoder with growth and terminal I/O and cleanup, and exclude thread attempts across the full trace.
+
+#### Derive the initial warm queue from the reached startup state
+
+The cold output allocation now supplies the warm allocator's TLS slot, arena inputs, and queued second page from recorded native effects. The proof derives page alignment, writable segment and table backing, the allocator counters and flags, and heap separation from the guarded stack. It then carries those facts through decoder initialization and the first fixed-header read on the existing mixed launch path. This prefix covers the recorded mixed input. The per-block theorems keep their explicit allocation and buffer premises for the general stream proof.
+
+The next obligation is to carry allocator state through cache installation, later allocations and output growth so the remaining parsed-header premises can be derived on each reached path.
