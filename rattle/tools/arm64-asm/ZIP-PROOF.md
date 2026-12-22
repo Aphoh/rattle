@@ -2925,3 +2925,18 @@ apply the theorem to the actual dynamic caller.
 Remaining work includes establishing the loop premises from the actual
 block caller, reusing the result for the block and process proofs, and
 ruling out thread-creation attempts over the complete admitted execution.
+
+## Shared native result copy and epilogue for both symbols callers
+
+The native proof now takes the linked call site as a parameter. One
+result-copy theorem checks the native 40-byte End and Err payload copies
+for both sites. The same epilogue proof restores the saved registers and
+returns either to the fixed caller at 0x419b8c with result at sp + 888 or
+to the dynamic caller at 0x41b0fc with result at sp + 2304. The existing
+fixed caller checks use these shared proofs.
+
+The dynamic call and its checked prologue establish the corresponding
+return context when given the caller's writable stack bound. The
+published loop still instantiates the fixed return context. Specializing
+the loop's terminal branches and connecting the actual dynamic entry to
+the first refill remain explicit proof steps.
