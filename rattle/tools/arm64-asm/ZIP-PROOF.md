@@ -4137,3 +4137,28 @@ the model's placement and availability evidence. These proofs establish
 the shared mapping transitions and native request shapes. The reached
 allocator and unmap caller composition and the whole executable theorem
 remain open.
+
+### Retained mappings and the runtime unmap result
+
+The native Linux model now allows an aligned, positive, nonwrapping
+munmap to fail with ENOMEM and leave its memory intact. This admits the
+documented failure when a mapping would need to split and the kernel
+cannot create another mapping. The model allows this refusal for any
+well-formed request, so the proof does not depend on kernel VMA merging
+or limits. See the [Linux munmap manual](https://man7.org/linux/man-pages/man2/munmap.2.html).
+
+The ARM64 simulation uses the shared retained-pages transition. It
+preserves the native memory and shared mapped addresses, charges one
+unmap, and emits no successful-unmap event. A 64 KiB fixture checks both
+replies for a request covering two host pages. The linked stub proof
+uses the configured host page width. A zero length returns without an
+SVC. A nonzero aligned request issues munmap and returns MIR unit for
+any modeled syscall result. The existing four-kilobyte runtime contract
+uses that same proof.
+
+The shared process proof can obtain a whole-mapping witness from the
+actual awake MIR state immediately before a runtime request, given a
+whole-mapping verdict for that source. The remaining work is to bind
+the lean-zip source verdict to the frozen MIR and use these results in
+the full process proof. Both release fixtures still start with a
+process satisfying the existing source refinement.
