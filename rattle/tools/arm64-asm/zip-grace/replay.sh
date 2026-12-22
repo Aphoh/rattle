@@ -185,6 +185,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-trailer-exit.patch
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-both-cache-release-and-stream.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-reject-coded-trailer.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-rejected-input-exit.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-and-dynamic-stream-steps.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -292,6 +293,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DecoderStreamComposition.completes_stream_with_sufficient_fuel \
+    --show ZipGraceChecksumBlock.DecoderStreamBounds.decoded_stream_preserves_output_length \
+    --show ZipGraceChecksumBlock.DecoderStreamBounds.later_blocks_preserve_capacity_requirement \
+    --show ZipGraceChecksumBlock.DecoderStreamBounds.deflate_block_stream_equation \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.requires_capacity_for_dynamic_stream \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.stored_tail_matches_advanced_cursor \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_positive_stored_block_refines_stream \
     --show ZipGraceChecksumBlock.MainReject.calls_drop_after_rejection_at \
     --show ZipGraceChecksumBlock.MainRejectFinish.releases_rejected_input_with_exit_trace \
     --show ZipGraceChecksumBlock.MainRejectedDecoderResult.recovers_main_after_decoder_none \
@@ -3039,4 +3047,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.MainRejectedDecoderResult.recovers_main_after_decoder_none \
     --show ZipGraceChecksumBlock.MainRejectedDecoderResult.exits_after_native_decoder_rejects \
     --show ZipGraceChecksumBlock.MainRejectedDecoderResult.exits_with_audited_decoder_rejection \
+    --show ZipGraceChecksumBlock.DecoderStreamComposition.completes_stream_with_sufficient_fuel \
+    --show ZipGraceChecksumBlock.DecoderStreamBounds.decoded_stream_preserves_output_length \
+    --show ZipGraceChecksumBlock.DecoderStreamBounds.later_blocks_preserve_capacity_requirement \
+    --show ZipGraceChecksumBlock.DecoderStreamBounds.deflate_block_stream_equation \
+    --show ZipGraceChecksumBlock.DynamicStreamCodec.requires_capacity_for_dynamic_stream \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.stored_tail_matches_advanced_cursor \
+    --show ZipGraceChecksumBlock.StoredBlockRefinement.dispatched_positive_stored_block_refines_stream \
     "$ANTT_CACHE_DIR"

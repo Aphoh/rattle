@@ -3608,3 +3608,18 @@ checks the pure decoder and cleanup steps and the linked exit syscall and
 rules out clone attempts on this path. Reachability for the required caller
 and heap facts, alternate release paths, and whole-process thread exclusion
 remain open.
+
+## Share the stream equation and establish its capacity bound
+
+The fixed, stored and dynamic paths can use the same pure block header
+equation. A positive native stored block now carries its committed byte
+cursor and exact parser result into that equation. Its output prefix and
+newly copied payload remain tied to the existing native copy proof.
+
+A successful DEFLATE continuation cannot shrink the bytes already
+decoded. The dynamic output-capacity branch therefore proves a bound on
+the full successful stream result, including a nonfinal first block.
+The shared induction now also accepts a remaining-bits bound that excludes
+zero fuel. A total native single-block transition for every reached state,
+including empty and failing stored blocks and arbitrary fixed blocks,
+remains open.
