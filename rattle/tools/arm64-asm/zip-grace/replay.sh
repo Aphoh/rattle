@@ -243,6 +243,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-live-page-extension.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-linux-unmap-dispatch.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/whole-mapping-evidence.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/host-reservation-and-source-policy.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/host-heap-and-pruning.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -353,6 +354,14 @@ jobs=${ANTT_JOBS:-4}
     printf '%s\n' 'pub mod WholeReleaseVerdictAudit' >> src/Lib.antt
     printf '%s\n' 'pub from RattleStatements.Linking.Staged.Program {0, 0, 0} use staged_is_correct' > src/WholeReleaseVerdictAudit.antt
     antt check -j "$jobs" src/WholeReleaseVerdictAudit.antt
+)
+(
+    cd rattle/compiler/backend/passes/prune/theory
+    printf '%s\n' 'pub mod WholeReleasePruningAudit' >> src/Lib.antt
+    printf '%s\n' \
+        'pub from RattlePruning.Proofs.Theorem use pruning_preserves_whole_releases, pruning_explains_at' \
+        'pub from RattlePruning.Proofs.Checking use pruned_by_list' > src/WholeReleasePruningAudit.antt
+    antt check -j "$jobs" src/WholeReleasePruningAudit.antt
 )
 for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimizer-check zip-native-attempt-check zip-argv-memory-check zip-tls-check zip-startup-return-check \
     zip-process-main-tail-check zip-launch-main-check zip-deterministic-startup-check zip-launch-first-call-check \
