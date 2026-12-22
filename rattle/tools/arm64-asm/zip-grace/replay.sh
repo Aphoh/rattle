@@ -96,6 +96,7 @@ printf 'pub mod NativeScalarMatchGuard\npub mod NativeScalarMatchByte\npub mod S
 printf 'pub mod NativeFarCopySites\npub mod NativeFarCopyChunk\npub mod NativeFarSpillPrelude\npub mod NativeFarWritePrelude\npub mod NativeFarCopyHalf\npub mod NativeFarMatchEdges\npub mod FarMatchHistory\npub mod NativeFarMatchLap\npub mod NativeFarMatchLoop\npub mod SymbolsFarResume\npub mod SymbolsWindowCopyResume\npub mod DynamicMatchDecode\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicMatchReturn\npub mod DynamicMatchFull\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicMatchBadHistory\npub mod DynamicDistanceRejection\npub mod DynamicMatchCodecReject\npub mod DynamicMatchReject\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicSlowReloop\npub mod DynamicFastEntry\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeLiteralSubtable\npub mod DynamicLiteralLookup\npub mod DynamicLiteralCount\npub mod DynamicLiteralStep\npub mod DynamicLiteralMirArithmetic\npub mod DynamicLiteralMirRequest\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicLiteralStore\npub mod DynamicLiteralWriteStep\npub mod DynamicLiteralStream\npub mod DynamicLiteralFrame\npub mod DynamicLiteralReturn\npub mod DynamicShortExhaustion\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -217,6 +218,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicSlowReloop.reloops_dynamic_symbols_slow \
+    --show ZipGraceChecksumBlock.DynamicSlowReloop.selects_next_dynamic_refill \
+    --show ZipGraceChecksumBlock.DynamicSlowReloop.reaches_next_wide_dynamic_root \
+    --show ZipGraceChecksumBlock.DynamicFastEntry.calls_fast_from_dynamic_symbols \
     --show ZipGraceChecksumBlock.DynamicMatchBadHistory.returns_from_dynamic_match_before_history \
     --show ZipGraceChecksumBlock.DynamicDistanceRejection.returns_from_dynamic_distance_rejection \
     --show ZipGraceChecksumBlock.DynamicMatchCodecReject.dynamic_match_rejection_follows_codec \
@@ -2180,4 +2185,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicMatchReject.handles_dynamic_match_rejection \
     --show ZipGraceChecksumBlock.DynamicMatchNumbers.computes_dynamic_match_length \
     --show ZipGraceChecksumBlock.DynamicMatchStream.dynamic_match_length_follows_codec \
+    --show ZipGraceChecksumBlock.DynamicSlowReloop.reloops_dynamic_symbols_slow \
+    --show ZipGraceChecksumBlock.DynamicSlowReloop.selects_next_dynamic_refill \
+    --show ZipGraceChecksumBlock.DynamicSlowReloop.reaches_next_wide_dynamic_root \
+    --show ZipGraceChecksumBlock.DynamicFastEntry.calls_fast_from_dynamic_symbols \
     "$ANTT_CACHE_DIR"

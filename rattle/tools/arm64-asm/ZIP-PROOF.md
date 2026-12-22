@@ -2466,3 +2466,25 @@ input exhaustion for the truncated distance case. Its return cut is
 the symbols caller. The outer decoder still needs to derive these
 premises, propagate the result, and compose the repeated symbol and block
 loops.
+
+## Dynamic symbol loop edges
+
+The literal and match continuations populate the same native reloop
+fields. The checked slow edge restores input and output descriptors and
+the saved caller frame, preserves both dynamic tables, and reaches the
+next refill decision. The wide refill returns to the same root dispatch
+at `0x41e69c`. The short refill uses the checked linked `Bits::fill_last`
+call and separately preserves the table and caller frame and returns to
+that dispatch. The short proof requires the nested short frame and its
+separation from the live tables and input. The eligible alternative
+enters the checked fast-call ABI with the same live tables.
+
+These proofs establish the loop boundaries. The outer decoder still
+needs to derive the state premises at every iteration, compose the
+whole fast body, and propagate termination and errors.
+
+After preparing the pinned source with the main replay, run
+`sh replay-short-reloop.sh PREPARED_PR30_SOURCE DECOMPRESS_ELF` in this
+bundle. The script uses the archived checker overlay with SHA-256
+`892ca5e4009f36e2fa97f451100bf199ab9084eb70750ae226259612c958d63a`.
+The audit includes `DynamicShortReloop.reaches_next_short_dynamic_root`.
