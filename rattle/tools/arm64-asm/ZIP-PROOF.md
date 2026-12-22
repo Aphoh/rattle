@@ -2357,3 +2357,26 @@ available bits cannot meet a valid Huffman entry's width has already
 consumed the final input byte. The full process proof still has to
 compose the error and end returns with later decoder behavior. Dynamic
 matches, output growth and repeated loop entry remain open.
+
+## Dynamic near backreferences
+
+From the dynamic literal/length root at `0x41e69c`, the proof selects
+the length entry, consumes its bits, and reads the native distance table.
+It checks the direct root and linked subtable paths, computes the two
+numeric fields, validates the history and output bounds, and preloads the
+next dynamic literal root.
+
+For distances 1 through 31 and at least 64 bytes of slack after the
+copy, the native path calls the existing verified repeat helper and
+resumes at `0x41ef80`. The same copy-and-resume lemma serves the existing
+fixed-code path. The bytes in the live output prefix agree with the
+shared format's `copy_back` on the computed length and distance. The
+result also preserves both native tables and packages the exact saved
+reservoir, available count, cursor, next root, and updated output end.
+
+The proof takes the reached input and output slots, writable frame and
+window, table interpretation, disjoint memory ranges, and valid symbol
+and bit bounds as premises. It still needs the shared bit-stream
+interpretation of the two numeric fields. The far-copy and short-slack
+paths, error paths, successor dispatch, and whole decoder invariant
+remain open.
