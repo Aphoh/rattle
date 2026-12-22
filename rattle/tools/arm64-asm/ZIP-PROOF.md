@@ -3031,3 +3031,19 @@ This result admits the guarded reserve at the accepted HCLEN fill. Further oblig
 The CPU prefix theorem also checks that every execution from the same state, up to the length of a checked host-free trace, excludes host calls. It uses the existing uniqueness proof for a fetched ordinary instruction. Applying that result to every admitted program path still requires the complete process composition.
 
 The integrated replay audits 262 distinct results with no axioms in both AnTT kernels on the pinned ELF.
+
+## Linked HCLEN code construction
+
+The dynamic-block proof now follows the native code-length alphabet from the completed
+three-bit width loop through the linked `Code::set` call and back to its caller. AnTT
+checks both outcomes. A complete code reaches the table-fill call, while a rejected code
+reaches the header-failure tag. The proof preserves the caller's literal and distance
+counts, bit reservoir, bit count and cursor across the native constructor. The histogram
+uses the same frame-preservation lemma as the literal and distance constructors.
+
+This theorem takes the reached width-loop state, stack reservation, writable code object,
+and code-width bounds as premises. The full dynamic-block path still needs to derive
+those premises from the earlier block header and allocation, then pass the resulting
+input and output backing to the decoder continuation. Block-stream composition,
+cleanup, and whole-process thread exclusion remain open. The executable and the 18
+Grace fixture results are unchanged.

@@ -4,7 +4,8 @@ from AArch64.Linux.Abi use k64
 from AArch64.Linux.Facts use read8_agree, read64_agree
 from AArch64.Linux.Load use Launch, launchOk
 from AArch64.Linux.Process use LinuxState
-from AArch64.Memory use Mem-read8, Mem-read16, Mem-read64, vmMetaUnit
+from AArch64.Memory use Mem-perm, Mem-read8, Mem-read16, Mem-read64, vmMetaUnit
+from AArch64.Proofs.Mem use Outside
 from AArch64.Proofs.Sym use steps_app
 from AArch64.Semantics use Steps
 from GraceZipElf.Fresh use image
@@ -24,12 +25,13 @@ from std.List use List
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 from ZipGraceChecksumBlock.DynamicCodeHistogramStart use DynamicHistogramStart, dynamic_code_set_reaches_histogram_start
 from ZipGraceChecksumBlock.DynamicCodeListingRank use listing_rank, nonzero_length_bit, zero_length_bit
-from ZipGraceChecksumBlock.DynamicHistogramLoop use DynamicHistogramFrame, HistogramWritesOnly, finishes_dynamic_histogram
+from ZipGraceChecksumBlock.DynamicHistogramLoop use DynamicHistogramFrame, HistogramEffects, finishes_dynamic_histogram, histogram_code_frame
 from ZipGraceChecksumBlock.DynamicHistogramModel use dynamic_bin, dynamic_bin_bound, dynamic_bin_hit, dynamic_bin_miss, dynamic_bin_skips_zero
 from ZipGraceChecksumBlock.DynamicTriplesModel use LengthSlots, code_size
 from ZipGraceChecksumBlock.DynamicHclenCodeCall use code_length_object
 from ZipGraceChecksumBlock.DynamicHclenCodeSetInput use DynamicCodeSetInput
-from ZipGraceChecksumBlock.FixedCodeLengthCopyCall use CodeSetStack, code_set_base
+from ZipGraceChecksumBlock.FixedCodeFramePreserved use CodeFramePreserved, fixed_frame_slots, fixed_frame_trans, outside_subrange
+from ZipGraceChecksumBlock.FixedCodeLengthCopyCall use CodeSetSavedSlots, CodeSetStack, code_set_base
 from ZipGraceChecksumBlock.FixedCodeSumIteration use CodeObjectBacking
 from ZipGraceChecksumBlock.TableArrayZero use InitStack
 from ZipGraceMainEntry use TextIntact
@@ -112,7 +114,7 @@ pub counts_dynamic_code_lengths :
     (code : Bits 64) → (done : List ℕ) → ((i : ℕ) → i < 19 → get_or (length_code done) i 0 < 8) →
     let lens = λ (i : ℕ). get_or (length_code done) i 0 in
     DynamicHistogramStart listing s code lens →
-    (q : LinuxState) × Steps svc s q × DynamicHistogramFrame q code lens 19 0x41f7b8 × HistogramWritesOnly s q ×
+    (q : LinuxState) × Steps svc s q × DynamicHistogramFrame q code lens 19 0x41f7b8 × HistogramEffects s q ×
     ((b : ℕ) → b < 16 → toNat (Mem-read16 q.mem (q.sp + (1306 + 2 * b) # 64)) ≡ bl_count (length_code done) b) × TextIntact l q
 unfolding BitVec.toNat BitVec.ofNat
 counts_dynamic_code_lengths {svc} l ok listing s text code done widths ready =
@@ -121,6 +123,13 @@ counts_dynamic_code_lengths {svc} l ok listing s text code done widths ready =
     (q, path, final, writes, λ b inside. ap toNat (final.buckets b inside) ∙
         (let cast : toNat (dynamic_bin lens 19 b # 16) ≡ dynamic_bin lens 19 b = omega (dynamic_bin_bound lens 19 b) in
          cast ∙ dynamic_bins_match_bl_count done b), q_text)
+
+pub record HclenHistogramContext (entry q : LinuxState) (code : Bits 64) : Type 0 where
+    pub stack : q.sp ≡ code_set_base entry
+    pub guard : q.regs (28 # 5) ≡ entry.regs (28 # 5)
+    pub saved : CodeSetSavedSlots entry q
+    pub permissions : (a : Bits 64) → Mem-perm q.mem a ≡ Mem-perm entry.mem a
+    pub outside : (a : Bits 64) → Outside (code_set_base entry) 1504 a → Outside code 1552 a → q.mem.cells a ≡ entry.mem.cells a
 
 pub dynamic_code_set_finishes_histogram :
     {svc : LinuxState → LinuxState → Type 0} →
@@ -132,21 +141,42 @@ pub dynamic_code_set_finishes_histogram :
     let code = code_length_object tables in
     let lens = λ (i : ℕ). get_or (length_code done) i 0 in
     (q : LinuxState) × Steps svc entry q × DynamicHistogramFrame q code lens 19 0x41f7b8 ×
-    (q.sp ≡ code_set_base entry) × (Mem-read64 q.mem (code + 1504 # 64) ≡ 19 # 64) ×
+    HclenHistogramContext entry q code × (Mem-read64 q.mem (code + 1504 # 64) ≡ 19 # 64) ×
     LengthSlots (λ i. toNat (Mem-read8 q.mem (code + 1216 # 64 + i # 64))) done ×
     ((b : ℕ) → b < 16 → toNat (Mem-read16 q.mem (q.sp + (1306 + 2 * b) # 64)) ≡ bl_count (length_code done) b) × TextIntact l q
 unfolding BitVec.toNat BitVec.ofNat BitVec.add
 dynamic_code_set_finishes_histogram {svc} l ok s entry text tables input done at entered stack caller backing below widths =
     let code = code_length_object tables in
-    let (listing, h, prepared, start, base, symbols, lengths, h_text) =
+    let (listing, h, prepared, listing_ready, start, base, symbols, lengths, h_text) =
         dynamic_code_set_reaches_histogram_start {svc = svc} l ok s entry text tables input done at entered stack caller backing below widths in
-    let (q, counted, framed, writes, canonical, q_text) =
+    let (q, counted, framed, effect, canonical, q_text) =
         counts_dynamic_code_lengths {svc = svc} l ok listing h h_text code done widths start in
+    let writes = effect.memory in
+    let listing_roof = listing_ready.frame.roof in
+    let listing_effect : CodeFramePreserved listing h code = record {
+        sp = start.stack; fp = start.fp; limit = start.limit; permissions = start.permissions;
+        outside = λ a frame _. start.outside a
+            (outside_subrange listing.sp a 1504 728 38 omega listing_roof frame)
+            (outside_subrange listing.sp a 1504 688 32 omega listing_roof frame)
+            (outside_subrange listing.sp a 1504 1306 32 omega listing_roof frame);
+        cells = λ i lo hi. ap (λ p. h.mem.cells (p + i # 64)) start.stack ∙ start.outside (listing.sp + i # 64)
+            (grind only (lo, hi, listing_roof)) (grind only (lo, hi, listing_roof))
+            (grind only (lo, hi, listing_roof));
+    } in
+    let scanned = histogram_code_frame h q code (omega start.frame.roof) effect in
+    let kept = fixed_frame_trans listing_effect scanned in
+    let context : HclenHistogramContext entry q code = record {
+        stack = writes.stack ∙ base;
+        guard = kept.limit ∙ listing_ready.guard;
+        saved = fixed_frame_slots listing_ready.saved kept;
+        permissions = λ a. kept.permissions a ∙ listing_ready.permissions a;
+        outside = λ a frame obj. kept.outside a (rw listing_ready.stack frame) obj ∙ listing_ready.outside a frame obj;
+    } in
     let low : toNat code + 1552 ≤ toNat h.sp = rw base below in
     let object_kept = λ (a : Bits 64) (inside : toNat a < toNat code + 1552).
         writes.outside a (grind only (inside, low, start.frame.roof, BitVec.toNat_lt a)) in
     let symbols_addr = code + 1504 # 64 in
-    (q, steps_app prepared counted, framed, writes.stack ∙ base,
+    (q, steps_app prepared counted, framed, context,
         read64_agree q.mem h.mem symbols_addr (λ i small. object_kept (symbols_addr + i # 64)
             (grind only (small, low, BitVec.toNat_lt h.sp))) ∙ symbols,
         λ i small. ap toNat (read8_agree q.mem h.mem (code + 1216 # 64 + i # 64)
