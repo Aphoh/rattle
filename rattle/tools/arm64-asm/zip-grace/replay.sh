@@ -101,6 +101,7 @@ printf 'pub mod DynamicFastLiteral\npub mod DynamicLiteralCodec\npub mod Dynamic
 printf 'pub mod DynamicFastSetup\npub mod DynamicFastLoop\npub mod DynamicFastRun\npub mod DynamicFastCallRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastShortDispatch\npub mod FastSymbolsRepeatCall\npub mod FastSymbolsRepeatResume\npub mod FastSymbolsRepeatLeaf\npub mod NativeFastMatchResume\npub mod DynamicFastNearMatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastShortCopyPrelude\npub mod NativeFastShortCopy\npub mod NativeFastShortCopyResume\npub mod FastShortMatchHistory\npub mod DynamicFastShortMatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicFastDistanceReject\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastMatchLength\npub mod NativeFastDistanceSymbol\npub mod NativeFastMatchDistance\npub mod DynamicFastMatchNumbers\npub mod NativeFastMatchHistory\npub mod NativeFastDistanceConsume\npub mod NativeFastMatchPreload\npub mod DynamicFastMatchOutput\npub mod NativeFastCopySites\npub mod NativeFastCopyChunk\npub mod NativeFastBulkDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastTerminalReturn\npub mod NativeFastErrorReply\npub mod NativeFastErrorReturn\npub mod FixedSymbolsFastErrorToCaller\npub mod FixedSymbolsFastOuterContext\npub mod DynamicFastNonliteral\npub mod DynamicFastMainReject\npub mod NativeFastDistanceRoot\npub mod NativeFastDistanceLinked\npub mod DynamicFastDistance\npub mod DynamicFastMatchDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFastNonliteralGate\npub mod NativeFastEndReply\npub mod NativeFastTerminalCopy\npub mod NativeFastEndReturn\npub mod DynamicFastDispatch\npub mod DynamicFastEnd\npub mod FixedSymbolsFastEndToCaller\npub mod DynamicFastBlockEnd\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -228,6 +229,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.NativeFastErrorReply.stages_fast_bad_distance_error \
+    --show ZipGraceChecksumBlock.NativeFastErrorReply.stages_fast_bad_history_error \
+    --show ZipGraceChecksumBlock.NativeFastErrorReturn.returns_fast_error_site_to_symbols \
+    --show ZipGraceChecksumBlock.DynamicFastMatchNumbers.computes_fast_length_and_checks_distance_symbol \
+    --show ZipGraceChecksumBlock.DynamicFastDistanceReject.reaches_fast_distance_error \
+    --show ZipGraceChecksumBlock.DynamicFastDistanceReject.returns_fast_distance_error_to_symbols \
+    --show ZipGraceChecksumBlock.DynamicFastDistanceReject.rejects_fast_dynamic_distance \
     --show ZipGraceChecksumBlock.NativeFastShortCopyPrelude.prepares_fast_short_spill \
     --show ZipGraceChecksumBlock.NativeFastShortCopyPrelude.prepares_fast_short_write \
     --show ZipGraceChecksumBlock.NativeFastShortCopy.copies_fast_short_chunk \
@@ -2373,4 +2381,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.NativeFastShortCopyResume.resumes_fast_short_copy \
     --show ZipGraceChecksumBlock.FastShortMatchHistory.short_match_history_output \
     --show ZipGraceChecksumBlock.DynamicFastShortMatch.copies_and_reloops_dynamic_fast_short_match \
+    --show ZipGraceChecksumBlock.NativeFastErrorReply.stages_fast_bad_distance_error \
+    --show ZipGraceChecksumBlock.NativeFastErrorReply.stages_fast_bad_history_error \
+    --show ZipGraceChecksumBlock.NativeFastErrorReturn.returns_fast_error_site_to_symbols \
+    --show ZipGraceChecksumBlock.DynamicFastMatchNumbers.computes_fast_length_and_checks_distance_symbol \
+    --show ZipGraceChecksumBlock.DynamicFastDistanceReject.reaches_fast_distance_error \
+    --show ZipGraceChecksumBlock.DynamicFastDistanceReject.returns_fast_distance_error_to_symbols \
+    --show ZipGraceChecksumBlock.DynamicFastDistanceReject.rejects_fast_dynamic_distance \
     "$ANTT_CACHE_DIR"

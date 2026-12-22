@@ -2689,3 +2689,17 @@ with the next reader words and Huffman entry.
 The theorem starts from the prepared match with the stated frame and
 window premises. The fast far loop, the two fast distance errors, and
 the theorem for successive mixed symbol iterations remain open.
+
+## Malformed distances in the fast decoder
+
+For a reached, eligible fast iteration, the shared match-field proof
+gets the length and distance entries from the live tables. A reserved
+distance entry goes directly to a malformed-input reply. A valid
+distance with insufficient output history checks the native distance
+calculation before taking the other malformed-input branch.
+
+Both native branches write reason zero and use the same checked
+fast packet and restored caller frame as the reserved literal/length
+case. The proof reaches the block decoder's error return at 0x419b8c
+and agrees with the codec's rejection. The reached fast-loop,
+caller-frame, table and base-array premises remain explicit.
