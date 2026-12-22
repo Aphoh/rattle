@@ -3910,3 +3910,9 @@ This continuation can start at the first dynamic refill or consume the checked r
 The first fixed-table path now carries the original input pointer, caller stack, guard, and permissions through the compiled table constructor, shared symbols loop, and nonfinal commit. Its successful outcome supplies the next native header read and the existing stream equation from the same trace. Both refill routes use the same coded commit lemma as warm fixed and dynamic blocks.
 
 The first fixed proof starts with a reached constructor entry and the stated writable table, guarded stack, input and output memory. The whole executable still needs to derive those premises through its allocator and entry path.
+
+#### Preserve both live Huffman tables through a dynamic block
+
+The proof carries the fixed cache word through the native dynamic header, HCLEN loop, and both Code calls. The framed memory effects also preserve the disjoint fixed table through construction of the dynamic tables, symbol decoding, and result commit. A successful nonfinal dynamic block now leaves both live tables at the next parsed header, with their actual decoder cache words, table bytes and write permissions.
+
+This continuation starts at the first dynamic refill and assumes an existing live fixed cache, disjoint table and output ranges, and the stated stack and memory backing. The header-refill cache lemma applies to either slot. Allocation paths and arbitrary stream iteration remain open.
