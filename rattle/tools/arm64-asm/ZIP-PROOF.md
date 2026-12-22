@@ -3189,3 +3189,20 @@ from the wire and stack, and the HCLEN constants before the width loop.
 The remaining work is to connect those allocation facts to the reached
 allocator, carry the resulting literal and distance codes through the block
 and stream, and close the process and cleanup proof.
+
+## Compose the dynamic refill, header and block
+
+Starting at the first dynamic refill test at `0x41a0b8`, the composition
+selects the linked wide or short path. It carries the table, constants and
+wire conditions across the refill and saved count fields. With enough bits
+it reads the dynamic header, runs the code-length table and length decoder,
+and reaches the linked literal and distance table and symbol code.
+Truncated headers, out-of-range counts and an incomplete HCLEN code reach the
+checked failure path.
+
+After the length loop, success still takes a proof of input, output, table and
+stack backing at the reached literal-code entry. The theorem passes its
+actual framed trace and decoded lengths to that obligation. It also requires
+the backing of the table allocation and saved reader at its initial entry.
+The runtime composition must derive these facts before it can use the block
+result in a whole-process theorem.
