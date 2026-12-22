@@ -1,0 +1,131 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Memory use Perm, Perm-rw
+from FrozenStaticFileInit use FileAgrees, file_byte, ledger_agrees
+from FrozenStaticZeroInit use ZeroAgrees, static_byte, zero_byte
+from RattleLanguage.Value use byte, no_provenance
+from X86.Init use ◌#◌
+from X86.Std.BitVec use toNat_ofNat
+from AArch64.Linux.Abi use k64, pageBytes, sysinfo_size
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from Arm64Refinement.Processor use Abi, aarch64
+from FrozenStaticPlacement use compacted, placement, summaries, compacted_static_layouts
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Budget use MappingBudget
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Usable.Lists use all_at
+from RattleMachine.Statics use initial_memory
+from RattleThreads.Machine use Host
+from X86.Base.Bits use Bits, toNat
+from X86.Proofs.Basics use by_cases
+from ZipGraceExit.LinkedLaunch use LaunchMainResult, host, projects_launch_to_main
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceStart use launch_cpu
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The two write intervals below image end are startup's globals and the six TLS geometry words.
+abbrev pub outside_startup_image_writes : ℕ → Bool
+outside_startup_image_writes address =
+    ltb address 0x460038 ||
+    (leb 0x4600b0 address && ltb address 0x490000 &&
+        (ltb address 0x47efb0 || leb 0x47efe0 address))
+
+pub keeps_image_byte : (l : Launch) (probe main : LinuxState) → LaunchMainReady l probe main
+    → (a : Bits 64) → outside_startup_image_writes (toNat a) ≡ true
+    → main.mem.cells a ≡ (launch_cpu l).mem.cells a
+keeps_image_byte l probe main ready a outside =
+    by_cases (ltb (toNat a) 0x460038)
+        (λ low. ready.lower_cells a (grind_qf only low))
+        (λ above. by_cases (ltb (toNat a) 0x47efb0)
+            (λ low. ready.image_gap a (grind_qf only (outside, above))
+                (grind_qf only (outside, above)) (inl (grind_qf only low)))
+            (λ high. ready.image_gap a (grind_qf only (outside, above))
+                (grind_qf only (outside, above)) (inr (grind_qf only (outside, above, high)))))
+
+abbrev pub StaticRange : Type 0
+StaticRange = ℕ × ℕ × Bool
+
+abbrev pub fits : StaticRange → Bool
+fits r =
+    eqb r.1 0 || leb (r.0 + r.1) 0x460038 ||
+      (leb 0x4600b0 r.0 && leb (r.0 + r.1) 0x47efb0) ||
+      (leb 0x47efe0 r.0 && leb (r.0 + r.1) 0x490000)
+
+abbrev pub ranges : List StaticRange
+ranges = summaries (initial_memory compacted placement)
+
+pub all_static_ranges_fit : all fits ranges ≡ true
+all_static_ranges_fit = ap (all fits) compacted_static_layouts ∙ refl
+
+abbrev pub InitialStaticCells : Launch → LinuxState → Type 0
+InitialStaticCells l main =
+    (index : ℕ) → (r : StaticRange) → get_elem? ranges index ≡ some r
+    → (a : Bits 64) → r.0 ≤ toNat a → toNat a < r.0 + r.1
+    → main.mem.cells a ≡ (launch_cpu l).mem.cells a
+
+pub main_initial_static_cells : (l : Launch) → (probe main : LinuxState) → LaunchMainReady l probe main
+    → InitialStaticCells l main
+main_initial_static_cells l probe main entry index r found a low high =
+    let span = all_at fits ranges all_static_ranges_fit r (index, found) in
+    keeps_image_byte l probe main entry a (grind_qf only (span, low, high))
+
+mod _ {abi : Abi} (base : Host (aarch64 abi)) (mapping : MappingBudget) (l : Launch) where
+    abbrev pub successful_initial_static_cells : (out : LinuxState) → LaunchMainResult base mapping l out → Type 0
+    successful_initial_static_cells out path =
+        elim path [ inl _ ↦ InitialStaticCells l out | inr _ ↦ Unit ]
+
+    pub linked_launch_keeps_initial_statics : (ok : launchOk k64 image l ≡ true)
+        → (geometry : mapping.page_bytes ≡ pageBytes k64)
+        → (stack_room : end_of (host base mapping l).stack_room ≤ l.top - l.size)
+        → (bytes : List (Bits 8)) → (size : length bytes ≡ sysinfo_size)
+        → let path = projects_launch_to_main base mapping l ok geometry stack_room bytes size in
+          successful_initial_static_cells path.0 path.1
+    linked_launch_keeps_initial_statics ok geometry stack_room bytes size =
+        let path = projects_launch_to_main base mapping l ok geometry stack_room bytes size in
+        answer path.0 path.1
+      where
+        answer : (out : LinuxState) → (result : LaunchMainResult base mapping l out) → successful_initial_static_cells out result
+        answer out (inl (probe, ready)) = main_initial_static_cells l probe out ready
+        answer out (inr _) = tt
+
+
+-- Add the existing MIR/loader byte agreement to the preservation fact.
+pub carry_file_bytes_to_main : (l : Launch) → (main : LinuxState) → InitialStaticCells l main
+    → (index base size delta : ℕ) → (writable : Bool) → (perm : Perm)
+    → get_elem? ranges index ≡ some (base, size, writable)
+    → FileAgrees l index base (base + size) delta perm
+    → (a : Bits 64) → base ≤ toNat a → toNat a < base + size
+    → (static_byte index (toNat a) ≡ byte (toNat (file_byte delta (toNat a))) no_provenance)
+      × (main.mem.cells a ≡ some (some (perm, tt), file_byte delta (toNat a)))
+carry_file_bytes_to_main l main preserved index base size delta writable perm placed agrees a lo hi =
+    let initialized = agrees a lo hi in
+    (initialized.0, preserved index (base, size, writable) placed a lo hi ∙ initialized.1)
+
+pub carry_zero_bytes_to_main : (l : Launch) → (main : LinuxState) → InitialStaticCells l main
+    → (index base size : ℕ) → get_elem? ranges index ≡ some (base, size, true)
+    → ZeroAgrees l index base (base + size)
+    → (a : Bits 64) → base ≤ toNat a → toNat a < base + size
+    → (static_byte index (toNat a) ≡ zero_byte)
+      × (main.mem.cells a ≡ some (some (Perm-rw, tt), 0 # 8))
+carry_zero_bytes_to_main l main preserved index base size placed agrees a lo hi =
+    let initialized = agrees a lo hi in
+    (initialized.0, preserved index (base, size, true) placed a lo hi ∙ initialized.1)
+
+pub main_ledger_matches : (l : Launch) → launchOk k64 image l ≡ true
+    → (main : LinuxState) → InitialStaticCells l main
+    → (static_byte 32 0x480020 ≡ byte 0 no_provenance)
+    × (main.mem.cells (0x480020 # 64) ≡ some (some (Perm-rw, tt), 0 # 8))
+main_ledger_matches l ok main preserved =
+    let initialized = ledger_agrees l ok in
+    let same = preserved 32 (0x480020, 1, true) refl (0x480020 # 64)
+        (omega (toNat_ofNat 64 0x480020)) (omega (toNat_ofNat 64 0x480020)) in
+    (initialized.0, same ∙ initialized.1)
+

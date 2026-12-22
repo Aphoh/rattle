@@ -1,0 +1,102 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Classify direct targets and syscall predecessors from the frozen words.
+from AArch64.Decode use decode
+from AArch64.Semantics use isSvc0
+from AArch64.Syntax use Instr, MOVZ, b, bl, bCond, cbz, gpr, moveWide, system, tbz, udf
+from GraceZipElf.Raw use packed_at, raw_byte
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌<◌, ◌*◌
+from X86.Base.Bits use Bits, toNat
+use X86.Init.{◌#◌, ◌+++◌, ◌+◌, addBits, addNat, ◌&&◌}
+use X86.Std.BitVec
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub instruction_word : ℕ → Bits 32
+instruction_word pc =
+    let offset = pc - 0x400000 in
+    raw_byte (offset + 3) +++ raw_byte (offset + 2)
+      +++ raw_byte (offset + 1) +++ raw_byte offset
+
+abbrev pub instruction_at : ℕ → Option Instr
+instruction_at pc = decode (instruction_word pc)
+
+abbrev pub direct_offset : Instr → Option (Bits 64)
+direct_offset (b offset) = some offset
+direct_offset (bl offset) = some offset
+direct_offset (bCond _ offset) = some offset
+direct_offset (cbz _ _ _ offset) = some offset
+direct_offset (tbz _ _ _ _ offset) = some offset
+direct_offset _ = none
+
+abbrev pub in_spawn : ℕ → Bool
+in_spawn pc = leb 0x410660 pc && ltb pc 0x410878
+
+abbrev pub loads_x8 : Option Instr → Option ℕ
+loads_x8 (some (moveWide _ MOVZ (gpr reg) imm hw)) =
+    cond (eqb (toNat reg) 8 && eqb hw 0) (some (toNat imm)) none
+loads_x8 _ = none
+
+abbrev pub prepares_svc : ℕ → Bool
+prepares_svc pc = elim (loads_x8 (instruction_at (pc - 4))) [
+  | none ↦ false
+  | some number ↦ cond (eqb pc 0x410720) (eqb number 220)
+      (not (eqb number 220 || eqb number 435))
+]
+
+abbrev pub any_svc : Instr → Bool
+any_svc (system is_halt _) = not is_halt
+any_svc _ = false
+
+abbrev pub has_svc : ℕ → Bool
+has_svc pc = elim (instruction_at pc) [ none ↦ false | some inst ↦ any_svc inst ]
+
+abbrev pub checks_direct_target : (pc : ℕ) → Instr → Bool
+checks_direct_target pc inst = elim (direct_offset inst) [
+  | none ↦ true
+  | some offset ↦
+      let target = toNat ((pc # 64) + offset) in
+      (in_spawn pc || not (in_spawn target))
+        && cond (leb 0x410000 target && ltb target 0x440000) (not (has_svc target)) true
+]
+
+abbrev pub instruction_checked : ℕ → Bool
+instruction_checked pc = elim (instruction_at pc) [
+  | none ↦ true
+  | some inst ↦ cond (any_svc inst) (isSvc0 inst && prepares_svc pc) (checks_direct_target pc inst)
+]
+
+abbrev pub words_checked : (pc count : ℕ) → Bool
+words_checked pc zero = true
+words_checked pc (suc count) = instruction_checked pc && words_checked (pc + 4) count
+
+
+pub spawn_predecessor : instruction_at 0x41065c ≡ some (udf (0x1551 # 16))
+unfolding AArch64.Unfold.all packed_at raw_byte BitVec.toNat BitVec.ofNat
+spawn_predecessor = refl
+
+pub word_in_check : (pc count index : ℕ) → index < count
+    → words_checked pc count ≡ true → instruction_checked (pc + 4 * index) ≡ true
+word_in_check _ zero _ impossible _ = absurd (omega impossible)
+word_in_check pc (suc count) zero _ scanned = rw (nat_zero pc) (grind_qf scanned)
+  where
+    nat_zero : (pc : ℕ) → pc + 4 * 0 ≡ pc
+    nat_zero _ = omega
+word_in_check pc (suc count) (suc index) inside scanned =
+    let same : pc + 4 * suc index ≡ (pc + 4) + 4 * index = omega in
+    rw same (word_in_check (pc + 4) count index (omega inside) (grind_qf scanned))
+
+abbrev pub Covers : (pc count : ℕ) → Type 0
+Covers pc count = (index : ℕ) → index < count → instruction_checked (pc + 4 * index) ≡ true
+
+pub join : (pc left right : ℕ) → Covers pc left → Covers (pc + 4 * left) right → Covers pc (left + right)
+join pc left right before after index inside = by_test (ltb index left) refl
+  where
+    by_test : (in_first : Bool) → ltb index left ≡ in_first → instruction_checked (pc + 4 * index) ≡ true
+    by_test true found = before index (grind_qf found)
+    by_test false beyond =
+        let rest : index - left < right = grind (beyond, inside) in
+        let same : pc + 4 * index ≡ (pc + 4 * left) + 4 * (index - left) = grind beyond in
+        rw same (after (index - left) rest)
+
