@@ -4428,3 +4428,19 @@ and a stack above the linked image. These are the remaining binding
 obligations when composing the full ELF and its verified callers.
 The fixed native constructor shares these exit rules with x86. Replay
 of a register- or frame-perturbed ARM64 rebuild is still open.
+
+### Bind the direct constructor call to the frozen ELF
+
+A checked ELF64 symbol reader confirms that the named Table::new
+symbol is a 656-byte function at `0x4219b4` contained in an executable
+section. The compiler capture binds its name `rt_f28` to MIR function
+`24ef6f9b11240ea6`. The proof uses the original ELF file bytes in the
+shared image, agrees with the 64 KiB loader on the entire text range,
+and checks the inline trap from those same bytes. The raw proof state
+comes directly from the shared processor state.
+
+A shared function-simulation lemma closes the certificate for the
+entered direct call. Its remaining premises express reached state:
+protected text, a stack above the image, the direct instance, and a
+valid ABI and MIR entry. The rest of the image is supplied by the outer
+link proof.

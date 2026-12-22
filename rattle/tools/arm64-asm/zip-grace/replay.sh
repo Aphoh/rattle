@@ -263,6 +263,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/copy-functions-reaches.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/inline-stack-overflow.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/table-success-shared.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/table-function-exit.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/frozen-table-symbol.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
