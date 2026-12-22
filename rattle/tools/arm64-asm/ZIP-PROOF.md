@@ -3206,3 +3206,20 @@ actual framed trace and decoded lengths to that obligation. It also requires
 the backing of the table allocation and saved reader at its initial entry.
 The runtime composition must derive these facts before it can use the block
 result in a whole-process theorem.
+
+## Guarded literal-code call and dynamic table constructor entry
+
+The checked cache-miss path now runs the shared native table constructor
+prologue from the dynamic block dispatch. It executes the call into the first
+builder and proves the saved link points back to the dynamic decoder at
+`0x419d78`. The allocator body still needs to return the reached table
+backing to that location.
+
+After HCLEN lengths, the proof derives the literal-code call's subframe from
+the actual caller reservation and the linked stack transition. It also
+carries the caller's table, wire, output and decoder argument resources
+through the real call and prologue. The fixture-specific cold replay uses the
+same stack rule through its existing wrapper. This reduces the downstream
+block premise to the caller resources at the length-loop exit and the
+guarded reservation before the call. Deriving those caller resources in the
+full decoder path is open.
