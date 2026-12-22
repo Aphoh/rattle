@@ -4478,3 +4478,12 @@ witness to build the host reservation chart for that state. The stock
 whole-program proof still uses the 4 KiB dispatcher. The 64 KiB proof
 needs the remaining reached transitions, binding of the whole-release
 source verdict, and a complete path from the frozen ELF entry.
+
+### Return the reservation chart from every map progress transition
+
+Reservation changes the budget and spare without changing the sharing
+state. On refusal, thread renewal preserves the ownership chart and
+adding the refusal event changes only the trace. Grant returns the
+new extent as before. The shared map dispatcher now returns the chart
+for all three transitions, making it available for the following
+release, remap or allocator call.
