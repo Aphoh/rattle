@@ -2396,3 +2396,21 @@ The stream transition is independent of the physical copy method.
 The far-copy and short-slack loops can reuse it once their native effects
 are checked. This does not yet prove continuation through the next
 dispatch or the full decoder loop.
+
+## Dynamic backreferences with short output slack
+
+If a match fits in the window and leaves fewer than 64 bytes after its end,
+the native copy decision reaches the scalar loop at `0x41ee74`. The
+proof follows the cursor initialization, each actual byte load and store,
+and the loop exit and result store through the common successful handoff
+at `0x41ef80`. A byte is read from the current history, so overlapping
+backreferences agree with the original codec's recursive `copy_back`.
+
+The scalar and near paths share their machine-frame transport and their
+codec continuation proof. The scalar result preserves the attached
+Huffman tables, advances the bit position exactly, and relates the
+reached reader and output prefix to the codec. It assumes a live
+writable frame and window, disjoint tables, an admitted dynamic table
+interpretation, enough input bits, a distance within the output history,
+and the stated slack bound. The far padded path, error paths, repeated
+dispatch and whole-process composition remain open.

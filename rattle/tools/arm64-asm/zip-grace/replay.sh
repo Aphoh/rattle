@@ -92,6 +92,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-literal-root-looku
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-symbol-step.patch"
 printf 'pub mod CodecEntryFields\npub mod CodecTableLookup\npub mod DynamicDistanceLookup\npub mod DynamicMatchNumbers\npub mod DynamicMatchOutput\npub mod DynamicMatchStart\npub mod DynamicMatchToCopy\npub mod DynamicNearMatch\npub mod NativeDistanceSubtable\npub mod SymbolsNearOutput\npub mod SymbolsNearResume\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicMatchStream\npub mod DynamicNearStream\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod NativeScalarMatchGuard\npub mod NativeScalarMatchByte\npub mod ScalarMatchHistory\npub mod NativeScalarMatchLoop\npub mod NativeScalarMatchEdges\npub mod SymbolsScalarResume\npub mod DynamicMatchFrame\npub mod DynamicNativeStream\npub mod DynamicScalarMatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeLiteralSubtable\npub mod DynamicLiteralLookup\npub mod DynamicLiteralCount\npub mod DynamicLiteralStep\npub mod DynamicLiteralMirArithmetic\npub mod DynamicLiteralMirRequest\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicLiteralStore\npub mod DynamicLiteralWriteStep\npub mod DynamicLiteralStream\npub mod DynamicLiteralFrame\npub mod DynamicLiteralReturn\npub mod DynamicShortExhaustion\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -213,6 +214,17 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.NativeScalarMatchGuard.checks_scalar_match_cursor \
+    --show ZipGraceChecksumBlock.NativeScalarMatchByte.copies_scalar_match_byte \
+    --show ZipGraceChecksumBlock.ScalarMatchHistory.extends_scalar_match_prefix \
+    --show ZipGraceChecksumBlock.NativeScalarMatchLoop.copies_scalar_match_loop \
+    --show ZipGraceChecksumBlock.NativeScalarMatchEdges.initializes_scalar_match_cursor \
+    --show ZipGraceChecksumBlock.NativeScalarMatchEdges.saves_scalar_match_result \
+    --show ZipGraceChecksumBlock.SymbolsScalarResume.copies_and_resumes_symbols_scalar \
+    --show ZipGraceChecksumBlock.DynamicMatchFrame.keeps_dynamic_copy_frame \
+    --show ZipGraceChecksumBlock.DynamicNativeStream.decodes_dynamic_native_match \
+    --show ZipGraceChecksumBlock.DynamicScalarMatch.copies_dynamic_scalar_from_root \
+    --show ZipGraceChecksumBlock.DynamicScalarMatch.decodes_dynamic_scalar_from_root \
     --show ZipGraceChecksumBlock.DynamicMatchStream.dynamic_match_follows_codec \
     --show ZipGraceChecksumBlock.DynamicNearStream.decodes_dynamic_near_from_root \
     --show ZipGraceChecksumBlock.FixedDecoderDistanceSelect.tests_distance_root_kind \
@@ -2108,4 +2120,15 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicNearMatch.copies_dynamic_near_from_root \
     --show ZipGraceChecksumBlock.DynamicMatchStream.dynamic_match_follows_codec \
     --show ZipGraceChecksumBlock.DynamicNearStream.decodes_dynamic_near_from_root \
+    --show ZipGraceChecksumBlock.NativeScalarMatchGuard.checks_scalar_match_cursor \
+    --show ZipGraceChecksumBlock.NativeScalarMatchByte.copies_scalar_match_byte \
+    --show ZipGraceChecksumBlock.ScalarMatchHistory.extends_scalar_match_prefix \
+    --show ZipGraceChecksumBlock.NativeScalarMatchLoop.copies_scalar_match_loop \
+    --show ZipGraceChecksumBlock.NativeScalarMatchEdges.initializes_scalar_match_cursor \
+    --show ZipGraceChecksumBlock.NativeScalarMatchEdges.saves_scalar_match_result \
+    --show ZipGraceChecksumBlock.SymbolsScalarResume.copies_and_resumes_symbols_scalar \
+    --show ZipGraceChecksumBlock.DynamicMatchFrame.keeps_dynamic_copy_frame \
+    --show ZipGraceChecksumBlock.DynamicNativeStream.decodes_dynamic_native_match \
+    --show ZipGraceChecksumBlock.DynamicScalarMatch.copies_dynamic_scalar_from_root \
+    --show ZipGraceChecksumBlock.DynamicScalarMatch.decodes_dynamic_scalar_from_root \
     "$ANTT_CACHE_DIR"
