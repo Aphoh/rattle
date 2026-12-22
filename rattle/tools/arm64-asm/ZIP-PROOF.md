@@ -4544,3 +4544,22 @@ numbers using the low 32 bits of x8 and proves conservation of the one
 initial thread slot. It requires a simulation from the initial native
 state and evidence about each reached syscall. That simulation remains
 open for the whole executable, including paths containing indirect calls.
+
+### Share pruning, prefix claims and termination across host page sizes
+
+The compiler can use the same pruning and vacating proofs with the host
+page size carried in the mapping budget. They preserve source safety and
+whole-release requests, and translate both reached observations and fair
+behaviors back to the earlier MIR. The 4 KiB x86 entry points use the
+same proofs.
+
+The Linux claim adapter uses those observations to recover the source
+contract at each prefix. It reuses the source termination proof for fair
+behaviors under the contract's returned-call and finite-call assumptions.
+The shared source adapter specializes the verdict to a permitted input and
+carries the result through the checked static vacating. It takes equality
+of the pruned program with the captured static projection as a premise.
+
+The placement of all retained objects, optimizer certificates, the
+native simulation for all reached paths, and the perturbed rebuild
+remain open.
