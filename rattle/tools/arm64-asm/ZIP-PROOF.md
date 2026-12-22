@@ -3711,3 +3711,18 @@ read-only data, live allocation, stack and disjoint input and output
 regions as entry facts. Fixed-cache reuse, deriving the entry facts from
 all preceding blocks and allocator paths, and the whole-process theorem
 remain open.
+
+## Match a cached native fixed block against the Deflate stream contract
+
+The cache-hit proof starts at the ELF's fixed-table test at `0x41972c`.
+It checks the nonnull branch to `0x419a84`, bypassing the constructor,
+then follows the linked call at `0x41e3e0`. The cache test and call
+setup keep the shared input, output window, and live tables outside
+their local stack stores.
+
+The fixed cache miss and hit share the symbol loop and the native result
+dispatch. Both use the original header bit and the same pure stream
+equation for block end, malformed input and output exhaustion. The cache
+hit takes the live native table witness, backed stack and buffers, and
+decoded header as entry facts. The enclosing block loop still has to
+establish those facts across earlier blocks and allocator transitions.
