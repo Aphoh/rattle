@@ -3307,3 +3307,19 @@ Connecting the successful path's prefix to the original block-entry
 prefix, carrying the initial resources from the real allocator and
 caller states, and composing complete stream and process outcomes remain
 open.
+
+## Dynamic block from the original output prefix
+
+The dynamic block now checks the existing codec against the output
+prefix in memory at the first native refill. The refill, count and
+width paths, length loop and literal-code call each preserve the
+output window. The block proof carries that evidence into the symbol
+decoder. The codec theorem therefore uses the actual starting prefix
+from the block's initial machine state and relates the returned
+reader and output to `Deflate.dynamic`.
+
+The theorem takes the live frame, table and I/O backing at the first
+refill. It ends at the decoder's block decision or error. The
+launch-to-exit theorem still needs initial backing from the full
+allocator and decoder entry, stream composition, and cleanup and
+thread exclusion for the whole process.

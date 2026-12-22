@@ -273,6 +273,14 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.HclenBlockCallerFrame.hclen_frame_keeps_output_window \
+    --show ZipGraceChecksumBlock.HclenLengthCallerBacking.hclen_lengths_preserve_output_window \
+    --show ZipGraceChecksumBlock.HclenReachedBlockBacking.hclen_literal_call_keeps_output_window \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_with_fill_output_window \
+    --show ZipGraceChecksumBlock.HclenReservedBlockHandoff.runs_dynamic_block_from_reached_hclen_fill_with_window \
+    --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_with_output_window \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_codec_result_for_original_window \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.linked_dynamic_block_matches_original_output \
     --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_block_outcome_matches_codec \
     --show ZipGraceChecksumBlock.DynamicBlockCodec.linked_dynamic_block_matches_codec \
     --show ZipGraceChecksumBlock.HclenBlockCallerFrame.carries_block_caller_backing \
@@ -2834,4 +2842,12 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicTripleFrame.then_triple_frame \
     --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_block_outcome_matches_codec \
     --show ZipGraceChecksumBlock.DynamicBlockCodec.linked_dynamic_block_matches_codec \
+    --show ZipGraceChecksumBlock.HclenBlockCallerFrame.hclen_frame_keeps_output_window \
+    --show ZipGraceChecksumBlock.HclenLengthCallerBacking.hclen_lengths_preserve_output_window \
+    --show ZipGraceChecksumBlock.HclenReachedBlockBacking.hclen_literal_call_keeps_output_window \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_with_fill_output_window \
+    --show ZipGraceChecksumBlock.HclenReservedBlockHandoff.runs_dynamic_block_from_reached_hclen_fill_with_window \
+    --show ZipGraceChecksumBlock.DynamicHeaderToBlock.runs_block_from_first_dynamic_refill_with_output_window \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_codec_result_for_original_window \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.linked_dynamic_block_matches_original_output \
     "$ANTT_CACHE_DIR"

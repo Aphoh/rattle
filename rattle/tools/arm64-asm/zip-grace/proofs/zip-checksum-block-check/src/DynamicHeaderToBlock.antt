@@ -24,7 +24,7 @@ from std.Logic use EmptyRelation
 from std.Option use none
 from std.Path use ap, refl, ◌≡◌, ◌∙◌
 from ZipGraceChecksumBlock.DynamicHclenBlockBacking use ReachedHclenBacking
-from ZipGraceChecksumBlock.DynamicHclenBlockNative use DynamicHclenBlockResult
+from ZipGraceChecksumBlock.DynamicHclenBlockNative use DynamicHclenBlockResult, HclenEntryEvidence, decodes_dynamic_lengths, map_hclen_entry_evidence, rejects_dynamic_lengths
 from ZipGraceChecksumBlock.DynamicHclenCountHeader use DynamicHeaderBacking, DynamicHeaderFrameEffect, DynamicHeaderReader, carries_dynamic_header_backing
 from ZipGraceChecksumBlock.DynamicHclenMixedExit use DynamicLiteralCodeEntry
 from ZipGraceChecksumBlock.DynamicHclenMixedLengthLoop use HclenLoopSnapshot
@@ -43,11 +43,12 @@ from ZipGraceChecksumBlock.FixedFillExtraExec use hclen_extra_address
 from ZipGraceChecksumBlock.HclenHeaderHandoff use HclenFillRegion, runs_dynamic_block_after_hclen_width_header
 from ZipGraceChecksumBlock.ShortRefillHelper use short_base
 from ZipGraceMainEntry use TextIntact
-from ZipGraceChecksumBlock.HclenBlockCallerFrame use carries_block_caller_backing
+from ZipGraceChecksumBlock.HclenBlockCallerFrame use carries_block_caller_backing, hclen_frame_keeps_output_window
 from ZipGraceChecksumBlock.HclenHeaderCallerFrame use dynamic_counts_preserve_block_frame, first_dynamic_refill_preserves_block_frame, hclen_widths_preserve_block_frame
 from ZipGraceChecksumBlock.HclenReachedBlockBacking use HclenBlockCallerBacking
-from ZipGraceChecksumBlock.HclenReservedBlockHandoff use runs_dynamic_block_from_reached_hclen_fill
+from ZipGraceChecksumBlock.HclenReservedBlockHandoff use runs_dynamic_block_from_reached_hclen_fill_with_window
 from ZipGraceChecksumBlock.ReservedCodeSetStack use GuardedStackReserve, carries_guarded_stack_reserve
+from ZipGraceChecksumBlock.SymbolsNearOutput use window_bytes
 
 carry_fill_region :
     (s t : LinuxState) → (tables payload : Bits 64) → (input : List ℕ) →
@@ -103,6 +104,24 @@ pub data DynamicBlockAfterHeader (q : LinuxState) (tables payload window capacit
         DynamicHclenBlockResult q tables payload window capacity output widths input end nl nd →
         DynamicBlockAfterHeader q tables payload window capacity output input at
 
+abbrev pub DynamicHeaderEntryEvidence :
+    (q : LinuxState) → (tables payload window capacity output : Bits 64) →
+    (input : List ℕ) → (at : ℕ) → (evidence : LinuxState → Type 0) →
+    DynamicBlockAfterHeader q tables payload window capacity output input at → Type 0
+DynamicHeaderEntryEvidence q tables payload window capacity output input at evidence (header_failed _ _ _ _) = Unit
+DynamicHeaderEntryEvidence q tables payload window capacity output input at evidence (block_ran widths end nl nd _ block) =
+    HclenEntryEvidence q tables payload window capacity output widths input end nl nd evidence block
+
+trivial_dynamic_header_entry_evidence :
+    (q : LinuxState) → (tables payload window capacity output : Bits 64) →
+    (input : List ℕ) → (at : ℕ) → (out : DynamicBlockAfterHeader q tables payload window capacity output input at) →
+    DynamicHeaderEntryEvidence q tables payload window capacity output input at (λ _. Unit) out
+trivial_dynamic_header_entry_evidence q tables payload window capacity output input at (header_failed _ _ _ _) = tt
+trivial_dynamic_header_entry_evidence q tables payload window capacity output input at
+    (block_ran _ _ _ _ _ (decodes_dynamic_lengths _ _ _ _ _ _ _ _ _)) = tt
+trivial_dynamic_header_entry_evidence q tables payload window capacity output input at
+    (block_ran _ _ _ _ _ (rejects_dynamic_lengths _ _)) = tt
+
 abbrev pub DynamicBlockContinuation :
     LinuxState → (tables payload window capacity output : Bits 64) → List ℕ → Type 0
 DynamicBlockContinuation q tables payload window capacity output input =
@@ -156,29 +175,31 @@ runs_block_from_buffered_dynamic_header l ok s text pc live tables payload windo
 
 
 runs_block_from_joined_dynamic_reader_using :
-    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (evidence : LinuxState → Type 0) → (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
     s.pc ≡ 0x41a2a4 # 64 → s.status ≡ Running →
     (tables payload window capacity output word count cursor : Bits 64) → (input : List ℕ) → (at : ℕ) →
     DynamicHeaderBacking l s input payload tables → HclenFillRegion s tables payload input →
     DynamicHeaderReader s input at word count cursor → (toNat count < 14 → toNat cursor ≡ length input) →
     ((q : LinuxState) → TextIntact l q → Steps EmptyRelation s q → ResolvedHeader s q input at tables word →
         (last : LinuxState) × Steps EmptyRelation q last ×
-        DynamicBlockAfterHeader last tables payload window capacity output input at × TextIntact l last) →
+        (out : DynamicBlockAfterHeader last tables payload window capacity output input at) ×
+        DynamicHeaderEntryEvidence last tables payload window capacity output input at evidence out × TextIntact l last) →
     (last : LinuxState) × Steps EmptyRelation s last ×
-    DynamicBlockAfterHeader last tables payload window capacity output input at × TextIntact l last
-runs_block_from_joined_dynamic_reader_using l ok s text pc live tables payload window capacity output word count cursor input at
+    (out : DynamicBlockAfterHeader last tables payload window capacity output input at) ×
+    DynamicHeaderEntryEvidence last tables payload window capacity output input at evidence out × TextIntact l last
+runs_block_from_joined_dynamic_reader_using evidence l ok s text pc live tables payload window capacity output word count cursor input at
     backing region reader exhausted finish =
     by_cases (leb 14 (toNat count)) (λ enough.
         let (q, read, header, q_text) = resolves_buffered_dynamic_header {svc = EmptyRelation}
             l ok s text pc live input at payload tables word count cursor backing reader ((leb-eq-true_iff _ _).0 enough) in
-        let (last, body, out, last_text) = finish q q_text read header in
-        (last, steps_app read body, out, last_text))
+        let (last, body, out, witnessed, last_text) = finish q q_text read header in
+        (last, steps_app read body, out, witnessed, last_text))
         (λ short.
             let few = (leb-eq-false_iff _ _).0 short in
             let frame = transfer_stack_size s s 3656 1248 omega backing.resources.frame refl (λ _. refl) in
             let (_, q, fail, tagged, text_q, codec) = rejects_truncated_dynamic_counts {svc = EmptyRelation}
                 l ok s text pc live frame input at word count cursor reader few (exhausted few) in
-            (q, fail, header_failed tagged.pc tagged.running tagged.tag codec, text_q))
+            (q, fail, header_failed tagged.pc tagged.running tagged.tag codec, tt, text_q))
 
 pub runs_block_from_joined_dynamic_reader :
     (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
@@ -192,13 +213,17 @@ pub runs_block_from_joined_dynamic_reader :
     DynamicBlockAfterHeader last tables payload window capacity output input at × TextIntact l last
 runs_block_from_joined_dynamic_reader l ok s text pc live tables payload window capacity output word count cursor input at
     backing region reader exhausted continuation =
-    runs_block_from_joined_dynamic_reader_using l ok s text pc live tables payload window capacity output word count cursor input at
-        backing region reader exhausted (λ q q_text path header.
-            runs_block_after_resolved_header l ok s q q_text tables payload window capacity output word input at
-                backing region header (continuation q path header))
+    let (last, path, out, _, last_text) = runs_block_from_joined_dynamic_reader_using (λ _. Unit)
+        l ok s text pc live tables payload window capacity output word count cursor input at
+        backing region reader exhausted (λ q q_text prefix header.
+            let (last, body, outcome, finale) =
+                runs_block_after_resolved_header l ok s q q_text tables payload window capacity output word input at
+                    backing region header (continuation q prefix header) in
+            (last, body, outcome, trivial_dynamic_header_entry_evidence last tables payload window capacity output input at outcome, finale)) in
+    (last, path, out, last_text)
 
 runs_block_from_first_dynamic_refill_using :
-    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    (evidence : LinuxState → Type 0) → (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
     s.pc ≡ 0x41a0b8 # 64 → s.status ≡ Running →
     (tables payload window capacity output old count cursor : Bits 64) → (input : List ℕ) → (at : ℕ) →
     DynamicHeaderBacking l s input payload tables → HclenFillRegion s tables payload input →
@@ -207,29 +232,31 @@ runs_block_from_first_dynamic_refill_using :
         DynamicHeaderBacking l t input payload tables → HclenFillRegion t tables payload input →
         DynamicHeaderFrameEffect s t 1160 64 → ResolvedHeader t q input at tables word →
         (last : LinuxState) × Steps EmptyRelation q last ×
-        DynamicBlockAfterHeader last tables payload window capacity output input at × TextIntact l last) →
+        (out : DynamicBlockAfterHeader last tables payload window capacity output input at) ×
+        DynamicHeaderEntryEvidence last tables payload window capacity output input at evidence out × TextIntact l last) →
     (last : LinuxState) × Steps EmptyRelation s last ×
-    DynamicBlockAfterHeader last tables payload window capacity output input at × TextIntact l last
-runs_block_from_first_dynamic_refill_using l ok s text pc live tables payload window capacity output old count cursor input at
+    (out : DynamicBlockAfterHeader last tables payload window capacity output input at) ×
+    DynamicHeaderEntryEvidence last tables payload window capacity output input at evidence out × TextIntact l last
+runs_block_from_first_dynamic_refill_using evidence l ok s text pc live tables payload window capacity output old count cursor input at
     backing region reservoir saved finish =
     by_cases (leb (toNat cursor + 8) (length input)) (λ wide.
         let (t, word, more, next, refill, t_pc, t_live, text_t, reached, reader, enough, effect) = fills_dynamic_header_wide_with_frame
             {svc = EmptyRelation} l ok s text pc live input at payload tables old count cursor backing reservoir
             ((leb-eq-true_iff _ _).0 wide) in
         let resources = carries_fill_region_after_refill l s t tables payload input backing region effect in
-        let (last, body, out, text_last) = runs_block_from_joined_dynamic_reader_using l ok t text_t t_pc t_live
+        let (last, body, out, witnessed, text_last) = runs_block_from_joined_dynamic_reader_using evidence l ok t text_t t_pc t_live
             tables payload window capacity output word more next input at reached resources reader (λ few. absurd (omega (few, enough)))
             (λ q q_text prefix resolved. finish t q word q_text (steps_app refill prefix) reached resources effect resolved) in
-        (last, steps_app refill body, out, text_last))
+        (last, steps_app refill body, out, witnessed, text_last))
         (λ short.
             let remaining = (leb-eq-false_iff _ _).0 short in
             let (t, word, more, next, refill, t_pc, t_live, text_t, reached, reader, exhausted, effect) = fills_dynamic_header_short_with_frame
                 {svc = EmptyRelation} l ok s text pc live input at payload tables old count cursor backing reservoir saved (omega remaining) in
             let resources = carries_fill_region_after_refill l s t tables payload input backing region effect in
-            let (last, body, out, text_last) = runs_block_from_joined_dynamic_reader_using l ok t text_t t_pc t_live
+            let (last, body, out, witnessed, text_last) = runs_block_from_joined_dynamic_reader_using evidence l ok t text_t t_pc t_live
                 tables payload window capacity output word more next input at reached resources reader exhausted
                 (λ q q_text prefix resolved. finish t q word q_text (steps_app refill prefix) reached resources effect resolved) in
-            (last, steps_app refill body, out, text_last))
+            (last, steps_app refill body, out, witnessed, text_last))
 
 pub runs_block_from_first_dynamic_refill :
     (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
@@ -243,10 +270,55 @@ pub runs_block_from_first_dynamic_refill :
     DynamicBlockAfterHeader last tables payload window capacity output input at × TextIntact l last
 runs_block_from_first_dynamic_refill l ok s text pc live tables payload window capacity output old count cursor input at
     backing region reservoir saved continuation =
-    runs_block_from_first_dynamic_refill_using l ok s text pc live tables payload window capacity output old count cursor input at
+    let (last, path, out, _, last_text) = runs_block_from_first_dynamic_refill_using (λ _. Unit)
+        l ok s text pc live tables payload window capacity output old count cursor input at
         backing region reservoir saved (λ t q word q_text prefix reached resources _ resolved.
-            runs_block_after_resolved_header l ok t q q_text tables payload window capacity output word input at
-                reached resources resolved (continuation t q word prefix resolved))
+            let (last, body, outcome, finale) =
+                runs_block_after_resolved_header l ok t q q_text tables payload window capacity output word input at
+                    reached resources resolved (continuation t q word prefix resolved) in
+            (last, body, outcome, trivial_dynamic_header_entry_evidence last tables payload window capacity output input at outcome, finale)) in
+    (last, path, out, last_text)
+
+runs_block_after_resolved_header_tracking_window :
+    (l : Launch) → launchOk k64 image l ≡ true → (origin s q : LinuxState) → TextIntact l q →
+    (tables payload window capacity output word : Bits 64) → (input : List ℕ) → (at : ℕ) →
+    DynamicHeaderBacking l s input payload tables → HclenFillRegion s tables payload input →
+    ResolvedHeader s q input at tables word → HclenBlockCallerBacking s tables payload window capacity output input →
+    (reserved : ℕ) → 1776 ≤ reserved → GuardedStackReserve reserved s →
+    window_bytes s.mem window capacity ≡ window_bytes origin.mem window capacity →
+    (last : LinuxState) × Steps EmptyRelation q last ×
+    (out : DynamicBlockAfterHeader last tables payload window capacity output input at) ×
+    DynamicHeaderEntryEvidence last tables payload window capacity output input at
+        (λ entry. window_bytes entry.mem window capacity ≡ window_bytes origin.mem window capacity) out × TextIntact l last
+runs_block_after_resolved_header_tracking_window l ok origin s q text tables payload window capacity output word input at backing region
+    (rejected _ tagged codec) caller reserved cover reserve initial_window =
+    (q, AArch64.Semantics.Steps.stay q, header_failed tagged.pc tagged.running tagged.tag codec, tt, text)
+runs_block_after_resolved_header_tracking_window l ok origin s q text tables payload window capacity output word input at backing region
+    (counts_read _ _ _ _ codec (width_header_rejected pc live tag failure)) caller reserved cover reserve initial_window =
+    (q, AArch64.Semantics.Steps.stay q, header_failed pc live tag (codec ∙ failure), tt, text)
+runs_block_after_resolved_header_tracking_window l ok origin s q text tables payload window capacity output word input at backing region
+    (counts_read t changed lit_max dist_max codec (width_header_ready r widths end bits count cursor ready)) caller reserved cover reserve initial_window =
+    let nl = hlit (toNat word) in
+    let nd = hdist (toNat word) in
+    let n = ZipGraceChecksumBlock.DynamicHeaderFields.hclen (toNat word) in
+    let count_backing = carries_dynamic_header_backing l s t input payload tables backing changed in
+    let count_region = carries_fill_region_after_counts l s t tables payload input backing region changed in
+    let count_frame = dynamic_counts_preserve_block_frame l s t tables payload window capacity output input backing caller changed in
+    let count_caller = carries_block_caller_backing s t tables payload window capacity output input caller count_frame in
+    let width_frame = hclen_widths_preserve_block_frame l t r q tables payload window capacity output input widths (at + 14) end
+        nl nd n bits count cursor count_backing count_region count_caller ready in
+    let width_caller = carries_block_caller_backing t q tables payload window capacity output input count_caller width_frame in
+    let reserve_t = carries_guarded_stack_reserve s t reserved reserve changed.stack changed.guard changed.rights in
+    let (last, path, result, witnessed, text_last) = runs_dynamic_block_from_reached_hclen_fill_with_window l ok t r q text
+        tables payload window capacity output input widths (at + 14) end nl nd n bits count cursor omega lit_max omega dist_max
+        count_backing count_region reserved cover reserve_t ready width_caller in
+    let q_from_start = hclen_frame_keeps_output_window t q payload window capacity input width_frame ∙
+        hclen_frame_keeps_output_window s t payload window capacity input count_frame ∙ initial_window in
+    let exact = map_hclen_entry_evidence last tables payload window capacity output widths input end nl nd
+        (λ entry. window_bytes entry.mem window capacity ≡ window_bytes q.mem window capacity)
+        (λ entry. window_bytes entry.mem window capacity ≡ window_bytes origin.mem window capacity)
+        (λ entry same. same ∙ q_from_start) result witnessed in
+    (last, path, block_ran widths end nl nd (codec ∙ ready.codec) result, exact, text_last)
 
 pub runs_block_after_resolved_header_with_caller :
     (l : Launch) → launchOk k64 image l ≡ true → (s q : LinuxState) → TextIntact l q →
@@ -257,28 +329,34 @@ pub runs_block_after_resolved_header_with_caller :
     (last : LinuxState) × Steps EmptyRelation q last ×
     DynamicBlockAfterHeader last tables payload window capacity output input at × TextIntact l last
 runs_block_after_resolved_header_with_caller l ok s q text tables payload window capacity output word input at backing region
-    (rejected _ tagged codec) caller reserved cover reserve =
-    (q, AArch64.Semantics.Steps.stay q, header_failed tagged.pc tagged.running tagged.tag codec, text)
-runs_block_after_resolved_header_with_caller l ok s q text tables payload window capacity output word input at backing region
-    (counts_read _ _ _ _ codec (width_header_rejected pc live tag failure)) caller reserved cover reserve =
-    (q, AArch64.Semantics.Steps.stay q, header_failed pc live tag (codec ∙ failure), text)
-runs_block_after_resolved_header_with_caller l ok s q text tables payload window capacity output word input at backing region
-    (counts_read t changed lit_max dist_max codec (width_header_ready r widths end bits count cursor ready)) caller reserved cover reserve =
-    let nl = hlit (toNat word) in
-    let nd = hdist (toNat word) in
-    let n = ZipGraceChecksumBlock.DynamicHeaderFields.hclen (toNat word) in
-    let count_backing = carries_dynamic_header_backing l s t input payload tables backing changed in
-    let count_region = carries_fill_region_after_counts l s t tables payload input backing region changed in
-    let count_frame = dynamic_counts_preserve_block_frame l s t tables payload window capacity output input backing caller changed in
-    let count_caller = carries_block_caller_backing s t tables payload window capacity output input caller count_frame in
-    let width_frame = hclen_widths_preserve_block_frame l t r q tables payload input widths (at + 14) end
-        nl nd n bits count cursor count_backing count_region ready in
-    let width_caller = carries_block_caller_backing t q tables payload window capacity output input count_caller width_frame in
-    let reserve_t = carries_guarded_stack_reserve s t reserved reserve changed.stack changed.guard changed.rights in
-    let (last, path, result, text_last) = runs_dynamic_block_from_reached_hclen_fill l ok t r q text
-        tables payload window capacity output input widths (at + 14) end nl nd n bits count cursor omega lit_max omega dist_max
-        count_backing count_region reserved cover reserve_t ready width_caller in
-    (last, path, block_ran widths end nl nd (codec ∙ ready.codec) result, text_last)
+    header caller reserved cover reserve =
+    let (last, path, out, _, last_text) = runs_block_after_resolved_header_tracking_window l ok s s q text
+        tables payload window capacity output word input at backing region header caller reserved cover reserve refl in
+    (last, path, out, last_text)
+
+pub runs_block_from_first_dynamic_refill_with_output_window :
+    (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
+    s.pc ≡ 0x41a0b8 # 64 → s.status ≡ Running →
+    (tables payload window capacity output old count cursor : Bits 64) → (input : List ℕ) → (at : ℕ) →
+    DynamicHeaderBacking l s input payload tables → HclenFillRegion s tables payload input →
+    HeaderReservoir s input at old count cursor → BitsWordsAt s (s.sp + 472 # 64) old count cursor →
+    HclenBlockCallerBacking s tables payload window capacity output input →
+    (reserved : ℕ) → 1776 ≤ reserved → GuardedStackReserve reserved s →
+    (last : LinuxState) × Steps EmptyRelation s last ×
+    (out : DynamicBlockAfterHeader last tables payload window capacity output input at) ×
+    DynamicHeaderEntryEvidence last tables payload window capacity output input at
+        (λ entry. window_bytes entry.mem window capacity ≡ window_bytes s.mem window capacity) out × TextIntact l last
+runs_block_from_first_dynamic_refill_with_output_window l ok s text pc live tables payload window capacity output old count cursor input at
+    backing region reservoir saved caller reserved cover reserve =
+    let evidence = λ (entry : LinuxState). window_bytes entry.mem window capacity ≡ window_bytes s.mem window capacity in
+    runs_block_from_first_dynamic_refill_using evidence l ok s text pc live tables payload window capacity output old count cursor input at
+        backing region reservoir saved (λ t q word q_text _ reached resources effect resolved.
+            let refill_frame = first_dynamic_refill_preserves_block_frame l s t tables payload window capacity output input backing caller effect in
+            let refill_caller = carries_block_caller_backing s t tables payload window capacity output input caller refill_frame in
+            let reserve_t = carries_guarded_stack_reserve s t reserved reserve effect.stack effect.guard effect.rights in
+            runs_block_after_resolved_header_tracking_window l ok s t q q_text tables payload window capacity output word input at
+                reached resources resolved refill_caller reserved cover reserve_t
+                (hclen_frame_keeps_output_window s t payload window capacity input refill_frame))
 
 pub runs_block_from_first_dynamic_refill_with_caller :
     (l : Launch) → launchOk k64 image l ≡ true → (s : LinuxState) → TextIntact l s →
@@ -292,10 +370,7 @@ pub runs_block_from_first_dynamic_refill_with_caller :
     DynamicBlockAfterHeader last tables payload window capacity output input at × TextIntact l last
 runs_block_from_first_dynamic_refill_with_caller l ok s text pc live tables payload window capacity output old count cursor input at
     backing region reservoir saved caller reserved cover reserve =
-    runs_block_from_first_dynamic_refill_using l ok s text pc live tables payload window capacity output old count cursor input at
-        backing region reservoir saved (λ t q word q_text _ reached resources effect resolved.
-            let refill_frame = first_dynamic_refill_preserves_block_frame l s t tables payload window capacity output input backing caller effect in
-            let refill_caller = carries_block_caller_backing s t tables payload window capacity output input caller refill_frame in
-            let reserve_t = carries_guarded_stack_reserve s t reserved reserve effect.stack effect.guard effect.rights in
-            runs_block_after_resolved_header_with_caller l ok t q q_text tables payload window capacity output word input at
-                reached resources resolved refill_caller reserved cover reserve_t)
+    let (last, path, out, _, last_text) = runs_block_from_first_dynamic_refill_with_output_window
+        l ok s text pc live tables payload window capacity output old count cursor input at
+        backing region reservoir saved caller reserved cover reserve in
+    (last, path, out, last_text)
