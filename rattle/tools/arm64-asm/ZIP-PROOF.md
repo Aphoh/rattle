@@ -2718,3 +2718,25 @@ output end, reader words and live next-entry value. The run initially
 has the prepared match state and a backed output window. Reconstructing
 the full fast-loop invariant after arbitrary literals and matches
 remains a separate obligation.
+
+## Mixed symbols in the dynamic fast decoder
+
+A successful match now reestablishes the full fast-loop invariant. The
+three native copy paths supply the common proof with exact reader words,
+register restoration, the decoded output, and the memory effects. The
+same invariant supports direct and linked literal entries. It accounts
+for the 768-byte nested repeat frame and preserves the live Huffman
+tables, input, next root and caller cells.
+
+The mixed prefix theorem follows any finite sequence of native literals
+and successful matches until an input or output budget is exhausted,
+an end-of-block symbol is reached, or the next symbol is malformed.
+Successful iterations grow the output and the proof terminates using
+the remaining output capacity. The codec composition covers every
+advance from the admitted loop entry to the reached stopping state.
+
+The theorem takes the live fast-loop state, the repeat stack backing and
+guard, input, table and window separation, and the linked base arrays as
+premises. The stop witness is intended for the checked error, end, and
+slow-handoff continuations. Their complete composition with the block
+and process loops remains open.
