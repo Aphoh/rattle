@@ -224,6 +224,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-warm-cache-table-re
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-mir-table-heap-encoding.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-cache-installation.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-dynamic-stream-step.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-fixed-stream-step.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -331,6 +332,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.prepares_reached_fixed_cache_call \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.carries_saved_block_header_prefix \
+    --show ZipGraceChecksumBlock.ColdFixedStream.cold_fixed_return_runs_shared_stream_step \
+    --show ZipGraceChecksumBlock.DecoderStreamComposition.supplies_stream_resumption_invariant \
+    --show ZipGraceChecksumBlock.DecoderStreamComposition.completes_stream_with_ready_invariant \
+    --show ZipGraceChecksumBlock.NativeDecoderStream.completes_native_decoder_with_ready_invariant \
     --show ZipGraceChecksumBlock.DynamicCachedHeader.carried_saved_block_header_cursor \
     --show ZipGraceChecksumBlock.DynamicCachedBlock.prepares_reached_dynamic_refill \
     --show ZipGraceChecksumBlock.ColdDynamicRefill.prepares_cold_dynamic_refill \
@@ -3484,4 +3491,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicCachedBlock.prepares_reached_dynamic_refill \
     --show ZipGraceChecksumBlock.ColdDynamicRefill.prepares_cold_dynamic_refill \
     --show ZipGraceChecksumBlock.ColdDynamicRefill.cold_dynamic_refill_runs_shared_stream_step \
+    --show ZipGraceChecksumBlock.ColdCacheInstall.prepares_reached_fixed_cache_call \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.carries_saved_block_header_prefix \
+    --show ZipGraceChecksumBlock.ColdFixedStream.cold_fixed_return_runs_shared_stream_step \
+    --show ZipGraceChecksumBlock.DecoderStreamComposition.supplies_stream_resumption_invariant \
+    --show ZipGraceChecksumBlock.DecoderStreamComposition.completes_stream_with_ready_invariant \
+    --show ZipGraceChecksumBlock.NativeDecoderStream.completes_native_decoder_with_ready_invariant \
     "$ANTT_CACHE_DIR"
