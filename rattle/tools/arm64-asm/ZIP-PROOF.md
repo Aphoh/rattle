@@ -2510,3 +2510,35 @@ The theorem starts at the fast loop header with the recorded
 ABI, table, stack and input/output buffer premises. The repeated
 loop, linked fast lookup, fast matches and exits, and the whole
 ELF refinement still need composition.
+
+## Consecutive fast direct literals from the linked call
+
+The fast function setup is shared with the existing no-work proof.
+It checks the real frame stores, imported input and output slots,
+the saved return context, and the loop bounds. The dynamic proof
+follows the linked fast call through this setup and keeps the input,
+output window, and the live Huffman tables while the frame is open.
+
+Every direct literal establishes the native state for the next
+iteration, including the cached root, bit position, output index,
+stack permissions and saved return words. An induction on remaining
+output capacity follows any consecutive direct byte literals until
+the input or output guard fails, or the next entry needs a different
+dispatch. It composes the original codec's byte transitions and
+checks that the resulting native output prefix is the same prefix
+used by the remaining codec. The result is at the fast loop header
+before taking the next branch.
+
+The checked theorem takes the native call, stack-space, live input
+and window, and initial reader and table premises. The fast linked
+lookup, matches, and actual return from this boundary are separate
+proof obligations.
+
+The same pinned ELF passed 18 fresh fixture runs on a GB200 Grace
+CPU with Linux 6.12.114+ and 65,536-byte pages, plus two host page
+probe checks. The tests used one CPU from
+dynamo-gcp-dev-02 job rattle-grace-fixtures-stage210, with no GPU
+allocated. The receipt is fixture/grace-fast-prefix-recheck.log.
+The commands ran python3 with each archived stdin-grace.py,
+stored-growth-grace.py and dynamic-long-distance-grace.py using
+the pinned ELF path, followed by probe-spanning-grace.py.
