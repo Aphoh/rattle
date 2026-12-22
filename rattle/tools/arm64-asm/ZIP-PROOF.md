@@ -2434,3 +2434,18 @@ handoff. It takes the table, bit availability, history, writable window,
 and native frame premises recorded in its statement. Output exhaustion,
 invalid and truncated matches, repeated dispatch, and the whole-process
 contract remain open.
+
+## Dynamic match output exhaustion
+
+The native proof returns to the linked symbols caller with error tag 1
+and reason byte 1 when a decoded match with valid history exceeds the
+output capacity. It derives the preserved frame pointer, saved return
+words, and stack permissions through the linked length, distance, and
+capacity checks. The source-side proof applies the existing codec match
+transition and output-growth lemma. Whenever the codec has a successful
+result from this dispatch, its output is longer than the native window.
+
+The theorem takes the native table, stack, input reservoir, output
+position and fixed base table premises in its statement. Error propagation
+through the outer decoder, malformed distance paths, and the whole-process
+contract remain separate obligations.

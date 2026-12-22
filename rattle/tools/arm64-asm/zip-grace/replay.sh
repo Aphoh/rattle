@@ -94,6 +94,7 @@ printf 'pub mod CodecEntryFields\npub mod CodecTableLookup\npub mod DynamicDista
 printf 'pub mod DynamicMatchStream\npub mod DynamicNearStream\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeScalarMatchGuard\npub mod NativeScalarMatchByte\npub mod ScalarMatchHistory\npub mod NativeScalarMatchLoop\npub mod NativeScalarMatchEdges\npub mod SymbolsScalarResume\npub mod DynamicMatchFrame\npub mod DynamicNativeStream\npub mod DynamicScalarMatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeFarCopySites\npub mod NativeFarCopyChunk\npub mod NativeFarSpillPrelude\npub mod NativeFarWritePrelude\npub mod NativeFarCopyHalf\npub mod NativeFarMatchEdges\npub mod FarMatchHistory\npub mod NativeFarMatchLap\npub mod NativeFarMatchLoop\npub mod SymbolsFarResume\npub mod SymbolsWindowCopyResume\npub mod DynamicMatchDecode\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicMatchReturn\npub mod DynamicMatchFull\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod NativeLiteralSubtable\npub mod DynamicLiteralLookup\npub mod DynamicLiteralCount\npub mod DynamicLiteralStep\npub mod DynamicLiteralMirArithmetic\npub mod DynamicLiteralMirRequest\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicLiteralStore\npub mod DynamicLiteralWriteStep\npub mod DynamicLiteralStream\npub mod DynamicLiteralFrame\npub mod DynamicLiteralReturn\npub mod DynamicShortExhaustion\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod LongDistanceExtrasCheck\npub mod LongDistanceExtrasRun\npub mod LongDistanceReuseEntry\npub mod ResolvedLongDistanceInsert\npub mod LongDistanceReuseRun\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
@@ -215,6 +216,8 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicMatchReturn.returns_from_dynamic_match_full \
+    --show ZipGraceChecksumBlock.DynamicMatchFull.handles_dynamic_match_full \
     --show ZipGraceChecksumBlock.NativeFarCopySites.far_copy_linked \
     --show ZipGraceChecksumBlock.NativeFarCopyChunk.moves_far_match_chunk \
     --show ZipGraceChecksumBlock.NativeFarSpillPrelude.prepares_far_spill \
@@ -2162,4 +2165,6 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.SymbolsWindowCopyResume.copies_and_resumes_window_match \
     --show ZipGraceChecksumBlock.DynamicMatchDecode.decodes_dynamic_match_from_root \
     --show ZipGraceChecksumBlock.DynamicScalarMatch.decodes_dynamic_window_from_root \
+    --show ZipGraceChecksumBlock.DynamicMatchReturn.returns_from_dynamic_match_full \
+    --show ZipGraceChecksumBlock.DynamicMatchFull.handles_dynamic_match_full \
     "$ANTT_CACHE_DIR"
