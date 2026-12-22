@@ -3994,3 +3994,9 @@ This checkpoint applies when the parsed header has the stated warm arena, queued
 The dynamic continuation takes the reached native constructor return, installs the returned heap table in the dynamic cache, and runs to the shared HCLEN reader entry. It keeps the parsed header, the inactive fixed cache and the exact MIR table encodings through that prefix. The fixed continuation uses the existing linked Code::set and fill proofs, installs the returned table in the fixed cache, and reaches the common symbols entry with the native table for the fixed code lengths. Both prefixes extend the decoder's explicit proof of no clone attempts.
 
 The allocation proof also derives that input bytes and the output window survive the cache miss when the buffers lie outside the allocator's write regions and below the reserved frames. Completing the cold stream steps still needs to apply these facts through the decoder's following-header, trailer or rejection continuations. The runtime must establish and maintain the placement and queue premises from launch.
+
+#### Run cold dynamic decoding through the shared stream proof
+
+The warm and newly installed dynamic tables now use one refill preparation proof. It derives the native reader, output arguments, guarded frame, and fixed data for the HCLEN prefix. After the checked allocation, the cold path reconstructs those resources from the reached constructor return and the preserved wire and output buffers. The shared dynamic stream theorem supplies the codec equation and native continuation for the first dynamic block. The entry trace includes the allocation and HCLEN staging and retains its no-clone-attempt proof.
+
+The allocation shape, queue, and buffer separation remain explicit. The whole decoder proof still needs to carry the inactive fixed cache and the new dynamic cache through the cold transition into the loop invariant, and to connect the first fixed symbols result to that same invariant.

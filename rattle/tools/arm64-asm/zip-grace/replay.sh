@@ -223,6 +223,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-cache-allocato
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-warm-cache-table-return.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-mir-table-heap-encoding.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-cache-installation.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-dynamic-stream-step.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -330,6 +331,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.carried_saved_block_header_cursor \
+    --show ZipGraceChecksumBlock.DynamicCachedBlock.prepares_reached_dynamic_refill \
+    --show ZipGraceChecksumBlock.ColdDynamicRefill.prepares_cold_dynamic_refill \
+    --show ZipGraceChecksumBlock.ColdDynamicRefill.cold_dynamic_refill_runs_shared_stream_step \
     --show ZipGraceChecksumBlock.ColdCacheInstall.preserves_decoder_buffers_across_cache_allocation \
     --show ZipGraceChecksumBlock.ColdCacheInstall.installs_reached_dynamic_cache \
     --show ZipGraceChecksumBlock.ColdCacheInstall.reached_fixed_cache_enters_symbols \
@@ -3475,4 +3480,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.ColdCacheInstall.preserves_decoder_buffers_across_cache_allocation \
     --show ZipGraceChecksumBlock.ColdCacheInstall.installs_reached_dynamic_cache \
     --show ZipGraceChecksumBlock.ColdCacheInstall.reached_fixed_cache_enters_symbols \
+    --show ZipGraceChecksumBlock.DynamicCachedHeader.carried_saved_block_header_cursor \
+    --show ZipGraceChecksumBlock.DynamicCachedBlock.prepares_reached_dynamic_refill \
+    --show ZipGraceChecksumBlock.ColdDynamicRefill.prepares_cold_dynamic_refill \
+    --show ZipGraceChecksumBlock.ColdDynamicRefill.cold_dynamic_refill_runs_shared_stream_step \
     "$ANTT_CACHE_DIR"
