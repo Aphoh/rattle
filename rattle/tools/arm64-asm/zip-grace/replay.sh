@@ -201,6 +201,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-coded-symbol-exit-memory.p
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-coded-next-header-backing.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-linked-fixed-cache-reentry.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-first-fixed-native-reentry.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-dynamic-cache-reentry.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -308,6 +309,10 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DecodedPairSymbolsBlock.symbols_after_accepted_table_fills_keep_memory \
+    --show ZipGraceChecksumBlock.DecodedCodesSymbolsBlock.symbols_after_accepted_code_returns_keep_memory \
+    --show ZipGraceChecksumBlock.DynamicConstructedReentry.constructed_dynamic_block_supplies_next_header \
+    --show ZipGraceChecksumBlock.DynamicConstructedReentry.constructed_dynamic_reentry_from_measured_backing \
     --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.first_fixed_symbols_keep_memory \
     --show ZipGraceChecksumBlock.FixedSymbolsSharedReturn.first_fixed_block_keeps_constructed_memory \
     --show ZipGraceChecksumBlock.FirstFixedBlockReentry.first_fixed_dispatch_reenters_with_live_cache \
@@ -3235,4 +3240,8 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FirstFixedBlockReentry.first_fixed_dispatch_reenters_with_live_cache \
     --show ZipGraceChecksumBlock.FirstFixedBlockReentry.first_fixed_stream_step_supplies_next_header \
     --show ZipGraceChecksumBlock.DynamicSymbolsBlockDispatch.lifts_linked_coded_stream_step \
+    --show ZipGraceChecksumBlock.DecodedPairSymbolsBlock.symbols_after_accepted_table_fills_keep_memory \
+    --show ZipGraceChecksumBlock.DecodedCodesSymbolsBlock.symbols_after_accepted_code_returns_keep_memory \
+    --show ZipGraceChecksumBlock.DynamicConstructedReentry.constructed_dynamic_block_supplies_next_header \
+    --show ZipGraceChecksumBlock.DynamicConstructedReentry.constructed_dynamic_reentry_from_measured_backing \
     "$ANTT_CACHE_DIR"

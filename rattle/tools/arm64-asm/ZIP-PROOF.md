@@ -3862,3 +3862,9 @@ The shared reply dispatch now carries a success witness through the returned res
 The linked route from 0x419798 now uses the same native result-commit and next-header proofs as the warm fixed path. After a successful nonfinal block, the native reader and the existing Deflate stream result agree at 0x418c48. The checked state carries the new fixed cache pointer and native Huffman table, preserves the dynamic cache word, and retains the live decoder frame, input bytes, and output backing. The proof starts with the reached table reservation and uses the recorded disjointness and stack-clearance premises.
 
 The shared coded-block trace now lifts into the single-thread process with no clone attempts for either linked reply site. This applies to the framed decoded, malformed, and capacity outcomes of the pure segment. The earlier allocator and later host paths still need to be composed before this establishes thread exclusion for the process.
+
+#### Carry the reached dynamic table into the next header
+
+After the linked literal and distance Code calls have measured the alphabets, the dynamic path uses the existing guarded fills and symbol loop. The successful reply carries the constructed native table through the result commit. The nonfinal branch supplies the reader at 0x418c48, the exact buffered bit position, backed input and output regions, and a live decoder frame. The newly used dynamic cache word and the original fixed cache word both retain their expected values.
+
+The proof takes the measured input bytes and unchanged permissions from the existing native table construction and caller backing. It requires the live caller's input allocation, register values, stack, and the two stated clearances from native scratch. Connecting those premises to the full HCLEN prefix and allocator remains open. The saved ELF and the independent native Grace fixtures are unchanged.
