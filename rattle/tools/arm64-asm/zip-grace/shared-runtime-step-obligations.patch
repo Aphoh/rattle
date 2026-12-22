@@ -1,0 +1,914 @@
+--- a/rattle/compiler/backend/refinement/threads/src/Runs.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Runs.antt
+@@ -138,11 +138,13 @@
+     pub is_mapped : (address : ℕ)
+         → in_range (whole_pages_at mapping.page_bytes part) address ≡ true
+         → now.mapped address && not (in_range now.main_stack address) ≡ true
+-    -- With five levels of paging, Linux could otherwise grow it in place past 2^47.
++    -- The x86 Linux model allows in-place growth past 2^47 with five-level paging.
++    -- Its 4 KiB profile uses the runtime's two-page margin or a blocking mapping.
+     pub stays_low :
+-        (part.start + size + (2 * mapping.page_bytes) ≤ processor.space_end)
+-        ⊎ ((above : ℕ) × end_of (whole_pages_at mapping.page_bytes part) ≤ above
+-            × (host.is_loaded above || now.mapped above ≡ true))
++        mapping.page_bytes ≡ 4096
++        → (part.start + size + 8192 ≤ processor.space_end)
++          ⊎ ((above : ℕ) × end_of (whole_pages_at mapping.page_bytes part) ≤ above
++              × (host.is_loaded above || now.mapped above ≡ true))
+ 
+   abbrev pub MayRemap : Process processor → Range → ℕ → Type 0
+   MayRemap = MayRemapAt mapping_4k
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Rehost.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Rehost.antt
+@@ -536,7 +536,7 @@
+               record {
+                 is_mapped = λ address inside. grind_qf only (may.is_mapped address inside,
+                     claimed address, view.has_pages address, view.are_apart address);
+-                stays_low = elim may.stays_low [
++                stays_low = λ is_4k. elim (may.stays_low is_4k) [
+                   | inl fits ↦ inl fits
+                   | inr (above, is_above, is_there) ↦
+                       inr (above, is_above, grind_qf only (is_there, view.has_pages above))
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Past.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Past.antt
+@@ -5,7 +5,7 @@
+ --
+ -- A thread's region is unmapped, and the thread exits, long after MIR has left the spawn.
+ 
+-from Prim.Native.Nat use ℕ, ◌<◌
++from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+ from RattleBehavior.Behavior use next_operation
+ from RattleBehavior.Budget use MappingBudget, Usage, asks_at, mapping_4k, new_threads, usage_after_at
+ from RattleDenotation.Operations use Builtin, Invocation, on_world, plain, spawn
+@@ -120,3 +120,20 @@
+       → HasPast source before used
+       → HasPast source after (usage_after_at mapping_4k source.config (mover step) used)
+   past_after = past_after_at mapping_4k
++
++
++  past_after_steps : (mapping : MappingBudget) {before after : State} {used : Usage}
++      → Steps source.program before after → HasPast source before used
++      → (at_end : Usage) × HasPast source after at_end
++  past_after_steps _ (no_steps _) past = (_, past)
++  past_after_steps mapping (first_step step rest) past =
++      past_after_steps mapping rest (past_after_at mapping step past)
++
++  pub at_most_one_thread :
++      {first last : State}
++      → StartsIn source first → Steps source.program first last
++      → ¬ MaySpawn source → thread_count last ≤ 1
++  at_most_one_thread {last = last} starts steps excludes =
++      let past = (past_after_steps mapping_4k steps (no_past starts)).1 in
++      let not_many : ¬ (1 < thread_count last) = λ many. excludes (past.has_spawned many) in
++      omega only not_many
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Accounts.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Accounts.antt
+@@ -6,9 +6,9 @@
+ -- A thread maps pages a little before MIR's step, and a spawn's region is unmapped long after it.
+ 
+ from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+-from RattleBehavior.Behavior use Ledger, all_asks, at_most, refusals_in, takes_at_most
++from RattleBehavior.Behavior use Ledger, all_asks_at, at_most, refusals_in_at, takes_at_most_at
+ from RattleBehavior.Budget use
+-    Resource, RuntimeConfig, asks, bytes_for, mapped_bytes, new_threads, unmappings
++    MappingBudget, Resource, RuntimeConfig, asks_at, bytes_for_at, mapped_bytes, mapping_4k, new_threads, unmappings
+ from RattleDenotation.Platform use Event, is_refusal, replied, requested
+ from RattleFunction.Proofs.Blocks use by_equality
+ from RattleLanguage.Proofs.Options use index_in_bounds
+@@ -23,42 +23,45 @@
+ from std.Option use Option, none, some
+ from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+ 
+-refusals_of_both : (has_size counts_spawn : ℕ → Bool) (old new : List Event)
+-    → refusals_in has_size counts_spawn (old ++ new)
+-      ≡ refusals_in has_size counts_spawn old + refusals_in has_size counts_spawn new
+-refusals_of_both _ _ [] _ = omega
+-refusals_of_both has_size counts_spawn (_ ∷ rest) new =
+-    omega (refusals_of_both has_size counts_spawn rest new)
+-
+-pub record Excuses (config : RuntimeConfig) (ledger : Ledger) (events : List Event) : Type 0 where
++refusals_of_both : (mapping : MappingBudget) (has_size counts_spawn : ℕ → Bool) (old new : List Event)
++    → refusals_in_at mapping has_size counts_spawn (old ++ new)
++      ≡ refusals_in_at mapping has_size counts_spawn old + refusals_in_at mapping has_size counts_spawn new
++refusals_of_both _ _ _ [] _ = omega
++refusals_of_both mapping has_size counts_spawn (_ ∷ rest) new =
++    omega (refusals_of_both mapping has_size counts_spawn rest new)
++
++pub record ExcusesAt (mapping : MappingBudget) (config : RuntimeConfig) (ledger : Ledger) (events : List Event) : Type 0 where
+   pub maps : (has_size : ℕ → Bool)
+-      → refusals_in has_size (λ _. false) events ≤ ledger.refused_maps has_size
++      → refusals_in_at mapping has_size (λ _. false) events ≤ ledger.refused_maps has_size
+   pub both : (most : ℕ)
+-      → refusals_in (at_most most) (takes_at_most config most) events
++      → refusals_in_at mapping (at_most most) (takes_at_most_at mapping config most) events
+         ≤ ledger.refused_maps (at_most most) + ledger.refused_threads
+ 
+-mod _ {config : RuntimeConfig} {old : Ledger} {events : List Event}
+-    (it : Excuses config old events) where
++abbrev pub Excuses : RuntimeConfig → Ledger → List Event → Type 0
++Excuses = ExcusesAt mapping_4k
++
++mod _ {mapping : MappingBudget} {config : RuntimeConfig} {old : Ledger} {events : List Event}
++    (it : ExcusesAt mapping config old events) where
+   pub excuses_more : (new : Ledger) (event : Event)
+       → ((has_size : ℕ → Bool)
+-          → old.refused_maps has_size + refusals_in has_size (λ _. false) [ event ]
++          → old.refused_maps has_size + refusals_in_at mapping has_size (λ _. false) [ event ]
+             ≤ new.refused_maps has_size)
+       → ((most : ℕ)
+           → old.refused_maps (at_most most)
+               + old.refused_threads
+-              + refusals_in (at_most most) (takes_at_most config most) [ event ]
++              + refusals_in_at mapping (at_most most) (takes_at_most_at mapping config most) [ event ]
+             ≤ new.refused_maps (at_most most) + new.refused_threads)
+-      → Excuses config new (events ++ [ event ])
++      → ExcusesAt mapping config new (events ++ [ event ])
+   excuses_more _ event one other = record {
+     maps = λ has_size.
+         omega
+-          (it.maps has_size, one has_size, refusals_of_both has_size (λ _. false) events [ event ]);
++          (it.maps has_size, one has_size, refusals_of_both mapping has_size (λ _. false) events [ event ]);
+     both = λ most. omega (it.both most, other most,
+-        refusals_of_both (at_most most) (takes_at_most config most) events [ event ]);
++        refusals_of_both mapping (at_most most) (takes_at_most_at mapping config most) events [ event ]);
+   }
+ 
+   pub excuses_call :
+-      (event : Event) → is_refusal event ≡ false → Excuses config old (events ++ [ event ])
++      (event : Event) → is_refusal event ≡ false → ExcusesAt mapping config old (events ++ [ event ])
+   excuses_call (requested thread request) _ =
+       excuses_more old (requested thread request) (λ _. omega) λ _. omega
+   excuses_call (replied thread exchange) _ =
+@@ -66,9 +69,14 @@
+   excuses_call _ never = absurd (false≢true (sym never))
+ 
+ -- The stub asks for one byte where MIR asks for none.
+-pub same_pages : (size : ℕ) → bytes_for (max 1 size) ≡ bytes_for size
+-same_pages zero = refl
+-same_pages (suc size) = let same : max 1 (suc size) ≡ suc size = omega in ap bytes_for same
++pub same_pages_at : (mapping : MappingBudget) → 0 < mapping.max_request → (size : ℕ)
++    → bytes_for_at mapping (max 1 size) ≡ bytes_for_at mapping size
++same_pages_at mapping limit zero = grind_qf only limit
++same_pages_at mapping _ (suc size) =
++    let same : max 1 (suc size) ≡ suc size = omega in ap (bytes_for_at mapping) same
++
++pub same_pages : (size : ℕ) → bytes_for_at mapping_4k (max 1 size) ≡ bytes_for_at mapping_4k size
++same_pages = same_pages_at mapping_4k omega
+ 
+ abbrev pub region_of : Spare → Option Reserve
+ region_of (reserved part) = some part
+@@ -77,10 +85,13 @@
+ 
+ -- What a thread may have asked for already, towards MIR's next step. Its spare is `none` unless it
+ -- is alive.
++abbrev pub in_advance_at : MappingBudget → RuntimeConfig → Option Thread → Option Spare → Resource → ℕ
++in_advance_at mapping config (some thread) (some being_mapped) mapped_bytes = asks_at mapping config thread mapped_bytes
++in_advance_at mapping config (some thread) (some (reserved _)) mapped_bytes = asks_at mapping config thread mapped_bytes
++in_advance_at _ _ _ _ _ = 0
++
+ abbrev pub in_advance : RuntimeConfig → Option Thread → Option Spare → Resource → ℕ
+-in_advance config (some thread) (some being_mapped) mapped_bytes = asks config thread mapped_bytes
+-in_advance config (some thread) (some (reserved _)) mapped_bytes = asks config thread mapped_bytes
+-in_advance _ _ _ _ = 0
++in_advance = in_advance_at mapping_4k
+ 
+ -- What it has yet to ask for, from MIR's earlier steps. Only `main` keeps its own region.
+ abbrev pub in_arrears : ThreadId → Option Spare → Resource → ℕ
+@@ -107,32 +118,43 @@
+ leftovers (some (left_over _)) = 1
+ leftovers _ = 0
+ 
++pub advance_is_asked_at :
++    (mapping : MappingBudget) →
++    (config : RuntimeConfig) (thread : Thread) (spare : Option Spare) (resource : Resource)
++    → in_advance_at mapping config (some thread) spare resource ≤ asks_at mapping config thread resource
++advance_is_asked_at _ _ _ (some being_mapped) mapped_bytes = omega
++advance_is_asked_at _ _ _ (some (reserved _)) mapped_bytes = omega
++advance_is_asked_at _ _ _ _ _ = omega
++
+ pub advance_is_asked :
+     (config : RuntimeConfig) (thread : Thread) (spare : Option Spare) (resource : Resource)
+-    → in_advance config (some thread) spare resource ≤ asks config thread resource
+-advance_is_asked _ _ (some being_mapped) mapped_bytes = omega
+-advance_is_asked _ _ (some (reserved _)) mapped_bytes = omega
+-advance_is_asked _ _ _ _ = omega
++    → in_advance config (some thread) spare resource ≤ asks_at mapping_4k config thread resource
++advance_is_asked = advance_is_asked_at mapping_4k
+ 
+ abbrev pub IsAwakeIfAhead : (sleeps : Bool) → Option Spare → Type 0
+ IsAwakeIfAhead sleeps found =
+     (spare : Spare) → found ≡ some spare → is_ahead spare ≡ true → sleeps ≡ false
+ 
+ advance_is_awake :
++    (mapping : MappingBudget) →
+     (config : RuntimeConfig) (thread : Thread) (sleeps : Bool) (spare : Option Spare)
+     (resource : Resource)
+     → IsAwakeIfAhead sleeps spare
+-    → in_advance config (some thread) spare resource ≤ cond sleeps 0 (asks config thread resource)
+-advance_is_awake _ _ _ (some being_mapped) mapped_bytes awake =
++    → in_advance_at mapping config (some thread) spare resource ≤ cond sleeps 0 (asks_at mapping config thread resource)
++advance_is_awake _ _ _ _ (some being_mapped) mapped_bytes awake =
+     rw (awake being_mapped refl refl) omega
+-advance_is_awake _ _ _ (some (reserved part)) mapped_bytes awake =
++advance_is_awake _ _ _ _ (some (reserved part)) mapped_bytes awake =
+     rw (awake (reserved part) refl refl) omega
+-advance_is_awake _ _ _ _ _ _ = omega
++advance_is_awake _ _ _ _ _ _ _ = omega
++
++pub never_unmaps_early_at : (mapping : MappingBudget) (config : RuntimeConfig) (thread : Thread) (spare : Spare)
++    → in_advance_at mapping config (some thread) (some spare) unmappings ≡ 0
++never_unmaps_early_at _ _ _ no_spare = refl
++never_unmaps_early_at _ _ _ _ = refl
+ 
+ pub never_unmaps_early : (config : RuntimeConfig) (thread : Thread) (spare : Spare)
+     → in_advance config (some thread) (some spare) unmappings ≡ 0
+-never_unmaps_early _ _ no_spare = refl
+-never_unmaps_early _ _ _ = refl
++never_unmaps_early = never_unmaps_early_at mapping_4k
+ 
+ abbrev pub total : (count : ℕ) → (ThreadId → ℕ) → ℕ
+ total zero _ = 0
+@@ -162,12 +184,12 @@
+ total_grows zero _ = omega
+ total_grows (suc count) each = omega (total_grows count λ id. each (suc id))
+ 
+-mod _ (config : RuntimeConfig) where
++mod _ {mapping : MappingBudget} (config : RuntimeConfig) where
+   abbrev pub advances : List Thread → (ThreadId → Option Spare) → Resource → ThreadId → ℕ
+   advances threads spares resource id =
+-      in_advance config (get_elem? threads id) (spares id) resource
+-
+-  pub record Balances (ledger : Ledger) (threads : List Thread) (used : Resource → ℕ)
++      in_advance_at mapping config (get_elem? threads id) (spares id) resource
++
++  pub record BalancesAt (ledger : Ledger) (threads : List Thread) (used : Resource → ℕ)
+       (spares : ThreadId → Option Spare) (kept : ℕ → Bool) : Type 0 where
+     pub holds : (resource : Resource)
+         → ledger.asked resource
+@@ -184,19 +206,19 @@
+       (resource : Resource)
+       → ((id : ThreadId) → IsAwakeIfAhead (sleeps id) (spares id))
+       → total (length threads) (advances threads spares resource)
+-        ≤ all_asks config sleeps threads resource
++        ≤ all_asks_at mapping config sleeps threads resource
+   advances_are_asked [] _ _ _ _ = omega
+   advances_are_asked (first ∷ rest) sleeps spares resource awake =
+-      omega (advance_is_awake config first (sleeps 0) (spares 0) resource (awake 0),
++      omega (advance_is_awake mapping config first (sleeps 0) (spares 0) resource (awake 0),
+         advances_are_asked rest (λ id. sleeps (suc id)) (λ id. spares (suc id)) resource
+           λ id. awake (suc id))
+ 
+   mod _ {ledger : Ledger} {threads : List Thread} {used : Resource → ℕ}
+       {spares : ThreadId → Option Spare} {kept : ℕ → Bool}
+-      (it : Balances ledger threads used spares kept) where
++      (it : BalancesAt ledger threads used spares kept) where
+     pub asks_no_more : (sleeps : ThreadId → Bool) (resource : Resource)
+         → ((id : ThreadId) → IsAwakeIfAhead (sleeps id) (spares id))
+-        → ledger.asked resource ≤ used resource + all_asks config sleeps threads resource
++        → ledger.asked resource ≤ used resource + all_asks_at mapping config sleeps threads resource
+     asks_no_more sleeps resource awake =
+         omega (it.holds resource, advances_are_asked threads sleeps spares resource awake)
+ 
+@@ -216,17 +238,17 @@
+                 + owed_for new_kept resource
+                 + in_arrears id new_spare resource
+                 + used resource
+-                + in_advance config (some old_thread) old_spare resource
++                + in_advance_at mapping config (some old_thread) old_spare resource
+               ≤ ledger.asked resource
+                 + owed_for kept resource
+                 + in_arrears id old_spare resource
+                 + new_used resource
+-                + in_advance config (get_elem? later_threads id) new_spare resource)
++                + in_advance_at mapping config (get_elem? later_threads id) new_spare resource)
+         → used new_threads ≤ new_used new_threads
+         → leftovers new_spare
+           ≤ max (leftovers old_spare) (new_used new_threads + (length threads - 1))
+         → ((index : ℕ) → new_kept index ≡ true → 1 < length threads)
+-        → Balances new_ledger later_threads new_used (assigned spares id new_spare) new_kept
++        → BalancesAt new_ledger later_threads new_used (assigned spares id new_spare) new_kept
+     still_balances id old_thread old_spare new_spare new_ledger later_threads new_used new_kept
+           found had same_count others affords rises tries has_spawned =
+         record {
+@@ -261,17 +283,17 @@
+                     ap (λ spare. in_arrears id spare resource) had,
+                     ap (λ spare. in_arrears id spare resource) is_new) in
+               let early : total (length threads) (advances later_threads later resource)
+-                    + in_advance config (some old_thread) old_spare resource
++                    + in_advance_at mapping config (some old_thread) old_spare resource
+                   ≡ total (length threads) (advances threads spares resource)
+-                    + in_advance config (get_elem? later_threads id) new_spare resource =
++                    + in_advance_at mapping config (get_elem? later_threads id) new_spare resource =
+                 omega
+                   (total_changes (length threads) id (advances threads spares resource)
+                       (advances later_threads later resource) below
+                       λ other differs i.
+-                        in_advance config (others other differs i) (is_old other differs i)
++                        in_advance_at mapping config (others other differs i) (is_old other differs i)
+                           resource,
+-                    ap₂ (λ thread spare. in_advance config thread spare resource) found had,
+-                    ap (λ spare. in_advance config (get_elem? later_threads id) spare resource)
++                    ap₂ (λ thread spare. in_advance_at mapping config thread spare resource) found had,
++                    ap (λ spare. in_advance_at mapping config (get_elem? later_threads id) spare resource)
+                       is_new) in
+               subst
+                 (λ count.
+@@ -294,7 +316,7 @@
+         → ((resource : Resource)
+             → new_ledger.asked resource + in_arrears (length threads) (some no_spare) resource
+               ≤ ledger.asked resource)
+-        → Balances new_ledger later_threads used later kept
++        → BalancesAt new_ledger later_threads used later kept
+     balances_with_child new_ledger later_threads later one_more is_new others held_back = record {
+       has_spawned = λ index is_full. omega only (it.has_spawned index is_full, one_more);
+       has_tried = λ other below.
+@@ -319,28 +341,37 @@
+               total_same (length threads) (advances threads spares resource)
+                 (advances later_threads later resource)
+                 λ other below i.
+-                  in_advance config ((others other below).0 i) ((others other below).1 i)
++                  in_advance_at mapping config ((others other below).0 i) ((others other below).1 i)
+                     resource));
+     }
+ 
+   -- This step of MIR's pays for the change to the ledger, and to the thread's spare.
+-  pub record Affords (id : ThreadId) (old new : Ledger) (events : List Event) (thread : Thread)
++  pub record AffordsAt (id : ThreadId) (old new : Ledger) (events : List Event) (thread : Thread)
+       (spare new_spare : Spare) : Type 0 where
+-    pub excused : Excuses config new events
++    pub excused : ExcusesAt mapping config new events
+     pub paid : (resource : Resource)
+         → new.asked resource
+             + in_arrears id (some new_spare) resource
+-            + in_advance config (some thread) (some spare) resource
+-          ≤ old.asked resource + in_arrears id (some spare) resource + asks config thread resource
++            + in_advance_at mapping config (some thread) (some spare) resource
++          ≤ old.asked resource + in_arrears id (some spare) resource + asks_at mapping config thread resource
+     pub tries :
+-        leftovers (some new_spare) ≤ max (leftovers (some spare)) (asks config thread new_threads)
++        leftovers (some new_spare) ≤ max (leftovers (some spare)) (asks_at mapping config thread new_threads)
+ 
+   pub affords_nothing :
+       {id : ThreadId} {ledger : Ledger} {events : List Event} {thread : Thread} {spare : Spare}
+-      → Excuses config ledger events
+-      → Affords id ledger ledger events thread spare spare
++      → ExcusesAt mapping config ledger events
++      → AffordsAt id ledger ledger events thread spare spare
+   affords_nothing {thread} {spare} excused = record {
+     excused = excused;
+-    paid = λ resource. omega (advance_is_asked config thread (some spare) resource);
++    paid = λ resource. omega (advance_is_asked_at mapping config thread (some spare) resource);
+     tries = omega;
+   }
++
++
++abbrev pub Balances : RuntimeConfig → Ledger → List Thread → (Resource → ℕ)
++    → (ThreadId → Option Spare) → (ℕ → Bool) → Type 0
++Balances = BalancesAt {mapping = mapping_4k}
++
++abbrev pub Affords : RuntimeConfig → ThreadId → Ledger → Ledger → List Event
++    → Thread → Spare → Spare → Type 0
++Affords = AffordsAt {mapping = mapping_4k}
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Mir.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Mir.antt
+@@ -7,7 +7,7 @@
+ from Prim.Native.String use String
+ from RattleBehavior.Behavior use
+     Shows, Status, has_aborted, has_exited, has_returned, is_deadlocked, is_running, next_operation
+-from RattleBehavior.Budget use Usage, usage_after
++from RattleBehavior.Budget use MappingBudget, Usage, mapping_4k, usage_after_at
+ from RattleDenotation.Operations use
+     AtomicAnswer, AtomicOp, Builtin, Invocation, Request, RequestAnswer, atomic, await_reply, fence,
+     find_thread_local, on_world, plain, remap_pages, spawn, system_call, wait, wake
+@@ -38,7 +38,7 @@
+ from RattleMemory.Memory use ThreadId
+ from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+ from RattleMemory.Result use Result, assume, assumed, done, undefined, ◌>>=◌
+-from RattleThreads.Proofs.Forward use Stretch, no_stretch, starts_with
++from RattleThreads.Proofs.Forward use StretchAt, no_stretch, starts_with
+ from RattleTrees.Tree use step
+ from native.Bool use eqb
+ from native.List use get_elem?, set
+@@ -169,8 +169,8 @@
+         uses_whole _ (gets_to found is_next) awake
+ 
+   mod _ (MayMiss : Message → Type 0) where
+-    pub stays_safe : {first last : State} {used at_end : Usage} {movers : List ThreadId}
+-        → Stretch source MayMiss first used movers last at_end
++    pub stays_safe : {mapping : MappingBudget} {first last : State} {used at_end : Usage} {movers : List ThreadId}
++        → StretchAt source mapping MayMiss first used movers last at_end
+         → StaysSafe first
+         → StaysSafe last
+     stays_safe no_stretch safe = safe
+@@ -180,20 +180,20 @@
+     })
+ 
+     -- A stretch, in which this thread moves if it is said to.
+-    abbrev pub Leads : ThreadId → (moved : Bool) → State → Usage → State → Usage → Type 0
+-    Leads id moved first used last at_end =
+-        (movers : List ThreadId) × Stretch source MayMiss first used movers last at_end
++    abbrev pub LeadsAt : (mapping : MappingBudget) → ThreadId → (moved : Bool) → State → Usage → State → Usage → Type 0
++    LeadsAt mapping id moved first used last at_end =
++        (movers : List ThreadId) × StretchAt source mapping MayMiss first used movers last at_end
+         × (moved ≡ true → any (eqb id) movers ≡ true)
+ 
+     stretch_then :
+-        (id : ThreadId) (moved : Bool) {first middle last : State} {used midway at_end : Usage}
++        (mapping : MappingBudget) (id : ThreadId) (moved : Bool) {first middle last : State} {used midway at_end : Usage}
+         {movers : List ThreadId}
+-        → Stretch source MayMiss first used movers middle midway
+-        → Leads id moved middle midway last at_end
+-        → Leads id (any (eqb id) movers || moved) first used last at_end
+-    stretch_then _ _ no_stretch second = second
+-    stretch_then id moved (starts_with {movers} step recent rest) second =
+-        let later = stretch_then id moved rest second in
++        → StretchAt source mapping MayMiss first used movers middle midway
++        → LeadsAt mapping id moved middle midway last at_end
++        → LeadsAt mapping id (any (eqb id) movers || moved) first used last at_end
++    stretch_then _ _ _ no_stretch second = second
++    stretch_then mapping id moved (starts_with {movers} step recent rest) second =
++        let later = stretch_then mapping id moved rest second in
+         (_, starts_with step recent later.1,
+           elim (mover step)
+             as (λ found.
+@@ -203,13 +203,16 @@
+                 | none ↦ later.2
+               ])
+ 
+-    pub leads_then :
+-        (id : ThreadId) (a b : Bool) {first middle last : State} {used midway at_end : Usage}
+-        → Leads id a first used middle midway
+-        → Leads id b middle midway last at_end
+-        → Leads id (a || b) first used last at_end
+-    leads_then id a b one two =
+-        let both = stretch_then id b one.1 two in (both.0, both.1, grind_qf only (both.2, one.2))
++    pub leads_then_at :
++        (mapping : MappingBudget) (id : ThreadId) (a b : Bool) {first middle last : State} {used midway at_end : Usage}
++        → LeadsAt mapping id a first used middle midway
++        → LeadsAt mapping id b middle midway last at_end
++        → LeadsAt mapping id (a || b) first used last at_end
++    leads_then_at mapping id a b one two =
++        let both = stretch_then mapping id b one.1 two in (both.0, both.1, grind_qf only (both.2, one.2))
++
++    abbrev pub Leads : ThreadId → Bool → State → Usage → State → Usage → Type 0
++    Leads = LeadsAt mapping_4k
+ 
+     -- A step of one thread that starts no other.
+     pub data Does (id : ThreadId) (world : World) : (before after : Thread) → World → Type 0 where
+@@ -265,8 +268,8 @@
+   pub on_target : (P : Target → Type 0) → P x86_64 → P source.program.declarations.target
+   on_target P holds = subst P (sym is_x86) holds
+ 
+-  pub requests :
+-      (MayMiss : Message → Type 0) (used : Usage) (name : String) (operands : List Value)
++  pub requests_at :
++      (mapping : MappingBudget) (MayMiss : Message → Type 0) (used : Usage) (name : String) (operands : List Value)
+       (next : ℤ → Computation) (callers : List Caller) (junk : ℕ → ℕ) (it : OpenCall)
+       (after : World)
+       → let thread = at_builtin (system_call name operands) next callers in
+@@ -274,19 +277,19 @@
+         → start_call x86_64 id (source.program.system_calls name) name operands junk world
+           ≡ done (it, after)
+         → (stops : Bool) → it.row.exits ≡ stops
+-        → Leads source MayMiss id true
++        → LeadsAt source MayMiss mapping id true
+             (running threads world)
+             used
+             (cond stops (halted stopped after.trace) (
+               running (set threads id (at_builtin (on_world (await_reply it)) next callers)) after))
+-            (usage_after source.config (some (id, thread)) used)
+-  requests MayMiss used name operands next callers junk it after found went _ same =
++            (usage_after_at mapping source.config (some (id, thread)) used)
++  requests_at mapping MayMiss used name operands next callers junk it after found went _ same =
+       subst
+         (λ stops.
+-          Leads source MayMiss id true (running threads world) used
++          LeadsAt source MayMiss mapping id true (running threads world) used
+             (cond stops (halted stopped after.trace) (
+               running (set threads id (at_builtin (on_world (await_reply it)) next callers)) after))
+-            (usage_after source.config
++            (usage_after_at mapping source.config
+               (some (id, at_builtin (system_call name operands) next callers)) used))
+         same ([ id ],
+           starts_with
+@@ -300,20 +303,20 @@
+             (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+           grind_qf only tt)
+ 
+-  pub does_lead :
+-      (MayMiss : Message → Type 0) (used : Usage) {before after : Thread} {later : World}
++  pub does_lead_at :
++      (mapping : MappingBudget) (MayMiss : Message → Type 0) (used : Usage) {before after : Thread} {later : World}
+       → Does source MayMiss id world before after later
+       → get_elem? threads id ≡ some before
+-      → Leads source MayMiss id true
++      → LeadsAt source MayMiss mapping id true
+           (running threads world)
+           used
+           (running (set threads id after) later)
+-          (usage_after source.config (some (id, before)) used)
+-  does_lead _ _ (does_move move) found = ([ id ],
++          (usage_after_at mapping source.config (some (id, before)) used)
++  does_lead_at _ _ _ (does_move move) found = ([ id ],
+       starts_with (schedules threads world id _ found awake (moves move))
+         (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+       grind_qf only tt)
+-  does_lead _ _ (does_perform request next callers choice answer after went recent) found = ([ id ],
++  does_lead_at _ _ _ (does_perform request next callers choice answer after went recent) found = ([ id ],
+       starts_with
+         (schedules threads world id _ found awake (
+           performs request next callers choice answer after (
+@@ -321,9 +324,9 @@
+               went)))
+         recent no_stretch,
+       grind_qf only tt)
+-  does_lead MayMiss used (does_call name operands next callers junk it after went goes_on) found =
+-      requests MayMiss used name operands next callers junk it after found went false goes_on
+-  does_lead _ _ (does_not_spawn invocation next callers) found = ([ id ],
++  does_lead_at mapping MayMiss used (does_call name operands next callers junk it after went goes_on) found =
++      requests_at mapping MayMiss used name operands next callers junk it after found went false goes_on
++  does_lead_at _ _ _ (does_not_spawn invocation next callers) found = ([ id ],
+       starts_with (schedules threads world id _ found awake (spawn_fails invocation next callers))
+         (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+       grind_qf only tt)
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Moves.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Moves.antt
+@@ -5,7 +5,7 @@
+ 
+ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+ from RattleBehavior.Behavior use Ledger
+-from RattleBehavior.Budget use Resource, usage_after
++from RattleBehavior.Budget use Resource, mapping_4k, usage_after
+ from RattleDenotation.Operations use Request, RequestAnswer, on_world
+ from RattleDenotation.Platform use Event, calls_in
+ from RattleFunction.Agreement use IsWellFormedBelow
+@@ -36,7 +36,7 @@
+     Behaves, Books, Core, Delay, Ghost, IsIn, IsShorter, Premises, Scene, Slice, WereBuilt,
+     local_of, scene_of, slice_of, whole_of, with_bytes
+ from RattleThreads.Proofs.Steps.Mir use
+-    Does, Leads, StaysSafe, does_lead, leads_then, request_is_defined, stays_safe, whole_mapping_when_reached
++    Does, Leads, StaysSafe, does_lead_at, leads_then_at, request_is_defined, stays_safe, whole_mapping_when_reached
+ from RattleThreads.Proofs.Steps.Owing use
+     Owes, OwesNoMore, StaysAway, owed_by, owes_less, owes_nothing
+ from RattleThreads.Proofs.Steps.Sleepers use is_awake, naps_of, no_naps
+@@ -102,7 +102,7 @@
+       → Moves tags b middle last
+       → Moves tags (a || b) first last
+   moves_then {tags} {a} {b} one two = record {
+-    leads = leads_then (source_in given.build) (IsRecent tags) id a b one.leads two.leads;
++    leads = leads_then_at (source_in given.build) (IsRecent tags) mapping_4k id a b one.leads two.leads;
+     others = λ other differs. two.others other differs ∙ one.others other differs;
+     owes = λ part found. one.owes part (two.owes part found);
+   }
+@@ -199,8 +199,8 @@
+                 ≡ record (slice_of ghost other) { naps = naps_of other world.sleepers })
+     takes_step tags {before} {after} {world} new_spare new_ledger does found had awake affords =
+         let leads =
+-          does_lead (source_in given.build) given.is_x86 ghost.threads ghost.world id
+-            (is_awake id ghost.world awake) (IsRecent tags) ghost.used does found in
++          does_lead_at (source_in given.build) given.is_x86 ghost.threads ghost.world id
++            (is_awake id ghost.world awake) mapping_4k (IsRecent tags) ghost.used does found in
+         (books_after_step before (set ghost.threads id after) world count new_ledger
+             (assigned ghost.spares id (some new_spare))
+             (stays_safe (source_in given.build) (IsRecent tags) leads.1 books.is_safe)
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Services.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Services.antt
+@@ -5,7 +5,7 @@
+ 
+ from RattleBehavior.Behavior use
+     Shows, Status, has_aborted, has_exited, has_returned, overflowed, panicked, status_for
+-from RattleBehavior.Budget use Usage, usage_after
++from RattleBehavior.Budget use Usage, mapping_4k, usage_after
+ from RattleDenotation.Operations use Builtin, abort
+ from RattleDenotation.Platform use Event, calls_in, requested
+ from RattleFunction.Operations use IsOverflowing, IsPanicking, at_builtin
+@@ -39,7 +39,7 @@
+     follows_no_sleep, follows_sleep, follows_wake, follows_waking, follows_yield
+ from RattleThreads.Proofs.Steps.Invariant use
+     Core, Delay, Ghost, IsPoised, Premises, is_plain_answer, slice_of, spares_of
+-from RattleThreads.Proofs.Steps.Mir use Leads, requests
++from RattleThreads.Proofs.Steps.Mir use Leads, requests_at
+ from RattleThreads.Proofs.Steps.Moves use Followed, IsAwake
+ from RattleThreads.Proofs.Steps.Pages use
+     follows_advice, follows_advised, follows_discard, follows_grant, follows_refusal,
+@@ -345,8 +345,8 @@
+           trace = ghost.world.trace ++ [ requested id call.request ];
+         } in
+         (stopped, world.trace, usage_after given.build.source.config (some (id, thread)) ghost.used,
+-          requests (source_in given.build) given.is_x86 ghost.threads ghost.world id
+-            (is_awake id ghost.world it.awake) (IsRecent tags) ghost.used name operands next callers
++          requests_at (source_in given.build) given.is_x86 ghost.threads ghost.world id
++            (is_awake id ghost.world it.awake) mapping_4k (IsRecent tags) ghost.used name operands next callers
+             (λ _. 0) call world (it.is_in.thread ∙ ap some is_at) (starts ghost.world) true stops,
+           shows_trace it.awake (has_exited ghost.world.trace id call.request has_code),
+           excuses_call core.books.few_failures (requested id call.request) refl)
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Invariant.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Invariant.antt
+@@ -3,10 +3,10 @@
+ 
+ -- The invariant between a process and MIR's machine.
+ 
+-from Prim.Native.Nat use ℕ
++from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+ from Prim.Native.String use String
+ from RattleBehavior.Behavior use Ledger
+-from RattleBehavior.Budget use Usage
++from RattleBehavior.Budget use MappingBudget, Usage
+ from RattleDenotation.Operations use await_reply, on_world
+ from RattleDenotation.Platform use Event, Exchange, Footprint, OpenCall, SystemCall, calls_in
+ from RattleFunction.Agreement use is_private
+@@ -15,6 +15,7 @@
+ from RattleFunction.Operations use at_builtin, is_readable, is_writable, resumed
+ from RattleFunction.Processor use Processor, Rights, atomic, plain, updates, writes
+ from RattleFunction.Simulation use InSync, IsValid, State, Synchronizes
++from RattleInstances.Machine use no_steps
+ from RattleIntegers.Integer use pos, ℤ
+ from RattleLanguage.Bytes use Range, range
+ from RattleLanguage.Options use is_some
+@@ -34,8 +35,10 @@
+     kernel_reads, kernel_writes, maps, remaps, request_for, sent_from, transfers
+ from RattleThreads.Machine use
+     Process, Task, abandoned, absent, answered, asking, asleep, copying, entered, executing,
+-    holding, in_kernel, pages_from, ready, withdrawn, working
++    holding, in_kernel, is_new_at, pages_from, ready, withdrawn, working
++from RattleThreads.Needs use MaySpawn
+ from RattleThreads.Proofs.Foresight use Tags
++from RattleThreads.Proofs.Past use at_most_one_thread
+ from RattleThreads.Proofs.Lending use MayLend, SameBeside, lent_for
+ from RattleThreads.Proofs.Protocol use
+     AreShared, CodeMove, MayTransfer, Protocol, Sequel, Serves, Spare, atomically, being_mapped,
+@@ -47,14 +50,15 @@
+ from RattleThreads.Proofs.Steps.Mir use StaysSafe
+ from RattleThreads.Proofs.Steps.Owing use Owes
+ from RattleThreads.Proofs.Steps.Sleepers use Naps, naps_of, no_naps
++from RattleThreads.Runs use IsDeliveredAt
+ from RattleThreads.Stubs use Loads, transfer_of, with_built
+ from RattleTrees.Node use ret
+-from native.List use get_elem?, length
+-from std.Bool use Bool, cond, false, true, ◌||◌
++from native.List use get_elem?, get_elem?-eq-none, length
++from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+ from std.List use List, []
+-from std.Logic use ◌⊎◌
+-from std.Option use Option, none, some
+-from std.Path use refl, ◌≡◌
++from std.Logic use inl, inr, ◌⊎◌
++from std.Option use Option, none, none-ne-some, some
++from std.Path use refl, sym, ◌∙◌, ◌≡◌
+ 
+ -- The call gives no pages.
+ abbrev pub is_plain_answer : Service → (result : ℤ) → Bool
+@@ -505,3 +509,49 @@
+     pub owes : Owes now.mapped now.leaving ghost.spares
+     pub behaves :
+         (id : ThreadId) → Behaves id (now.tasks id) (delays id) (now.stable id) (slice_of ghost id)
++
++
++  mod _ (id : ThreadId) (delay : Delay given.protocol.Rank) (stable : ℕ → Bool)
++      (slice : Slice processor) where
++    pub living_has_thread : (task : Task processor)
++        → IsLiving id delay slice stable task
++        → (thread : Thread) × (slice.thread ≡ some thread)
++    living_has_thread (ready _) it = (_, it.is_in.thread)
++    living_has_thread (executing _ _) it = (_, it.is_in.thread)
++    living_has_thread (in_kernel _ _ entered) it = (_, it.is_in.thread)
++    living_has_thread (in_kernel _ _ (asleep _)) it = (_, it.5.is_in.thread)
++    living_has_thread (in_kernel _ _ working) (inl it) = (_, it.2.is_in.thread)
++    living_has_thread (in_kernel _ _ working) (inr it) = (_, it.2.is_in.thread)
++    living_has_thread (in_kernel _ _ (holding _)) it = (_, it.2.is_in.thread)
++    living_has_thread (in_kernel _ _ (asking _)) it = (_, it.is_in.thread)
++    living_has_thread (in_kernel _ _ (copying _ _)) it = (_, it.is_in.thread)
++    living_has_thread (in_kernel _ _ (answered _)) it = (_, it.is_in.thread)
++    living_has_thread (in_kernel _ _ withdrawn) it = (_, it.1.2.is_in.thread)
++    living_has_thread (in_kernel _ _ abandoned) it = (_, it.1.is_in.thread)
++    living_has_thread absent never = absurd never
++
++    pub present_has_thread : (task : Task processor) → Behaves id task delay stable slice
++        → ¬ (task ≡ absent) → (thread : Thread) × (slice.thread ≡ some thread)
++    present_has_thread task (living it) _ = living_has_thread task it
++    present_has_thread _ (leaving _ _ found _ _) _ = (_, found)
++    present_has_thread _ (unborn _ _ _ _ is_absent _) present = absurd (present is_absent)
++
++  mod _ {now : Process processor} {tags : Tags} {delays : ThreadId → Delay given.protocol.Rank}
++      {ghost : Ghost processor} (core : Core now tags delays ghost)
++      (no_spawn : ¬ MaySpawn (source_in given.build)) where
++    pub only_main_is_present : (id : ThreadId) → ¬ (now.tasks id ≡ absent) → id ≡ 0
++    only_main_is_present zero _ = refl
++    only_main_is_present (suc id) present =
++        let state = running ghost.threads ghost.world in
++        let (first, starts, steps) = core.books.is_safe.leads_on state (no_steps state) in
++        let count : length ghost.threads ≤ 1 = at_most_one_thread starts steps no_spawn in
++        let (thread, found) = present_has_thread (suc id) (delays (suc id)) (now.stable (suc id))
++            (slice_of ghost (suc id)) (now.tasks (suc id)) (core.behaves (suc id)) present in
++        absurd (none-ne-some thread (sym (get_elem?-eq-none ghost.threads (omega only count)) ∙ found))
++
++    pub single_thread_delivery_at : (mapping : MappingBudget) (id : ThreadId) (address : ℕ)
++        → ¬ (now.tasks id ≡ absent) → IsDeliveredAt given.build.host now id address mapping
++    single_thread_delivery_at budget id address present other new =
++        let alive : ¬ (now.tasks other ≡ absent) =
++          λ empty. false≢true ((λ i. is_new_at budget (sym empty i) address) ∙ new) in
++        only_main_is_present other alive ∙ sym (only_main_is_present id present)
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Spawning.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Spawning.antt
+@@ -30,7 +30,7 @@
+ from RattleThreads.Proofs.Steps.Accounts use Affords, balances_with_child, excuses_more, region_of
+ from RattleThreads.Proofs.Steps.Invariant use
+     Behaves, Books, Core, Delay, Ghost, IsLiving, IsPoised, IsReady, IsServed, Premises, Slice,
+-    WereBuilt, leaving, living, local_of, scene_of, slice_of, unborn, unranked, whole_of
++    WereBuilt, leaving, living, living_has_thread, local_of, scene_of, slice_of, unborn, unranked, whole_of
+ from RattleThreads.Proofs.Steps.Mir use stays_safe
+ from RattleThreads.Proofs.Steps.Moves use
+     GhostLeads, IsAwake, assigned_elsewhere, assigned_here, balances_after_step, behaves_alike,
+@@ -63,29 +63,12 @@
+ 
+ mod _ {processor : Processor} (given : Premises processor) (id : ThreadId)
+     (delay : Delay given.protocol.Rank) (stable : ℕ → Bool) (slice : Slice processor) where
+-  has_thread : (task : Task processor)
+-      → IsLiving given id delay slice stable task
+-      → (thread : Thread) × (slice.thread ≡ some thread)
+-  has_thread (ready _) it = (_, it.is_in.thread)
+-  has_thread (executing _ _) it = (_, it.is_in.thread)
+-  has_thread (in_kernel _ _ entered) it = (_, it.is_in.thread)
+-  has_thread (in_kernel _ _ (asleep _)) it = (_, it.5.is_in.thread)
+-  has_thread (in_kernel _ _ working) (inl it) = (_, it.2.is_in.thread)
+-  has_thread (in_kernel _ _ working) (inr it) = (_, it.2.is_in.thread)
+-  has_thread (in_kernel _ _ (holding _)) it = (_, it.2.is_in.thread)
+-  has_thread (in_kernel _ _ (asking _)) it = (_, it.is_in.thread)
+-  has_thread (in_kernel _ _ (copying _ _)) it = (_, it.is_in.thread)
+-  has_thread (in_kernel _ _ (answered _)) it = (_, it.is_in.thread)
+-  has_thread (in_kernel _ _ withdrawn) it = (_, it.1.2.is_in.thread)
+-  has_thread (in_kernel _ _ abandoned) it = (_, it.1.is_in.thread)
+-  has_thread absent never = absurd never
+-
+   is_unborn : (task : Task processor)
+       → Behaves given id task delay stable slice
+       → slice.thread ≡ none
+       → ¬ (id ≡ 0) × (slice.frames ≡ []) × (slice.naps ≡ no_naps) × (delay ≡ unranked)
+   is_unborn task (living it) no_thread =
+-      let found = has_thread task it in absurd (none-ne-some found.0 (sym no_thread ∙ found.1))
++      let found = living_has_thread given id delay stable slice task it in absurd (none-ne-some found.0 (sym no_thread ∙ found.1))
+   is_unborn _ (leaving _ _ found _ _) no_thread = absurd (none-ne-some _ (sym no_thread ∙ found))
+   is_unborn _ (unborn not_main _ no_frames awake _ no_delay) _ =
+       (not_main, no_frames, awake, no_delay)
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Sound.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Steps/Sound.antt
+@@ -530,7 +530,7 @@
+             is_at) in
+         record {
+           is_mapped = λ address is_old. rw is_set_up.2 (grind_qf only (it.0 address is_old).0);
+-          stays_low = elim is_low [ inl fits ↦ inl fits | inr below ↦ inr (it.1 below) ];
++          stays_low = λ _. elim is_low [ inl fits ↦ inl fits | inr below ↦ inr (it.1 below) ];
+         }
+ 
+     may_discard : {part : Range}
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Sharing/Pages.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Sharing/Pages.antt
+@@ -44,9 +44,9 @@
+     grant_spares, granted, rehoused_becomes, rehoused_others, rehoused_present, rehoused_settled,
+     revoked
+ from RattleThreads.Proofs.Sharing.Reservations use
+-    OwnsReservations, after_grant, after_whole_cut
++    OwnsReservations, after_empty_cut, after_grant, after_whole_cut
+ from RattleThreads.Proofs.Sharing.Space use
+-    LiesAs, Owner, in_whole_pages, is_backed, lies_as, owns_own_stack, pages_of, pages_owner,
++    LiesAs, Owner, in_whole_pages, is_backed, lies_as, nobody, owns_own_stack, pages_of, pages_owner,
+     region_bounds, spare_of
+ from RattleThreads.Proofs.Sharing.Sync use
+     Away, HasMade, acquire, acquire_chart, acquire_holding, acquire_holding_charts, assigned_cases, assigned_elsewhere, assigned_here,
+@@ -61,7 +61,7 @@
+ from std.List use [], ◌++◌, ◌∷◌
+ from std.Logic use inl, inr, ◌⊎◌
+ from std.Option use Option, none, none-ne-some, some, some-injective
+-from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
++from std.Path use ap, fun_ext, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+ 
+ pub still_assigned : {A : Type 0} (table : ThreadId → Option A) (id other : ThreadId) (region : A)
+     → assigned table id none other ≡ some region
+@@ -929,6 +929,37 @@
+         → pointer.address % 4096 ≡ 0
+     unmaps_pages pointer size defined = (unmapping pointer size defined).1.is_aligned
+ 
++    finishes_cut : (pointer : Pointer) (size : ℕ)
++        → (outcome : PlainOutcome id (unmap_pages pointer size) tt whole.world)
++        → (cutting : Cutting g.memory pointer size outcome.memory)
++        → (removes : Bool) → (0 < size → whole.real.buffers id ≡ [])
++        → let world = record whole.world { memory = outcome.memory; history = outcome.history } in
++          let later = record whole { world = world; mapped = without_pages removes (range pointer.address size) whole.mapped } in
++          Performs build whole id (plain (unmap_pages pointer size)) tt world
++          × (taken : OnceRenewed build (Shared build) later id own λ _. Unit)
++          × (taken.1.ghost.chart.owner ≡
++              (after_unmapping build (released build g id) whole.locals id own.region own.spare
++                goes_away pointer size outcome.memory cutting outcome.history whole.real removes).chart.owner)
++    finishes_cut pointer size outcome cutting removes drained =
++        let world = record whole.world { memory = outcome.memory; history = outcome.history } in
++        let away = released build g id in
++        let part = range pointer.address size in
++        let later = record whole { world = world; mapped = without_pages removes part whole.mapped } in
++        let result = away_unmaps build away whole.locals id own.region own.spare goes_away
++            pointer size outcome.memory cutting outcome.history whole.real removes
++            (holds_hole build away whole.locals id own.region own.spare goes_away
++              pointer size outcome.memory cutting outcome.history outcome.on_history)
++            λ address inside.
++              ap (any λ (it : Store). is_some (it.patch address)) (drained (grind_qf only inside)) in
++        let ghost = ghost_of (after_unmapping build away whole.locals id own.region own.spare
++            goes_away pointer size outcome.memory cutting outcome.history whole.real removes) in
++        let becomes = becomes_then (setting_of build own.region) mine.becomes
++            (owns_own_stack shared.core.space id own.region mine.settled.has_region) result.1 in
++        let taken = acquire build later ghost id own (λ _. Unit) result.0 becomes λ _ _. tt in
++        let chart = acquire_chart build later ghost id own (λ _. Unit) result.0 becomes (λ _ _. tt) in
++        ((tt, outcome.is_done, λ _ write never. absurd (none-ne-some write never)), taken,
++          ap (λ c. c.owner) chart)
++
+     pub on_unmap : (pointer : Pointer) (size : ℕ)
+         → IsDefined build whole id (plain (unmap_pages pointer size))
+         → ((address : ℕ)
+@@ -957,28 +988,29 @@
+                   goes_away pointer size outcome.memory cutting address inside))
+             ∙ shared.core.space.regions.backed address,
+           λ removes drained.
+-            let result =
+-              away_unmaps build (released build g id) whole.locals id own.region own.spare goes_away
+-                pointer size outcome.memory cutting outcome.history whole.real removes
+-                (holds_hole build (released build g id) whole.locals id own.region own.spare
+-                  goes_away pointer size outcome.memory cutting outcome.history outcome.on_history)
+-                λ address inside.
+-                  ap (any λ (it : Store). is_some (it.patch address))
+-                    (drained (grind_qf only inside)) in
+-            (world, (tt, outcome.is_done, λ _ write never. absurd (none-ne-some write never)),
+-              acquire build
+-                (record whole {
+-                  world = world;
+-                  mapped = without_pages removes (range pointer.address size) whole.mapped;
+-                })
+-                (ghost_of (
+-                  after_unmapping build (released build g id) whole.locals id own.region own.spare
+-                    goes_away pointer size outcome.memory cutting outcome.history whole.real
+-                    removes))
+-                id own (λ _. Unit) result.0
+-                (becomes_then (setting_of build own.region) mine.becomes
+-                  (owns_own_stack shared.core.space id own.region mine.settled.has_region) result.1)
+-                λ _ _. tt))
++            let (goes, taken, _) = finishes_cut pointer size outcome cutting removes drained in
++            (world, goes, taken))
++
++    pub on_host_unmap_empty : (host_page : ℕ) (pointer : Pointer)
++        → WholeMapping g.memory pointer 0
++        → IsDefined build whole id (plain (unmap_pages pointer 0))
++        → (world : World) × Performs build whole id (plain (unmap_pages pointer 0)) tt world
++          × (taken : OnceRenewed build (Shared build)
++              (record whole { world = world }) id own λ _. Unit)
++          × (OwnsReservations host_page g.memory g.chart.owner
++              → OwnsReservations host_page world.memory taken.1.ghost.chart.owner)
++    on_host_unmap_empty host_page pointer whole_mapping defined =
++        let (outcome, cutting) = unmapping pointer 0 defined in
++        let world = record whole.world { memory = outcome.memory; history = outcome.history } in
++        let (went, taken, owner) =
++            finishes_cut pointer 0 outcome cutting false λ never. absurd (omega only never) in
++        let empty : (address : ℕ) → in_range (whole_pages (range pointer.address 0)) address ≡ false =
++            λ address. grind_qf only tt in
++        let same_owner : taken.1.ghost.chart.owner ≡ g.chart.owner =
++            owner ∙ fun_ext (λ address. ap (λ there. cond there nobody (g.chart.owner address)) (empty address)) in
++        (world, went, taken,
++          λ owns. subst (OwnsReservations host_page world.memory) (sym same_owner)
++            (after_empty_cut host_page g.memory outcome.memory g.chart.owner pointer whole_mapping cutting owns))
+ 
+     -- A reached whole-allocation release uses the same MIR transition while
+     -- freeing or retaining the mapped bytes of the entire host reservation.
+--- a/rattle/compiler/backend/refinement/threads/src/Proofs/Sharing/Reservations.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Proofs/Sharing/Reservations.antt
+@@ -121,6 +121,24 @@
+                   (sym (ap (λ block. in_range (reservation_of host_page block) address) same_block) ∙ inside)))
+       ]
+ 
++  -- Size zero performs a logical retirement and has no physical release.
++  pub after_empty_cut :
++      (memory after : Memory) (owner : ℕ → Owner) (pointer : Pointer)
++      → WholeMapping memory pointer 0 → Cutting memory pointer 0 after
++      → OwnsReservations host_page memory owner → OwnsReservations host_page after owner
++  after_empty_cut memory after owner pointer whole cutting owns =
++      let named = some-injective _ _ (sym whole.named ∙ cutting.has_block) in
++      let old = block_at memory cutting.block in
++      let dead = record old {
++        holes = range pointer.address 0 ∷ old.holes;
++        live = old.live && ltb 0 old.addresses.size;
++      } in
++      let retired = sym (ap (λ b. b.live) (replaced_here cutting.replaces))
++          ∙ ap (λ index. (block_at after index).live) (sym named)
++          ∙ retires_whole_mapping memory after pointer 0 whole cutting in
++      accepts_replacement memory after cutting.block dead owner owner cutting.replaces owns
++        (λ _ still_live. absurd (false≢true (sym retired ∙ still_live))) λ _ _ _ kept. kept
++
+   mod _ {processor : Processor} (build : Build processor) (g : Global processor) where
+     pub after_grant :
+         host_page % 4096 ≡ 0 → (after : Memory) (id : BlockId) (new : Block)
+--- a/rattle/compiler/backend/refinement/linux/lemmas/Follows/Mapping/Remap.antt
++++ b/rattle/compiler/backend/refinement/linux/lemmas/Follows/Mapping/Remap.antt
+@@ -423,7 +423,7 @@
+           record {
+             grows = grows;
+             in_bounds = (is_above_zero now.kernel source stay target fitting,
+-                elim may_remap.stays_low [
++                elim (may_remap.stays_low refl) [
+                   | inl is_low ↦ grind_qf only (is_low, stays_put, same_count, in_pages)
+                   | inr (above, is_above, present) ↦
+                       let exists = has_entry sees.scene.layout above present in

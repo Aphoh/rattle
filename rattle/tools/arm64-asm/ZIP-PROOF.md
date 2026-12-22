@@ -4179,3 +4179,24 @@ witness and a per-step simulation for its linked program, including the
 whole-release policy and reservation invariants. The proof here does
 not assume that the complete frozen program has already been linked to
 MIR.
+
+### Runtime accounting and single-threaded page delivery
+
+The shared accounting proof now checks book balances, failed requests, and
+MIR step usage with the selected host mapping budget. The existing x86 path
+uses the four-kilobyte instance. Its remap proof still receives the bound
+needed by five-level paging. The ARM64 simulation uses the old extent and
+the modeled destination availability.
+
+A reached MIR state with a proof excluding spawn has at most one thread.
+For any present native task related by the shared invariant, only that task
+can hold a just-granted page. This establishes the delivery property for
+the full host extent, including padding. The proof uses the reached source
+state and does not assume the conclusion of the process refinement.
+
+An empty unmap retires the zero-byte source allocation without removing
+its physical reservation. The shared chart is unchanged and every other
+live reservation keeps its owner and alignment. The linked stub skips
+the SVC in this case. The frozen ELF still needs a composed operational
+simulation that supplies the no-spawn and whole-allocation evidence at the
+actual instructions and carries the reservation invariant across all paths.
