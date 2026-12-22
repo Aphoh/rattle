@@ -2881,3 +2881,19 @@ preserve the stack position, guard and memory permissions used for this
 derivation. Fast backing, table lengths and the reached More state remain
 premises. A repeated symbols theorem still needs to keep those premises
 across every reentry and compose with the outer decoder.
+
+## A complete native symbols iteration
+
+One theorem starts at the common refilled dynamic lookup. It dispatches
+the native symbol and follows the linked wrapper on a successful literal
+or match. Both the slow and fast wrapper choices lead either to the next
+refilled lookup or to an actual return to the block caller. Any continuing
+iteration strictly advances the bit position and preserves the codec
+continuation. The terminal cases check end of block, malformed input,
+and insufficient output capacity.
+
+This iteration takes the reached state and the backing appropriate to
+the selected wrapper branch. The ongoing induction must prove that
+each continuing iteration preserves the caller, input, output, and stack
+premises needed for the next one. The block and process proofs can then
+reuse the loop result.

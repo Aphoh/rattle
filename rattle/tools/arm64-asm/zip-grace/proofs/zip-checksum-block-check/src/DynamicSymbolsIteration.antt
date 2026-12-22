@@ -1,0 +1,154 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A checked symbols dispatch and its linked slow or fast successor.
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use vmMetaUnit
+from AArch64.Proofs.Sym use steps_app
+from AArch64.Semantics use Steps
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ
+from Rattle.common.specs.Codes use lengths_of
+from Rattle.common.specs.Lemmas.Stream use onward
+from Rattle.lean_inflate.types use tables-Tables as Tables
+from Rattle.lemmas.specs.Base use split
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, ◌#◌, ◌+◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec
+from native.List use length, take
+from std.Bool use true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+from ZipGraceChecksumBlock.DynamicFastBlockEnd use DynamicFastBlockEnded
+from ZipGraceChecksumBlock.DynamicFastMoreStep use FastMoreBacking, runs_fast_symbols_from_more_to_next
+from ZipGraceChecksumBlock.DynamicFastMoreStep.FastMoreOutcome use ended, malformed, refilled
+from ZipGraceChecksumBlock.DynamicFastRun use FastDirectPrefix
+from ZipGraceChecksumBlock.DynamicMatchEffects use DynamicMatchEffects
+from ZipGraceChecksumBlock.DynamicRefilledSymbols use DynamicRefilledSymbols, ShortSymbolsRefillBacking
+from ZipGraceChecksumBlock.DynamicSlowDispatch use SlowMatchBacking, dispatches_refilled_dynamic_symbol
+from ZipGraceChecksumBlock.DynamicSlowDispatch.SlowSymbolOutcome use capacity_full, ended as slow_end, malformed as slow_error, more
+from ZipGraceChecksumBlock.DynamicSlowFromMore use keeps_short_symbols_backing, runs_slow_refill_from_dynamic_more
+from ZipGraceChecksumBlock.FixedCodeLengthCopyCall.FixedCodeKind use literal, distance
+from ZipGraceChecksumBlock.FixedSymbolsBases use keeps_fixed_bases
+from ZipGraceChecksumBlock.FixedSymbolsErrorToCaller use ErrorToCaller
+from ZipGraceChecksumBlock.FixedSymbolsFastFrame use fast_base, fast_repeat_base
+from ZipGraceChecksumBlock.FixedSymbolsNormalReloop use SlowFallback
+from ZipGraceChecksumBlock.SymbolsNearOutput use window_bytes
+from ZipGraceChecksumBlock.TableArrayZero use InitStack
+from ZipGraceMainEntry use TextIntact
+
+keeps_fast_more_backing :
+    (s q : LinuxState) → (pair input window capacity : Bits 64) → (bytes : List ℕ) →
+    InitStack s 2576 → FastMoreBacking s pair input window capacity bytes → DynamicMatchEffects s q window capacity →
+    FastMoreBacking q pair input window capacity bytes
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+keeps_fast_more_backing s q pair input window capacity bytes frame backing effect =
+    let sp = effect.stack in
+    let unchanged_bases = λ (a : Bits 64) (low : toNat a < 0x441d84).
+        effect.outside a (grind only (low, backing.stack.room, frame.roof))
+            (inl (omega (low, backing.stack.room))) (grind only (low, backing.window_high, backing.window_below, backing.stack.room, frame.roof)) in
+    record {
+        stack = record {
+            aligned = rw sp backing.stack.aligned; room = rw sp backing.stack.room;
+            guard = rw (sp, effect.guard) backing.stack.guard;
+            writable = λ i small. effect.permissions (fast_base q + i # 64) ∙ rw sp (backing.stack.writable i small);
+        };
+        repeat = record {
+            guarded = rw (sp, effect.guard) backing.repeat.guarded;
+            writable = λ i small. effect.permissions (fast_repeat_base q + i # 64) ∙ rw sp (backing.repeat.writable i small);
+        };
+        input_below = rw sp backing.input_below; tables_below = rw sp backing.tables_below;
+        window_below = rw sp backing.window_below; window_high = backing.window_high;
+        main_bases = keeps_fixed_bases s q literal backing.main_bases unchanged_bases;
+        distance_bases = keeps_fixed_bases s q distance backing.distance_bases unchanged_bases;
+    }
+
+pub data DynamicSymbolsIteration (caller s q : LinuxState) (pair input input_len window capacity end : Bits 64)
+    (tables : Tables) (ls ds bytes : List ℕ) (at : ℕ) : Type 0 where
+    continues :
+        (word count cursor next_end : Bits 64) → (next_at : ℕ) → at < next_at →
+        DynamicRefilledSymbols caller q pair input input_len window capacity next_end word count cursor tables ls ds bytes next_at →
+        FastDirectPrefix s q tables bytes at next_at window capacity end next_end →
+        DynamicSymbolsIteration caller s q pair input input_len window capacity end tables ls ds bytes at
+    ends_block :
+        (r : LinuxState) → (word count cursor next_end : Bits 64) → (finished : ℕ) →
+        DynamicFastBlockEnded caller s r q word count cursor window capacity end next_end tables bytes at finished →
+        DynamicSymbolsIteration caller s q pair input input_len window capacity end tables ls ds bytes at
+    rejects_input :
+        (r : LinuxState) → ErrorToCaller caller r q (0 # 8) →
+        (let before = take (toNat end) (window_bytes s.mem window capacity) in
+            onward (lengths_of tables.main.code) (lengths_of tables.back.code) bytes before at before ≡ none) →
+        DynamicSymbolsIteration caller s q pair input input_len window capacity end tables ls ds bytes at
+    exhausts_output :
+        (r : LinuxState) → ErrorToCaller caller r q (1 # 8) →
+        ((result : List ℕ × List ℕ) → let before = take (toNat end) (window_bytes s.mem window capacity) in
+            onward (lengths_of tables.main.code) (lengths_of tables.back.code) bytes before at before ≡ some result →
+            toNat capacity < length result.0) →
+        DynamicSymbolsIteration caller s q pair input input_len window capacity end tables ls ds bytes at
+
+pub runs_dynamic_symbols_iteration :
+    {svc : LinuxState → LinuxState → Type 0} → (l : Launch) → launchOk k64 image l ≡ true →
+    (caller s : LinuxState) → TextIntact l s →
+    (pair input input_len window capacity end word available cursor : Bits 64) →
+    (tables : Tables) → (ls ds bytes : List ℕ) → length ls ≤ 286 → length ds ≤ 30 → (at : ℕ) →
+    DynamicRefilledSymbols caller s pair input input_len window capacity end word available cursor tables ls ds bytes at →
+    SlowMatchBacking s pair input window capacity bytes →
+    (SlowFallback input_len capacity → ShortSymbolsRefillBacking s pair input window capacity bytes) →
+    (8 ≤ toNat input_len → 322 ≤ toNat capacity → FastMoreBacking s pair input window capacity bytes) →
+    (q : LinuxState) × Steps svc s q × DynamicSymbolsIteration caller s q pair input input_len window capacity end tables ls ds bytes at × TextIntact l q
+runs_dynamic_symbols_iteration {svc} l ok caller s text pair input input_len window capacity end word available cursor
+    tables ls ds bytes l_cap d_cap at state copy_backing short_backing fast_backing =
+    let (r, steps, outcome, r_text) = dispatches_refilled_dynamic_symbol {svc = svc} l ok caller s text
+        pair input input_len window capacity end word available cursor tables ls ds bytes l_cap d_cap at state copy_backing in
+    elim outcome [
+        slow_end p final_word final_count final_cursor finished result ↦
+            (r, steps, ends_block p final_word final_count final_cursor end finished result, r_text)
+      | slow_error p result codec ↦ (r, steps, rejects_input p result codec, r_text)
+      | capacity_full p result codec ↦ (r, steps, exhausts_output p result codec, r_text)
+      | more old old_count old_cursor packed next_end next_at progressed next prefix effect ↦
+            let slow :
+                SlowFallback input_len capacity → (q : LinuxState) × Steps svc s q ×
+                DynamicSymbolsIteration caller s q pair input input_len window capacity end tables ls ds bytes at × TextIntact l q =
+                λ fallback.
+                let short = keeps_short_symbols_backing s r pair input window capacity bytes effect.stack effect.guard effect.permissions
+                    (short_backing fallback) in
+                let (q, next_word, count, cursor, path, reader, unchanged, q_text) = runs_slow_refill_from_dynamic_more {svc = svc}
+                    l ok caller r r_text pair input input_len window capacity next_end old old_count old_cursor packed
+                    tables ls ds bytes l_cap d_cap next_at next fallback (λ _. short) in
+                let before = take (toNat end) (window_bytes s.mem window capacity) in
+                (q, steps_app steps path, continues next_word count cursor next_end next_at progressed reader (record {
+                    bits_used = prefix.bits_used; output_grew = prefix.output_grew; used_if_written = prefix.used_if_written;
+                    codec = prefix.codec ∙ ap (λ w. onward (lengths_of tables.main.code) (lengths_of tables.back.code)
+                        bytes before next_at (take (toNat next_end) w)) (sym unchanged);
+                }), q_text) in
+            let fast :
+                8 ≤ toNat input_len → 322 ≤ toNat capacity → (q : LinuxState) × Steps svc s q ×
+                DynamicSymbolsIteration caller s q pair input input_len window capacity end tables ls ds bytes at × TextIntact l q =
+                λ input_ok capacity_ok.
+                let backing = keeps_fast_more_backing s r pair input window capacity bytes state.context.frame (fast_backing input_ok capacity_ok) effect in
+                let (q, path, next_or_done, q_text) = runs_fast_symbols_from_more_to_next {svc = svc} l ok caller r r_text
+                    pair input input_len window capacity next_end old old_count old_cursor packed tables ls ds bytes l_cap d_cap
+                    next_at next backing input_ok capacity_ok in
+                let steps = steps_app steps path in
+                elim next_or_done [
+                    refilled nw nc ni ne finished reader advanced ↦
+                        (q, steps, continues nw nc ni ne finished (omega (progressed, advanced.bits_used)) reader (record {
+                            bits_used = omega (prefix.bits_used, advanced.bits_used);
+                            output_grew = omega (prefix.output_grew, advanced.output_grew);
+                            used_if_written = λ _. omega (progressed, advanced.bits_used);
+                            codec = prefix.codec ∙ advanced.codec;
+                        }), q_text)
+                  | ended p nw nc ni ne finished returned ↦
+                        (q, steps, ends_block p nw nc ni ne finished (record {
+                            returned = returned.returned; consumed_bits = omega (progressed, returned.consumed_bits);
+                            reader_inside = returned.reader_inside; reader_position = returned.reader_position;
+                            reader_buffer = returned.reader_buffer; codec = prefix.codec ∙ returned.codec;
+                        }), q_text)
+                  | malformed p returned rejected ↦ (q, steps, rejects_input p returned (prefix.codec ∙ rejected), q_text)
+                ] in
+            split 8 (toNat input_len)
+                (λ eligible. split 322 (toNat capacity) (fast eligible) (λ small. slow (inr (eligible, small))))
+                (λ small. slow (inl small))
+    ]
