@@ -2414,3 +2414,23 @@ writable frame and window, disjoint tables, an admitted dynamic table
 interpretation, enough input bits, a distance within the output history,
 and the stated slack bound. The far padded path, error paths, repeated
 dispatch and whole-process composition remain open.
+
+## Padded far backreferences and all successful dynamic match paths
+
+For a distance of at least 32 and at least 64 spare bytes after the
+logical match, the native decoder stages two 32-byte transfers per lap.
+Each transfer uses the existing checked LDP/STP theorem for the exact
+linked instructions. The second transfer reads the window after the
+first, so it observes earlier bytes for overlapping distances. The
+loop proof follows the native initialization and cursor comparison,
+bounds scratch and output writes, and exits at the common successful
+continuation. Its logical output ends at the decoded length even when
+the final lap writes additional bytes in the reserved slack.
+
+The theorem `decodes_dynamic_match_from_root` combines the scalar, near,
+and far cases for in-window dynamic matches. It agrees with the original
+codec on the output prefix and bit-reader state at the next dispatch
+handoff. It takes the table, bit availability, history, writable window,
+and native frame premises recorded in its statement. Output exhaustion,
+invalid and truncated matches, repeated dispatch, and the whole-process
+contract remain open.
