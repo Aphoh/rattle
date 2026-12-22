@@ -3472,3 +3472,19 @@ It still needs a complete linked header read and rejection proof
 from that state. Both routes take the documented stack and input
 backing at the native loop edge. Recursive stream composition,
 cleanup, and process-wide thread exclusion remain open.
+
+## Check both native next-header paths
+
+A nonfinal dynamic block supplies the committed bit reader to the
+next wide or short refill. The short route calls the same verified
+FillLast helper used in the dynamic decoder, using the outer
+caller’s linked frame and return address. The native result copy
+and shared header guard either reach the next parsed block header
+or branch to the truncated-header handler. The truncated case
+proves the existing stream parser fails with the same remaining
+input. Both successful routes retain the output prefix and end.
+
+The proof takes the stated input and stack backing at the native
+loop edge. Returning from the truncated-header handler through
+cleanup, composing arbitrary sequences of blocks, and establishing
+the whole-process theorem remain open.

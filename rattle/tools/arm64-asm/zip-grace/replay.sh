@@ -176,6 +176,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-cached-block.patch
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-allocated-block.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-block-process.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-next-wide-header.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-next-short-header.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -283,6 +284,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.BlockShortRefillJoin.joins_block_short_refill \
+    --show ZipGraceChecksumBlock.BlockShortRefill.refills_block_from_short_input \
+    --show ZipGraceChecksumBlock.RefillJoin.rejects_truncated_block_header \
+    --show ZipGraceChecksumBlock.DecoderNextShortHeader.next_short_header_after_block_decision \
+    --show ZipGraceChecksumBlock.DynamicBlockResume.continues_after_nonfinal_dynamic_block \
     --show ZipGraceChecksumBlock.JoinedBlockHeader.fast_refill_reads_codec_header_with_cursor \
     --show ZipGraceChecksumBlock.DecoderNextWideHeader.next_wide_header_after_block_decision \
     --show ZipGraceChecksumBlock.DynamicBlockResume.resumes_after_nonfinal_dynamic_block \
@@ -2948,4 +2954,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.JoinedBlockHeader.fast_refill_reads_codec_header_with_cursor \
     --show ZipGraceChecksumBlock.DecoderNextWideHeader.next_wide_header_after_block_decision \
     --show ZipGraceChecksumBlock.DynamicBlockResume.resumes_after_nonfinal_dynamic_block \
+    --show ZipGraceChecksumBlock.BlockShortRefillJoin.joins_block_short_refill \
+    --show ZipGraceChecksumBlock.BlockShortRefill.refills_block_from_short_input \
+    --show ZipGraceChecksumBlock.RefillJoin.rejects_truncated_block_header \
+    --show ZipGraceChecksumBlock.DecoderNextShortHeader.next_short_header_after_block_decision \
+    --show ZipGraceChecksumBlock.DynamicBlockResume.continues_after_nonfinal_dynamic_block \
     "$ANTT_CACHE_DIR"
