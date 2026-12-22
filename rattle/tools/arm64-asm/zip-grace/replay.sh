@@ -156,6 +156,7 @@ printf 'pub mod FillLastCore\npub mod FillLastScratchInput\npub mod FillLastScra
 printf 'pub mod DynamicTripleFrame\npub mod DynamicTripleMixedRefill\npub mod DynamicTriplesMixedLoop\npub mod DynamicHclenWidthHeader\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicHclenCountHeader\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod CountedPureSteps\npub mod ReadOnlyInstruction\npub mod ReadOnlyTraceReplay\npub mod DynamicHeaderRefillEntry\npub mod DynamicHeaderWideCommit\npub mod DynamicHeaderWideLoad\npub mod DynamicHeaderWideRefill\npub mod DynamicHeaderFailure\npub mod DynamicHeaderResolution\npub mod DynamicHeaderShortCall\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod ShortFillCaller\npub mod DynamicHeaderShortRefill\npub mod DynamicTableDispatch\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -263,6 +264,15 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicTripleFillLastEntry.prepares_short_scratch \
+    --show ZipGraceChecksumBlock.DynamicTripleFillLastReturn.returns_short_result \
+    --show ZipGraceChecksumBlock.DynamicTripleFillLastFull.fills_last_at_dynamic_caller \
+    --show ZipGraceChecksumBlock.DynamicHeaderShortRefill.fills_dynamic_header_short \
+    --show ZipGraceChecksumBlock.DynamicHeaderFailure.rejects_truncated_dynamic_counts \
+    --show ZipGraceChecksumBlock.DynamicHeaderResolution.resolves_first_short_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicHeaderResolution.resolves_first_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicTableDispatch.dispatches_dynamic_table \
+    --show ZipGraceChecksumBlock.DynamicTableDispatch.stages_cached_dynamic_table \
     --show ZipGraceChecksumBlock.ReadOnlyTraceReplay.replays_read_only_trace \
     --show ZipGraceChecksumBlock.DynamicHeaderRefillEntry.stages_reached_dynamic_table \
     --show ZipGraceChecksumBlock.DynamicHeaderRefillEntry.enters_first_dynamic_header_refill \
@@ -2702,4 +2712,13 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHeaderResolution.resolves_first_wide_dynamic_header \
     --show ZipGraceChecksumBlock.DynamicHeaderShortCall.calls_header_short_refill \
     --show ZipGraceChecksumBlock.DynamicHeaderShortCall.joins_header_short_refill \
+    --show ZipGraceChecksumBlock.DynamicTripleFillLastEntry.prepares_short_scratch \
+    --show ZipGraceChecksumBlock.DynamicTripleFillLastReturn.returns_short_result \
+    --show ZipGraceChecksumBlock.DynamicTripleFillLastFull.fills_last_at_dynamic_caller \
+    --show ZipGraceChecksumBlock.DynamicHeaderShortRefill.fills_dynamic_header_short \
+    --show ZipGraceChecksumBlock.DynamicHeaderFailure.rejects_truncated_dynamic_counts \
+    --show ZipGraceChecksumBlock.DynamicHeaderResolution.resolves_first_short_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicHeaderResolution.resolves_first_dynamic_header \
+    --show ZipGraceChecksumBlock.DynamicTableDispatch.dispatches_dynamic_table \
+    --show ZipGraceChecksumBlock.DynamicTableDispatch.stages_cached_dynamic_table \
     "$ANTT_CACHE_DIR"

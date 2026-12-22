@@ -3131,3 +3131,26 @@ slots. The linked test for fewer than eight bytes reaches the short helper
 call site at `0x41a254`. The caller argument setup and result-slot copy
 are checked. Joining them through the callee's stack layout and deriving
 the initial backing from the allocator path remain open.
+
+## Initial short refill and complete count decision
+
+From the reached dynamic-header reader at `0x41a0b8`, the proof takes either
+the wide load or the native short call based on the number of unread bytes.
+The short call uses the same checked callee as the HCLEN width loop. The two
+caller layouts specify the reader slot, result slot and saved return address.
+The callee's scratch initialization, buffer arithmetic, and return proof
+are shared. The initial caller receives the checked result at `0x41a2a4`.
+
+When the refill provides fewer than 14 header bits, the proof derives that the
+reader is at the end of the wire and relates the native zero failure tag to
+the codec running out of bits in one of its three count reads. Out-of-range
+counts agree with the codec's failure result. In-range counts reach the
+HCLEN code constructor and its existing success and failure states.
+
+The native table-cache dispatch now follows both the cached path into
+staging and the miss into the actual allocation call. The header theorem
+assumes the reached wire, caller stack and writable code backing, and the
+saved reader at the initial short-call slot. Those premises still need to
+be derived across the earlier block dispatch and allocator return. Passing
+the reached code construction into the downstream table-fill and process
+proof remains open.
