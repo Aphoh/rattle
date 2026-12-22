@@ -147,6 +147,7 @@ printf 'pub mod DecodedSliceReturn\n' >> rattle/tools/arm64-asm/proofs/zip-check
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-paired-decoded-code-measurements.patch"
 printf 'pub mod DecodedSlicePair\npub mod DecodedSliceBlock\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicHclenSliceFacts\npub mod DynamicHclenPairInput\npub mod DynamicHclenBlockFromLengths\npub mod DynamicHclenBlockNative\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicHclenCallerStorage\npub mod DynamicHclenTableFrame\npub mod HclenCodeFrameStorage\npub mod DynamicHclenBlockBacking\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -254,6 +255,11 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicHclenCallerStorage.actual_hclen_code_caller_frame \
+    --show ZipGraceChecksumBlock.DynamicHclenTableFrame.actual_hclen_table_return_frame \
+    --show ZipGraceChecksumBlock.HclenCodeFrameStorage.backs_hclen_code_storage \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockBacking.actual_hclen_block_backing \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_from_hclen_fill_using_reached_backing \
     --show ZipGraceChecksumBlock.DynamicHclenSliceFacts.hclen_success_gives_slice_bounds \
     --show ZipGraceChecksumBlock.DynamicHclenSliceFacts.actual_hclen_code_entry_facts \
     --show ZipGraceChecksumBlock.DynamicHclenPairInput.hclen_code_entry_supplies_pair_input \
@@ -2589,4 +2595,9 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.DynamicHclenPairInput.hclen_code_entry_supplies_pair_input \
     --show ZipGraceChecksumBlock.DynamicHclenBlockFromLengths.runs_dynamic_block_after_hclen_lengths_without_host_calls \
     --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_from_hclen_fill_without_host_calls \
+    --show ZipGraceChecksumBlock.DynamicHclenCallerStorage.actual_hclen_code_caller_frame \
+    --show ZipGraceChecksumBlock.DynamicHclenTableFrame.actual_hclen_table_return_frame \
+    --show ZipGraceChecksumBlock.HclenCodeFrameStorage.backs_hclen_code_storage \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockBacking.actual_hclen_block_backing \
+    --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_from_hclen_fill_using_reached_backing \
     "$ANTT_CACHE_DIR"

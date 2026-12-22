@@ -3013,3 +3013,11 @@ The native HCLEN length reader now composes with both decoded alphabets and the 
 The proof takes the accepted HCLEN fill entry and its backed reader. It also takes a premise that any reached literal constructor entry from the length reader has the decoder frame, table storage, and input and output backing stated by `HclenBlockMemory`. Establishing that premise from the earlier dynamic header and allocator is still open. The repeated block loop, trailer and runtime composition, and universal thread exclusion also remain open.
 
 Both AnTT kernels replay 253 distinct audited results with no axioms on the same ELF.
+
+### Reached HCLEN frame and code slice backing
+
+The linked HCLEN handoff now supplies the native alphabet constructor's caller frame, saved registers and return address. The proof combines the live frame above the decoder's stack pointer with the reserved table-call frame below it. The next table-fill frame follows from the deeper code constructor reservation. The copy permissions follow from the reached stack reservation and the writable code objects.
+
+The host-free HCLEN-to-block theorem now takes the smaller `ReachedHclenBacking` premise. The decoder's lower stack reservation, allocated table object and read-only constants, and live input and output backing must still be derived at the reached state by the preceding native proof. The saved final bit also still needs to be related to the enclosing codec stream. This checkpoint leaves the whole-stream and Linux process obligations open.
+
+The integrated replay audits 258 distinct results with no axioms in both AnTT kernels on the pinned ELF.
