@@ -3958,3 +3958,9 @@ The process trace interface now composes linked decoder paths while retaining th
 The stored and cached fixed branches now supply transitions for the existing Deflate stream induction. A successful nonfinal branch feeds the reached parsed header and exact output into the next iteration, with sufficient fuel from the checked native bit advance. A final success supplies the linked trailer state, output bytes, and remaining bits. Malformed input, a truncated following header, reserved blocks, and insufficient capacity produce their native rejection states and the corresponding codec result. Each of these traces carries the proof that its events contain no clone attempts.
 
 The stream theorem is instantiated with native parser and terminal states. Its remaining branch premises are the dynamic and cold coded paths. The process proof still needs allocator and exit composition from launch through runtime.
+
+#### Bind dynamic blocks to the same stream induction
+
+The dynamic codec outcome now carries a checked correspondence with its actual native result. Its end word and bit position agree with the native block commit, and a native table or header rejection is distinct from an exhausted output window. This supplies the dynamic transition of the shared stream induction from the reached warm dynamic entry. A nonfinal success carries the live dynamic table and the empty or live fixed cache into the next iteration. Final success supplies the native trailer state. The exact trace retains the no-clone-attempt result on this pure segment.
+
+All four header types now have stream-transition proofs. The coded cache-miss branches still need their reached allocator states, and the process theorem needs to join the decoder result to Linux cleanup and exit.

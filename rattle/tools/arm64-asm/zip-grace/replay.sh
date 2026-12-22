@@ -217,6 +217,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-loop-from-parsed-hea
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-optional-fixed-cache.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-decoder-block-progress.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-stream-transitions.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-dynamic-native-stream-transition.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -324,6 +325,9 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_codec_result_agrees_with_native_outcome \
+    --show ZipGraceChecksumBlock.DynamicStreamTransition.native_dynamic_result_is_stream_transition \
+    --show ZipGraceChecksumBlock.DynamicStreamTransition.native_cached_dynamic_is_stream_transition \
     --show ZipGraceChecksumBlock.NativeDecoderStream.completes_native_decoder_stream \
     --show ZipGraceChecksumBlock.NativeDecoderStream.continues_native_stream_after_header \
     --show ZipGraceChecksumBlock.StoredStreamTransition.native_stored_is_stream_transition \
@@ -3403,4 +3407,7 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredStreamTransition.native_stored_is_stream_transition \
     --show ZipGraceChecksumBlock.FixedStreamTransition.native_cached_fixed_is_stream_transition \
     --show ZipGraceChecksumBlock.ReservedStreamTransition.native_reserved_is_stream_transition \
+    --show ZipGraceChecksumBlock.DynamicBlockCodec.dynamic_codec_result_agrees_with_native_outcome \
+    --show ZipGraceChecksumBlock.DynamicStreamTransition.native_dynamic_result_is_stream_transition \
+    --show ZipGraceChecksumBlock.DynamicStreamTransition.native_cached_dynamic_is_stream_transition \
     "$ANTT_CACHE_DIR"
