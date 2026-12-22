@@ -238,6 +238,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-reached-initial-warm-alloc
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-warm-placement-and-occupied-bin.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-occupied-page-search.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-live-page-extension.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/shared-linux-unmap-dispatch.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -351,6 +352,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show RattleThreads.Mapping.release_mapping \
+    --show RattleThreads.Mapping.retain_mapping \
+    --show Mounted_linux.specs.Lemmas.Follows.Mapping.Unmap.provides_munmap \
+    --show Arm64Refinement.A64Dispatch.served_svc_at \
+    --show Arm64Refinement.A64MapSim.reached_munmap_reply_at \
+    --show Arm64Refinement.A64MapSim.reached_invalid_munmap_at \
+    --show Arm64Refinement.A64PageTests.grace_reached_unmap_rounds_and_preserves_neighbor \
     --show ZipGraceChecksumBlock.FixedArenaWordLoad.store_word_at_x12 \
     --show ZipGraceChecksumBlock.FixedOccupiedCollect.checks_local_collection_and_live_page \
     --show ZipGraceChecksumBlock.FixedOccupiedExtension.prepares_live_page_capacity \
@@ -3648,4 +3656,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.FixedOccupiedCollect.checks_local_collection_and_live_page \
     --show ZipGraceChecksumBlock.FixedOccupiedExtension.prepares_live_page_capacity \
     --show ZipGraceChecksumBlock.FixedOccupiedExtension.makes_room_for_second_block \
+    --show RattleThreads.Mapping.release_mapping \
+    --show RattleThreads.Mapping.retain_mapping \
+    --show Mounted_linux.specs.Lemmas.Follows.Mapping.Unmap.provides_munmap \
+    --show Arm64Refinement.A64Dispatch.served_svc_at \
+    --show Arm64Refinement.A64MapSim.reached_munmap_reply_at \
+    --show Arm64Refinement.A64MapSim.reached_invalid_munmap_at \
+    --show Arm64Refinement.A64PageTests.grace_reached_unmap_rounds_and_preserves_neighbor \
     "$ANTT_CACHE_DIR"
