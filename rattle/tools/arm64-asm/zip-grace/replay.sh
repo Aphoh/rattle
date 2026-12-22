@@ -188,6 +188,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-rejected-input-exit.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-stored-and-dynamic-stream-steps.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-literal-stream-step.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-common-header-and-stored-rejection.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-fixed-native-symbol-tables.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -295,6 +296,13 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedRootCodecTable.fixed_root_is_linked \
+    --show ZipGraceChecksumBlock.FixedRootCodecTable.native_fixed_root_words \
+    --show ZipGraceChecksumBlock.FixedNativeTableState.fixed_code_memory_matches_codec \
+    --show ZipGraceChecksumBlock.FixedNativeTableState.fixed_pair_has_shared_symbols_state \
+    --show ZipGraceChecksumBlock.FixedNativeTableState.fixed_decoder_builds_shared_symbols_tables \
+    --show ZipGraceChecksumBlock.DynamicSymbolsWideRoot.loads_linked_literal_root \
+    --show ZipGraceChecksumBlock.FixedNativeTableState.loads_fixed_literal_from_shared_symbols_table \
     --show ZipGraceChecksumBlock.DecoderHeaderEntry.stored_block_reenters_header \
     --show ZipGraceChecksumBlock.DecoderNextWideHeader.next_wide_header_from_entry \
     --show ZipGraceChecksumBlock.DecoderNextShortHeader.next_short_header_from_entry \
@@ -3076,4 +3084,11 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.StoredHeaderContinuation.reads_short_header_after_stored_block \
     --show ZipGraceChecksumBlock.StoredLengthStream.native_stored_complement_agrees_with_stream \
     --show ZipGraceChecksumBlock.DynamicSymbolsRefillEntry.keeps_linked_native_tables \
+    --show ZipGraceChecksumBlock.FixedRootCodecTable.fixed_root_is_linked \
+    --show ZipGraceChecksumBlock.FixedRootCodecTable.native_fixed_root_words \
+    --show ZipGraceChecksumBlock.FixedNativeTableState.fixed_code_memory_matches_codec \
+    --show ZipGraceChecksumBlock.FixedNativeTableState.fixed_pair_has_shared_symbols_state \
+    --show ZipGraceChecksumBlock.FixedNativeTableState.fixed_decoder_builds_shared_symbols_tables \
+    --show ZipGraceChecksumBlock.DynamicSymbolsWideRoot.loads_linked_literal_root \
+    --show ZipGraceChecksumBlock.FixedNativeTableState.loads_fixed_literal_from_shared_symbols_table \
     "$ANTT_CACHE_DIR"

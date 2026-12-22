@@ -3654,3 +3654,19 @@ Native paired table preservation now takes the physical 288-slot bounds.
 The dynamic construction still takes the dynamic header's limits. The
 wider preservation theorem is available to the fixed symbol proof once
 its native table state has been connected.
+
+## Use the compiled fixed tables in the shared symbols model
+
+The fixed constructor's actual native table bytes now supply the same
+symbols table invariant as dynamically built tables. The proof translates
+the native length, count, sorted-symbol and codeword fields, and checks
+the packed root entries against the codec's direct lookup relation.
+Every fixed root is direct. Subtable entries are read from native memory,
+and the direct lookup proof rules out reaching them.
+
+The common native literal-root load accepts either table shape under the
+physical layout bound. The fixed specialization now uses its actual
+288-entry literal and 32-entry distance alphabets. The constructor and
+root load take the existing allocation, read-only data and stack facts.
+Lifting the rest of the slow and fast symbol loop to the fixed alphabet
+and proving its entry facts on every reachable path remain open.
