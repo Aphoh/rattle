@@ -226,6 +226,7 @@ patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-cache-installa
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-dynamic-stream-step.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-cold-fixed-stream-step.patch"
 patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-fixed-cold-transition.patch"
+patch --batch --forward --fuzz=0 -p1 < "$bundle/grace-native-first-fixed-decoder-invariant.patch"
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -333,6 +334,8 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both --hashes -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.ColdFixedTransition.first_fixed_refill_restores_decoder_with_empty_dynamic \
+    --show ZipGraceChecksumBlock.ColdFixedTransition.cold_fixed_transition_preserves_empty_dynamic_cache \
     --show ZipGraceChecksumBlock.NativeDecoderStream.continues_native_stream_after_header_with_trace \
     --show ZipGraceChecksumBlock.FixedStreamTransition.native_fixed_outcome_is_stream_transition \
     --show ZipGraceChecksumBlock.ColdFixedTransition.cold_fixed_block_is_native_stream_transition \
@@ -3504,4 +3507,6 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.NativeDecoderStream.continues_native_stream_after_header_with_trace \
     --show ZipGraceChecksumBlock.FixedStreamTransition.native_fixed_outcome_is_stream_transition \
     --show ZipGraceChecksumBlock.ColdFixedTransition.cold_fixed_block_is_native_stream_transition \
+    --show ZipGraceChecksumBlock.ColdFixedTransition.first_fixed_refill_restores_decoder_with_empty_dynamic \
+    --show ZipGraceChecksumBlock.ColdFixedTransition.cold_fixed_transition_preserves_empty_dynamic_cache \
     "$ANTT_CACHE_DIR"

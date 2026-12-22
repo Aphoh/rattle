@@ -4014,3 +4014,9 @@ The first fixed block and the cached fixed block now use the same native stream-
 The cached path supplies that invariant in the replay. The first-block adapter exposes the remaining obligation for a successful next header under the stated allocator and buffer premises. The process proof must still derive the native allocator invariant from launch and through cleanup.
 
 The named replay uses AnTT’s content-hash display for proof terms. Both kernels still check the full imported closure, and each named result includes its axiom audit.
+
+#### Restore the first fixed block's decoder invariant when the dynamic cache is empty
+
+The first fixed symbols call now retains the caller local words, and the nonfinal commit carries its actual memory effects into the following header proof. From a parsed header with an empty dynamic slot, a fixed miss with the stated allocator and buffer premises supplies the complete native stream transition. On a nonfinal success the next parsed header has the fixed cache table, the empty dynamic slot, the caller words, the guarded stack, linked constants, and the output and input bounds. Final success and native failures use the same transition proof as cached fixed blocks.
+
+A fixed miss after a live dynamic cache still needs the active allocator route and preservation of that dynamic table. The warm arena and queued segment are explicit premises of the certified first-allocation path.
