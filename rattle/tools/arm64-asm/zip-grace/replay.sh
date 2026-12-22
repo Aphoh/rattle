@@ -161,6 +161,7 @@ printf 'pub mod DynamicCachedHeader\npub mod DynamicAllocatedHeader\npub mod Dyn
 printf 'pub mod HclenHeaderHandoff\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod DynamicHeaderToBlock\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 printf 'pub mod HclenReachedBlockBacking\npub mod HclenReservedBlockHandoff\npub mod DynamicTableConstructorEntry\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+printf 'pub mod DynamicTablePair\npub mod DynamicTableMissFlow\n' >> rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
 python3 -B rattle/tools/arm64-asm/proofs/zip-process-early-prefix-check/build-prefix.py
 python3 -B rattle/tools/arm64-asm/proofs/zip-deterministic-prefix-check/generate.py
 python3 -B "$bundle/pack-elf.py" "$elf" > elf-raw/src/Raw.antt
@@ -268,6 +269,12 @@ for project in refinement zip-mir-spawn-check zip-complete-mir-check zip-optimiz
 done
 if [ "$audit_symbols" -eq 1 ]; then
     antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
+    --show ZipGraceChecksumBlock.FixedTableInitialization.constructor_builder_stack \
+    --show ZipGraceChecksumBlock.FixedTableFirstReturn.constructor_first_result_frame \
+    --show ZipGraceChecksumBlock.FixedTablePair.constructor_builds_tables_with_frame \
+    --show ZipGraceChecksumBlock.DynamicTablePair.dynamic_miss_builds_tables_with_frame \
+    --show ZipGraceChecksumBlock.FixedTableMissFlow.constructor_returns_mir_heap_tables \
+    --show ZipGraceChecksumBlock.DynamicTableMissFlow.dynamic_miss_returns_mir_heap_tables \
     --show ZipGraceChecksumBlock.ReservedCodeSetStack.code_stack_from_guarded_reserve \
     --show ZipGraceChecksumBlock.DynamicHclenReservedEntry.reaches_literal_code_entry_with_guarded_reserve \
     --show ZipGraceChecksumBlock.DynamicHclenBlockNative.runs_dynamic_block_from_guarded_hclen_fill \
@@ -2773,4 +2780,10 @@ antt-core --kernel both -j "$jobs" --allow-native-ext nat,char,string \
     --show ZipGraceChecksumBlock.HclenReachedBlockBacking.hclen_literal_call_transfers_block_backing \
     --show ZipGraceChecksumBlock.HclenReservedBlockHandoff.runs_dynamic_block_after_reserved_hclen_header \
     --show ZipGraceChecksumBlock.DynamicTableConstructorEntry.enters_constructor_after_dynamic_table_miss \
+    --show ZipGraceChecksumBlock.FixedTableInitialization.constructor_builder_stack \
+    --show ZipGraceChecksumBlock.FixedTableFirstReturn.constructor_first_result_frame \
+    --show ZipGraceChecksumBlock.FixedTablePair.constructor_builds_tables_with_frame \
+    --show ZipGraceChecksumBlock.DynamicTablePair.dynamic_miss_builds_tables_with_frame \
+    --show ZipGraceChecksumBlock.FixedTableMissFlow.constructor_returns_mir_heap_tables \
+    --show ZipGraceChecksumBlock.DynamicTableMissFlow.dynamic_miss_returns_mir_heap_tables \
     "$ANTT_CACHE_DIR"

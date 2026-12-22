@@ -3223,3 +3223,21 @@ same stack rule through its existing wrapper. This reduces the downstream
 block premise to the caller resources at the length-loop exit and the
 guarded reservation before the call. Deriving those caller resources in the
 full decoder path is open.
+
+## Shared linked table construction and allocation
+
+The two decoder cache misses now share one proof of the linked table
+constructor. Each call site supplies its own return address and stack
+write footprint. The common proof uses the captured `Table::new`
+denotation for both builder calls and keeps the first table while building
+the second. The old fixed-block theorem and the new dynamic-block theorem
+use the same checked constructor body.
+
+The dynamic miss at `0x419d14` now also uses the same allocator proof as
+the fixed miss for a first-use Linux allocation with one alignment retry.
+The checked process trace copies the encoded tables onto the heap and
+returns to `0x419d78` with the decoder stack restored. This path takes the
+empty allocator state and each admitted mmap choice from the existing
+runtime theorem. Carrying the resulting memory, reader and table backing
+into post-allocation dynamic header decoding remains open, as do the other
+allocator routes needed by the complete decompressor.
