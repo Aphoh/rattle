@@ -1,0 +1,186 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use k64, pageBytes, sysinfo_size
+from AArch64.Linux.Facts use nat_at, read64_agree
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use LinuxState
+from AArch64.Linux.Threads use KernelEvent, ProcSteps, procSteps_trans, singleProcWith, startProcess
+from AArch64.Memory use Mem, Mem-perm, Mem-read64, Mem-readSized, Perm-rw, cellPerm
+from AArch64.Proofs.Sym use AllKnown, AllRo, AllRw, gam, val
+from Arm64Refinement.Processor use Abi, aarch64
+from FrozenFirstScavenge.LaunchSweep use enters_scavenge_from_reached_request
+from FrozenFirstScavenge.ReachedSweep use queue_and_sentinel_loaded, rw_slot, sweep_frame_at_entry, sweep_low_image
+from GraceZipElf.Fresh use image
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleBehavior.Budget use MappingBudget
+from RattleLanguage.Bytes use end_of
+from RattleThreads.Machine use Host
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.BitVec
+from native.Bool use ltb, ltb-eq-true_iff, ltb-eq-false_iff
+from native.List use length
+from std.Bool use true
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from ZipGraceExit.LinkedLaunch use LaunchMmapEntry, host, projects_launch_mmap_from_entry
+from ZipGraceFirstHeapMap use MapHeadroom, at_svc, frame_size, heap_gate
+from ZipGraceHeapMapFrame use request_limit, request_preserves_lower, request_registers, request_retry_words, request_tp
+from ZipGraceHeapMapAny.Sizing use stack_plan
+from ZipGraceHeapMapAny.Success use stack_bytes
+from ZipGraceHeapMapFrame.LaunchPath use StartupTrap
+from ZipGraceHeapMapRefusal.Retry use RetryReady
+from ZipGraceHeapMapRefusalScan.Continue use completes_cleanup_and_retries
+from ZipGraceHeapMapRefusalScan.Full use SweepFrame
+from ZipGraceHeapMapRefusalScan.Initial use fresh_bss_byte
+from ZipGraceHeapMapRefusalScan.LaunchRetry use SweepEntry
+from ZipGraceHeapMapRefusalScan.RetryCleanup use CleanupFrame, cleanup_plan
+from ZipGraceLaunchMain use LaunchMainReady
+from ZipGraceProcessStartup use NoSvc, launch_mask, lift_pure_running
+from ZipGraceStart use launch_cpu
+
+abbrev zero_rw : Mem (Unit {0})
+zero_rw = record {cells = λ _. some (some (Perm-rw, tt), 0 # 8)}
+
+mod _ {abi : Abi} (h : Host (aarch64 abi)) (m : MappingBudget) (l : Launch) where
+  pub retry_guard_from_probe : (trap q : LinuxState) → (route : LaunchMmapEntry h m l trap) → SweepEntry l trap q
+      → toNat (route.probe.regs (12 # 5)) + 240 ≤ toNat trap.sp
+      → toNat (q.regs (28 # 5)) ≤ toNat q.sp - 240
+  retry_guard_from_probe trap q route reached enough =
+      let limit = reached.x28 ∙ ap (λ s. s.regs (28 # 5)) route.placed
+          ∙ request_limit route.entry ∙ route.context.x28 ∙ route.main_ready.stack_register in
+      omega (ap toNat limit, ap toNat reached.sp, enough)
+
+  pub sweep_caller_words : (ok : launchOk k64 image l ≡ true) → (trap q : LinuxState)
+      → LaunchMmapEntry h m l trap → SweepEntry l trap q
+      → (Mem-read64 q.mem (q.sp + 8 # 64) ≡ 524288 # 64)
+        × (Mem-read64 q.mem (q.sp + 24 # 64) ≡ 0 # 64)
+  unfolding BitVec.toNat BitVec.ofNat BitVec.add
+  sweep_caller_words ok trap q route reached =
+      let entry = route.entry in
+      let sp = ap (λ s. s.sp) route.placed ∙ (request_registers entry route.stack).0 in
+      let words = request_retry_words l ok route.main entry route.context route.stack in
+      let roof = route.prepared.frame.roof in
+      let advance = λ (off : ℕ) (within : off + 8 ≤ 144).
+          ap (λ k. Mem-read64 q.mem (k + off # 64)) reached.sp
+          ∙ read64_agree q.mem trap.mem (trap.sp + off # 64) (λ i small.
+             let a = trap.sp + off # 64 + i # 64 in
+             let at : toNat a ≡ toNat trap.sp + off + i = grind (roof, within, small) in
+             reached.low_frame a (omega at) (omega (at, small, within)))
+          ∙ ap (λ t. Mem-read64 t.mem (trap.sp + off # 64)) route.placed
+          ∙ ap (λ k. Mem-read64 (gam entry (at_svc entry)).mem (k + off # 64)) sp in
+      (advance 8 omega ∙ words.0, advance 24 omega ∙ words.1)
+
+  pub cleanup_frame_from_entry : (ok : launchOk k64 image l ≡ true) → (trap q : LinuxState)
+      → LaunchMmapEntry h m l trap → SweepEntry l trap q → SweepFrame q → CleanupFrame q
+  unfolding cleanup_plan stack_plan AllKnown AllRw AllRo Mem-readSized val Mem-perm cellPerm
+      BitVec.toNat BitVec.ofNat BitVec.sub BitVec.add
+  cleanup_frame_from_entry ok trap q route reached sweep =
+      let bridge = route.prepared.frame in
+      let roof = bridge.roof in
+      let qroof : toNat q.sp + stack_bytes < 2 ^ 64 = rw reached.sp roof in
+      let qmin = sweep.room in
+      let statics = λ (b : Bits 64) (lo : 0x460000 ≤ toNat b) (hi : toNat b < 0x460038).
+          sweep_low_image h m l trap q route reached b hi ∙ queue_and_sentinel_loaded l ok b lo hi in
+      let fixed = λ (base : ℕ) (lo : 0x460000 ≤ base) (hi : base + 8 ≤ 0x460038) (j : ℕ) (small : j < 8).
+          let addr = base # 64 + j # 64 in
+          let at = nat_at base j (omega (hi, small)) in
+          statics addr (omega (lo, at)) (omega (at, hi, small)) in
+      let gate = λ (j : ℕ) (small : j < 8).
+          let addr = heap_gate + j # 64 in
+          let at = nat_at 0x4600b8 j (omega small) in
+          reached.statics addr (omega (at, small)) (inr (omega at))
+          ∙ route.prepared.filled addr (omega at) (omega (at, small)) in
+      let tls = λ (j : ℕ) (small : j < 8).
+          let addr = (0x47f008 # 64) + j # 64 in
+          let at = nat_at 0x47f008 j (omega small) in
+          let belongs : addr ≡ 0x47eff0 # 64 + (24 + j) # 64 =
+              BitVec.ext _ _ (grind (at, nat_at 0x47eff0 (24 + j) (omega small))) in
+          reached.statics addr (omega (at, small)) (inr (omega at))
+          ∙ ap (λ s. s.mem.cells addr) route.placed
+          ∙ request_preserves_lower route.entry route.stack addr (omega (at, small))
+          ∙ ap route.entry.mem.cells belongs
+          ∙ route.context.tls_cells (24 + j) (omega small)
+          ∙ ap (launch_cpu l).mem.cells (sym belongs)
+          ∙ fresh_bss_byte l ok addr (omega at) (omega (at, small)) in
+      let load_zero : (base : Bits 64) → ((j : ℕ) → j < 8 →
+          q.mem.cells (base + j # 64) ≡ some (some (Perm-rw, tt), 0 # 8))
+          → Mem-read64 q.mem base ≡ 0 # 64 =
+            λ base init. read64_agree q.mem zero_rw base init ∙ (unfold AArch64.Unfold.all in refl) in
+      let queue = fixed 0x460030 omega omega in
+      let links = fixed 0x460008 omega omega in
+      let writable_ = λ (base : Bits 64) (init : (j : ℕ) → j < 8 →
+          q.mem.cells (base + j # 64) ≡ some (some (Perm-rw, tt), 0 # 8)).
+          rw_slot q base (λ j small. ap cellPerm (init j small)) in
+      let w0 = writable_ heap_gate gate in
+      let w1 = writable_ (0x460030 # 64) queue in
+      let w2 = writable_ (0x460010 # 64) (fixed 0x460010 omega omega) in
+      let w3 = writable_ (0x460018 # 64) (fixed 0x460018 omega omega) in
+      let r0 = (writable_ (0x47f008 # 64) tls).1 in
+      let r1 = (writable_ (0x460008 # 64) links).1 in
+      let words = sweep_caller_words ok trap q route reached in
+      record {
+          aligned = sweep.aligned;
+          room = omega qmin;
+          roof = unfold stack_bytes frame_size in omega qroof;
+          stack = λ i small.
+              let a = q.sp - 128 # 64 + i # 64 in
+              by_cases (ltb i 128)
+                (λ before.
+                    let lo = (ltb-eq-true_iff i 128).0 before in
+                    let same : a ≡ q.sp - 240 # 64 + (112 + i) # 64 =
+                        BitVec.ext _ _ (grind (qmin, qroof, small, lo, BitVec.toNat_lt q.sp)) in
+                    ap (Mem-perm q.mem) same ∙ sweep.writable (112 + i) (omega lo))
+                (λ after.
+                    let ge = (ltb-eq-false_iff i 128).0 after in
+                    let j = i - 128 in
+                    let same : a ≡ trap.sp + j # 64 =
+                        BitVec.ext _ _ (grind (qmin, qroof, roof, small, ge, ap toNat reached.sp, BitVec.toNat_lt q.sp)) in
+                    ap (Mem-perm q.mem) same ∙ reached.permissions (trap.sp + j # 64)
+                    ∙ bridge.stack j (unfold stack_bytes frame_size in omega (small, ge)));
+          rw = (w0.0, w0.1, (w1.0, w1.1, (w2.0, w2.1, (w3.0, w3.1, tt))));
+          ro = (r0, (r1, tt));
+          known = (load_zero (0x47f008 # 64) tls,
+              (load_zero heap_gate gate, (load_zero (0x460030 # 64) queue,
+                (load_zero (0x460008 # 64) links, (words.0, (words.1, tt))))));
+      }
+
+  pub issues_second_request_after_refusal : (ok : launchOk k64 image l ≡ true)
+      → (trap : LinuxState) → (route : LaunchMmapEntry h m l trap)
+      → toNat (route.probe.regs (12 # 5)) + 240 ≤ toNat trap.sp
+      → (out : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (singleProcWith (launch_mask l) trap) events (singleProcWith (launch_mask l) out)
+      × RetryReady out
+  issues_second_request_after_refusal ok trap route enough =
+      let recur = enters_scavenge_from_reached_request h m l ok trap route in
+      let q = recur.0 in let reached = recur.3 in
+      let guard = retry_guard_from_probe trap q route reached enough in
+      let sweep = sweep_frame_at_entry h m l ok trap q route reached guard in
+      let frame = cleanup_frame_from_entry ok trap q route reached sweep in
+      let x21 = reached.x21 ∙ ap (λ t. t.regs (21 # 5)) route.placed
+          ∙ (request_registers route.entry route.stack).2 in
+      let tp = reached.tp ∙ ap (λ t. t.tpidrEl0) route.placed ∙ request_tp route.entry ∙ route.context.tp in
+      let retry = completes_cleanup_and_retries {svc = NoSvc} l ok q reached.pc reached.running
+          reached.link x21 tp reached.text sweep frame in
+      let path = lift_pure_running (launch_mask l) retry.1 retry.2.running in
+      (retry.0, recur.1 ++ path.0, procSteps_trans recur.2 path.1, retry.2)
+
+  pub launch_first_refusal_issues_second_request : (ok : launchOk k64 image l ≡ true)
+      → m.page_bytes ≡ pageBytes k64 → end_of (host h m l).stack_room ≤ l.top - l.size
+      → (bytes : List (Bits 8)) → length bytes ≡ sysinfo_size
+      → ((probe main : LinuxState) → LaunchMainReady l probe main → MapHeadroom l probe)
+      → ((trap : LinuxState) → (route : LaunchMmapEntry h m l trap)
+          → toNat (route.probe.regs (12 # 5)) + 240 ≤ toNat trap.sp)
+      → (out : LinuxState) × (events : List KernelEvent)
+      × ProcSteps (startProcess k64 image l) events (singleProcWith (launch_mask l) out)
+      × (RetryReady out ⊎ StartupTrap out)
+  launch_first_refusal_issues_second_request ok geometry stack bytes size headroom margin =
+      let request = projects_launch_mmap_from_entry h m l ok geometry stack bytes size headroom in
+      elim request.1 [
+          inl route ↦
+            let path = issues_second_request_after_refusal ok request.0 route (margin request.0 route) in
+            (path.0, request.2 ++ path.1, procSteps_trans request.5 path.2, inl path.3)
+        | inr trapped ↦ (request.0, request.2, request.5, inr trapped)
+      ]
