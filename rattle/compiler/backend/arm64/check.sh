@@ -2,7 +2,7 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# check.sh: checks the proof that both processors share, and the AArch64 chip.
+# check.sh: checks the proof that both processors share, and the theorem about executables for AArch64.
 # It needs `antt` on PATH, Bash 4 and GNU tools. It uses build/, as Bazel does not know these files yet.
 
 set -euo pipefail
@@ -25,11 +25,14 @@ check() {
   fi
 }
 
-# The AArch64 files import the shared files, so the shared root goes first and fills the cache.
+# Both processors share these files, so they go first and fill the cache.
 check build/mounts/runtime_theory src/specs/Lemmas/Theorem.antt
+bootstrap/isa/a64/generate.sh
+# One log per check, in parallel: the chip, its Linux, and the end theorem of the small backend for each processor.
 pids=()
-for file in Registers Alu Access WordTest; do
-  check compiler/backend/arm64/chip src/$file.antt &
+for at in compiler/backend/arm64/chip:src/Lib.antt compiler/backend/arm64/linux:src/Executable.antt \
+  build/a64/proof:src/Meets.antt bootstrap/proof:src/Meets.antt; do
+  check "${at%%:*}" "${at#*:}" &
   pids+=($!)
 done
 failed=0

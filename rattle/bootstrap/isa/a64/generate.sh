@@ -24,6 +24,13 @@ for part in code backend proof; do
     s|bootstrap/isa/x64/|bootstrap/isa/a64/|; s|bootstrap/(code\|backend\|proof)"|build/a64/\1"|
     s|build/mounts/(runtime\|runtime_theory\|listing)"|build/a64/\1"|' \
     "bootstrap/$part/antt-project.json" > "$new/antt-project.json"
+  # The end theorem names the processor, so it has a version here.
+  if [ $part = proof ]; then
+    rm "$new/src/Theorem/X64.antt"
+    cp -Rp $here/proof/. "$new/src"
+    sed -i 's|^  "mounts": {$|&\n    "A64Chip": "../../../compiler/backend/arm64/chip",\n    "A64Linux": "../../../compiler/backend/arm64/linux",|' \
+      "$new/antt-project.json"
+  fi
   settle $part
 done
 
