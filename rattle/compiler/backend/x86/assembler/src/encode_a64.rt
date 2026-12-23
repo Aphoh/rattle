@@ -1,0 +1,727 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Turns an instruction into AArch64's words, as `specs/Arm64.antt` defines. It writes nothing for
+//! an instruction that has none.
+
+ghost { use Rattle.assembler.specs.Arm64 as spec };
+ghost { from Rattle.assembler.specs.Fields use word };
+ghost { from Rattle.assembler.specs.Loaded use sign_extend };
+ghost { from Rattle.assembler.specs.Machine use bit_count, byte_count, immediate_word };
+ghost { from Rattle.object.specs.Code use little_endian };
+
+use crate::encode::four_bytes;
+use crate::fields::{number, xmm_number};
+use crate::instruction::Instruction::*;
+use crate::instruction::Source::{Imm, Mem, Reg};
+use crate::instruction::Width::{Bits8, Bits16, Bits32, Bits64};
+use crate::instruction::{
+    Address, AluOp, BitsOp, Condition, FloatOp, Instruction, LockedOp, Precision, Register,
+    RelativeOp, Rounding, ShiftOp, Source, Width, Xmm,
+};
+
+/// The register that always reads as zero.
+const ZR: u8 = 31;
+
+const RSP: u8 = 4;
+
+#[inline(always)]
+pub fn encode(out: &mut Vec<u8>, instruction: Instruction)
+    ensures { out.new ≡ out.old ++ spec.encode_a64 instruction }
+{
+    match instruction {
+        Mov(r, Reg(from)) => mov(out, number(r), number(from)),
+        Mov(r, Imm(n)) => constant(out, number(r), immediate_word(n)),
+        Mov(r, Mem(from)) => access(out, 1, Bits64, from, number(r)),
+        MovAbs(r, n) => constant(out, number(r), n),
+        Lea(r, address) => {
+            constant(out, 16, immediate_word(address.offset));
+            three(out, 0b10001011000, 16, 0, number(address.base), number(r));
+        }
+        LeaWide(r, n) => {
+            constant(out, 16, sign_extended(n));
+            three(out, 0b10001011000, 16, 0, number(r), number(r));
+        }
+        Load(r, width, from) => access(out, 1, width, from, number(r)),
+        LoadAcquire(r, width, from) => {
+            address_in_17(out, from);
+            ordered(out, 0b001000110, width, 31, 0b111111, number(r));
+        }
+        Store(width, to, r) => access(out, 0, width, to, number(r)),
+        ZeroExtend(r, width) => low_bits(out, 0b1101001101, bit_count(width), number(r), number(r)),
+        SignExtend(r, width) => low_bits(out, 0b1001001101, bit_count(width), number(r), number(r)),
+
+        Alu(op, r, from) => alu(out, op, number(r), from),
+        Imul(r, from) => {
+            source(out, from);
+            three(out, 0b10011011000, source_register(from), 0b011111, number(r), number(r));
+        }
+        Cqo => {
+            constant(out, 16, 63);
+            shift(out, ShiftOp::Sar, 2, 0, 16);
+        }
+        Mul(r) => {
+            three(out, 0b10011011110, number(r), 0b011111, 0, 16);
+            three(out, 0b10011011000, number(r), 0b011111, 0, 0);
+            mov(out, 2, 16);
+        }
+        DivWord(r) => {
+            three(out, 0b10011010110, number(r), 0b000010, 0, 16);
+            three(out, 0b10011011000, number(r), 0b100000, 16, 2);
+            mov(out, 0, 16);
+        }
+        Shift(op, r) => shift(out, op, number(r), number(r), 1),
+        ShiftImm(op, r, count) => {
+            constant(out, 16, (count % 64) as u64);
+            shift(out, op, number(r), number(r), 16);
+        }
+        Set(condition, r) => {
+            cset(out, condition, 16);
+            low_bits(out, 0b1011001101, 8, number(r), 16);
+        }
+        Cmov(condition, r, from) => cmov(out, condition, number(r), number(from)),
+        Bits(op, r, from) => bits(out, op, r, from),
+        Locked(op, width, address, r) => {
+            address_in_17(out, address);
+            update_17(out, op, width, number(r));
+        }
+
+        ToXmm(x, r) => one(out, 0b1001111001100111000000, number(r), xmm_number(x)),
+        FromXmm(precision, r, x) => from_float(out, precision, number(r), xmm_number(x)),
+        Float(op, precision, x, y) => float(out, op, precision, x, y),
+        MulAdd(precision, sum, x, y) => mul_add(
+            out,
+            precision,
+            xmm_number(sum),
+            xmm_number(x),
+            xmm_number(y),
+            xmm_number(sum),
+        ),
+        IntToFloat(precision, x, r) => int_to_float(out, precision, xmm_number(x), number(r)),
+        FloatToInt(precision, r, x) => truncate(out, precision, number(r), xmm_number(x)),
+        FloatToFloat(precision, x, y) => {
+            float_to_float(out, precision, xmm_number(x), xmm_number(y))
+        }
+        Ucomis(precision, x, y) => ucomis(out, precision, xmm_number(x), xmm_number(y)),
+
+        Relative(op, distance) => {
+            relative_opcode(out, op);
+            four_bytes(out, distance);
+        }
+        CallIndirect(r) => {
+            mov(out, 16, number(r));
+            four_bytes(out, 0x1000_0091);
+            push_17(out);
+            br(out, 16);
+        }
+        JumpIndirect(r) => br(out, number(r)),
+        Ret => {
+            at_near(out, 1, Bits64, 16, RSP, 0);
+            add_8(out, RSP, RSP);
+            br(out, 16);
+        }
+        Ud2 => four_bytes(out, 0xD420_0020),
+        Syscall => syscall(out),
+        Pause => four_bytes(out, 0xD503_201F),
+
+        Div(_)
+        | Idiv(_)
+        | Rorx(..)
+        | LoadWide(_)
+        | StoreWide(_)
+        | EqualWide(_)
+        | SignsWide(_)
+        | SpreadWide(_)
+        | ClearHighHalves => {}
+    }
+}
+
+// ## Single words
+
+/// A word whose fields are 11, 5, 6, 5 and 5 bits.
+fn three(out: &mut Vec<u8>, operation: u32, right: u8, middle: u8, left: u8, target: u8)
+    requires {
+        (operation < 2048) × (right < 32) × (middle < 64) × (left < 32) × (target < 32)
+    }
+    ensures {
+        out.new ≡ out.old ++ little_endian 4 (word (spec.three operation right middle left target))
+    }
+{
+    let high = operation * 0x20_0000 + right as u32 * 0x1_0000;
+    four_bytes(out, high + middle as u32 * 0x400 + left as u32 * 32 + target as u32);
+}
+
+/// A word that ends with two registers.
+fn one(out: &mut Vec<u8>, operation: u32, from: u8, target: u8)
+    requires { (operation < 0x400000) × (from < 32) × (target < 32) }
+    ensures { out.new ≡ out.old ++ little_endian 4 (operation * 1024 + from * 32 + target) }
+{
+    four_bytes(out, operation * 0x400 + from as u32 * 32 + target as u32);
+}
+
+fn mov(out: &mut Vec<u8>, target: u8, from: u8)
+    requires { (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.mov target from ∷ []) }
+{
+    three(out, 0b10101010000, from, 0, ZR, target);
+}
+
+fn shift(out: &mut Vec<u8>, op: ShiftOp, target: u8, left: u8, right: u8)
+    requires { (target < 32) × (left < 32) × (right < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.shift op target left right ∷ []) }
+{
+    let operation = match op {
+        ShiftOp::Shl => 0b001000,
+        ShiftOp::Shr => 0b001001,
+        ShiftOp::Sar => 0b001010,
+    };
+    three(out, 0b10011010110, right, operation, left, target);
+}
+
+fn condition_word(condition: Condition) -> u8
+    ensures value { result ≡ spec.condition_word condition }
+    ensures range { result < 16 }
+{
+    match condition {
+        Condition::Equal => 0,
+        Condition::NotEqual => 1,
+        Condition::AboveOrEqual => 2,
+        Condition::Below => 3,
+        Condition::Parity => 6,
+        Condition::NoParity => 7,
+        Condition::Above => 8,
+        Condition::BelowOrEqual => 9,
+        Condition::GreaterOrEqual => 10,
+        Condition::Less => 11,
+        Condition::Greater => 12,
+        Condition::LessOrEqual => 13,
+    }
+}
+
+/// The lowest bit of a condition's number says whether it is the opposite.
+fn opposite_word(condition: Condition) -> u8
+    ensures value { result ≡ spec.condition_word (spec.opposite condition) }
+    ensures range { result < 16 }
+{
+    let word = condition_word(condition);
+    if word % 2 == 0 { word + 1 } else { word - 1 }
+}
+
+fn cmov(out: &mut Vec<u8>, condition: Condition, target: u8, from: u8)
+    requires { (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.csel condition target from target ∷ []) }
+{
+    three(out, 0b10011010100, target, condition_word(condition) * 4, from, target);
+}
+
+fn cset(out: &mut Vec<u8>, condition: Condition, target: u8)
+    requires { target < 32 }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.cset condition target ∷ []) }
+{
+    three(out, 0b10011010100, ZR, opposite_word(condition) * 4 + 1, ZR, target);
+}
+
+fn low_bits(out: &mut Vec<u8>, operation: u32, bits: u8, target: u8, from: u8)
+    requires { (operation < 1024) × (0 < bits) × (bits ≤ 64) × (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.low_bits operation bits target from ∷ []) }
+{
+    one(out, operation * 4096 + (bits - 1) as u32, from, target);
+}
+
+fn high_bits(out: &mut Vec<u8>, shift: u32, target: u8, from: u8)
+    requires { (shift < 64) × (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.high_bits shift target from ∷ []) }
+{
+    one(out, 0b1101001101 * 4096 + shift * 64 + 63, from, target);
+}
+
+fn keep_pattern(out: &mut Vec<u8>, wide: u32, ones: u32, target: u8, from: u8)
+    requires { (wide < 2) × (ones < 64) × (target < 32) × (from < 32) }
+    ensures {
+        out.new ≡ out.old ++ spec.bytes_of (spec.keeps_pattern wide ones target from ∷ [])
+    }
+{
+    one(out, 0b100100100 * 8192 + wide * 4096 + ones, from, target);
+}
+
+fn add_8(out: &mut Vec<u8>, target: u8, from: u8)
+    requires { (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.add_8 target from ∷ []) }
+{
+    one(out, 0b1001000100 * 4096 + 8, from, target);
+}
+
+fn sub_8(out: &mut Vec<u8>, target: u8, from: u8)
+    requires { (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.sub_8 target from ∷ []) }
+{
+    one(out, 0b1101000100 * 4096 + 8, from, target);
+}
+
+/// Writes 16 bits of a register. An `operation` of 0b110100101 clears the rest, and one of
+/// 0b111100101 keeps it.
+fn move_part(out: &mut Vec<u8>, operation: u32, target: u8, at: u32, part: u16)
+    requires { (operation < 512) × (at < 4) × (target < 32) }
+    ensures {
+        out.new
+          ≡ out.old
+            ++ little_endian 4
+              (operation * 0x800000 + at * 0x200000 + part * 32 + target)
+    }
+{
+    let high = operation * 0x80_0000 + at * 0x20_0000;
+    four_bytes(out, high + part as u32 * 32 + target as u32);
+}
+
+fn br(out: &mut Vec<u8>, register: u8)
+    requires { register < 32 }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.br register ∷ []) }
+{
+    one(out, 0b1101011000011111000000, register, 0);
+}
+
+// ## Memory
+
+fn size_word(width: Width) -> u8
+    ensures value { result ≡ spec.size_word width }
+    ensures range { result < 4 }
+{
+    match width {
+        Bits8 => 0,
+        Bits16 => 1,
+        Bits32 => 2,
+        Bits64 => 3,
+    }
+}
+
+fn byte_count(width: Width) -> u64
+    ensures value { result ≡ byte_count width }
+    ensures range { (0 < result) × (result ≤ 8) }
+{
+    match width {
+        Bits8 => 1,
+        Bits16 => 2,
+        Bits32 => 4,
+        Bits64 => 8,
+    }
+}
+
+fn bit_count(width: Width) -> u8
+    ensures value { result ≡ bit_count width }
+    ensures range { (0 < result) × (result ≤ 64) }
+{
+    8 * byte_count(width) as u8
+}
+
+fn at_near(out: &mut Vec<u8>, loads: u32, width: Width, register: u8, base: u8, count: u32)
+    requires { (loads < 2) × (register < 32) × (base < 32) × (count < 4096) }
+    ensures {
+        out.new ≡ out.old ++ spec.bytes_of (spec.at_near loads width register base count ∷ [])
+    }
+{
+    let operation = size_word(width) as u32 * 0x10_0000 + 0b111001 * 0x4000 + loads * 0x1000;
+    one(out, operation + count, base, register);
+}
+
+fn at_index(out: &mut Vec<u8>, loads: u32, width: Width, register: u8, base: u8)
+    requires { (loads < 2) × (register < 32) × (base < 32) }
+    ensures {
+        out.new ≡ out.old ++ spec.bytes_of (spec.at_index loads width register base 16 ∷ [])
+    }
+{
+    let operation = size_word(width) as u32 * 512 + 0b111000001 + loads * 2;
+    three(out, operation, 16, 0b011010, base, register);
+}
+
+/// An access of what x17 points to that also orders the rest of memory.
+fn ordered(out: &mut Vec<u8>, operation: u32, width: Width, first: u8, middle: u8, register: u8)
+    requires { (operation < 512) × (first < 32) × (middle < 64) × (register < 32) }
+    ensures {
+        out.new
+          ≡ out.old ++ spec.bytes_of (spec.ordered operation width first middle 17 register ∷ [])
+    }
+{
+    let operation = size_word(width) as u32 * 512 + operation;
+    three(out, operation, first, middle, 17, register);
+}
+
+fn access(out: &mut Vec<u8>, loads: u32, width: Width, address: Address, register: u8)
+    requires { (loads < 2) × (register < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.accesses loads width address register) }
+{
+    let offset = immediate_word(address.offset);
+    let size = byte_count(width);
+    let base = number(address.base);
+
+    if offset % size == 0 && offset / size < 4096 {
+        at_near(out, loads, width, register, base, (offset / size) as u32);
+    } else {
+        constant(out, 16, offset);
+        at_index(out, loads, width, register, base);
+    }
+}
+
+fn address_in_17(out: &mut Vec<u8>, address: Address)
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.address_in_17 address []) }
+{
+    constant(out, 16, immediate_word(address.offset));
+    three(out, 0b10001011000, 16, 0, number(address.base), 17);
+}
+
+fn update_17(out: &mut Vec<u8>, op: LockedOp, width: Width, register: u8)
+    requires { register < 32 }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.updates_17 op width register) }
+{
+    match op {
+        LockedOp::Swap => ordered(out, 0b111000111, width, register, 0b100000, register),
+        LockedOp::Add => ordered(out, 0b111000111, width, register, 0, register),
+        LockedOp::CompareSwap => {
+            low_bits(out, 0b1101001101, bit_count(width), 16, 0);
+            ordered(out, 0b001000111, width, 0, 0b111111, register);
+            three(out, 0b11101011000, 16, 0, 0, ZR);
+        }
+    }
+}
+
+// ## Numbers
+
+fn immediate_word(n: i32) -> u64
+    ensures { result ≡ immediate_word n }
+{
+    (n as i64).cast_unsigned()
+}
+
+fn sign_extended(n: u32) -> u64
+    ensures { result ≡ sign_extend 32 n }
+{
+    let n = n as u64;
+    if n < 1 << 31 { n } else { n + 0xFFFF_FFFF_0000_0000 }
+}
+
+fn constant(out: &mut Vec<u8>, target: u8, n: u64)
+    requires { target < 32 }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.constant target n) }
+{
+    move_part(out, 0b110100101, target, 0, (n % 0x1_0000) as u16);
+    move_part(out, 0b111100101, target, 1, (n / 0x1_0000 % 0x1_0000) as u16);
+    move_part(out, 0b111100101, target, 2, (n / 0x1_0000_0000 % 0x1_0000) as u16);
+    move_part(out, 0b111100101, target, 3, (n / 0x1_0000_0000_0000 % 0x1_0000) as u16);
+}
+
+// ## Arithmetic
+
+fn source(out: &mut Vec<u8>, from: Source)
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.sourced from) }
+{
+    match from {
+        Reg(_) => {}
+        Imm(n) => constant(out, 16, immediate_word(n)),
+        Mem(address) => access(out, 1, Bits64, address, 17),
+    }
+}
+
+fn source_register(from: Source) -> u8
+    ensures value { result ≡ spec.source_register from }
+    ensures range { result < 32 }
+{
+    match from {
+        Reg(r) => number(r),
+        Imm(_) => 16,
+        Mem(_) => 17,
+    }
+}
+
+fn turn_carry(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ spec.bytes_of spec.turn_carry }
+{
+    cset(out, Condition::AboveOrEqual, 16);
+    three(out, 0b11101011000, 16, 0, ZR, ZR);
+}
+
+fn alu(out: &mut Vec<u8>, op: AluOp, target: u8, from: Source)
+    requires { target < 32 }
+    ensures {
+        out.new
+          ≡ out.old
+            ++ spec.bytes_of
+              (spec.prepares op
+                ++ (spec.sourced from ++ spec.operates op target (spec.source_register from)))
+    }
+{
+    if let AluOp::Adc = op {
+        turn_carry(out);
+    }
+    source(out, from);
+    operate(out, op, target, source_register(from));
+}
+
+fn operate(out: &mut Vec<u8>, op: AluOp, target: u8, right: u8)
+    requires { (target < 32) × (right < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.operates op target right) }
+{
+    match op {
+        AluOp::Add => {
+            three(out, 0b10101011000, right, 0, target, target);
+            turn_carry(out);
+        }
+        AluOp::Adc => {
+            three(out, 0b10111010000, right, 0, target, target);
+            turn_carry(out);
+        }
+        AluOp::Sub => three(out, 0b11101011000, right, 0, target, target),
+        AluOp::Sbb => three(out, 0b11111010000, right, 0, target, target),
+        AluOp::Cmp => three(out, 0b11101011000, right, 0, target, ZR),
+        AluOp::And => three(out, 0b11101010000, right, 0, target, target),
+        AluOp::Or => {
+            three(out, 0b10101010000, right, 0, target, target);
+            three(out, 0b11101011000, ZR, 0, target, ZR);
+        }
+        AluOp::Xor => three(out, 0b11001010000, right, 0, target, target),
+    }
+}
+
+fn bits(out: &mut Vec<u8>, op: BitsOp, r: Register, from: Register)
+    ensures { out.new ≡ out.old ++ spec.encode_a64 (types.instruction-Instruction.Bits op r from) }
+{
+    let r = number(r);
+    let from = number(from);
+
+    match op {
+        BitsOp::Popcnt => count_ones(out, r, from),
+        BitsOp::Lzcnt => one(out, 0b1101101011000000000100, from, r),
+        BitsOp::Tzcnt => {
+            one(out, 0b1101101011000000000000, from, r);
+            one(out, 0b1101101011000000000100, r, r);
+        }
+    }
+}
+
+fn count_ones(out: &mut Vec<u8>, target: u8, from: u8)
+    requires { (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.counts_ones target from) }
+{
+    add_neighbors(out, 1, 0, 0b111100, 16, from);
+    add_neighbors(out, 2, 0, 0b111001, 16, 16);
+    add_neighbors(out, 4, 0, 0b110011, 16, 16);
+    add_neighbors(out, 8, 0, 0b100111, 16, 16);
+    add_neighbors(out, 16, 0, 0b001111, 16, 16);
+    add_neighbors(out, 32, 1, 0b011111, target, 16);
+}
+
+fn add_neighbors(out: &mut Vec<u8>, size: u32, wide: u32, ones: u32, target: u8, from: u8)
+    requires { (size < 64) × (wide < 2) × (ones < 64) × (target < 32) × (from < 32) }
+    ensures {
+        out.new ≡ out.old ++ spec.bytes_of (spec.adds_neighbors size wide ones target from)
+    }
+{
+    keep_pattern(out, wide, ones, 17, from);
+    high_bits(out, size, 16, from);
+    keep_pattern(out, wide, ones, 16, 16);
+    three(out, 0b10001011000, 17, 0, 16, target);
+}
+
+// ## Floats
+
+fn float_two(out: &mut Vec<u8>, precision: Precision, middle: u8, target: u8, left: u8, right: u8)
+    requires { (middle < 64) × (target < 32) × (left < 32) × (right < 32) }
+    ensures {
+        out.new ≡ out.old ++ spec.bytes_of (spec.float_two precision middle target left right ∷ [])
+    }
+{
+    let operation = match precision {
+        Precision::Single => 0b00011110001,
+        Precision::Double => 0b00011110011,
+    };
+    three(out, operation, right, middle, left, target);
+}
+
+fn float_one(out: &mut Vec<u8>, precision: Precision, operation: u8, target: u8, from: u8)
+    requires { (operation < 64) × (target < 32) × (from < 32) }
+    ensures {
+        out.new ≡ out.old ++ spec.bytes_of (spec.float_one precision operation target from ∷ [])
+    }
+{
+    // The highest five bits of `operation` are where `float_two` has a register.
+    float_two(out, precision, operation % 2 * 32 + 16, target, from, operation / 2);
+}
+
+fn whole_word(rounding: Rounding) -> u8
+    ensures value { result ≡ spec.whole_word rounding }
+    ensures range { result < 64 }
+{
+    match rounding {
+        Rounding::TiesEven => 0b001000,
+        Rounding::TowardPositive => 0b001001,
+        Rounding::TowardNegative => 0b001010,
+        Rounding::TowardZero => 0b001011,
+    }
+}
+
+fn float(out: &mut Vec<u8>, op: FloatOp, precision: Precision, x: Xmm, y: Xmm)
+    ensures {
+        out.new ≡ out.old ++ spec.encode_a64 (types.instruction-Instruction.Float op precision x y)
+    }
+{
+    let x = xmm_number(x);
+    let y = xmm_number(y);
+
+    match op {
+        FloatOp::Add => float_two(out, precision, 0b001010, x, x, y),
+        FloatOp::Sub => float_two(out, precision, 0b001110, x, x, y),
+        FloatOp::Mul => float_two(out, precision, 0b000010, x, x, y),
+        FloatOp::Div => float_two(out, precision, 0b000110, x, x, y),
+        FloatOp::Sqrt => float_one(out, precision, 0b000011, x, y),
+        FloatOp::Round(rounding) => float_one(out, precision, whole_word(rounding), x, y),
+    }
+}
+
+fn float_to_float(out: &mut Vec<u8>, precision: Precision, target: u8, from: u8)
+    requires { (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.float_to_float precision target from ∷ []) }
+{
+    match precision {
+        Precision::Single => float_one(out, Precision::Double, 0b000100, target, from),
+        Precision::Double => float_one(out, Precision::Single, 0b000101, target, from),
+    }
+}
+
+fn mul_add(out: &mut Vec<u8>, precision: Precision, target: u8, left: u8, right: u8, sum: u8)
+    requires { (target < 32) × (left < 32) × (right < 32) × (sum < 32) }
+    ensures {
+        out.new ≡ out.old ++ spec.bytes_of (spec.fmadd precision target left right sum ∷ [])
+    }
+{
+    let operation = match precision {
+        Precision::Single => 0b00011111000,
+        Precision::Double => 0b00011111010,
+    };
+    three(out, operation, right, sum, left, target);
+}
+
+fn from_float(out: &mut Vec<u8>, precision: Precision, target: u8, from: u8)
+    requires { (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.from_float precision target from ∷ []) }
+{
+    match precision {
+        Precision::Single => one(out, 0b0001111000100110000000, from, target),
+        Precision::Double => one(out, 0b1001111001100110000000, from, target),
+    }
+}
+
+fn int_to_float(out: &mut Vec<u8>, precision: Precision, target: u8, from: u8)
+    requires { (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.int_to_float precision target from ∷ []) }
+{
+    match precision {
+        Precision::Single => one(out, 0b1001111000100010000000, from, target),
+        Precision::Double => one(out, 0b1001111001100010000000, from, target),
+    }
+}
+
+fn truncate(out: &mut Vec<u8>, precision: Precision, target: u8, from: u8)
+    requires { (target < 32) × (from < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.truncates precision target from) }
+{
+    let (bits, at, infinity, operation) = match precision {
+        Precision::Single => (31, 1, 0x7F80, 0b1001111000111000000000),
+        Precision::Double => (63, 3, 0x7FF0, 0b1001111001111000000000),
+    };
+    from_float(out, precision, 16, from);
+    low_bits(out, 0b1101001101, bits, 16, 16);
+    move_part(out, 0b110100101, 17, at, infinity);
+    three(out, 0b11001011000, 16, 0, 17, 17);
+    high_bits(out, 63, 17, 17);
+    one(out, operation, from, target);
+    three(out, 0b10001011000, 17, 63, target, target);
+    one(out, 0b1001000100 * 4096 + 1, target, 16);
+    three(out, 0b10001010001, target, 0, 16, 16);
+    three(out, 0b10001011010, 16, 63, target, target);
+}
+
+fn ucomis(out: &mut Vec<u8>, precision: Precision, left: u8, right: u8)
+    requires { (left < 32) × (right < 32) }
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.compares_floats precision left right) }
+{
+    float_two(out, precision, 0b001000, 0, left, right);
+    float_two(out, precision, 0b011101, 5, left, right);
+}
+
+// ## Control
+
+/// The four words before a distance, which jump by it.
+fn jump_ahead(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ spec.bytes_of spec.jump_rows }
+{
+    four_bytes(out, 0x9800_0090);
+    four_bytes(out, 0x1000_0091);
+    three(out, 0b10001011000, 17, 0, 16, 16);
+    br(out, 16);
+}
+
+/// Writes the words of a relative instruction that come before its distance.
+pub fn relative_opcode(out: &mut Vec<u8>, op: RelativeOp)
+    ensures { out.new ≡ out.old ++ spec.relative_opcode_a64 op }
+{
+    match op {
+        RelativeOp::Jump => jump_ahead(out),
+        RelativeOp::JumpIf(condition) => {
+            four_bytes(out, 0x5400_00C0 + opposite_word(condition) as u32);
+            jump_ahead(out);
+        }
+        RelativeOp::Call => {
+            four_bytes(out, 0x9800_00D0);
+            four_bytes(out, 0x1000_00D1);
+            three(out, 0b10001011000, 17, 0, 16, 16);
+            push_17(out);
+            br(out, 16);
+        }
+        RelativeOp::LoadAddress(r) => {
+            four_bytes(out, 0x9800_0090);
+            four_bytes(out, 0x1000_0091);
+            three(out, 0b10001011000, 17, 0, 16, number(r));
+            four_bytes(out, 0x1400_0002);
+        }
+    }
+}
+
+fn push_17(out: &mut Vec<u8>)
+    ensures {
+        out.new
+          ≡ out.old
+            ++ spec.bytes_of (spec.sub_8 4 4 ∷ spec.at_near 0 types.instruction-Width.Bits64 17 4 0 ∷ [])
+    }
+{
+    sub_8(out, RSP, RSP);
+    at_near(out, 0, Bits64, 17, RSP, 0);
+}
+
+fn syscall(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ spec.encode_a64 types.instruction-Instruction.Syscall }
+{
+    to_linux(out);
+    four_bytes(out, 0xD400_0001);
+    from_linux(out);
+}
+
+fn to_linux(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.moves spec.to_linux) }
+{
+    mov(out, 19, 3);
+    mov(out, 20, 4);
+    mov(out, 21, 5);
+    mov(out, 22, 8);
+    mov(out, 8, 0);
+    mov(out, 0, 7);
+    mov(out, 1, 6);
+    mov(out, 3, 10);
+    mov(out, 4, 22);
+    mov(out, 5, 9);
+}
+
+fn from_linux(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ spec.bytes_of (spec.moves spec.from_linux) }
+{
+    mov(out, 3, 19);
+    mov(out, 4, 20);
+    mov(out, 5, 21);
+    mov(out, 8, 22);
+}
