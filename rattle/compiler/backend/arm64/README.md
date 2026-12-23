@@ -8,6 +8,7 @@ This folder has both statements for AArch64 Linux. No file here names a program,
 
 | Part | What it proves |
 |---|---|
+| `floats/` | The float arithmetic of the AArch64 model is that of `RattleIeee`. |
 | `chip/` | `follows_a64 : Follows a64_chip a64`. Each virtual instruction with a spelling does its work on the AArch64 model. |
 | `linux/` | The runtime's theorem for AArch64 Linux: the start, the system calls and the traps. |
 | [`linux/src/Executable.antt`](linux/src/Executable.antt) | The meaning of an AArch64 executable that has a claim |
@@ -28,11 +29,29 @@ The claim, the program proof and the MIR are the same for both processors. The M
 
 [`Arm64.antt`](../x86/assembler/specs/Arm64.antt) has one table, from each virtual instruction to its AArch64 words. The table has no words for these instructions:
 
-- `Popcnt`, `Idiv`, `Rorx` and `Div`. `DivWord` divides a number of one word, and it has words.
-- The arithmetic, comparisons and conversions of floats. The moves between integer and float registers have words.
-- The instructions on wide values, which the backend uses for vectors.
+- `Idiv`, `Rorx` and `Div`. `DivWord` divides a number of one word, and it has words.
+- The instructions on wide values: `LoadWide`, `StoreWide`, `EqualWide`, `SignsWide`, `SpreadWide` and `ClearHighHalves`.
 
-The backend does not compile a function that needs one of them. That function overflows when the program calls it, and the theorem permits this. `assemble.sh` lists these functions in the file `stubs`.
+The small backend emits none of these. It compiles an operation on a vector as one operation for each element.
+
+The small backend does not compile every operation of the MIR. For example, it has no code for a square root on either processor. A function that needs such an operation overflows when the program calls it, and the theorem permits this. `assemble.sh` lists these functions in the file `stubs`.
+
+## Floats
+
+`floats/` proves that the float arithmetic of the AArch64 model is the arithmetic of `RattleIeee`. `chip/src/Floats.antt`, `Maths.antt` and `Truncation.antt` use this proof for the instructions.
+
+| Virtual instruction | AArch64 words |
+|---|---|
+| `Float` | `fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `frintn`, `frintp`, `frintm` or `frintz` |
+| `MulAdd` | `fmadd`, with one rounding |
+| `Ucomis` | `fcmp`, then `fccmp` |
+| `FloatToFloat` | `fcvt` |
+| `IntToFloat` | `scvtf` |
+| `FloatToInt` | `fcvtzs` and nine more words |
+
+- After `Ucomis`, only the unsigned conditions and the parity conditions have a meaning. This is true on both processors.
+- x86-64 gives 2^63 for a NaN and for a number that does not fit. `fcvtzs` gives other numbers, and the nine words correct them.
+- The virtual machine permits any NaN as a NaN result, because the two processors give different ones.
 
 ## Add one more instruction
 
@@ -44,7 +63,7 @@ The backend does not compile a function that needs one of them. That function ov
 
 AArch64 sets its carry after a subtraction when x86-64 clears it. `HasFlags` in `chip/src/Chip.antt` keeps the AArch64 rule, so `Add` inverts its carry with two more instructions.
 
-The spellings are simple and not yet short. For example, `ShiftImm` puts its count in `x16` first. A shorter spelling changes only its own proof.
+The spellings are simple and not yet short. For example, `ShiftImm` puts its count in `x16` first. `Popcnt` takes 24 words, because the AArch64 model has no `cnt`. A shorter spelling changes only its own proof.
 
 ## Register use
 
