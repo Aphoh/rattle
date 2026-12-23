@@ -1,0 +1,243 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The AArch64 model multiplies and divides as `RattleIeee` does.
+
+from A64Floats.Differences use diff, diff_diff, diff_minus
+from A64Floats.Formats use shape
+from A64Floats.Operands use Is, Reads, a_nan, a_number, a_zero, an_infinity
+from A64Floats.Results use Is-binary, Is-infinity, Is-rounded, Is-zero, Word, is_default, word
+from A64Floats.Rounding use roundDyadic-encoded
+from A64Floats.Shifted use exactly, of_quotient
+use AArch64.Float.{FpFormat-packZero, RNE, UnpackedFp, fpDiv, fpDivUnpacked, fpFinite, fpInf, fpMul, fpMulUnpacked, fpNan, fpZero, natShl, roundDyadic}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Arithmetic use div, mul
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Float use Float, Format, binary32, binary64, is_nan, is_sign_negative, low, prec
+from RattleX86Floats.Proofs.Exact use nearest-div, nearest-mul, one_pos
+from RattleX86Floats.Proofs.Patterns use one-layout_of
+from RattleX86Floats.Proofs.Rounding use round_units-zero
+from RattleX86Floats.Values use Denotes, finites, infinities, one, round_units
+from RattleX86Words.Proofs.Equality use bne-Bool
+use X86.Arith.Ieee as Model
+from X86.Arith.Ieee use finite
+from X86.Base.Bits use msb, toNat
+from X86.Init use eqBool, ◌!=◌, ◌+◌ as ◌⊕◌, ◌-◌ as ◌⊖◌
+from X86.Std.Int use Int, addInt, subInt
+from X86.Std.Nat use eqNat
+from native.Bits use two-pow-pos
+from native.Bool use eqb
+from native.Nat use le-div_iff_mul-le, mul-le-mul_left, mul-le-mul_right, mul-pos, pow-add
+from std.Bool use Bool, false, false≢true, true, true≢false, ◌||◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Signs
+
+pub value_sign : {f : Format} {s : Bool} {count : ℕ} {x : Float}
+    → Denotes f (finite s count) x
+    → is_sign_negative x ≡ s
+value_sign (finites _ _ _ _ _ _) = refl
+
+-- The sign that an operand is read with.
+abbrev sign_in : UnpackedFp → Bool
+sign_in (fpNan _) = false
+sign_in (fpInf s) = s
+sign_in (fpZero s) = s
+sign_in (fpFinite s _ _) = s
+
+signs_in : {f : Format} (a b : Word f) {ua ub : UnpackedFp} {x y : Float}
+    → Reads f ua x
+    → Reads f ub y
+    → is_nan x ≡ false
+    → is_nan y ≡ false
+    → (msb a ≡ is_sign_negative x) × (msb b ≡ is_sign_negative y)
+    → (msb a != msb b) ≡ (sign_in ua != sign_in ub)
+signs_in a b first second nan_a nan_b (sign_a, sign_b) =
+    rw (sign_a, sign_b, of first nan_a, of second nan_b) refl
+  where
+    of : {f : Format} {u : UnpackedFp} {x : Float}
+        → Reads f u x
+        → is_nan x ≡ false
+        → is_sign_negative x ≡ sign_in u
+    of (a_nan _ _ _ _) never = absurd (true≢false never)
+    of (an_infinity _) _ = refl
+    of (a_zero _ _ value) _ = value_sign value
+    of (a_number _ _ _ _ _ _ value) _ = value_sign value
+
+nonzero : (m i : ℕ) → 0 < m → eqb (m * 2 ^ i) 0 ≡ false
+nonzero m i some = grind_qf only (mul-pos some (two-pow-pos i))
+
+other_way : (s t : Bool) → (s != t) ≡ (t != s)
+other_way false false = refl
+other_way false true = refl
+other_way true false = refl
+other_way true true = refl
+
+pub nothing : (f : Format) (s : Bool) {count : ℕ} (d : ℕ)
+    → 0 < d
+    → count ≡ 0
+    → Is f (toNat (word f (FpFormat-packZero (shape f) s))) (round_units f s count d)
+nothing f s d positive is_zero = rw (is_zero, round_units-zero f s d positive) (Is-zero f s)
+
+-- The shared proofs say what the operation gives, as an exact result that is rounded once.
+pub given : (f : Format) {n : ℕ} {x y : Float} → x ≡ y → Is f n x → Is f n y
+given f {n} same = subst (Is f n) same
+
+-- ## The product of two numbers
+
+product_rounds : (f : Format) (sign : Bool) (m i n j : ℕ)
+    → (roundDyadic (shape f) RNE sign (m * n) (diff i (low f) ⊕ diff j (low f)) false).0
+      ≡ to_bits f (round_units f sign (m * 2 ^ i * (n * 2 ^ j)) (one f))
+product_rounds f sign m i n j =
+    let l = low f in
+    let sum : diff i l ⊕ diff j l ≡ diff (i + j) (l + l) = grind_qf in
+    let powers : 2 ^ i * 2 ^ j * 2 ^ (l + l) ≡ one f * 2 ^ (i + j + l) =
+      omega only (ap (◌* 2 ^ (l + l)) (pow-add 2 i j), ap (2 ^ (i + j) *◌) (pow-add 2 l l),
+        ap (2 ^ l *◌) (pow-add 2 (i + j) l)) in
+    rw sum (
+      roundDyadic-encoded f sign (m * n) (i + j) (l + l) (m * 2 ^ i * (n * 2 ^ j)) (one f) false
+        (one_pos f) (exactly (omega only (ap (m * n *◌) powers)))
+        λ never. absurd (false≢true never))
+
+multiplied : (f : Format) (a b : Word f) (ua ub : UnpackedFp) (x y : Float)
+    → Reads f ua x
+    → Reads f ub y
+    → is_nan x ≡ false
+    → is_nan y ≡ false
+    → (msb a ≡ is_sign_negative x) × (msb b ≡ is_sign_negative y)
+    → Is f (toNat (fpMulUnpacked (shape f) RNE (msb a != msb b) ua ub).0) (mul f x y)
+unfolding fpMulUnpacked Model.mul
+multiplied f a b _ _ _ _ first second nan_a nan_b signs =
+    rw (signs_in a b first second nan_a nan_b signs) (go first second nan_a nan_b)
+  where
+    go : {ua ub : UnpackedFp} {x y : Float}
+        → Reads f ua x
+        → Reads f ub y
+        → is_nan x ≡ false
+        → is_nan y ≡ false
+        → Is f (toNat (fpMulUnpacked (shape f) RNE (sign_in ua != sign_in ub) ua ub).0) (mul f x y)
+    go (a_nan _ _ _ _) _ never _ = absurd (true≢false never)
+    go _ (a_nan _ _ _ _) _ never = absurd (true≢false never)
+    go (an_infinity s) (an_infinity t) _ _ =
+        given f (nearest-mul {format = f} (infinities s) (infinities t)) (Is-infinity f (s != t))
+    go (an_infinity s) (a_zero t _ v) _ _ = given f (nearest-mul (infinities s) v) (is_default f)
+    go (an_infinity s) (a_number t n j _ some _ v) _ _ =
+        given f (nearest-mul (infinities s) v) (rw (nonzero n j some) (Is-infinity f (s != t)))
+    go (a_zero s _ u) (an_infinity t) _ _ = given f (nearest-mul u (infinities t)) (is_default f)
+    go (a_number s m i _ some _ u) (an_infinity t) _ _ =
+        given f (nearest-mul u (infinities t))
+          (rw (nonzero m i some, other_way t s) (Is-infinity f (s != t)))
+    go (a_zero s _ u) (a_zero t _ v) _ _ =
+        given f (nearest-mul u v)
+          (rw (one-layout_of f) (nothing f (s != t) (one f) (one_pos f) omega))
+    go (a_zero s _ u) (a_number t n j _ _ _ v) _ _ =
+        given f (nearest-mul u v)
+          (rw (one-layout_of f) (nothing f (s != t) (one f) (one_pos f) omega))
+    go (a_number s m i _ _ _ u) (a_zero t _ v) _ _ =
+        given f (nearest-mul u v)
+          (rw (one-layout_of f) (nothing f (s != t) (one f) (one_pos f) omega))
+    go (a_number s m i _ _ _ u) (a_number t n j _ _ _ v) _ _ =
+        given f (nearest-mul u v)
+          (rw (one-layout_of f) (Is-rounded refl (product_rounds f (s != t) m i n j)))
+
+-- The product, for any two words.
+pub Is-product : (f : Format) (a b : Word f)
+    → Is f (toNat (fpMul (shape f) RNE a b).0) (mul f (of_bits f (toNat a)) (of_bits f (toNat b)))
+unfolding fpMul
+Is-product f a b =
+    Is-binary f (mul f) a b (fpMulUnpacked (shape f) RNE (msb a != msb b)) nan_spreads
+      λ ua ub x y first second nan_a nan_b _ _ signs _.
+        multiplied f a b ua ub x y first second nan_a nan_b signs
+  where
+    nan_spreads : (x y : Float) → (is_nan x || is_nan y) ≡ true → is_nan (mul f x y) ≡ true
+    nan_spreads x y is = grind_qf only is
+
+-- ## The quotient of two numbers
+
+quotient_rounds : (f : Format) (sign : Bool) (m i n j : ℕ)
+    → 0 < m
+    → 0 < n
+    → n < 2 ^ prec f
+    → let shift = 2 * (shape f).fracBits + 4 in
+      (roundDyadic
+        (shape f)
+        RNE sign
+        (m * 2 ^ shift / n)
+        (diff i (low f) ⊖ diff j (low f) ⊖ Int.ofNat shift)
+        (m * 2 ^ shift % n != 0)).0
+      ≡ to_bits f (round_units f sign (m * 2 ^ i * one f) (n * 2 ^ j))
+quotient_rounds f sign m i n j m_some n_some n_short =
+    let l = low f in
+    let shift = 2 * (shape f).fracBits + 4 in
+    let up = i + l + l in
+    let down = l + j + shift in
+    let powers : 2 ^ i * 2 ^ l * 2 ^ down ≡ 2 ^ shift * (2 ^ j * 2 ^ up) =
+      ap (◌* 2 ^ down) (sym (pow-add 2 i l))
+      ∙ sym (pow-add 2 (i + l) down)
+      ∙ ap (2 ^◌) omega
+      ∙ pow-add 2 shift (j + up)
+      ∙ ap (2 ^ shift *◌) (pow-add 2 j up) in
+    let long : 2 ^ prec f ≤ m * 2 ^ shift / n = (le-div_iff_mul-le n_some).1 (
+      omega only
+        (mul-le-mul_left (2 ^ prec f) n_short, enough f, mul-le-mul_right (2 ^ shift) m_some)) in
+    rw (diff_diff, diff_minus)
+      (roundDyadic-encoded f sign (m * 2 ^ shift / n) (i + l) down (m * 2 ^ i * one f) (n * 2 ^ j)
+        (m * 2 ^ shift % n != 0) (mul-pos n_some (two-pow-pos j))
+        (of_quotient _ _ (2 ^ down) (m * 2 ^ shift) n
+          (mul-pos (mul-pos n_some (two-pow-pos j)) (two-pow-pos up)) n_some
+          (omega only (ap (m * n *◌) powers)))
+        λ _. long)
+  where
+    enough : (f : Format) → 2 ^ prec f * 2 ^ prec f ≤ 2 ^ (2 * (shape f).fracBits + 4)
+    enough binary32 = omega
+    enough binary64 = omega
+
+divided : (f : Format) (a b : Word f) (ua ub : UnpackedFp) (x y : Float)
+    → Reads f ua x
+    → Reads f ub y
+    → is_nan x ≡ false
+    → is_nan y ≡ false
+    → (msb a ≡ is_sign_negative x) × (msb b ≡ is_sign_negative y)
+    → Is f (toNat (fpDivUnpacked (shape f) RNE (msb a != msb b) ua ub).0) (div f x y)
+unfolding fpDivUnpacked Model.div natShl
+divided f a b _ _ _ _ first second nan_a nan_b signs =
+    rw (signs_in a b first second nan_a nan_b signs) (go first second nan_a nan_b)
+  where
+    go : {ua ub : UnpackedFp} {x y : Float}
+        → Reads f ua x
+        → Reads f ub y
+        → is_nan x ≡ false
+        → is_nan y ≡ false
+        → Is f (toNat (fpDivUnpacked (shape f) RNE (sign_in ua != sign_in ub) ua ub).0) (div f x y)
+    go (a_nan _ _ _ _) _ never _ = absurd (true≢false never)
+    go _ (a_nan _ _ _ _) _ never = absurd (true≢false never)
+    go (an_infinity s) (an_infinity t) _ _ = is_default f
+    go (an_infinity s) (a_zero t _ v) _ _ =
+        given f (nearest-div (infinities s) v) (Is-infinity f (s != t))
+    go (an_infinity s) (a_number t n j _ _ _ v) _ _ =
+        given f (nearest-div (infinities s) v) (Is-infinity f (s != t))
+    go (a_zero s _ u) (an_infinity t) _ _ =
+        given f (nearest-div u (infinities t)) (nothing f (s != t) 1 omega refl)
+    go (a_number s _ _ _ _ _ u) (an_infinity t) _ _ =
+        given f (nearest-div u (infinities t)) (nothing f (s != t) 1 omega refl)
+    go (a_zero s _ u) (a_zero t _ v) _ _ = given f (nearest-div u v) (is_default f)
+    go (a_number s m i _ some _ u) (a_zero t _ v) _ _ =
+        given f (nearest-div u v) (rw (nonzero m i some) (Is-infinity f (s != t)))
+    go (a_zero s _ u) (a_number t n j _ some _ v) _ _ = given f (nearest-div u v) (
+        rw (nonzero n j some) (nothing f (s != t) (n * 2 ^ j) (mul-pos some (two-pow-pos j)) omega))
+    go (a_number s m i _ m_some _ u) (a_number t n j _ n_some n_short v) _ _ =
+        given f (nearest-div u v) (
+          rw (nonzero n j n_some, one-layout_of f)
+            (Is-rounded refl (quotient_rounds f (s != t) m i n j m_some n_some n_short)))
+
+-- The quotient, for any two words.
+pub Is-quotient : (f : Format) (a b : Word f)
+    → Is f (toNat (fpDiv (shape f) RNE a b).0) (div f (of_bits f (toNat a)) (of_bits f (toNat b)))
+unfolding fpDiv
+Is-quotient f a b =
+    Is-binary f (div f) a b (fpDivUnpacked (shape f) RNE (msb a != msb b)) nan_spreads
+      λ ua ub x y first second nan_a nan_b _ _ signs _.
+        divided f a b ua ub x y first second nan_a nan_b signs
+  where
+    nan_spreads : (x y : Float) → (is_nan x || is_nan y) ≡ true → is_nan (div f x y) ≡ true
+    nan_spreads x y is = grind_qf only is

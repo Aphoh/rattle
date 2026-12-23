@@ -1,0 +1,441 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The AArch64 model brings two numbers to one exponent, and adds or subtracts their significands. If
+-- one number is far below the other, it keeps only whether anything was left of it.
+
+from A64Floats.Differences use diff, diff_blt, diff_diff, diff_minus, diff_up
+from A64Floats.Formats use shape
+from A64Floats.Operands use Is, Reads, a_nan, a_number, a_zero, an_infinity
+from A64Floats.Products use given, nothing
+from A64Floats.Results use Is-binary, Is-operand, Is-rounded, Word, is_default, word
+from A64Floats.Rounding use roundDyadic-encoded, zero_pattern
+from A64Floats.Shifted use
+    Within, above, at_least, at_most, exactly, is_above, is_exact, of_quotient
+use AArch64.Float.{FpFormat, FpFormat-packZero, RNE, RTN, UnpackedFp, addFiniteDyadic, eqFpRoundMode, fpAdd, fpAddUnpacked, fpNeg, fpSub, natShl, natShr, roundDyadic}
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Arithmetic use add, sub
+from RattleIeee.Bits use hid, of_bits, of_fields, to_bits
+from RattleIeee.Float use Float, Format, binary32, binary64, is_nan, low, neg, prec
+from RattleIeee.Round use odd
+from RattleLists.Cases use by_test
+from RattleX86Floats.Proofs.Exact use add-finite, nearest-add, sum_sign, sum_size
+from RattleX86Floats.Proofs.Rounding use round_units-zero
+from RattleX86Floats.Values use finites, nearest_float, round_units
+from RattleX86Words.Proofs.Equality use beq-Bool
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt, toNat-xor
+use X86.Arith.Ieee as Model
+from X86.Base.Bits use Bits, ofNat, toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Init use eqBool, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌-◌ as ◌⊖◌, ◌==◌
+from X86.Std.BitVec use toNat_lt
+use X86.Std.Int
+from X86.Std.Int use Int, blt, subInt
+from X86.Std.Nat use eqNat
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_xor-div-two-pow, bit_xor-mod-two-pow, bit_xor-zero, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.Nat use
+    div-eq_of_lt, div-le_self, le_of_mul-le-mul_right, lt_of_mul-lt-mul_right, mod-eq_of_lt, mul-le-mul_right, mul-lt-mul_of_pos_right, mul-pos, mul-sub, one-mul, pow-add
+from std.Bool use Bool, beq, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Once the exponents are equal
+
+-- The model's own text.
+abbrev combined : FpFormat → (s t : Bool) (m k : ℕ) (e : Int) (sticky : Bool) → ℕ × Bits 32
+combined fmt s t m k e sticky =
+    if s == t then roundDyadic fmt RNE s (m + k) e sticky
+    else if ! sticky
+    then if m == k then (FpFormat-packZero fmt (RNE == RTN), 0 # 32)
+      else if k <ᵇ m then roundDyadic fmt RNE s (m - k) e false
+      else roundDyadic fmt RNE t (k - m) e false
+    else roundDyadic fmt RNE s (m - k - 1) e true
+
+no_difference : (f : Format) (d : ℕ)
+    → 0 < d
+    → (s : Bool) (count : ℕ) → count ≡ 0
+    → FpFormat-packZero (shape f) (RNE == RTN) ≡ to_bits f (round_units f (s && false) count d)
+unfolding eqFpRoundMode
+no_difference f d positive s count is_zero =
+    rw (is_zero, no_sign s, round_units-zero f false d positive) (zero_pattern f false)
+  where
+    no_sign : (s : Bool) → (s && false) ≡ false
+    no_sign false = refl
+    no_sign true = refl
+
+mod _ (f : Format) (s t : Bool) (m k p n u v d : ℕ) (sticky : Bool) (positive : 0 < d)
+    (first : Within u (d * 2 ^ (p + low f)) m (2 ^ n) false)
+    (second : Within v (d * 2 ^ (p + low f)) k (2 ^ n) sticky)
+    (apart : sticky ≡ true → 2 ^ prec f + k + 1 ≤ m) where
+  abbrev unit : ℕ
+  unit = d * 2 ^ (p + low f)
+
+  unit_positive : 0 < unit
+  unit_positive = mul-pos positive (two-pow-pos (p + low f))
+
+  abbrev scale : ℕ
+  scale = 2 ^ n
+
+  exact : u * scale ≡ m * unit
+  exact = is_exact first refl
+
+  added : (more : Bool) → sticky ≡ more → Within (u + v) unit (m + k) scale more
+  added false is = exactly (omega only (exact, is_exact second is))
+  added true is =
+      above (omega only (exact, is_above second is))
+        (omega only (exact, at_most unit_positive second))
+
+  is_less : k < m → v < u
+  is_less below =
+      lt_of_mul-lt-mul_right scale
+        (omega only (exact, at_most unit_positive second, mul-le-mul_right unit below))
+
+  subtracted : sticky ≡ false → Within (u - v) unit (m - k) scale false
+  subtracted is =
+      exactly (omega only (exact, is_exact second is, mul-sub scale u v, mul-sub unit m k))
+
+  turned : sticky ≡ false → Within (v - u) unit (k - m) scale false
+  turned is = exactly (omega only (exact, is_exact second is, mul-sub scale v u, mul-sub unit k m))
+
+  subtracted_more : sticky ≡ true → Within (u - v) unit (m - k - 1) scale true
+  subtracted_more is =
+      let whole : m ≡ m - k - 1 + k + 1 = omega only (apart is) in
+      let parts : m * unit ≡ (m - k - 1) * unit + k * unit + unit =
+        omega only (ap (◌* unit) whole) in
+      let upper : v * scale < k * unit + unit = omega only (at_most unit_positive second) in
+      let lower : k * unit < v * scale = is_above second is in
+      let split : (u - v) * scale ≡ u * scale - v * scale = omega only (mul-sub scale u v) in
+      above (omega only (exact, parts, upper, split))
+        (omega only (exact, parts, lower, upper, split))
+
+  rounds : (sign : Bool) (a sig : ℕ) (more : Bool)
+      → Within a unit sig scale more
+      → (more ≡ true → 2 ^ prec f ≤ sig)
+      → (roundDyadic (shape f) RNE sign sig (diff p n) more).0 ≡ to_bits f (round_units f sign a d)
+  rounds sign a sig more = roundDyadic-encoded f sign sig p n a d more positive
+
+  equal_ : sticky ≡ false → m ≡ k → u ≡ v
+  equal_ is same =
+      let equal : u * scale ≡ v * scale =
+        omega only (exact, is_exact second is, ap (◌* unit) same) in
+      let below : u ≤ v = le_of_mul-le-mul_right (omega only equal) (two-pow-pos n) in
+      let above_ : v ≤ u = le_of_mul-le-mul_right (omega only equal) (two-pow-pos n) in
+      omega only (below, above_)
+
+  signs : s ≡ (s && true)
+  signs = grind_qf
+
+  combined_rounds :
+      (combined (shape f) s t m k (diff p n) sticky).0
+      ≡ to_bits f (round_units f (sum_sign s u t v) (sum_size s u t v) d)
+  combined_rounds =
+      by_test (beq s t)
+        (λ alike.
+          rw (beq-Bool s t, alike)
+            (rounds s (u + v) (m + k) sticky (added sticky refl) λ is. omega only (apart is)))
+        λ opposed.
+          by_test sticky
+            (λ is.
+              let less = is_less (omega only (apart is)) in
+              let not_less : ltb u v ≡ false = grind_qf only less in
+              let greater : ltb v u ≡ true = grind_qf only less in
+              rw (beq-Bool s t, opposed, is, not_less, greater, ← signs)
+                (rounds s (u - v) (m - k - 1) true (subtracted_more is) λ _. omega only (apart is)))
+            λ is.
+              by_test (eqb m k)
+                (λ same.
+                  let equal : u ≡ v = equal_ is (grind_qf only same) in
+                  let not_less : ltb u v ≡ false = grind_qf only equal in
+                  let not_greater : ltb v u ≡ false = grind_qf only equal in
+                  rw (beq-Bool s t, opposed, is, same, not_less, not_greater)
+                    (no_difference f d positive s (u - v) (omega only equal)))
+                λ differs.
+                  by_test (ltb k m)
+                    (λ below.
+                      let less = is_less (grind_qf only below) in
+                      let not_less : ltb u v ≡ false = grind_qf only less in
+                      let greater : ltb v u ≡ true = grind_qf only less in
+                      rw (beq-Bool s t, opposed, is, differs, below, not_less, greater, ← signs)
+                        (rounds s (u - v) (m - k) false (subtracted is)
+                          λ never. absurd (false≢true never)))
+                    λ beyond.
+                      let fewer : m < k = grind_qf only (differs, beyond) in
+                      let less : u < v = lt_of_mul-lt-mul_right scale (
+                        omega only (exact, is_exact second is,
+                          mul-lt-mul_of_pos_right fewer unit_positive)) in
+                      let is_less_ : ltb u v ≡ true = grind_qf only less in
+                      rw (beq-Bool s t, opposed, is, differs, beyond, is_less_)
+                        (rounds t (v - u) (k - m) false (turned is)
+                          λ never. absurd (false≢true never))
+
+-- ## The alignment
+
+-- How far the model shifts the larger number, at most.
+abbrev reach : FpFormat → ℕ
+reach fmt = 2 * fmt.fracBits + 6
+
+-- The model's own text, for a first number whose exponent is not below the other's.
+abbrev aligned : FpFormat → (s : Bool) (m : ℕ) (e : Int) (t : Bool) (k : ℕ) (e' : Int) → ℕ × Bits 32
+aligned fmt s m e t k e' =
+    let gap = Int.toNat (e ⊖ e') in
+    let parts : ℕ × ℕ × Int × Bool =
+      if gap ≤ᵇ reach fmt
+      then (natShl m gap, k, e', false)
+      else let r = gap - reach fmt in
+        (natShl m (reach fmt), if 256 <ᵇ r then 0 else natShr k r, e ⊖ Int.ofNat (reach fmt),
+          if 256 <ᵇ r then k != 0 else bit_and k (natShl 1 r - 1) != 0) in
+    combined fmt s t parts.0 parts.1 parts.2 parts.3
+
+far_quotient : (k r : ℕ) → k < 2 ^ 256 → (if 256 <ᵇ r then 0 else k / 2 ^ r) ≡ k / 2 ^ r
+far_quotient k r short =
+    by_test (ltb 256 r)
+      (λ far.
+        let below : k < 2 ^ r = omega only (short, two-pow-le-two-pow 256 r (grind_qf only far)) in
+        rw (far, div-eq_of_lt below) refl)
+      λ near. rw near refl
+
+far_rest : (k r : ℕ)
+    → k < 2 ^ 256
+    → (if 256 <ᵇ r then k != 0 else bit_and k (1 * 2 ^ r - 1) != 0) ≡ not (eqb (k % 2 ^ r) 0)
+far_rest k r short =
+    by_test (ltb 256 r)
+      (λ far.
+        let below : k < 2 ^ r = omega only (short, two-pow-le-two-pow 256 r (grind_qf only far)) in
+        rw (far, mod-eq_of_lt below) refl)
+      λ near.
+        let digits : bit_and k (1 * 2 ^ r - 1) ≡ k % 2 ^ r =
+          ap (λ m. bit_and k (m - 1)) (one-mul (2 ^ r)) ∙ bit_and-two-pow-sub-one r k in
+        rw (near, digits) refl
+
+wide : (f : Format)
+    → (2 ^ (2 * prec f) ≤ 2 ^ 256) × (2 ^ prec f + 2 ^ (2 * prec f) + 1 ≤ 2 ^ reach (shape f))
+wide binary32 = omega
+wide binary64 = omega
+
+mod _ (f : Format) (s : Bool) (m p : ℕ) (t : Bool) (k q n u v d : ℕ) (positive : 0 < d)
+    (some : 0 < m) (short : k < 2 ^ (2 * prec f)) (first : u * 2 ^ n ≡ m * (d * 2 ^ (p + low f)))
+    (second : v * 2 ^ n ≡ k * (d * 2 ^ (q + low f))) (ordered : q ≤ p) where
+  aligned_rounds :
+      (aligned (shape f) s m (diff p n) t k (diff q n)).0
+      ≡ to_bits f (round_units f (sum_sign s u t v) (sum_size s u t v) d)
+  unfolding natShl natShr
+  aligned_rounds =
+      let far = reach (shape f) in
+      let gap : p + n - (n + q) ≡ p - q = omega only in
+      by_test (leb (p - q) far)
+        (λ near.
+          let powers : 2 ^ (p + low f) ≡ 2 ^ (p - q) * 2 ^ (q + low f) =
+            ap (2 ^◌) (omega only ordered) ∙ pow-add 2 (p - q) (q + low f) in
+          rw (diff_diff, diff_up, gap, near)
+            (combined_rounds f s t (m * 2 ^ (p - q)) k q n u v d false positive
+              (exactly (omega only (first, ap (λ x. m * d * x) powers))) (exactly second)
+              λ never. absurd (false≢true never)))
+        λ beyond.
+          let r = p - q - far in
+          let exponent : p + low f ≡ q + low f + (far + r) = grind_qf only (ordered, beyond) in
+          let powers : 2 ^ (n + far) * 2 ^ r ≡ 2 ^ n * 2 ^ (far + r) =
+            omega only (ap (◌* 2 ^ r) (pow-add 2 n far), ap (2 ^ n *◌) (pow-add 2 far r)) in
+          let same : 2 ^ (p + low f) ≡ 2 ^ (q + low f) * 2 ^ (far + r) =
+            ap (2 ^◌) exponent ∙ pow-add 2 (q + low f) (far + r) in
+          let small : k < 2 ^ 256 = omega only (short, (wide f).0) in
+          rw (diff_diff, diff_up, gap, beyond, far_quotient k r small, far_rest k r small,
+              diff_minus)
+            (combined_rounds f s t (m * 2 ^ far) (k / 2 ^ r) p (n + far) u v d _ positive
+              (exactly (omega only (ap (◌* 2 ^ far) first, ap (u *◌) (pow-add 2 n far))))
+              (of_quotient v (d * 2 ^ (p + low f)) (2 ^ (n + far)) k (2 ^ r)
+                (mul-pos positive (two-pow-pos (p + low f))) (two-pow-pos r)
+                (omega only
+                  (ap (v *◌) powers, ap (◌* 2 ^ (far + r)) second, ap (λ x. k * d * x) same)))
+              λ _.
+                omega only
+                  (short, (wide f).1, div-le_self k (2 ^ r), mul-le-mul_right (2 ^ far) some))
+
+-- ## Either order
+
+turned_sign : (s t : Bool) (u v : ℕ) → sum_sign t v s u ≡ sum_sign s u t v
+turned_sign s t u v = grind_qf
+
+turned_size : (s t : Bool) (u v : ℕ) → sum_size t v s u ≡ sum_size s u t v
+turned_size s t u v = grind_qf
+
+pub addFiniteDyadic-rounds : (f : Format) (s : Bool) (m p : ℕ) (t : Bool) (k q n u v d : ℕ)
+    → 0 < d
+    → 0 < m
+    → 0 < k
+    → m < 2 ^ (2 * prec f)
+    → k < 2 ^ (2 * prec f)
+    → u * 2 ^ n ≡ m * (d * 2 ^ (p + low f))
+    → v * 2 ^ n ≡ k * (d * 2 ^ (q + low f))
+    → (addFiniteDyadic (shape f) RNE s m (diff p n) t k (diff q n)).0
+      ≡ to_bits f (round_units f (sum_sign s u t v) (sum_size s u t v) d)
+unfolding addFiniteDyadic
+addFiniteDyadic-rounds f s m p t k q n u v d positive m_some k_some m_short k_short first second =
+    by_test (blt (diff p n) (diff q n))
+      (λ below.
+        let ordered : p ≤ q = grind_qf only (diff_blt p n q n, below) in
+        rw (below, ← turned_sign s t u v, ← turned_size s t u v)
+          (aligned_rounds f t k q s m p n v u d positive k_some m_short second first ordered))
+      λ not_below.
+        let ordered : q ≤ p = grind_qf only (diff_blt p n q n, not_below) in
+        rw not_below
+          (aligned_rounds f s m p t k q n u v d positive m_some k_short first second ordered)
+
+-- ## One term
+
+mod _ (s t : Bool) {u : ℕ} (some : 0 < u) where
+  left_sign : sum_sign s u t 0 ≡ s
+  left_sign = grind_qf only some
+
+  left_size : sum_size s u t 0 ≡ u
+  left_size = grind_qf only some
+
+  right_sign : sum_sign s 0 t u ≡ t
+  right_sign = grind_qf only (some, beq_same s t)
+    where
+      beq_same : (s t : Bool) → beq s t ≡ true → s ≡ t
+      beq_same false false _ = refl
+      beq_same true true _ = refl
+      beq_same false true never = absurd (false≢true never)
+      beq_same true false never = absurd (false≢true never)
+
+  right_size : sum_size s 0 t u ≡ u
+  right_size = grind_qf only some
+
+-- ## The sum of two words
+
+two_zeros : (f : Format) (s t : Bool)
+    → Is f
+        (toNat (word f (FpFormat-packZero (shape f) (if s == t then s else RNE == RTN))))
+        (round_units f (sum_sign s 0 t 0) (sum_size s 0 t 0) 1)
+unfolding eqFpRoundMode
+two_zeros f false false = nothing f false 1 omega refl
+two_zeros f false true = nothing f false 1 omega refl
+two_zeros f true false = nothing f false 1 omega refl
+two_zeros f true true = nothing f true 1 omega refl
+
+added_words : (f : Format) (a b : Word f) (ua ub : UnpackedFp) (x y : Float)
+    → Reads f ua x
+    → Reads f ub y
+    → is_nan x ≡ false
+    → is_nan y ≡ false
+    → toNat a ≡ to_bits f x
+    → toNat b ≡ to_bits f y
+    → Is f (toNat (fpAddUnpacked (shape f) RNE a b ua ub).0) (add f x y)
+unfolding fpAddUnpacked Model.add
+added_words f a b _ _ _ _ (a_nan _ _ _ _) _ never _ _ _ = absurd (true≢false never)
+added_words f a b _ _ _ _ _ (a_nan _ _ _ _) _ never _ _ = absurd (true≢false never)
+added_words f a b _ _ _ _ (an_infinity s) (an_infinity t) _ _ bits_a _ =
+    by_test (beq s t) (λ alike. rw (beq-Bool s t, alike) bits_a)
+      λ opposed. rw (beq-Bool s t, opposed) (is_default f)
+added_words f a b _ _ _ _ (an_infinity s) (a_zero t _ (finites _ _ _ _ _ _)) _ _ bits_a _ = bits_a
+added_words f a b _ _ _ _ (an_infinity s) (a_number t _ _ _ _ _ (finites _ _ _ _ _ _)) _ _ bits_a
+      _ =
+    bits_a
+added_words f a b _ _ _ _ (a_zero _ _ (finites _ _ _ _ _ _)) (an_infinity _) _ _ _ bits_b = bits_b
+added_words f a b _ _ _ _ (a_number _ _ _ _ _ _ (finites _ _ _ _ _ _)) (an_infinity _) _ _ _
+      bits_b =
+    bits_b
+added_words f a b _ _ _ _ (a_zero s _ u) (a_zero t _ v) _ _ _ _ =
+    given f (sym (ap (nearest_float f) (add-finite s 0 t 0)) ∙ nearest-add u v) (two_zeros f s t)
+added_words f a b _ _ x _ (a_number s m i _ some _ u) (a_zero t _ v) _ _ bits_a _ =
+    let some_u = mul-pos some (two-pow-pos i) in
+    given f (sym (ap (nearest_float f) (add-finite s (m * 2 ^ i) t 0)) ∙ nearest-add u v)
+      (rw (left_sign s t some_u, left_size s t some_u) (Is-operand f a s (m * 2 ^ i) x u bits_a))
+added_words f a b _ _ _ y (a_zero s _ u) (a_number t k j _ some _ v) _ _ _ bits_b =
+    let some_v = mul-pos some (two-pow-pos j) in
+    given f (sym (ap (nearest_float f) (add-finite s 0 t (k * 2 ^ j))) ∙ nearest-add u v)
+      (rw (right_sign s t some_v, right_size s t some_v) (Is-operand f b t (k * 2 ^ j) y v bits_b))
+added_words f a b _ _ _ _ (a_number s m i _ m_some m_short u) (a_number t k j _ k_some k_short v) _
+      _ _ _ =
+    given f (sym (ap (nearest_float f) (add-finite s (m * 2 ^ i) t (k * 2 ^ j))) ∙ nearest-add u v)
+      (Is-rounded refl (
+        addFiniteDyadic-rounds f s m i t k j (low f) (m * 2 ^ i) (k * 2 ^ j) 1 omega m_some k_some
+          (longer m_short) (longer k_short) (omega only (ap (m *◌) (pow-add 2 i (low f))))
+          (omega only (ap (k *◌) (pow-add 2 j (low f))))))
+  where
+    longer : {n : ℕ} → n < 2 ^ prec f → n < 2 ^ (2 * prec f)
+    longer short = omega only (short, two-pow-le-two-pow (prec f) (2 * prec f) omega)
+
+nan_spreads : (f : Format) (x y : Float) → (is_nan x || is_nan y) ≡ true → is_nan (add f x y) ≡ true
+nan_spreads f x y is = grind_qf only is
+
+pub Is-sum : (f : Format) (a b : Word f)
+    → Is f (toNat (fpAdd (shape f) RNE a b).0) (add f (of_bits f (toNat a)) (of_bits f (toNat b)))
+unfolding fpAdd
+Is-sum f a b =
+    Is-binary f (add f) a b (fpAddUnpacked (shape f) RNE a b) (nan_spreads f)
+      λ ua ub x y first second nan_a nan_b bits_a bits_b _ _.
+        added_words f a b ua ub x y first second nan_a nan_b bits_a bits_b
+
+-- ## The difference
+
+negated_odd : (d : ℕ) (s : Bool) (q k l : ℕ) → odd d (not s) q k l ≡ neg (odd d s q k l)
+negated_odd _ _ zero _ _ = refl
+negated_odd _ _ (suc _) _ _ = refl
+
+negated_fields :
+    (f : Format) (s : Bool) (e t : ℕ) → of_fields f (not s) e t ≡ neg (of_fields f s e t)
+negated_fields f s zero t = negated_odd (prec f) s t 0 (low f)
+negated_fields f s (suc k) t = grind_qf only (negated_odd (prec f) s (hid f + t) k (low f))
+
+negated :
+    (f : Format) (x : Word f) → of_bits f (toNat (fpNeg (shape f) x)) ≡ neg (of_bits f (toNat x))
+unfolding fpNeg natShl
+negated binary32 x =
+    let n = toNat x in
+    let is : toNat (fpNeg (shape binary32) x) ≡ bit_xor n (2 ^ 31) =
+      toNat-xor x (ofNat 32 (1 * 2 ^ 31))
+      ∙ ap (bit_xor n) (toNat-ofNat_of_lt 32 (1 * 2 ^ 31) omega) in
+    let low_part : bit_xor n (2 ^ 31) % 2 ^ 31 ≡ n % 2 ^ 31 =
+      bit_xor-mod-two-pow 31 n (2 ^ 31) ∙ bit_xor-zero (n % 2 ^ 31) in
+    let fraction : bit_xor n (2 ^ 31) % 2 ^ 23 ≡ n % 2 ^ 23 = omega only low_part in
+    let sign : leb (2 ^ 31) (bit_xor n (2 ^ 31)) ≡ not (leb (2 ^ 31) n) =
+      let digit : bit_xor n (2 ^ 31) / 2 ^ 31 ≡ bit_xor (n / 2 ^ 31) 1 =
+        bit_xor-div-two-pow 31 n (2 ^ 31) in
+      let fits = toNat_lt x in
+      by_test (leb (2 ^ 31) n)
+        (λ above_.
+          let one : n / 2 ^ 31 ≡ 1 = grind_qf only (fits, above_) in
+          let none : bit_xor n (2 ^ 31) / 2 ^ 31 ≡ 0 = digit ∙ ap (λ d. bit_xor d 1) one in
+          rw above_ (grind_qf only none))
+        λ below.
+          let zero_ : n / 2 ^ 31 ≡ 0 = grind_qf only below in
+          let one : bit_xor n (2 ^ 31) / 2 ^ 31 ≡ 1 = digit ∙ ap (λ d. bit_xor d 1) zero_ in
+          rw below (grind_qf only one) in
+    rw (is, sign, low_part, fraction)
+      (negated_fields binary32 (leb (2 ^ 31) n) (n % 2 ^ 31 / 2 ^ 23) (n % 2 ^ 23))
+negated binary64 x =
+    let n = toNat x in
+    let is : toNat (fpNeg (shape binary64) x) ≡ bit_xor n (2 ^ 63) =
+      toNat-xor x (ofNat 64 (1 * 2 ^ 63))
+      ∙ ap (bit_xor n) (toNat-ofNat_of_lt 64 (1 * 2 ^ 63) omega) in
+    let low_part : bit_xor n (2 ^ 63) % 2 ^ 63 ≡ n % 2 ^ 63 =
+      bit_xor-mod-two-pow 63 n (2 ^ 63) ∙ bit_xor-zero (n % 2 ^ 63) in
+    let fraction : bit_xor n (2 ^ 63) % 2 ^ 52 ≡ n % 2 ^ 52 = omega only low_part in
+    let sign : leb (2 ^ 63) (bit_xor n (2 ^ 63)) ≡ not (leb (2 ^ 63) n) =
+      let digit : bit_xor n (2 ^ 63) / 2 ^ 63 ≡ bit_xor (n / 2 ^ 63) 1 =
+        bit_xor-div-two-pow 63 n (2 ^ 63) in
+      let fits = toNat_lt x in
+      by_test (leb (2 ^ 63) n)
+        (λ above_.
+          let one : n / 2 ^ 63 ≡ 1 = grind_qf only (fits, above_) in
+          let none : bit_xor n (2 ^ 63) / 2 ^ 63 ≡ 0 = digit ∙ ap (λ d. bit_xor d 1) one in
+          rw above_ (grind_qf only none))
+        λ below.
+          let zero_ : n / 2 ^ 63 ≡ 0 = grind_qf only below in
+          let one : bit_xor n (2 ^ 63) / 2 ^ 63 ≡ 1 = digit ∙ ap (λ d. bit_xor d 1) zero_ in
+          rw below (grind_qf only one) in
+    rw (is, sign, low_part, fraction)
+      (negated_fields binary64 (leb (2 ^ 63) n) (n % 2 ^ 63 / 2 ^ 52) (n % 2 ^ 52))
+
+pub Is-difference : (f : Format) (a b : Word f)
+    → Is f (toNat (fpSub (shape f) RNE a b).0) (sub f (of_bits f (toNat a)) (of_bits f (toNat b)))
+unfolding fpSub
+Is-difference f a b =
+    Is-binary f (sub f) a b (λ _ _. fpAdd (shape f) RNE a (fpNeg (shape f) b)) nan_spreads_
+      λ ua ub x y _ _ _ _ _ _ _ (same_a, same_b).
+        rw (← same_a, ← same_b) (rw (negated f b) at (Is-sum f a (fpNeg (shape f) b)))
+  where
+    nan_spreads_ : (x y : Float) → (is_nan x || is_nan y) ≡ true → is_nan (sub f x y) ≡ true
+    nan_spreads_ x y is = grind_qf only is
