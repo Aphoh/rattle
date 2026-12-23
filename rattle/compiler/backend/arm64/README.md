@@ -32,9 +32,20 @@ The claim, the program proof and the MIR are the same for both processors. The M
 - `Idiv`, `Rorx` and `Div`. `DivWord` divides a number of one word, and it has words.
 - The instructions on wide values: `LoadWide`, `StoreWide`, `EqualWide`, `SignsWide`, `SpreadWide` and `ClearHighHalves`.
 
-The small backend emits none of these. It compiles an operation on a vector as one operation for each element.
+The small backend emits none of these. The compiler's own generators emit all of them.
 
-The small backend does not compile every operation of the MIR. For example, it has no code for a square root on either processor. A function that needs such an operation overflows when the program calls it, and the theorem permits this. `assemble.sh` lists these functions in the file `stubs`.
+The small backend does not compile every operation of the MIR. It has the same limits on both processors:
+
+- It compiles an operation on a vector of integers as one operation for each element.
+- It has no code for arithmetic on a vector of floats.
+- It has no code for a square root, for `mul_add`, for rounding to a whole number, or for a float remainder.
+- It has no code for `as` between two float types, or from a float to an integer. `f64::from` has code.
+
+A function that needs such an operation overflows when the program calls it, and the theorem permits this. `assemble.sh` lists these functions in the file `stubs`.
+
+## The encoder in Rattle
+
+`encode_a64.rt` in the [assembler crate](../x86/assembler/src/encode_a64.rt) writes the words of `Arm64.antt` for each instruction. Its contract says that the bytes are equal to that table. The compiler does not call it yet.
 
 ## Floats
 
