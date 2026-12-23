@@ -28,7 +28,7 @@ for part in code backend proof; do
   if [ $part = proof ]; then
     rm "$new/src/Theorem/X64.antt"
     cp -Rp $here/proof/. "$new/src"
-    sed -i 's|^  "mounts": {$|&\n    "A64Chip": "../../../compiler/backend/arm64/chip",\n    "A64Linux": "../../../compiler/backend/arm64/linux",|' \
+    sed -i 's|^  "mounts": {$|&\n    "A64Chip": "../../../compiler/backend/arm64/chip",\n    "A64Floats": "../../../compiler/backend/arm64/floats",\n    "RattleFloats": "../../../logic/floats",\n    "RattleX86Arithmetic": "../../../compiler/backend/refinement/model/arithmetic",\n    "A64Linux": "../../../compiler/backend/arm64/linux",|' \
       "$new/antt-project.json"
   fi
   settle $part

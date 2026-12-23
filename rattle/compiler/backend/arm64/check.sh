@@ -12,11 +12,13 @@ export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$PWD/build/arm64-cache}
 mkdir -p "$ANTT_CACHE_DIR"
 ulimit -s "$(ulimit -Hs)"
 
-# check FOLDER FILE
+# check FOLDER FILE. For a library, FILE is `src`: `Lib.antt` alone leaves out the modules that it names.
 check() {
   local log
   log=$(mktemp)
-  if (cd "$1" && antt check --no-advice "$2") > "$log" 2>&1; then
+  local advice=(--no-advice)
+  [ -d "$1/$2" ] && advice=()
+  if (cd "$1" && antt check "${advice[@]}" "$2") > "$log" 2>&1; then
     echo "PASS $1/$2"
   else
     grep -v 'note: ' "$log" | head -40
@@ -28,9 +30,9 @@ check() {
 # Both processors share these files, so they go first and fill the cache.
 check build/mounts/runtime_theory src/specs/Lemmas/Theorem.antt
 bootstrap/isa/a64/generate.sh
-# One log per check, in parallel: the chip, its Linux, and the end theorem of the small backend for each processor.
+# One log per check, in parallel: the float arithmetic, the chip, its Linux, and the end theorem of the small backend for each processor.
 pids=()
-for at in compiler/backend/arm64/chip:src/Lib.antt compiler/backend/arm64/linux:src/Executable.antt \
+for at in compiler/backend/arm64/floats:src compiler/backend/arm64/chip:src compiler/backend/arm64/linux:src/Executable.antt \
   build/a64/proof:src/Meets.antt bootstrap/proof:src/Meets.antt; do
   check "${at%%:*}" "${at#*:}" &
   pids+=($!)
