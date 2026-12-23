@@ -11,6 +11,9 @@ and `rattle link`. Use trusted MIR from the same compiler with matching
 interfaces. The tool does not check proofs, compiler versions or signatures
 across object files. The AMD64 backend theorem does not apply.
 
+The [shared backend proof](../../compiler/backend/arm64/README.md) is the current
+path to a proved ARM64 backend.
+
 See the [coverage checklist](COVERAGE.md) for tested cases and open work.
 
 ## Build

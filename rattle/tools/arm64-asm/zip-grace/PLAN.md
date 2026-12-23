@@ -1,5 +1,7 @@
 # Proving lean-zip on Grace
 
+**This plan is closed.** It proved one frozen ELF at fixed addresses, and that work does not carry over to another program. The [shared backend proof](../../../compiler/backend/arm64/README.md) replaces it. The files here stay as a record.
+
 Prove the existing decompression contract for the frozen AArch64 ELF
 `3fd7c2daf0bfa247db0a6507f3d36dc71f3064c8dc75b565eb44dedf96d2a866`
 on Grace with 64 KiB Linux pages. Use the original MIR and the existing

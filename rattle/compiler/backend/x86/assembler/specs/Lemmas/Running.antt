@@ -7,11 +7,14 @@ from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Assembler use
     Is, JumpsFar, Label, LoadsFar, Placement, RefersTo, RefersToAddress, from_far, from_near,
     label_address
-from Rattle.assembler.specs.Follows use AllPass, Allows, core_of
+from Rattle.assembler.specs.Follows use
+    AllPass, Allows, Chip, Follows, FollowsAtOnce, IsDone, Moves, Shows, Suits, core_of, runs_on, settled
+from RattleFunction.Processor use Cpu, atomic, plain
+from native.Nat use le_refl
 from Rattle.assembler.specs.Instructions use
     Call, Condition, Instruction, Jump, JumpIf, LoadAddress, R10, R11, R12, R13, R14, R15, R8, R9,
     Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, RelativeOp, Rsi, Rsp, Xmm
-from Rattle.assembler.specs.Loaded use IsUserAddress, Linked, displace, rotate_right
+from Rattle.assembler.specs.Loaded use IsUserAddress, Isa, Linked, displace, rotate_right
 from Rattle.assembler.specs.Machine use
     CanExecute, Core, Flags, MayGive, access_of, destination, execute, is_known, push,
     register_number, set_register, test
@@ -44,6 +47,18 @@ from std.List use List, [], ◌∷◌
 from std.Logic use inl, ◌⊎◌
 from std.Option use some
 from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- What a chip shows doesn't depend on memory.
+pub shows_with : {chip : Chip} {registers : chip.Registers} {pc : ℕ} {s : Core} (bytes : ℕ → ℕ)
+    → Shows chip registers pc s
+    → Shows chip registers pc (record s { bytes = bytes })
+shows_with _ shows = record {
+  is_at = shows.is_at;
+  register = shows.register;
+  xmm = shows.xmm;
+  wide = shows.wide;
+  flags = shows.flags;
+}
 
 mod _ {linked : Linked} {runner : Runner linked} where
   abbrev pub after_an_instruction : Goal runner → Goal runner
@@ -213,6 +228,56 @@ mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World
 
 -- ## Instructions
 
+-- A chip that takes one step for each instruction is a special case.
+pub at_once : {chip : Chip} {isa : Isa} → FollowsAtOnce chip isa → Follows chip isa
+at_once {chip} follows = record {
+  are_words = follows.are_words;
+  are_halves = follows.are_halves;
+  has_unknown_flags = follows.has_unknown_flags;
+  executes = λ image at readable writable i from to registers s same has code shows bytes listed can
+      allowed.
+      let (may_run, goes) =
+        follows.executes image at (plain readable writable) i from to registers s same has code shows
+          bytes listed can allowed tt in
+      (may_run,
+        λ after went.
+          let (result, may_give, now_shows, has_bytes) = goes after went in
+          settled (record {
+            result = result;
+            may_give = may_give;
+            shows = now_shows;
+            bytes = has_bytes;
+          }));
+  synchronizes = λ image at access i from to registers s same has code shows listed suits _ _ _ _.
+      settled (refl, λ bytes are_bytes can allowed.
+        let t : Core = record s { bytes = bytes } in
+        let (may_run, goes) =
+          follows.executes image at (atomic access) i from to registers t same has code
+            (shows_with bytes shows) are_bytes listed can allowed suits in
+        (may_run,
+          λ after went.
+            let (result, may_give, now_shows, has_bytes) = goes after went in
+            (result, may_give, has_bytes, λ _ _ _ _. settled (refl, now_shows))));
+}
+
+mod _ {linked : Linked} {runner : Runner linked} (w : World runner) (steps : ℕ)
+    {Holds : State (the_processor runner) → Type 0}
+    {Then : Cpu runner.chip.Registers → Type 0} where
+  -- The code moves by itself for as long as the steps last.
+  pub passes_moves : {cpu : Cpu runner.chip.Registers} (count : ℕ)
+      → Moves runner.chip runner.setting.image (rights_of w) Then cpu
+      → ((after : Cpu runner.chip.Registers) (later : ℕ)
+          → count ≤ later
+          → Then after
+          → Reaches (the_processor runner) runner.setting Holds
+              (state_of w after.registers after.bytes steps later))
+      → Reaches (the_processor runner) runner.setting Holds
+          (state_of w cpu.registers cpu.bytes steps count)
+  passes_moves {cpu} count (settled holds) rest = rest cpu count (le_refl count) holds
+  passes_moves count (runs_on may_run goes) rest = by_instruction may_run λ after went.
+      passes_moves (suc count) (goes after went)
+        λ last later above. rest last later (omega only above)
+
 mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : World runner}
     {from to : ℕ} {s : Core} where
   pub run_counted : {i : Instruction}
@@ -226,21 +291,22 @@ mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : Worl
   run_counted {i} code can_execute is_allowed rest = record {
     reaches = λ registers steps count shows counts. assumes λ valid.
         let (may_run, goes) =
-          runner.follows.executes runner.setting.image at (rights_of w) i from to registers s
+          runner.follows.executes runner.setting.image at (may_read w)
+            (is_writable runner.setting w.memory w.touched) i from to registers s refl
             runner.has_code code shows valid.0.has_bytes
             (λ address n found.
               subst (λ it. it < 256) (valid.0.has_image address n found)
                 (valid.0.has_bytes address))
-            can_execute is_allowed tt in
-        by_instruction may_run λ cpu went.
-          let (result, may_give, now_shows, has_bytes) = goes cpu went in
-          subst⁻¹
-            (λ bytes.
-              Reaches (the_processor runner) runner.setting goal.Holds
-                (state_of w cpu.registers bytes steps (suc count)))
-            has_bytes
-            ((rest result may_give).reaches cpu.registers steps (suc count) now_shows
-              (omega only counts));
+            can_execute is_allowed in
+        by_instruction may_run λ first went.
+          passes_moves w steps (suc count) (goes first went) λ cpu later above ends.
+            subst⁻¹
+              (λ bytes.
+                Reaches (the_processor runner) runner.setting goal.Holds
+                  (state_of w cpu.registers bytes steps later))
+              ends.bytes
+              ((rest ends.result ends.may_give).reaches cpu.registers steps later ends.shows
+                (omega only (counts, above)));
   }
 
   pub run_any : {i : Instruction}
@@ -299,7 +365,7 @@ symbol_is_low linked symbol = omega only (linked.has_symbol symbol, linked.in_us
 
 pub end_is_low :
     {i : Instruction} {at : Placement} {from to : ℕ} → Is i at from to → IsUserAddress to
-end_is_low code = subst⁻¹ IsUserAddress code.ends code.has_text.in_user_space
+end_is_low code = code.is_low
 
 -- ## Registers
 
@@ -382,7 +448,7 @@ ends_low _ (from_far far) = end_is_low far.leaves.1
 pub starts_low : {r : Register} {target : ℕ} {at : Placement} {from to : ℕ}
     → LoadsFar r target at from to
     → IsUserAddress from
-starts_low far = omega only far.code.first.has_text.in_user_space
+starts_low far = omega only (far.code.first.takes_room, far.code.first.is_low)
 
 pub pushes_first : (back word : ℕ) (s : Core)
     → push back (set_register Rax word s) ≡ set_register Rax word (push back s)
