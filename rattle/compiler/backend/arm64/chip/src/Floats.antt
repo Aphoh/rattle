@@ -3,25 +3,28 @@
 -- Arithmetic on floats, which are the low halves of v0 to v7.
 
 use AArch64.Decode.{decode}
-use AArch64.Eval.{execFpDataProc2, execInstPure}
-use AArch64.Float.{FpFormat-width, RNE, fp2Op, fpAdd, fpDiv, fpMul, fpSub}
+use AArch64.Eval.{execFpCompare, execFpCondCompare, execFpDataProc2, execInstPure}
+use AArch64.Float.{FpFormat-width, RNE, fp2Op, fpAdd, fpCmp, fpDiv, fpMul, fpSub}
+use AArch64.Ops.{CondCode-ofBits, ConditionHolds, PState, PState-ofBits4}
 use AArch64.State.{
-    advancePC, orFpsr, readVReg128, readVReg32, readVReg64, writeVReg128, writeVReg32, writeVReg64,
+    advancePC, orFpsr, readVReg128, readVReg32, readVReg64, setPState, writeVReg128, writeVReg32, writeVReg64,
     writeVRegs
 }
-use AArch64.Syntax.{Instr, fpDataProc2}
+use AArch64.Syntax.{Instr, fpCompare, fpCondCompare, fpDataProc2}
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
 use X86.Init.{eqBits, ◌#◌, ◌|||◌}
 use X86.Std.BitVec
-from A64Chip.Chip use a64_chip, index
+from A64Chip.Arithmetic use compares
+from A64Chip.Chip use Answers, a64_chip, holds, index
 from A64Chip.Decoder use decode_by
 from A64Chip.Halves use put_half, shows_half
-from A64Chip.Line use Executes, Gives, ends, executes_line, goes
+from A64Chip.Line use Executes, Gives, HasInstr, Leaves, ends, executes_line, goes
 from A64Chip.Processor use Registers
 from A64Chip.Registers use Single as One
 from A64Chip.Shapes use Shape, shape
+from A64Floats.Comparisons use Compared, Compared-words, none_ordered
 from A64Floats.Formats use shape as layout
 from A64Floats.Operands use Is
 from A64Floats.Products use Is-product, Is-quotient
@@ -31,14 +34,17 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌
 use Rattle.assembler.specs.Arm64
 from Rattle.assembler.specs.Encoding use xmm_number
 from Rattle.assembler.specs.Follows use Shows
-from Rattle.assembler.specs.Instructions use Double, Float, FloatOp, Precision, Single, Xmm
+from Rattle.assembler.specs.Instructions use
+    Above, AboveOrEqual, Below, BelowOrEqual, Double, Equal, Float, FloatOp, Greater, GreaterOrEqual, Less,
+    LessOrEqual, NoParity, NotEqual, Parity, Precision, Single, Ucomis, Xmm
 from Rattle.assembler.specs.Machine use
-    Core, HasFloat, float_in, float_operation, float_part, format_of
+    Core, HasFloat, compared_floats, float_in, float_operation, float_part, format_of
 from RattleFunction.Processor use Image
 from RattleIeee.Bits use of_bits
-from RattleIeee.Float use Float as Value
-from std.Bool use true
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from RattleIeee.Float use Float as Value, is_nan
+from RattleLists.Cases use by_test
+from std.Bool use false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- ## Operands and results
 
@@ -168,3 +174,144 @@ mod _ {image : Image} {from to : ℕ} (aligned : from % 4 ≡ 0) (below : to < 2
               shows_half x result.0 s.flags (fits p) shows refl refl shows.flags is_at;
             same_bytes = refl;
           })
+
+-- ## Comparisons
+
+abbrev pub Compare : Precision → (left right : ℕ) → Instr
+Compare p left right = fpCompare (kind p) (index right) (0 # 2) (index left) (0 # 5)
+
+-- Unless the last comparison found a NaN, this is a comparison too. After a NaN, Z and V are set.
+abbrev pub CompareAgain : Precision → (left right : ℕ) → Instr
+CompareAgain p left right = fpCondCompare (kind p) (index right) (7 # 4) (index left) false (5 # 4)
+
+pub is_compare : (p : Precision) (l r : ℕ) → l < 31 → r < 31
+    → Shape (Arm64.float_two p 0b001000 0 l r) (Compare p l r)
+unfolding AArch64.Unfold.all decode_by
+is_compare Single l r s_l s_r = shape _ _ (grind_qf only (s_l, s_r)) refl refl
+is_compare Double l r s_l s_r = shape _ _ (grind_qf only (s_l, s_r)) refl refl
+
+pub is_compare_again : (p : Precision) (l r : ℕ) → l < 31 → r < 31
+    → Shape (Arm64.compare_again p l r) (CompareAgain p l r)
+unfolding AArch64.Unfold.all decode_by
+is_compare_again Single l r s_l s_r = shape _ _ (grind_qf only (s_l, s_r)) refl refl
+is_compare_again Double l r s_l s_r = shape _ _ (grind_qf only (s_l, s_r)) refl refl
+
+-- What a comparison of two registers finds.
+abbrev found : (p : Precision) (left right : ℕ) → Registers → PState × Bits 32
+found p left right r =
+    fpCmp (layout (format_of p)) false (part p (r.vregs (index left))) (part p (r.vregs (index right)))
+
+abbrev put_flags : PState × Bits 32 → Registers → Registers
+put_flags (pstate, seen) r = record (compares pstate r) { fpsr = r.fpsr ||| seen }
+
+mod _ (left right : ℕ) (r : Registers) where
+  unfolding execInstPure execFpCompare execFpCondCompare advancePC orFpsr setPState readVReg128 readVReg32
+      readVReg64 ConditionHolds CondCode-ofBits
+      BitVec.toNat BitVec.ofNat Bits.bit BitVec.getLsbD BitVec.◌>>>◌
+
+  gives_compared : (p : Precision) → Gives (Compare p left right) r (put_flags (found p left right r) r)
+  gives_compared Single = (refl, λ s _. refl)
+  gives_compared Double = (refl, λ s _. refl)
+
+  gives_again : (p : Precision)
+      → r.pstate.v ≡ false
+      → Gives (CompareAgain p left right) r (put_flags (found p left right r) r)
+  gives_again Single ordered = (refl, λ s _. rw ordered refl)
+  gives_again Double ordered = (refl, λ s _. rw ordered refl)
+
+  gives_unordered : (p : Precision)
+      → r.pstate.v ≡ true
+      → Gives (CompareAgain p left right) r (compares (PState-ofBits4 (5 # 4)) r)
+  gives_unordered Single unordered = (refl, λ s _. rw unordered refl)
+  gives_unordered Double unordered = (refl, λ s _. rw unordered refl)
+
+answers_ordered : (x y : Value) (pstate : PState)
+    → Compared x y pstate
+    → is_nan x || is_nan y ≡ false
+    → Answers pstate (compared_floats x y)
+unfolding holds
+answers_ordered x y pstate now numbers Equal _ = now.zero numbers ∙ rw numbers refl
+answers_ordered x y pstate now numbers NotEqual _ = ap not (now.zero numbers) ∙ rw numbers refl
+answers_ordered x y pstate now numbers Parity _ = now.overflow
+answers_ordered x y pstate now numbers NoParity _ = ap not now.overflow
+answers_ordered x y pstate now numbers Above _ = now.above numbers
+answers_ordered x y pstate now numbers AboveOrEqual _ = now.carry numbers
+answers_ordered x y pstate now numbers Below _ = ap not (now.carry numbers)
+answers_ordered x y pstate now numbers BelowOrEqual _ =
+    grind_qf only (now.above numbers)
+answers_ordered _ _ _ _ _ Less known = absurd (false≢true known)
+answers_ordered _ _ _ _ _ GreaterOrEqual known = absurd (false≢true known)
+answers_ordered _ _ _ _ _ Greater known = absurd (false≢true known)
+answers_ordered _ _ _ _ _ LessOrEqual known = absurd (false≢true known)
+
+answers_unordered : (x y : Value)
+    → is_nan x || is_nan y ≡ true
+    → Answers (PState-ofBits4 (5 # 4)) (compared_floats x y)
+unfolding holds PState-ofBits4 Bits.bit BitVec.toNat BitVec.ofNat BitVec.getLsbD BitVec.◌>>>◌
+answers_unordered x y some Equal _ = rw some refl
+answers_unordered x y some NotEqual _ = rw some refl
+answers_unordered x y some Parity _ = sym some
+answers_unordered x y some NoParity _ = rw some refl
+answers_unordered x y some Above _ = grind_qf only (none_ordered y x, some)
+answers_unordered x y some AboveOrEqual _ = grind_qf only (none_ordered y x, some)
+answers_unordered x y some Below _ = grind_qf only (none_ordered y x, some)
+answers_unordered x y some BelowOrEqual _ = grind_qf only (none_ordered y x, some)
+answers_unordered _ _ _ Less known = absurd (false≢true known)
+answers_unordered _ _ _ GreaterOrEqual known = absurd (false≢true known)
+answers_unordered _ _ _ Greater known = absurd (false≢true known)
+answers_unordered _ _ _ LessOrEqual known = absurd (false≢true known)
+
+leaves : (p : Precision) (x y : Xmm) {from : ℕ} (to : ℕ) (r last : Registers) (s : Core)
+    → Shows a64_chip r from s
+    → last.regs ≡ r.regs
+    → last.vregs ≡ r.vregs
+    → Answers last.pstate
+        (compared_floats
+          (of_bits (format_of p) (Bits.toNat (part p (r.vregs (index (xmm_number x))))))
+          (of_bits (format_of p) (Bits.toNat (part p (r.vregs (index (xmm_number y)))))))
+    → Leaves (Ucomis p x y) to s last
+leaves p x y to r last s shows same_regs same_vregs answers = record {
+  result = 0;
+  may_give = tt;
+  shows = λ is_at. record {
+    is_at = is_at;
+    register = rw same_regs shows.register;
+    xmm = rw same_vregs shows.xmm;
+    wide = rw same_vregs shows.wide;
+    flags = rw (← reads_float p r s shows x, ← reads_float p r s shows y) answers;
+  };
+  same_bytes = refl;
+}
+
+pub record Compares (image : Image) (p : Precision) (left right from to : ℕ) : Type 0 where
+  pub first : HasInstr image from (Compare p left right)
+  pub second : HasInstr image (from + 4) (CompareAgain p left right)
+  pub ends : to ≡ from + 4 + 4
+
+mod _ {image : Image} {from to : ℕ} (aligned : from % 4 ≡ 0) (below : to < 2 ^ 47) where
+  pub executes_ucomis : (p : Precision) (x y : Xmm)
+      → Compares image p (xmm_number x) (xmm_number y) from to
+      → Executes image (Ucomis p x y) from to
+  executes_ucomis p x y code =
+      executes_line (Ucomis p x y) aligned (omega code.ends) below λ q s shows _.
+        let l = xmm_number x in
+        let r = xmm_number y in
+        let a = part p (q.vregs (index l)) in
+        let b = part p (q.vregs (index r)) in
+        let next = put_flags (found p l r q) q in
+        let now = Compared-words (format_of p) a b in
+        by_test (found p l r q).0.v
+          (λ unordered.
+            let last = compares (PState-ofBits4 (5 # 4)) next in
+            (last,
+              rw code.ends
+                (goes _ code.first (gives_compared l r q p) refl (
+                  goes _ code.second (gives_unordered l r next p unordered) refl ends)),
+              leaves p x y to q last s shows refl refl (answers_unordered _ _ (sym now.overflow ∙ unordered))))
+          λ ordered.
+            let last = put_flags (found p l r next) next in
+            (last,
+              rw code.ends
+                (goes _ code.first (gives_compared l r q p) refl (
+                  goes _ code.second (gives_again l r next p ordered) refl ends)),
+              leaves p x y to q last s shows refl refl (answers_ordered _ _ _ now (sym now.overflow ∙ ordered)))

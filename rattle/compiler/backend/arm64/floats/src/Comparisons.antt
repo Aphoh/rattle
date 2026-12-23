@@ -1,0 +1,273 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The AArch64 model compares two words as `RattleIeee` compares the floats that they stand for.
+
+from A64Floats.Formats use shape
+from A64Floats.Operands use Reads, Reads-unpack, a_nan, a_number, a_zero, an_infinity, width_fits
+from A64Floats.Order use code, code-lt, code_less, code_zero
+from A64Floats.Results use Word, sign_is
+use AArch64.Float.{FpFormat-maxExp, FpFormat-width, UnpackedFp, fpAbs, fpCmp, fpEq, fpIsNaN, fpIsZero, fpLt, natShl}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Bits use hid, nan_bits, of_bits, ones, to_bits, top
+from RattleIeee.Compare use below, eq, le, level, lt
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, inf, is_nan, is_sign_negative, low, nan, up
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is, to_bits-of_bits
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleX86Floats.Formats use infinity_bits, sign_bits
+from RattleX86Floats.Proofs.Comparisons use has_one_outcome
+from RattleX86Floats.Proofs.Exact use one_pos
+from RattleX86Floats.Proofs.Numbers use ltb_same
+from RattleX86Floats.Proofs.Patterns use format_sizes
+from RattleX86Floats.Values use Denotes, IsRepresentable, finites
+from RattleX86Words.Proofs.Bits use msb-eq-leb
+from RattleX86Words.Proofs.Words use beq-zero, toNat-and
+from X86.Arith.Ieee use finite
+from X86.Base.Bits use Bits, msb, toNat, ult
+from X86.Init use eqBits, if◌then◌else◌, ◌==◌
+use X86.Std.BitVec
+use AArch64.Ops.{PState}
+from X86.Std.BitVec use toNat_lt
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, ltb
+from native.Nat use mul-div_cancel, mul-pos
+from std.Bool use Bool, beq, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The bits below the sign
+
+data Placed (f : Format) (m : ℕ) : Float → Type 0 where
+  placed_nan : (s q : Bool) (p : ℕ) → infinity_bits f < m → Placed f m (nan s q p)
+  placed_infinity : (s : Bool) → m ≡ infinity_bits f → Placed f m (inf s)
+  placed_number : (s : Bool) (count : ℕ) (x : Float)
+      → Denotes f (finite s count) x
+      → m ≡ code f count
+      → Placed f m x
+
+number_bits : (f : Format) (s : Bool) (count : ℕ) (x : Float)
+    → Denotes f (finite s count) x
+    → to_bits f x ≡ sign_bits f s + code f count
+number_bits f s count _ (finites _ _ digits e is_value _) =
+    let same : digits * up e * 2 ^ low f / down e ≡ count =
+      ap (◌/ down e) is_value ∙ mul-div_cancel count (down_pos e) in
+    rw same omega
+
+number_fits : (f : Format) (s : Bool) (count : ℕ) (x : Float)
+    → Denotes f (finite s count) x
+    → code f count < infinity_bits f
+number_fits f s count _ (finites _ _ _ _ _ fits) = code-lt f count fits
+
+has_value : (f : Format) (n : ℕ) (s : Bool) (count : ℕ) (x : Float)
+    → Denotes f (finite s count) x
+    → n ≡ to_bits f x
+    → Placed f (n % top f) x
+has_value f n s count x value bits =
+    placed_number s count x value
+      (kept f s (code f count) (number_fits f s count x value) (bits ∙ number_bits f s count x value))
+  where
+    kept : (f : Format) (s : Bool) (m : ℕ) → m < infinity_bits f → n ≡ sign_bits f s + m → n % top f ≡ m
+    kept binary32 true m small is = omega only (small, is)
+    kept binary32 false m small is = omega only (small, is)
+    kept binary64 true m small is = omega only (small, is)
+    kept binary64 false m small is = omega only (small, is)
+
+Placed-word : (f : Format) (n : ℕ) {unpacked : UnpackedFp} {x : Float}
+    → Reads f unpacked x
+    → n ≡ to_bits f x
+    → nan_bits f n ≡ is_nan x
+    → Placed f (n % top f) x
+Placed-word f n (a_nan _ s q p) _ is = placed_nan s q p (above f is)
+  where
+    above : (f : Format) → nan_bits f n ≡ true → infinity_bits f < n % top f
+    above binary32 is = grind only is
+    above binary64 is = grind only is
+Placed-word f n (an_infinity s) bits _ = placed_infinity s (below_sign f s bits)
+  where
+    below_sign : (f : Format) (s : Bool) → n ≡ sign_bits f s + infinity_bits f → n % top f ≡ infinity_bits f
+    below_sign binary32 true is = omega only is
+    below_sign binary32 false is = omega only is
+    below_sign binary64 true is = omega only is
+    below_sign binary64 false is = omega only is
+Placed-word f n (a_zero s x value) bits _ = has_value f n s 0 x value bits
+Placed-word f n (a_number s sig shift x _ _ value) bits _ = has_value f n s (sig * 2 ^ shift) x value bits
+
+-- ## The order
+
+abbrev is_level : (m k : ℕ) (s t : Bool) → Bool
+is_level m k s t = (eqb m 0 && eqb k 0) || (beq s t && eqb m k)
+
+abbrev is_below : (m k : ℕ) (s t : Bool) → Bool
+is_below m k s t = not (eqb m 0 && eqb k 0) && cond (beq s t) (cond s (ltb k m) (ltb m k)) s
+
+abbrev Agrees : (f : Format) (m k : ℕ) (x y : Float) → Type 0
+Agrees f m k x y =
+    let i = infinity_bits f in
+    let numbers = not (ltb i m) && not (ltb i k) in
+    (ltb i m ≡ is_nan x)
+    × (numbers && is_level m k (is_sign_negative x) (is_sign_negative y) ≡ eq x y)
+    × (numbers && is_below m k (is_sign_negative x) (is_sign_negative y) ≡ lt x y)
+
+infinity_is_large : (f : Format) → 0 < infinity_bits f
+infinity_is_large binary32 = omega
+infinity_is_large binary64 = omega
+
+numbers_agree : (f : Format) (m k u v a b : ℕ) (s t : Bool)
+    → m < infinity_bits f
+    → k < infinity_bits f
+    → ltb a b ≡ ltb u v
+    → ltb b a ≡ ltb v u
+    → ltb 0 a ≡ ltb 0 u
+    → ltb 0 b ≡ ltb 0 v
+    → ltb m k ≡ ltb u v
+    → ltb k m ≡ ltb v u
+    → ltb 0 m ≡ ltb 0 u
+    → ltb 0 k ≡ ltb 0 v
+    → let i = infinity_bits f in
+      let numbers = not (ltb i m) && not (ltb i k) in
+      (ltb i m ≡ false)
+      × (numbers && is_level m k s t ≡ level s a t b)
+      × (numbers && is_below m k s t ≡ below s a t b)
+numbers_agree f m k u v a b s t small_m small_k ab ba a0 b0 mk km m0 k0 =
+    let first : ltb (infinity_bits f) m ≡ false = grind_qf only small_m in
+    let second : ltb (infinity_bits f) k ≡ false = grind_qf only small_k in
+    rw (first, second) (refl, (by_signs s t).0, (by_signs s t).1)
+  where
+    by_signs : (s t : Bool) → (is_level m k s t ≡ level s a t b) × (is_below m k s t ≡ below s a t b)
+    by_signs true true = grind_qf only (ab, ba, a0, b0, mk, km, m0, k0)
+    by_signs true false = grind_qf only (ab, ba, a0, b0, mk, km, m0, k0)
+    by_signs false true = grind_qf only (ab, ba, a0, b0, mk, km, m0, k0)
+    by_signs false false = grind_qf only (ab, ba, a0, b0, mk, km, m0, k0)
+
+agrees : (f : Format) (m k : ℕ) (x y : Float) → Placed f m x → Placed f k y → Agrees f m k x y
+agrees f m k _ y (placed_nan s q p high) _ =
+    let first : ltb (infinity_bits f) m ≡ true = grind_qf only high in grind_qf only first
+agrees f m k _ _ (placed_infinity s is) (placed_nan t q p high) = grind_qf only (is, high)
+agrees f m k _ _ (placed_number s u _ (finites _ _ n e _ fits) is) (placed_nan t q p high) =
+    grind_qf only (is, high, code-lt f u fits)
+agrees f m k _ _ (placed_infinity s is) (placed_infinity t too) =
+    grind_qf only (is, too, format_sizes f, infinity_is_large f)
+agrees f m k _ _ (placed_infinity s is) (placed_number t v _ (finites _ _ n e value fits) too) =
+    grind_qf only (is, too, code-lt f v fits, infinity_is_large f)
+agrees f m k _ _ (placed_number s u _ (finites _ _ n e value fits) is) (placed_infinity t too) =
+    grind_qf only (is, too, code-lt f u fits, infinity_is_large f)
+agrees f m k _ _ (placed_number s u _ (finites _ _ n e left u_fits) is)
+    (placed_number t v _ (finites _ _ i d right v_fits) too) =
+    let a = n * up e * down d in
+    let b = i * up d * down e in
+    let alike =
+      λ (p q p' q' : ℕ). ltb_same p q p' q' (mul-pos (down_pos e) (down_pos d)) (one_pos f) in
+    let first = ap (◌* down d) left in
+    let second = ap (◌* down e) right in
+    numbers_agree f m k u v a b s t (rw is (code-lt f u u_fits)) (rw too (code-lt f v v_fits))
+      (alike a b u v omega omega) (alike b a v u omega omega)
+      (alike 0 a 0 u omega omega) (alike 0 b 0 v omega omega)
+      (rw (is, too) (code_less f u v u_fits v_fits)) (rw (is, too) (code_less f v u v_fits u_fits))
+      (rw is (code_zero f u u_fits)) (rw too (code_zero f v v_fits))
+
+-- ## Words
+
+ult_is : {n : ℕ} (a b : Bits n) → ult a b ≡ ltb (toNat a) (toNat b)
+unfolding ult
+ult_is a b = refl
+
+magnitude : (f : Format) (x : Word f) → toNat (fpAbs (shape f) x) ≡ toNat x % top f
+unfolding fpAbs natShl BitVec.toNat BitVec.ofNat
+magnitude binary32 x = toNat-and x _ ∙ bit_and-two-pow-sub-one 31 (toNat x)
+magnitude binary64 x = toNat-and x _ ∙ bit_and-two-pow-sub-one 63 (toNat x)
+
+is_infinite_above : (f : Format) (x : Word f)
+    → fpIsNaN (shape f) x ≡ ltb (infinity_bits f) (toNat x % top f)
+unfolding fpIsNaN FpFormat-maxExp natShl ult BitVec.toNat BitVec.ofNat
+is_infinite_above binary32 x = ap (ltb (infinity_bits binary32)) (magnitude binary32 x)
+is_infinite_above binary64 x = ap (ltb (infinity_bits binary64)) (magnitude binary64 x)
+
+is_zero_word : (f : Format) (x : Word f) → fpIsZero (shape f) x ≡ eqb (toNat x % top f) 0
+unfolding fpIsZero
+is_zero_word f x = beq-zero (fpAbs (shape f) x) ∙ ap (λ n. eqb n 0) (magnitude f x)
+
+same_word : (f : Format) (a b : Word f)
+    → (a == b) ≡ beq (msb a) (msb b) && eqb (toNat a % top f) (toNat b % top f)
+same_word binary32 a b = rw (msb-eq-leb a, msb-eq-leb b) (grind (toNat_lt a, toNat_lt b))
+same_word binary64 a b = rw (msb-eq-leb a, msb-eq-leb b) (grind (toNat_lt a, toNat_lt b))
+
+mod _ (f : Format) (a b : Word f) where
+  abbrev x : Float
+  x = of_bits f (toNat a)
+
+  abbrev y : Float
+  y = of_bits f (toNat b)
+
+  placed : (c : Word f) → Placed f (toNat c % top f) (of_bits f (toNat c))
+  placed c =
+      Placed-word f (toNat c) (Reads-unpack f c) (sym (to_bits-of_bits f (toNat c) (width_fits f c)))
+        (nan_bits_is f (toNat c))
+
+  all_agree : Agrees f (toNat a % top f) (toNat b % top f) x y
+  all_agree = agrees f (toNat a % top f) (toNat b % top f) x y (placed a) (placed b)
+
+  pub is_nan-word : fpIsNaN (shape f) a ≡ is_nan x
+  is_nan-word = is_infinite_above f a ∙ all_agree.0
+
+  pub eq-words : fpEq (shape f) a b ≡ eq x y
+  unfolding fpEq
+  eq-words =
+      rw (is_infinite_above f a, is_infinite_above f b, is_zero_word f a, is_zero_word f b,
+          same_word f a b, sign_is f a, sign_is f b)
+        (grind_qf only all_agree.1)
+
+  pub lt-words : fpLt (shape f) a b ≡ lt x y
+  unfolding fpLt
+  lt-words =
+      rw (is_infinite_above f a, is_infinite_above f b, is_zero_word f a, is_zero_word f b,
+          ult_is (fpAbs (shape f) a) (fpAbs (shape f) b), ult_is (fpAbs (shape f) b) (fpAbs (shape f) a),
+          magnitude f a, magnitude f b, sign_is f a, sign_is f b)
+        (grind_qf only all_agree.2)
+
+-- ## The flags after a comparison
+
+eq-symmetric : (x y : Float) → eq x y ≡ eq y x
+eq-symmetric (fin _ _ _) (fin _ _ _) = grind_qf
+eq-symmetric (nan _ _ _) (nan _ _ _) = refl
+eq-symmetric _ _ = grind_qf
+
+-- As the model sets them, from whether the operands are unordered, equal, or in order.
+abbrev flags_after : (is_unordered is_equal is_less : Bool) → PState
+flags_after is_unordered is_equal is_less =
+    if is_unordered then record { n = false; z = false; c = true; v = true }
+    else if is_equal then record { n = false; z = true; c = true; v = false }
+    else if is_less then record { n = true; z = false; c = false; v = false }
+    else record { n = false; z = false; c = true; v = false }
+
+pub record Compared (x y : Float) (flags : PState) : Type 0 where
+  pub overflow : flags.v ≡ is_nan x || is_nan y
+  pub zero : is_nan x || is_nan y ≡ false → flags.z ≡ eq x y
+  pub carry : is_nan x || is_nan y ≡ false → flags.c ≡ le y x
+  pub above : is_nan x || is_nan y ≡ false → flags.c && not flags.z ≡ lt y x
+
+pub Compared-words : (f : Format) (a b : Word f)
+    → Compared (of_bits f (toNat a)) (of_bits f (toNat b)) (fpCmp (shape f) false a b).0
+unfolding fpCmp
+Compared-words f a b =
+    rw (is_nan-word f a b, is_nan-word f b a, eq-words f a b, lt-words f a b)
+      (after (of_bits f (toNat a)) (of_bits f (toNat b)))
+  where
+    after : (x y : Float) → Compared x y (flags_after (is_nan x || is_nan y) (eq x y) (lt x y))
+    after v w =
+        let one_outcome = has_one_outcome v w in
+        let same = eq-symmetric w v in
+        record {
+          overflow = grind_qf;
+          zero = λ numbers. grind_qf only (numbers, one_outcome);
+          carry = λ numbers. grind_qf only (numbers, one_outcome, same);
+          above = λ numbers. grind_qf only (numbers, one_outcome);
+        }
+
+-- A NaN is before nothing, and equal to nothing.
+pub none_ordered : (x y : Float) → is_nan y || is_nan x ≡ true → (lt x y ≡ false) × (eq x y ≡ false)
+none_ordered (nan _ _ _) _ _ = (refl, refl)
+none_ordered (inf _) (nan _ _ _) _ = (refl, refl)
+none_ordered (fin _ _ _) (nan _ _ _) _ = (refl, refl)
+none_ordered (inf _) (inf _) never = absurd (false≢true never)
+none_ordered (inf _) (fin _ _ _) never = absurd (false≢true never)
+none_ordered (fin _ _ _) (inf _) never = absurd (false≢true never)
+none_ordered (fin _ _ _) (fin _ _ _) never = absurd (false≢true never)
