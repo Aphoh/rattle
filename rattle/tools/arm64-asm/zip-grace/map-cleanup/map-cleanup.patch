@@ -1,0 +1,474 @@
+--- a/rattle/compiler/backend/refinement/threads/src/Build.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Build.antt
+@@ -6,11 +6,13 @@
+ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+ from RattleBehavior.Behavior use Source
+ from RattleFunction.Processor use Processor, Setting
++from RattleFunction.Proofs.Blocks use by_test
+ use RattleInstances.Behavior as Declared
+ from RattleInstances.Declaring use declaring
+ from RattleLanguage.Bytes use Range, end_of, in_range, range
+ from RattleThreads.Machine use Host, long_at
+-from std.Bool use Bool, ◌||◌
++from native.Bool use eqb
++from std.Bool use Bool, cond, ◌||◌
+ from std.Logic use ◌⊎◌
+ from std.Path use ◌≡◌
+ 
+@@ -92,6 +94,27 @@
+   abbrev pub IsSlotValue : ℕ → Type 0
+   IsSlotValue value = (value ≡ 0) ⊎ ArePages (kept_at value)
+ 
++  -- A cached region may be passed to munmap only at an address aligned for the host.
++  -- At 4 KiB this is already the first field of ArePages.
++  abbrev pub AreSlotPagesAt : (host_page start : ℕ) → Type 0
++  AreSlotPagesAt host_page start = cond (eqb host_page 4096)
++      (ArePages (kept_at start))
++      (ArePages (kept_at start) × (start % host_page ≡ 0))
++
++  pub slot_pages_at : (host_page start : ℕ) → ArePages (kept_at start) → start % host_page ≡ 0
++      → AreSlotPagesAt host_page start
++  slot_pages_at host_page start pages aligned =
++      by_test (eqb host_page 4096) (λ yes. rw yes pages) (λ no. rw no (pages, aligned))
++
++  pub aligned_slot_pages_at : (host_page start : ℕ) → AreSlotPagesAt host_page start
++      → ArePages (kept_at start) × (start % host_page ≡ 0)
++  aligned_slot_pages_at host_page start pages =
++      by_test (eqb host_page 4096)
++        (λ yes. let exact = rw yes at pages in
++          let host : host_page ≡ 4096 = grind yes in
++          (exact, rw host exact.0))
++        (λ no. rw no at pages)
++
+   pub record IsRegion (region : Region) : Type 0 where
+     pub has_stack : 4096 ≤ region.stack.start × end_of region.stack + 4096 < processor.space_end
+     pub has_room : build.least_region_size ≤ region.stack.size + build.locals_size
+--- a/rattle/compiler/backend/refinement/threads/src/Stubs.antt
++++ b/rattle/compiler/backend/refinement/threads/src/Stubs.antt
+@@ -30,7 +30,7 @@
+ from RattleMemory.Memory use Memory, ThreadId, pointer_into
+ from RattleThreads.Buffers use Holds
+ from RattleThreads.Build use
+-    ArePages, Build, IsRegion, IsSlotValue, Region, kept_at, pages_under, region_in, setting_of,
++    ArePages, AreSlotPagesAt, Build, IsRegion, IsSlotValue, Region, kept_at, pages_under, region_in, setting_of,
+     slot_at, slot_value, source_in
+ from RattleThreads.Kernel use
+     IsEnough, LentStack, Service, Transfer, advises, discards, ends_process, ends_thread,
+@@ -196,31 +196,43 @@
+           → processor.Step build.host.image rights (record cpu { bytes = bytes }) after
+           → Then after.bytes (record cpu { registers = after.registers }))
+ 
+-  abbrev pub IsAtLock : (index : ℕ) → ((found left : ℕ) → Condition) → Condition
+-  IsAtLock index Then cpu =
++  abbrev pub IsAtLockWith : (Admissible : ℕ → Type 0) → (index : ℕ)
++      → ((found left : ℕ) → Condition) → Condition
++  IsAtLockWith Admissible index Then cpu =
+       HasImage cpu.bytes
+       → (found : ℕ → ℕ) → ((address : ℕ) → found address < 256)
+-      → IsSlotValue build (slot_value build index found)
++      → Admissible (slot_value build index found)
+       → RunsOnce (atomic (updates (slot_at build index))) (with_found index found cpu).bytes
+           (λ after. Then (slot_value build index found) (slot_value build index after)) cpu
++
++  abbrev pub IsAtLock : (index : ℕ) → ((found left : ℕ) → Condition) → Condition
++  IsAtLock = IsAtLockWith (IsSlotValue build)
+ 
+   -- It gets to a locked instruction on this slot.
+   abbrev pub Locks : (scratch : ℕ → Bool) (index : ℕ) → ((found left : ℕ) → Condition) → Condition
+   Locks scratch index Then = RunsWithin scratch (λ _. false) (IsAtLock index Then)
+ 
+-  -- It empties the slot.
++  -- It empties the slot and applies the corresponding continuation.
++  abbrev pub TakesWith : (Live : ℕ → Type 0)
++      → (scratch : ℕ → Bool) (index : ℕ) (IfEmpty : Condition) (IfFound : ℕ → Condition) → Condition
++  TakesWith Live scratch index IfEmpty IfFound = RunsWithin scratch (λ _. false)
++      (IsAtLockWith (λ found. (found ≡ 0) ⊎ Live found) index λ found left cpu.
++        (left ≡ 0)
++        × (found ≡ 0 → IfEmpty cpu)
++        × (Live found → IfFound found cpu))
++
+   abbrev pub Takes :
+       (scratch : ℕ → Bool) (index : ℕ) (IfEmpty : Condition) (IfFound : ℕ → Condition) → Condition
+-  Takes scratch index IfEmpty IfFound = Locks scratch index λ found left cpu.
+-      (left ≡ 0)
+-      × (found ≡ 0 → IfEmpty cpu)
+-      × (ArePages build (kept_at build found) → IfFound found cpu)
+-
+-  -- It unmaps what the slot held.
+-  abbrev pub Releases : (scratch : ℕ → Bool) (index : ℕ) → Condition → Condition
+-  Releases scratch index Then = Takes scratch index Then λ start.
++  Takes = TakesWith (λ found. ArePages build (kept_at build found))
++
++  -- It requests release of the live region and continues after every kernel reply.
++  abbrev pub ReleasesAt : (host_page : ℕ) → (scratch : ℕ → Bool) (index : ℕ) → Condition → Condition
++  ReleasesAt host_page scratch index Then = TakesWith (AreSlotPagesAt build host_page) scratch index Then λ start.
+       Requests scratch (unmaps (kept_at build start))
+         λ cpu. (result : ℤ) → OnResult scratch result Then cpu
++
++  abbrev pub Releases : (scratch : ℕ → Bool) (index : ℕ) → Condition → Condition
++  Releases = ReleasesAt 4096
+ 
+   -- It stores 0 in this many words.
+   abbrev pub Clears : (scratch : ℕ → Bool) (count from : ℕ) → Condition → Condition
+@@ -312,8 +324,12 @@
+       Requests build scratch_of service λ cpu. (result : ℤ) → ReturnsOn result value cpu
+ 
+   -- After a refusal it unmaps the regions that wait for a thread, so that asking again may help.
++  abbrev pub MakesRoomAt : (host_page : ℕ) → Value → Condition build
++  MakesRoomAt host_page value =
++      ReleasesAt build host_page scratch_of 0 (ReleasesAt build host_page scratch_of 1 (ReturnsValue value))
++
+   abbrev pub MakesRoom : Value → Condition build
+-  MakesRoom value = Releases build scratch_of 0 (Releases build scratch_of 1 (ReturnsValue value))
++  MakesRoom = MakesRoomAt 4096
+ 
+   abbrev pub ReturnsPages : (IfRefused : Condition build) → Condition build
+   ReturnsPages IfRefused cpu =
+@@ -324,20 +340,26 @@
+           → ReturnsOn (pos address) (ptr (pointer_into block address)) cpu)
+ 
+   -- The same, once it has given advice about the pages that it got.
+-  abbrev pub AdvisesOnPages : (size : ℕ) → Condition build
+-  AdvisesOnPages size cpu =
+-      ((error : ℕ) → OnResult build scratch_of (negsuc error) (MakesRoom (ptr null)) cpu)
++  abbrev pub AdvisesOnPagesAt : (host_page size : ℕ) → Condition build
++  AdvisesOnPagesAt host_page size cpu =
++      ((error : ℕ) → OnResult build scratch_of (negsuc error) (MakesRoomAt host_page (ptr null)) cpu)
+       × ((address : ℕ) (block : BlockId)
+-          → address % 4096 ≡ 0
++          → address % host_page ≡ 0
+           → 4096 ≤ address
+           → address < processor.space_end
+           → OnResult build scratch_of (pos address)
+               (RequestsOnly (advises (range address size)) (ptr (pointer_into block address))) cpu)
+ 
++  abbrev pub AdvisesOnPages : (size : ℕ) → Condition build
++  AdvisesOnPages = AdvisesOnPagesAt 4096
++
++  abbrev pub DoesMapAt : (host_page size : ℕ) → Type 0
++  DoesMapAt host_page size =
++      Requests build scratch_of (maps (max 1 size)) (ReturnsPages (MakesRoomAt host_page (ptr null))) start
++      ⊎ Requests build scratch_of (maps (max 1 size)) (AdvisesOnPagesAt host_page (max 1 size)) start
++
+   abbrev pub DoesMap : (size : ℕ) → Type 0
+-  DoesMap size =
+-      Requests build scratch_of (maps (max 1 size)) (ReturnsPages (MakesRoom (ptr null))) start
+-      ⊎ Requests build scratch_of (maps (max 1 size)) (AdvisesOnPages (max 1 size)) start
++  DoesMap = DoesMapAt 4096
+ 
+   abbrev pub JustReturns : Value → Type 0
+   JustReturns value =
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/A64Slot.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/A64Slot.antt
+@@ -15,13 +15,13 @@
+ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌/◌
+ from Arm64Refinement.ArithLoop1 use Read64, read64_of_bytes
+ from Arm64Refinement.Convention use arm64
+-from Arm64Refinement.Processor use MayRun, Registers, Step, fetched, is_code, lift, lower
++from Arm64Refinement.Processor use Abi, MayRun, Registers, Step, aarch64, fetched, is_code, lift, lower
+ from Arm64Refinement.AtomicRmw use byte_not_code
+ from RattleFunction.Processor use Cpu, Image, Rights, Routine, atomic, updates
+ from RattleLanguage.Bytes use in_range, range
+ from RattleThreads.Build use Build, slot_at, slot_value
+ from RattleThreads.Machine use long_at, word_at
+-from RattleThreads.Stubs use Condition, IsAtLock, with_found
++from RattleThreads.Stubs use Condition, IsAtLock, IsAtLockWith, with_found
+ from native.Bool use eqb, ltb
+ from std.Bool use Bool, cond, false, true
+ from std.Option use Option, none, some-injective
+@@ -115,9 +115,9 @@
+ unfolding BitVec.toNat BitVec.ofNat
+ of_long bs s lo = grind (long_lt bs s lo)
+ 
+-mod _ {room : Routine → ℕ} (build : Build (arm64 room)) where
++mod _ {abi : Abi} (build : Build (aarch64 abi)) where
+   -- The slot's `swpal xzr, x0, [x14]` is the stubs' locked instruction on it.
+-  pub at_lock : (index : ℕ) {Then : (found left : ℕ) → Condition build} (cpu : Cpu Registers)
++  pub at_lock_with : (Admissible : ℕ → Type 0) (index : ℕ) {Then : (found left : ℕ) → Condition build} (cpu : Cpu Registers)
+       → Bits.toNat (cpu.registers.regs (14 # 5)) ≡ (slot_at build index).start
+       → (slot_at build index).start % 8 ≡ 0
+       → (slot_at build index).start + 8 < 2 ^ 64
+@@ -126,16 +126,17 @@
+           → fetched build.host.image (atomic (updates (slot_at build index))) (record cpu { bytes = bytes })
+             ≡ some swpX0)
+       → ((found : ℕ → ℕ) (v : Bits 64) → Bits.toNat v ≡ slot_value build index found
++          → Admissible (slot_value build index found)
+           → Then (slot_value build index found) 0
+               (record cpu { registers = record cpu.registers {
+                   regs = writeRegs cpu.registers.regs (gpr (0 # 5)) v; pc = cpu.registers.pc + 4 # 64 } }))
+-      → IsAtLock build index Then cpu
++      → IsAtLockWith build Admissible index Then cpu
+   unfolding Mem-canWrite AArch64.Memory.Mem-perm AArch64.Memory.cellPerm Option-w Option-r AArch64.Memory.Option-x
+       lift Arm64Refinement.Processor.perm lower readReg64 AArch64.Semantics.isSvc0 AArch64.Ops.MemWidth-bytes
+       AArch64.Eval.checkRegSPAligned AArch64.Ops.MemWidth-isAligned AArch64.Eval.MemWidth-regWidth
+       advancePC writeReg AArch64.State.writeReg64 setMem Mem-writeSized Mem-readSized swpX0
+       BitVec.toNat BitVec.add BitVec.ofNat BitVec.◌&&&◌ AArch64.State.writeSp
+-  at_lock index {Then} cpu x14 al roof nb fetch k = λ _ found lo _.
++  at_lock_with Admissible index {Then} cpu x14 al roof nb fetch k = λ _ found lo admitted.
+       let image = build.host.image in
+       let R = atomic (updates (slot_at build index)) in
+       let c1 = record cpu { bytes = (with_found build index found cpu).bytes } in
+@@ -189,4 +190,23 @@
+         subst (λ l. Then (slot_value build index found) l (record cpu { registers = after.registers }))
+           (sym zero_eq)
+           (subst (λ r. Then (slot_value build index found) 0 (record cpu { registers = r })) (sym regs_eq)
+-            (k found v tv)))
++            (k found v tv admitted)))
++
++mod _ {room : Routine → ℕ} (build : Build (arm64 room)) where
++  -- The slot's `swpal xzr, x0, [x14]` is the stubs' locked instruction on it.
++  pub at_lock : (index : ℕ) {Then : (found left : ℕ) → Condition build} (cpu : Cpu Registers)
++      → Bits.toNat (cpu.registers.regs (14 # 5)) ≡ (slot_at build index).start
++      → (slot_at build index).start % 8 ≡ 0
++      → (slot_at build index).start + 8 < 2 ^ 64
++      → ((j : ℕ) → j < 8 → build.host.image.bytes ((slot_at build index).start + j) ≡ none)
++      → ((bytes : ℕ → ℕ)
++          → fetched build.host.image (atomic (updates (slot_at build index))) (record cpu { bytes = bytes })
++            ≡ some swpX0)
++      → ((found : ℕ → ℕ) (v : Bits 64) → Bits.toNat v ≡ slot_value build index found
++          → Then (slot_value build index found) 0
++              (record cpu { registers = record cpu.registers {
++                  regs = writeRegs cpu.registers.regs (gpr (0 # 5)) v; pc = cpu.registers.pc + 4 # 64 } }))
++      → IsAtLock build index Then cpu
++  at_lock index {Then} cpu address aligned roof outside fetch next =
++      at_lock_with build (RattleThreads.Build.IsSlotValue build) index {Then = Then} cpu address aligned roof outside fetch
++        (λ found value exact _. next found value exact)
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/A64MapCleanup.antt
+@@ -0,0 +1,33 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- Dispatch the cleanup syscall using the shared cached-region contract.
++from Arm64Refinement.A64Kernel use has_code, reg, service_at_with_mapping
++from Arm64Refinement.A64Unmap use munmap_req_at
++from Arm64Refinement.Processor use Abi, Registers, aarch64
++from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
++from RattleBehavior.Budget use MappingBudget
++from RattleThreads.Build use AreSlotPagesAt, Build, aligned_slot_pages_at, kept_at
++from RattleThreads.Kernel use unmaps
++from X86.Base.Bits use toNat
++from native.Bool use eqb, ltb
++from std.Bool use Bool, true
++from std.List use [], ◌∷◌
++from std.Option use some
++from std.Path use refl, ◌≡◌, ◌∙◌
++
++pub cached_release_request : {abi : Abi} (build : Build (aarch64 abi))
++    → (mapping : MappingBudget) {loaded writable : ℕ → Bool}
++    → (registers : Registers) (start : ℕ)
++    → (build.host.kernel.service_at registers
++        ≡ service_at_with_mapping mapping build.host.image loaded writable registers)
++    → AreSlotPagesAt build mapping.page_bytes start
++    → 0 < build.region_size 0
++    → has_code build.host.image (toNat registers.pc) [ 1, 0, 0, 0xd4 ] ≡ true
++    → eqb (toNat registers.pc % 4) 0 ≡ true
++    → reg registers 8 ≡ 215 → reg registers 0 ≡ start → reg registers 1 ≡ build.region_size 0
++    → build.host.kernel.service_at registers ≡ some (unmaps (kept_at build start))
++cached_release_request build mapping registers start service live has_size code aligned number base size =
++    let host_alignment = (aligned_slot_pages_at build mapping.page_bytes start live).1 in
++    let address : reg registers 0 % mapping.page_bytes ≡ 0 = rw base host_alignment in
++    let positive : ltb 0 (reg registers 1) ≡ true = rw size (grind has_size) in
++    service ∙ munmap_req_at mapping build.host.image registers code aligned number address positive
++      ∙ rw (base, size) refl
+--- a/rattle/tools/arm64-asm/proofs/refinement/src/Lib.antt
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/Lib.antt
+@@ -189,3 +189,6 @@
+ pub mod A64MapRequest
+ 
+ pub mod A64MapGrant
++pub mod A64MapCleanup
++
++pub mod SlotCleanupAudit
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/refinement/src/SlotCleanupAudit.antt
+@@ -0,0 +1,4 @@
++-- SPDX-License-Identifier: Apache-2.0
++pub from Arm64Refinement.A64MapCleanup use cached_release_request
++pub from Arm64Refinement.A64Slot use at_lock_with, at_lock
++pub from Arm64Refinement.A64Routines use does
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/FrozenMapCleanup.antt
+@@ -0,0 +1,51 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- Bind both cleanup service sites to the frozen ELF. The live-slot contract
++-- supplies the host-page alignment. The instruction proof supplies the registers.
++from Arm64Refinement.A64Kernel use has_code, reg, service_at_with_mapping
++from Arm64Refinement.A64MapCleanup use cached_release_request
++from Arm64Refinement.Processor use Abi, Registers, aarch64
++from GraceZipElf.Raw use file, raw_byte, packed_at
++from Prim.Native.Nat use ℕ, ◌<◌, ◌%◌
++from RattleBehavior.Budget use MappingBudget
++from RattleFunction.Processor use Image
++from RattleThreads.Build use ArePages, AreSlotPagesAt, Build, aligned_slot_pages_at, kept_at
++from RattleThreads.Kernel use unmaps
++from X86.Base.Bits use toNat
++from native.Bool use eqb
++from std.Bool use Bool, true
++from std.Logic use inl, inr, ◌⊎◌
++from std.List use [], ◌∷◌
++from std.Option use some
++from std.Path use refl, subst, sym, ◌≡◌
++from ZipGraceChecksumBlock.FrozenUnmap use with_frozen_runtime
++
++pub frozen_cleanup_svc : (rest : Image) (pc : ℕ) → (pc ≡ 0x410bd4) ⊎ (pc ≡ 0x410bec)
++    → (has_code (with_frozen_runtime rest) pc [ 1, 0, 0, 0xd4 ] ≡ true) × (eqb (pc % 4) 0 ≡ true)
++unfolding X86User.Proofs.Unfold.all file raw_byte packed_at X86.Std.BitVec.toNat
++frozen_cleanup_svc _ _ (inl at) = rw at (refl, refl)
++frozen_cleanup_svc _ _ (inr at) = rw at (refl, refl)
++
++pub frozen_cleanup_request : {abi : Abi} (build : Build (aarch64 abi))
++    → (rest : Image) → build.host.image ≡ with_frozen_runtime rest
++    → (mapping : MappingBudget) {loaded writable : ℕ → Bool}
++    → (registers : Registers) (start : ℕ)
++    → (build.host.kernel.service_at registers
++        ≡ service_at_with_mapping mapping build.host.image loaded writable registers)
++    → AreSlotPagesAt build mapping.page_bytes start
++    → 0 < build.region_size 0
++    → (toNat registers.pc ≡ 0x410bd4) ⊎ (toNat registers.pc ≡ 0x410bec)
++    → reg registers 8 ≡ 215 → reg registers 0 ≡ start → reg registers 1 ≡ build.region_size 0
++    → build.host.kernel.service_at registers ≡ some (unmaps (kept_at build start))
++frozen_cleanup_request build rest has_image mapping registers start service live positive pc number base size =
++    let checked = frozen_cleanup_svc rest (toNat registers.pc) pc in
++    let has_svc = subst (λ image. has_code image (toNat registers.pc) [ 1, 0, 0, 0xd4 ] ≡ true)
++        (sym has_image) checked.0 in
++    cached_release_request build mapping registers start service live positive has_svc checked.1 number base size
++
++pub grace_rejects_4k_only_slot : {abi : Abi} (build : Build (aarch64 abi))
++    → AreSlotPagesAt build 65536 0x11000 → ⊥
++grace_rejects_4k_only_slot build live = grind_qf (aligned_slot_pages_at build 65536 0x11000 live).1
++
++pub legacy_slot_law : {abi : Abi} (build : Build (aarch64 abi)) (start : ℕ)
++    → ArePages build (kept_at build start) → AreSlotPagesAt build 4096 start
++legacy_slot_law _ _ pages = pages
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/FrozenSlotSwap.antt
+@@ -0,0 +1,99 @@
++-- SPDX-License-Identifier: Apache-2.0
++-- Bind the shared ARM64 slot swap semantics to the two frozen cleanup sites.
++from AArch64.Decode use decode
++from AArch64.Proofs.Sym use codeAt
++from AArch64.State use writeRegs
++from AArch64.Syntax use gpr
++from Arm64Refinement.A64Slot use at_lock_with, fetch_code, swpX0
++from Arm64Refinement.ImageWords use all_code_from_image, words_match_image
++from Arm64Refinement.Processor use Abi, Registers, aarch64, fetched
++from GraceZipElf.Raw use file, raw_byte, packed_at
++from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
++from RattleFunction.Processor use Cpu, Image, atomic, updates
++from RattleThreads.Build use Build, slot_at, slot_value
++from RattleThreads.Stubs use Condition, IsAtLockWith
++from X86.Base.Bits use Bits, toNat
++from X86.Init use ◌#◌, ◌+◌, addBits, addNat
++use X86.Std.BitVec
++from std.Bool use Bool, cond, false, true
++from std.List use [], ◌∷◌
++from std.Option use none, some
++from std.Path use refl, subst, sym, ◌≡◌, ◌∙◌
++from ZipGraceChecksumBlock.FrozenUnmap use with_frozen_runtime
++
++abbrev pub slot_index : Bool → ℕ
++slot_index second = cond second 1 0
++
++abbrev pub swap_pc : Bool → ℕ
++swap_pc second = cond second 0x410bdc 0x410bc4
++
++abbrev swap_word : Bits 32
++swap_word = 0xf8ff81c0 # 32
++
++abbrev swap_words : std.List.List (std.Option.Option (Bits 32))
++swap_words = [ some swap_word ]
++
++pub frozen_swap_words : (rest : Image) (second : Bool)
++    → words_match_image (with_frozen_runtime rest) (swap_pc second) swap_words ≡ true
++unfolding X86User.Proofs.Unfold.all words_match_image file raw_byte packed_at BitVec.toNat
++frozen_swap_words _ false = refl
++frozen_swap_words _ true = refl
++
++matches : (second : Bool) → codeAt (swap_pc second # 64) swap_words (swap_pc second # 64) ≡ some swap_word
++unfolding codeAt BitVec.toNat BitVec.ofNat
++matches false = refl
++matches true = refl
++
++code_fits : (second : Bool) → swap_pc second + 4 < 2 ^ 63
++code_fits false = omega
++code_fits true = omega
++
++code_aligned : (second : Bool) → toNat (swap_pc second # 64) % 4 ≡ 0
++unfolding BitVec.toNat BitVec.ofNat
++code_aligned false = refl
++code_aligned true = refl
++
++decodes : decode swap_word ≡ some swpX0
++unfolding AArch64.Unfold.all swpX0 X86.Base.Bits.bit X86.Base.Bits.slice X86.Base.Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
++    BitVec.getLsbD BitVec.◌&&&◌
++decodes = refl
++
++slot_in_image : {abi : Abi} (build : Build (aarch64 abi)) → build.slots ≡ 0x460098
++    → (second : Bool) → (slot_at build (slot_index second)).start ≡ cond second 0x4600a0 0x460098
++slot_in_image build base false = rw base refl
++slot_in_image build base true = rw base refl
++
++slot_geometry : (second : Bool) → let a = cond second 0x4600a0 0x460098 in (a % 8 ≡ 0) × (a + 8 < 2 ^ 64)
++slot_geometry false = (refl, omega)
++slot_geometry true = (refl, omega)
++
++pub frozen_slot_swap : {abi : Abi} (build : Build (aarch64 abi)) (rest : Image)
++    → build.host.image ≡ with_frozen_runtime rest → build.slots ≡ 0x460098
++    → (second : Bool) (Admissible : ℕ → Type 0) (cpu : Cpu Registers)
++    → cpu.registers.pc ≡ swap_pc second # 64
++    → toNat (cpu.registers.regs (14 # 5)) ≡ (slot_at build (slot_index second)).start
++    → ((j : ℕ) → j < 8 → build.host.image.bytes ((slot_at build (slot_index second)).start + j) ≡ none)
++    → {Then : (found left : ℕ) → Condition build}
++    → ((found : ℕ → ℕ) (value : Bits 64) → toNat value ≡ slot_value build (slot_index second) found
++        → Admissible (slot_value build (slot_index second) found)
++        → Then (slot_value build (slot_index second) found) 0
++            (record cpu { registers = record cpu.registers {
++               regs = writeRegs cpu.registers.regs (gpr (0 # 5)) value; pc = cpu.registers.pc + 4 # 64 } }))
++    → IsAtLockWith build Admissible (slot_index second) Then cpu
++frozen_slot_swap build rest has_image slots second Admissible cpu pc address unowned {Then} next =
++    let i = slot_index second in
++    let rights = atomic (updates (slot_at build i)) in
++    let a = (slot_at build i).start in
++    let geometry : (a % 8 ≡ 0) × (a + 8 < 2 ^ 64) =
++        rw (slot_in_image build slots second) (slot_geometry second) in
++    let fetched_swp : (bytes : ℕ → ℕ)
++        → fetched build.host.image rights (record cpu { bytes = bytes }) ≡ some swpX0 =
++        λ bytes.
++          let current = record cpu { bytes = bytes } in
++          let code = subst (λ image. AArch64.Proofs.Sym.AllCode
++              (Arm64Refinement.Processor.lift image rights current []).mem (swap_pc second # 64) swap_words)
++              (sym has_image) (all_code_from_image (with_frozen_runtime rest) rights current []
++                (swap_pc second) swap_words (code_fits second) (frozen_swap_words rest second)) in
++          fetch_code build.host.image rights current (swap_pc second # 64) swap_words swap_word
++              code (rw pc (matches second)) (rw pc (code_aligned second)) ∙ decodes in
++    at_lock_with build Admissible i {Then = Then} cpu address geometry.0 geometry.1 unowned fetched_swp next
+--- /dev/null
++++ b/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/FrozenCleanupAudit.antt
+@@ -0,0 +1,4 @@
++-- SPDX-License-Identifier: Apache-2.0
++pub from ZipGraceChecksumBlock.FrozenMapCleanup use frozen_cleanup_svc, frozen_cleanup_request,
++    grace_rejects_4k_only_slot, legacy_slot_law
++pub from ZipGraceChecksumBlock.FrozenSlotSwap use frozen_slot_swap
+--- a/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
++++ b/rattle/tools/arm64-asm/proofs/zip-checksum-block-check/src/Lib.antt
+@@ -1289,3 +1289,8 @@
+ pub mod FrozenRemap
+ 
+ pub mod FrozenMapRequest
++pub mod FrozenMapCleanup
++
++pub mod FrozenSlotSwap
++
++pub mod FrozenCleanupAudit
+--- /dev/null
++++ b/rattle/build/mounts/linux/src/SlotWidthAudit.antt
+@@ -0,0 +1,3 @@
++-- SPDX-License-Identifier: Apache-2.0
++pub from Rattle.linux.specs.Lemmas.Claim use executable_meets_claim
++pub from RattleThreads.Build use slot_pages_at, aligned_slot_pages_at
+--- a/rattle/build/mounts/linux/src/Lib.antt
++++ b/rattle/build/mounts/linux/src/Lib.antt
+@@ -1,2 +1,4 @@
+ pub mod specs
+ pub mod MappingAudit
++
++pub mod SlotWidthAudit
