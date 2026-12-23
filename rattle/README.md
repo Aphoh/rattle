@@ -22,7 +22,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Rattle's verified backend targets x86-64 Linux. The separate [experimental AArch64 Linux tool](tools/arm64-asm/README.md) can compile and link a subset of MIR without proofs. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+Rattle's verified backend targets x86-64 Linux. The small backend of the bootstrap also has [a proof for AArch64 Linux](compiler/backend/arm64/README.md). The separate [experimental AArch64 Linux tool](tools/arm64-asm/README.md) can compile and link a subset of MIR without proofs. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 

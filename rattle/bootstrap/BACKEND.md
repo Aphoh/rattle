@@ -8,6 +8,7 @@ The backend is proved. Plain AnTT checks the proof, so it rests on no Rattle bin
 |---|---|
 | `backend/` | Compiles MIR's own AnTT values. Read `Program`, then `Control`, `Simple`, `Words` and `X64`. |
 | `proof/` | Its proof. `Theorem` has the statement. |
+| `isa/` | What differs for each processor. `ISA=a64` chooses [AArch64](../compiler/backend/arm64/README.md), and `x64` is the default. |
 | `mounts/` | Lets plain AnTT load the compiler's theory of x86-64, Linux and the runtime. |
 | `assemble.sh`, `modules.sh` | Run the backend in many AnTT processes. |
 | `steps.sh`, `image/` | The steps of `../bootstrap.sh`, and the foreign code that it links into the compiler. |
