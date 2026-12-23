@@ -1,0 +1,101 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The checked I/O dispatcher for the linked read and write routines.
+from CheckedIo.ReadRoutine use RequestRead, NamedWriteAt, OnlyIO, ReadsStdin, calls_does
+from CheckedIo.Frozen use text, with_frozen_io, read_entry, write_entry, read_svc, write_svc, read_words,
+    write_words, loaded_io
+from CheckedIo.StubShape use read_stub, write_stub
+from Arm64.RtSys use reading
+from Arm64Refinement.Processor use Registers
+from Arm64Refinement.A64Kernel use Resumes, has_code, service_at_with_mapping
+from Arm64Refinement.A64SysDoes use asks_io, io_entry, named_write_at
+from Arm64Refinement.Convention use arm64_with_overflow, aarch64_linux, x
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌<◌
+from Prim.Native.String use String
+from RattleBehavior.Budget use MappingBudget
+from RattleDenotation.Operations use Builtin
+from RattleFunction.Operations use IsRoutine
+from RattleFunction.Processor use Cpu, Image, Routine
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use end_of, in_range
+from RattleLanguage.Value use Value
+from RattleLinux.SystemCalls use linux_calls
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Stubs use DoesAt, IsCalled, Knowledge
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use subst, sym, refl, ◌≡◌
+from native.Bool use leb
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use is_some
+
+mod _ (mapping : MappingBudget) {room : Routine → ℕ} {overflow : Image → Registers → Type 0}
+    (build : Build (arm64_with_overflow room overflow)) (region : Region) (known : Knowledge build)
+    (rest : Image) (image : build.host.image ≡ with_frozen_io rest)
+    (image_apart : (a : ℕ) → in_range region.stack a ≡ true → is_some (build.host.image.bytes a) ≡ false)
+    {loaded writable : ℕ → Bool}
+    (asks : (registers : Registers)
+        → build.host.kernel.service_at registers ≡ service_at_with_mapping mapping build.host.image loaded writable registers)
+    (resumes : (before : Registers) (result : ℤ) (after : Registers)
+        → build.host.kernel.Resumes before result after → Resumes before result after)
+    (is_arm : build.source.program.declarations.target ≡ aarch64_linux)
+    (has_calls : build.source.program.system_calls ≡ linux_calls) where
+
+  pub code_apart : (a : ℕ) → in_range region.stack a ≡ true → in_range build.host.image.code a ≡ false
+  code_apart a inside =
+      let outside : is_some ((with_frozen_io rest).bytes a) ≡ false = rw image at image_apart a inside in
+      let no : in_range text a ≡ false = by_test (in_range text a)
+          (λ yes. absurd (cc only (rw yes at outside))) (λ n. n) in
+      subst (λ img. in_range img.code a ≡ false) (sym image) no
+
+  -- A call with a 16-byte room certificate cannot be on an empty stack.
+  -- Use the standard image exclusion argument of StubsAt.do_routines.
+  pub stack_apart : 0 < region.stack.size →
+      (end_of region.stack ≤ 0x410000) ⊎ (0x4383f0 ≤ region.stack.start)
+  stack_apart positive =
+      let away : (a : ℕ) → in_range region.stack a ≡ true → in_range text a ≡ false =
+          λ a hit. rw image at code_apart a hit in
+      let outside : in_range region.stack 0x410000 ≡ false = by_test (in_range region.stack 0x410000)
+          (λ hit. absurd (grind_qf only (away 0x410000 hit))) (λ no. no) in
+      by_test (leb (end_of region.stack) 0x410000)
+          (λ lo. inl (grind_qf only lo))
+          (λ hi. inr (grind_qf only (hi, outside, away region.stack.start (grind_qf only positive))))
+
+  pub request_read : 16 ≤ room (Routine.system_call "read") →
+      (values : List Value) (start : Cpu Registers) →
+      IsCalled build (setting_of build region) known (Routine.system_call "read") values start →
+      x start 0 ≡ 0 →
+      RequestRead {room = room} {overflow = overflow} build region known is_arm has_calls values start
+  request_read fits values start called fd =
+      let entry = subst (λ img. img.entry (Routine.system_call "read") ≡ some 0x4383a8)
+          (sym image) (read_entry rest) in
+      let (pc, deep, low) = io_entry {room = room} {overflow = overflow}
+          build region known "read" values start entry fits
+          (elim (stack_apart (grind (called.1.has_room, called.1.is_on_stack, fits))) [ | inl lo ↦ inl lo | inr hi ↦ inr (omega hi) ]) called in
+      asks_io mapping {which = reading} {room = room} {overflow = overflow} read_stub build region known
+          code_apart asks resumes (loaded_io read_stub build.host.image rest image omega (read_words rest))
+          (subst (λ img. has_code img 0x4383b4 [ 0x01, 0, 0, 0xd4 ] ≡ true) (sym image) (read_svc rest))
+          is_arm values start pc called.1.is_aligned deep called.1.is_on_stack low fd
+
+  pub request_write : 16 ≤ room (Routine.system_call "write") →
+      NamedWriteAt {room = room} {overflow = overflow} build region known is_arm has_calls
+  request_write fits operands values start same called =
+      named_write_at mapping {room = room} {overflow = overflow} write_stub build region known code_apart
+          asks resumes (loaded_io write_stub build.host.image rest image omega (write_words rest))
+          (subst (λ img. has_code img 0x4383e4 [ 0x01, 0, 0, 0xd4 ] ≡ true) (sym image) (write_svc rest))
+          is_arm has_calls operands values start
+          (subst (λ img. img.entry (Routine.system_call "write") ≡ some 0x4383d8)
+              (sym image) (write_entry rest)) fits
+          (elim (stack_apart (grind (called.1.has_room, called.1.is_on_stack, fits))) [ | inl lo ↦ inl lo | inr hi ↦ inr (omega hi) ]) same called
+
+  pub calls_at : 16 ≤ room (Routine.system_call "read") → 16 ≤ room (Routine.system_call "write") →
+      OnlyIO {room = room} {overflow = overflow} build region known is_arm has_calls →
+      ReadsStdin {room = room} {overflow = overflow} build region known is_arm has_calls →
+      (name : String) (o : Builtin) (arguments : List Value) (start : Cpu Registers) →
+      IsRoutine o (Routine.system_call name) arguments →
+      IsCalled build (setting_of build region) known (Routine.system_call name) arguments start →
+      DoesAt build region known (Routine.system_call name) arguments start mapping.page_bytes o
+  calls_at read_room write_room only stdin =
+      calls_does {room = room} {overflow = overflow} build region known is_arm has_calls mapping.page_bytes
+          only stdin (request_read read_room) (request_write write_room)
