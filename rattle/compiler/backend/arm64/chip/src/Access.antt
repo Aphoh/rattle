@@ -1,0 +1,288 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads and stores: how an address is spelled, and what one access does. An offset that doesn't fit
+-- in the instruction goes through x16.
+
+use AArch64.Eval.{
+    applyWb, checkAddrSPAligned, checkRegSPAligned, evalAddrMode, execInstPure, execLdr, execStr,
+    extend64, extendVal, narrow, AddrMode-baseReg
+}
+use AArch64.Memory.{Mem-canRead, Mem-canWrite, Mem-readSized, Mem-writeSized, vmMetaUnit}
+use AArch64.Ops.{RegWidth, MemWidth-bytes, W32, W64}
+use AArch64.Semantics.{isSvc0}
+use AArch64.State.{advancePC, readReg64, setMem, writeReg, writeReg64, writeRegs, writeSp}
+use AArch64.Syntax.{AddrMode, Instr, Offset, RegOffset, UXTX, Reg, gpr, ldr, str}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+from A64Chip.Chip use a64_chip, index
+from A64Chip.Line use Line, advance, ends, isn't_zero, number-lt, put
+from A64Chip.Memory use leaves_bytes, may_read, may_write, reads_word, size_of
+from A64Chip.Path use Turns
+from A64Chip.Processor use Registers, lift, lower
+from A64Chip.Steps use Model, same_bytes, with
+from A64Chip.Wide use IsWord, word_line
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Encoding use number
+from Rattle.assembler.specs.Follows use AllPass, Shows
+from Rattle.assembler.specs.Instructions use
+    Address, Bits16, Bits32, Bits64, Bits8, Register, Width
+from Rattle.assembler.specs.Machine use
+    Core, byte_count, effective, immediate_word, load, stored
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLanguage.Bytes use range
+from std.Bool use Bool, false, true
+from std.Option use none
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+-- ## Addresses
+
+-- The mode gives this address, whatever else the model has.
+pub record Points (mode : AddrMode) (ea : Bits 64) (r : Registers) : Type 0 where
+  pub address : (s : Model) → evalAddrMode (with r s) mode ≡ (ea, none)
+  pub needs_no_stack : (s : Model) → checkAddrSPAligned s mode ≡ true
+
+pub data Addressed (image : Image) (a : Address) (from : ℕ) : (middle : ℕ) → AddrMode → Type 0 where
+  near : (n : ℕ)
+      → immediate_word a.offset ≡ n
+      → Addressed image a from from (Offset (gpr (index (number a.base))) (Bits.ofNat 64 n))
+  far : immediate_word a.offset < 2 ^ 64
+      → IsWord image 16 (immediate_word a.offset) from
+      → Addressed image a from (from + 4 + 4 + 4 + 4)
+          (RegOffset (gpr (index (number a.base))) (gpr (index 16)) UXTX 0)
+
+-- The registers of the small machine stay as they are, and the scratch registers may change.
+pub record Same (r now : Registers) : Type 0 where
+  pub regs : (n : ℕ) → n < 16 → now.regs (index n) ≡ r.regs (index n)
+  pub vregs : now.vregs ≡ r.vregs
+  pub pstate : now.pstate ≡ r.pstate
+
+pub shows_same : {r now : Registers} {from to : ℕ} {s : Core}
+    → Shows a64_chip r from s
+    → Same r now
+    → Bits.toNat now.pc ≡ to
+    → Shows a64_chip now to s
+shows_same shows same is_at = record {
+  is_at = is_at;
+  register = fun_ext (λ x. ap Bits.toNat (same.regs (number x) (number-lt x))) ∙ shows.register;
+  xmm = rw same.vregs shows.xmm;
+  wide = rw same.vregs shows.wide;
+  flags = rw same.pstate shows.flags;
+}
+
+pub record AddressReady (image : Image) (a : Address) (from middle : ℕ) (mode : AddrMode)
+    (r : Registers) (s : Core) : Type 0 where
+  pub now : Registers
+  pub line : Line image from middle r now
+  pub same : Same r now
+  pub ea : Bits 64
+  pub points : Points mode ea now
+  pub is_effective : Bits.toNat ea ≡ effective a s
+
+by_offset : (base n : ℕ) (r : Registers) (ea : Bits 64)
+    → base < 31
+    → ea ≡ BitVec.add (r.regs (index base)) (Bits.ofNat 64 n)
+    → Points (Offset (gpr (index base)) (Bits.ofNat 64 n)) ea r
+unfolding evalAddrMode checkAddrSPAligned checkRegSPAligned AddrMode-baseReg readReg64
+by_offset base n r ea small same = record {
+  address = λ s. rw (isn't_zero base small, same) refl;
+  needs_no_stack = λ s. refl;
+}
+
+unshifted_same : (x : Bits 64) → BitVec.◌<<<◌ x 0 ≡ x
+unfolding BitVec.◌<<<◌ BitVec.toNat BitVec.ofNat
+unshifted_same x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
+
+by_index : (base : ℕ) (r : Registers) (ea : Bits 64)
+    → base < 31
+    → ea ≡ BitVec.add (r.regs (index base)) (r.regs (index 16))
+    → Points (RegOffset (gpr (index base)) (gpr (index 16)) UXTX 0) ea r
+unfolding evalAddrMode checkAddrSPAligned checkRegSPAligned AddrMode-baseReg readReg64 extendVal narrow
+    extend64
+by_index base r ea small same = record {
+  address = λ s. rw (isn't_zero base small, isn't_zero 16 omega, unshifted_same (r.regs (index 16)), same) refl;
+  needs_no_stack = λ s. refl;
+}
+
+adds : (x y : Bits 64) (a b : ℕ)
+    → Bits.toNat x ≡ a
+    → Bits.toNat y % 2 ^ 64 ≡ b % 2 ^ 64
+    → Bits.toNat (BitVec.add x y) ≡ (a + b) % 2 ^ 64
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+adds x y a b left right = omega only (left, right)
+
+of_nat : (n : ℕ) → Bits.toNat (Bits.ofNat 64 n) % 2 ^ 64 ≡ n % 2 ^ 64
+unfolding BitVec.toNat BitVec.ofNat
+of_nat n = omega
+
+pub address_ready : {image : Image} {a : Address} {from middle : ℕ} {mode : AddrMode} {start : ℕ}
+    → Addressed image a from middle mode
+    → (r : Registers) (s : Core)
+    → Shows a64_chip r start s
+    → AddressReady image a from middle mode r s
+address_ready {a = a} (near n is_n) r s shows =
+    let base = number a.base in
+    let ea = BitVec.add (r.regs (index base)) (Bits.ofNat 64 n) in
+    record {
+      now = r;
+      line = ends;
+      same = record { regs = λ _ _. refl; vregs = refl; pstate = refl };
+      ea = ea;
+      points = by_offset base n r ea (omega (number-lt a.base)) refl;
+      is_effective =
+        adds _ _ (s.register a.base) (immediate_word a.offset)
+          (ap (λ (register : Register → ℕ). register a.base) shows.register) (rw is_n (of_nat n));
+    }
+address_ready {a = a} (far fits is_word) r s shows =
+    let (now, line, sets, same_flags, others) = word_line r omega fits is_word in
+    let base = number a.base in
+    let ea = BitVec.add (now.regs (index base)) (now.regs (index 16)) in
+    let same : (n : ℕ) → n < 16 → now.regs (index n) ≡ r.regs (index n) =
+      λ n low. others n (omega only low) (grind only low) in
+    record {
+      now = now;
+      line = line;
+      same = record { regs = same; vregs = sets.vregs; pstate = same_flags };
+      ea = ea;
+      points = by_index base now ea (omega (number-lt a.base)) refl;
+      is_effective =
+        adds _ _ (s.register a.base) (immediate_word a.offset)
+          (ap Bits.toNat (same base (number-lt a.base))
+            ∙ ap (λ (register : Register → ℕ). register a.base) shows.register)
+          (rw sets.own refl);
+    }
+
+-- ## One access
+
+abbrev pub width_of : Width → RegWidth
+width_of Bits64 = W64
+width_of _ = W32
+
+abbrev pub LoadFrom : Width → (target : ℕ) → AddrMode → Instr
+LoadFrom w target mode = ldr (width_of w) (size_of w) false (gpr (index target)) mode
+
+abbrev pub StoreTo : Width → (from : ℕ) → AddrMode → Instr
+StoreTo w from mode = str (size_of w) (gpr (index from)) mode
+
+same_size : (w : Width) → MemWidth-bytes (size_of w) ≡ byte_count w
+unfolding MemWidth-bytes
+same_size Bits8 = refl
+same_size Bits16 = refl
+same_size Bits32 = refl
+same_size Bits64 = refl
+
+short : (w : Width) → byte_count w ≤ 16
+short w = grind_qf
+
+pub load_small : (w : Width) (start : ℕ) (bytes : ℕ → ℕ) → load (byte_count w) start bytes < 256 ^ byte_count w
+unfolding load
+load_small Bits8 start bytes = omega
+load_small Bits16 start bytes = omega
+load_small Bits32 start bytes = omega
+load_small Bits64 start bytes = omega
+
+-- What is left, once its bytes are known.
+lowers : (image : Image) (rights : Rights) (c : Cpu Registers) (s : Model) (r : Registers) (bytes : ℕ → ℕ)
+    → ((n : ℕ) → (lower image rights c (with r s)).bytes n ≡ bytes n)
+    → lower image rights c (with r s) ≡ record { registers = r; bytes = bytes }
+unfolding lower
+lowers image rights c s r bytes same = λ i. record { registers = r; bytes = λ n. same n i }
+
+fits_width : (w : Width) (word : Bits 64)
+    → Bits.toNat word < 256 ^ byte_count w
+    → (s : Model) (r : Reg)
+    → writeReg s (width_of w) r word ≡ writeReg64 s r word
+unfolding writeReg Bits.zext BitVec.setWidth BitVec.toNat BitVec.ofNat
+fits_width Bits8 word small s r = ap (writeReg64 s r) (BitVec.ext _ _ (omega small))
+fits_width Bits16 word small s r = ap (writeReg64 s r) (BitVec.ext _ _ (omega small))
+fits_width Bits32 word small s r = ap (writeReg64 s r) (BitVec.ext _ _ (omega small))
+fits_width Bits64 word small s r = refl
+
+is_whole : (n : ℕ) → n < 2 ^ 64 → Bits.toNat (Bits.ofNat 64 n) ≡ n
+unfolding BitVec.toNat BitVec.ofNat
+is_whole n small = omega small
+
+from_nat : (x : Bits 64) (n : ℕ) → Bits.toNat x ≡ n → x ≡ Bits.ofNat 64 n
+unfolding BitVec.toNat BitVec.ofNat
+from_nat x n same = BitVec.ext _ _ (omega (same, BitVec.toNat_lt x))
+
+pub load_fits : (w : Width) (start : ℕ) (bytes : ℕ → ℕ) → load (byte_count w) start bytes < 2 ^ 64
+load_fits Bits8 start bytes = omega (load_small Bits8 start bytes)
+load_fits Bits16 start bytes = omega (load_small Bits16 start bytes)
+load_fits Bits32 start bytes = omega (load_small Bits32 start bytes)
+load_fits Bits64 start bytes = omega (load_small Bits64 start bytes)
+
+mod _ (w : Width) (mode : AddrMode) (ea : Bits 64) (r : Registers) (points : Points mode ea r)
+    (s : Model) where
+  load_step : (target : ℕ) (word : Bits 64)
+      → target < 31
+      → Mem-canRead s.mem ea (byte_count w) ≡ true
+      → Mem-readSized s.mem (size_of w) false ea ≡ word
+      → Bits.toNat word < 256 ^ byte_count w
+      → execInstPure (LoadFrom w target mode) (with r s) ≡ with (put target word r) s
+  unfolding execInstPure execLdr applyWb advancePC writeReg64 writeRegs writeSp
+  load_step target word small can is fits =
+      rw (points.needs_no_stack (with r s), points.address s, same_size w, can, is,
+        fits_width w word fits (with r s) (gpr (index target)), isn't_zero target small) refl
+
+  store_step : (from : ℕ)
+      → from < 31
+      → Mem-canWrite s.mem ea (byte_count w) ≡ true
+      → execInstPure (StoreTo w from mode) (with r s)
+        ≡ with (record r { pc = advance r.pc })
+            (setMem s (Mem-writeSized s.mem (size_of w) ea (r.regs (index from))))
+  unfolding execInstPure execStr applyWb advancePC setMem readReg64
+  store_step from small can =
+      rw (points.needs_no_stack (with r s), points.address s, same_size w, can, isn't_zero from small) refl
+
+mod _ (image : Image) (readable writable : (address : ℕ) → Bool) (c : Cpu Registers)
+    (are_bytes : (address : ℕ) → c.bytes address < 256) (w : Width) (mode : AddrMode) (ea : Bits 64)
+    (start : ℕ) (points : Points mode ea c.registers) (is_at : Bits.toNat ea ≡ start) where
+  abbrev rights : Rights
+  rights = plain readable writable
+
+  -- The machine's word, in this register.
+  pub loads : (target : ℕ)
+      → target < 31
+      → AllPass readable (range start (byte_count w))
+      → Turns image readable writable (LoadFrom w target mode) c
+          (record {
+            registers = put target (Bits.ofNat 64 (load (byte_count w) start c.bytes)) c.registers;
+            bytes = c.bytes;
+          })
+  unfolding isSvc0 lift
+  loads target small passes = (refl, λ has fails.
+    let low : start + byte_count w ≤ 2 ^ 64 = omega only passes.is_low in
+    let s = lift image rights c fails in
+    let word = load (byte_count w) start c.bytes in
+    let same = load_step w mode ea c.registers points s target (Bits.ofNat 64 word) small
+        (may_read image rights c fails ea start is_at (byte_count w) low (short w) λ k inside.
+          rw (passes.each (start + k) omega (omega only inside)) grind_qf)
+        (from_nat _ word (reads_word image rights c fails ea start is_at are_bytes w low))
+        (rw (is_whole word (load_fits w start c.bytes)) (load_small w start c.bytes)) in
+    (ap (λ (s : Model). s.status) same,
+      ap (lower image rights c) same ∙ same_bytes image rights c _ fails are_bytes))
+
+  pub stores : (from : ℕ)
+      → from < 31
+      → AllPass writable (range start (byte_count w))
+      → Turns image readable writable (StoreTo w from mode) c
+          (record {
+            registers = record c.registers { pc = advance c.registers.pc };
+            bytes = stored (byte_count w) start (Bits.toNat (c.registers.regs (index from))) c.bytes;
+          })
+  unfolding isSvc0 lift setMem
+  stores from small passes = (refl, λ has fails.
+    let low : start + byte_count w ≤ 2 ^ 64 = omega only passes.is_low in
+    let s = lift image rights c fails in
+    let left = setMem s (Mem-writeSized s.mem (size_of w) ea (c.registers.regs (index from))) in
+    let after = record c.registers { pc = advance c.registers.pc } in
+    let granted : (k : ℕ) → k < byte_count w → writable (start + k) ≡ true =
+      λ k inside. passes.each (start + k) omega (omega only inside) in
+    let same = store_step w mode ea c.registers points s from small
+        (may_write image rights c fails ea start is_at (byte_count w) low (short w) has granted) in
+    (ap (λ (s : Model). s.status) same,
+      ap (lower image rights c) same
+      ∙ lowers image rights c left after _
+          (leaves_bytes image rights c fails ea start is_at are_bytes w (c.registers.regs (index from))
+            (with after left) low granted refl)))

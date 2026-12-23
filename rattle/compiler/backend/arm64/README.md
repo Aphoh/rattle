@@ -12,7 +12,9 @@ This folder has the AArch64 side of that statement. No file here names a program
 | `a64_chip`: registers, flags and wide values of the virtual machine on AArch64 | Defined |
 | Straight lines of register instructions (`chip/src/Line.antt`) | Proved for any code at any address |
 | `Mov` from a register or a constant, `MovAbs`, `Lea`, `LeaWide`, `Alu Xor` and `Imul` with a register, `Mul`, `Cqo`, `Shift`, `ShiftImm` | Proved for all registers, values and addresses (`chip/src/Registers.antt`) |
-| `Alu` with `Add`, `Sub`, `And`, `Or` and `Cmp`, for a register or a constant, with their flags. `Cmov` between registers. | Proved for all registers, values and addresses (`chip/src/Alu.antt`) |
+| `Alu` with `Add`, `Sub`, `And`, `Or` and `Cmp`, for a register, a constant or memory, with their flags. `Cmov` between registers. | Proved for all registers, values and addresses (`chip/src/Alu.antt`) |
+| Loads and stores of 1, 2, 4 and 8 bytes at a register with an offset | Proved for all addresses (`chip/src/Memory.antt`, `chip/src/Access.antt`) |
+| Code that is a path and not one line, for example code that ends with a jump | Proved (`chip/src/Path.antt`) |
 | The other virtual instructions | Open |
 | `IsA64`, the encoding of each virtual instruction | Placeholder. It contains `unproved : ⊥`, so no AArch64 program meets it. |
 | Startup, system calls and 64 KiB pages | Open |
@@ -37,7 +39,7 @@ The spellings are simple and not yet short. For example, `ShiftImm` puts its cou
 |---|---|
 | The 16 registers, by number | `x0` to `x15` |
 | `Rsp` | `x4`. The hardware `sp` must have alignment, and `Rsp` has no such rule. |
-| Scratch | `x16`. `x17` is reserved. |
+| Scratch | `x16` for constants and offsets, `x17` for an operand from memory |
 | `Xmm` k | The low 64 bits of `v`k |
 | The 32-byte value | `v30`, `v31` |
 

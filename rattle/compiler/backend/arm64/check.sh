@@ -28,7 +28,7 @@ check() {
 # The AArch64 files import the shared files, so the shared root goes first and fills the cache.
 check build/mounts/runtime_theory src/specs/Lemmas/Theorem.antt
 pids=()
-for file in Registers Alu WordTest; do
+for file in Registers Alu Access WordTest; do
   check compiler/backend/arm64/chip src/$file.antt &
   pids+=($!)
 done
