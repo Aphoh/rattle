@@ -34,6 +34,16 @@ for part in code backend proof; do
   settle $part
 done
 
+# The reference front end's stage 0, with this backend.
+new=$out/stage0.new
+rm -rf "$new"
+mkdir -p "$new"
+cp -Rp reference/stage0/src "$new/src"
+sed -E 's|"\.\./\.\./|"../../../|; s|"\.\./mounts/|"../../../reference/mounts/|; s|"\.\."|"../../../reference"|
+  s|bootstrap/isa/x64/|bootstrap/isa/a64/|; s|bootstrap/(code\|backend)"|build/a64/\1"|' \
+  reference/stage0/antt-project.json > "$new/antt-project.json"
+settle stage0
+
 for part in runtime runtime_theory listing; do
   new=$out/$part.new
   rm -rf "$new"

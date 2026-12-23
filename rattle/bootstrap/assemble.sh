@@ -4,6 +4,8 @@
 
 # assemble.sh OUTPUT: compiles the MIR in this folder's module Whole, a `Source`, to an executable.
 #
+# `ISA` names the processor, as modules.sh says, and the project has to mount the backend and the proof for it.
+#
 # The program has the statics that it reaches, or those whose ids are in the file `statics`, in order.
 
 set -euo pipefail
@@ -99,7 +101,7 @@ grep -qx 'pub mod Target' src/Lib.antt || echo 'pub mod Target' >> src/Lib.antt
 "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB src/Target.antt > target.log 2>&1 || { cat target.log >&2; exit 1; }
 
 # The theorem, for the modules that the pieces are computed from, in the same cache.
-cp "$here/Compiled.antt" src
+cp "$(for_isa "$here" Compiled.antt)" src
 echo 'pub mod Compiled' >> src/Lib.antt
 "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB src/Compiled.antt > proof.log 2>&1 || { cat proof.log >&2; exit 1; }
 

@@ -4,6 +4,13 @@
 # Steps that run antt, each in a process of its own. The folder is a project named Build, and each module
 # begins with the file that `imports` names.
 
+# The processor that the backend writes code for, x64 or a64. `backend_folder ROOT` has the backend and its
+# proof for it, and `for_isa FOLDER FILE` is its own version of a file, if there is one.
+export ISA=${ISA:-x64}
+[[ $ISA = [xa]64 ]] || { echo "error: ISA has to be x64 or a64" >&2; exit 2; }
+backend_folder() { if [ $ISA = a64 ]; then echo "$1/build/a64"; else echo "$1/bootstrap"; fi; }
+for_isa() { if [ -e "$1/isa/$ISA/$2" ]; then echo "$1/isa/$ISA/$2"; else echo "$1/$2"; fi; }
+
 export LC_ALL=C ANTT=${ANTT:-antt} JOBS=${JOBS:-8}
 
 # define NAME TYPE [MODULE...]: makes the term on the standard input the value of a module.
