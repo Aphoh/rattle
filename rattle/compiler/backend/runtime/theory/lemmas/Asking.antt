@@ -3,29 +3,34 @@
 
 -- A run on the small machine, as the requests that the theorem about threads asks for.
 
+from Rattle.runtime_theory.specs.Linux use HoldsCode
 from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Assembler use Is, Placement
-from Rattle.assembler.specs.Follows use Chip, Follows, HasCode, Shows, core_of
+from Rattle.assembler.specs.Follows use
+    Chip, Follows, Quietly, Shows, core_of, is_quiet, sets_constant, steps_quietly
+use Rattle.assembler.specs.Lemmas.Running
 from Rattle.assembler.specs.Lemmas.Running use processor_of
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, immediate_word, set_register
 from Rattle.assembler.types use Imm, Mov, R11, Rax, Rcx, instruction-Register as Register
+from Rattle.runtime.specs.Processor use isa
 from Rattle.runtime_theory.specs.Built use IsBuilt
-from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, At, Implies, before_run
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, Implies, before_quiet, before_run
 from Rattle.runtime_theory.specs.Lemmas.Requests use CallsLinux, Goal, IsRequest, resume
 from Rattle.runtime_theory.specs.Lemmas.Runs use Runs
 from Rattle.runtime_theory.specs.Lemmas.Spawn use Exits
-from Rattle.runtime_theory.specs.Linux use Means, Names, survives_call, to_end_thread
+from Rattle.runtime_theory.specs.Linux use
+    IsCalling, Means, Names, survives_call, to_end_thread
 from Rattle.x64_refinement.specs.Interface use Interface, abi_for
 from RattleDenotation.Intrinsics use waiting
 from RattleFunction.Operations use is_readable
-from RattleFunction.Processor use Cpu, Image, plain
+from RattleFunction.Processor use Cpu, Image, Rights, plain
 from RattleIntegers.Integer use ℤ, ℤ as IntN-ℤ
 from RattleLanguage.Options use is_some
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
 from RattleThreads.Build use Build
-from RattleThreads.Kernel use Service, ends_thread
+from RattleThreads.Kernel use Kernel, Service, ends_thread
 use RattleThreads.Stubs
 from RattleThreads.Stubs use
     HasImage, Leaves, OnResult, Requests, RunsTo, RunsWithin, has_left, has_run, knows_image,
@@ -35,19 +40,56 @@ from std.List use List, [], ◌∷◌
 from std.Option use some
 from std.Path use ap, fun_ext, refl, subst⁻¹, ◌∙◌, ◌≡◌
 
--- The thread is at a system call, and its code goes on as `Next` says.
-pub record IsWaiting (chip : Chip) (image : Image) (scratch : ℕ → Bool) (Next : (result : ℕ) → Goal)
-    (cpu : Cpu chip.Registers) : Type 0 where
+pub quietly_map : {chip : Chip} {image : Image} {First Then : chip.Registers → Type 0}
+    {registers : chip.Registers}
+    → Quietly chip image First registers
+    → ((last : chip.Registers) → First last → Then last)
+    → Quietly chip image Then registers
+quietly_map (is_quiet holds) next = is_quiet (next _ holds)
+quietly_map (steps_quietly may_run same rest) next =
+    steps_quietly may_run same λ readable writable bytes after are_bytes step.
+      quietly_map (rest readable writable bytes after are_bytes step) next
+
+-- Only the code of the image matters.
+pub quietly_elsewhere : {chip : Chip} {old new : Image} {Then : chip.Registers → Type 0}
+    {registers : chip.Registers}
+    → ((rights : Rights) (cpu : Cpu chip.Registers)
+        → chip.MayRun old rights cpu
+        → chip.MayRun new rights cpu)
+    → ((rights : Rights) (before after : Cpu chip.Registers)
+        → chip.Step new rights before after
+        → chip.Step old rights before after)
+    → Quietly chip old Then registers
+    → Quietly chip new Then registers
+quietly_elsewhere _ _ (is_quiet holds) = is_quiet holds
+quietly_elsewhere runs steps (steps_quietly may_run same rest) =
+    steps_quietly
+      (λ readable writable bytes are_bytes. runs _ _ (may_run readable writable bytes are_bytes))
+      (λ readable writable bytes after are_bytes step.
+        same readable writable bytes after are_bytes (steps _ _ _ step))
+      λ readable writable bytes after are_bytes step.
+        quietly_elsewhere runs steps
+          (rest readable writable bytes after are_bytes (steps _ _ _ step))
+
+-- The thread is at a system call, and its code goes on as `Next` says. `before` is at the start of
+-- the call's code.
+pub record IsWaiting (chip : Chip) (abi : Running.Abi chip)
+    (kernel : Kernel (processor_of chip abi)) (image : Image) (scratch : ℕ → Bool)
+    (Next : (result : ℕ) → Goal) (cpu : Cpu chip.Registers) : Type 0 where
+  pub before : chip.Registers
   pub pc : ℕ
   pub s : Core
-  pub shows : Shows chip cpu.registers pc s
+  pub shows : Shows chip before pc s
   pub same_bytes : cpu.bytes ≡ s.bytes
   pub words : List ℕ
   pub request : IsRequest image scratch words Next pc s
+  pub service : Service
+  pub calling :
+      IsCalling chip abi kernel image before request.call.next service cpu.registers
 
 pub shows_resumed :
     {chip : Chip} {pc next : ℕ} {s : Core} {before : chip.Registers} (after : Cpu chip.Registers)
-    → Follows chip
+    → Follows chip isa
     → Shows chip before pc s
     → chip.program_counter after.registers ≡ next
     → ((r : Register)
@@ -78,6 +120,68 @@ mod _ {chip : Chip} {interface : Interface} {linked : Linked}
     (built : IsBuilt chip interface linked build) where
   abbrev image : Image
   image = build.host.image
+
+  abbrev pub Waits : (scratch : ℕ → Bool) (Next : (result : ℕ) → Goal) → Stubs.Condition build
+  Waits = IsWaiting chip (abi_for chip interface) build.host.kernel image
+
+  -- The condition holds before steps that use registers only, if it holds after them.
+  abbrev pub Steady : Stubs.Condition build → Type 0
+  Steady Done =
+      (registers : chip.Registers) (bytes : ℕ → ℕ)
+      → Quietly chip image (λ last. Done (record { registers = last; bytes = bytes })) registers
+      → Done (record { registers = registers; bytes = bytes })
+
+  runs_then : {rights : Rights} {First Then : Stubs.Condition build} {cpu : Cpu chip.Registers}
+      → RunsTo build rights First cpu
+      → ((last : Cpu chip.Registers) → First last → RunsTo build rights Then last)
+      → RunsTo build rights Then cpu
+  runs_then (has_run holds) next = next _ holds
+  runs_then (knows_image rest) next = knows_image λ has_image. runs_then (rest has_image) next
+  runs_then (runs_one may_run rest) next =
+      runs_one may_run λ after step. runs_then (rest after step) next
+
+  pub already_within : {scratch also : ℕ → Bool} {Done : Stubs.Condition build}
+      {cpu : Cpu chip.Registers}
+      → Done cpu
+      → RunsWithin build scratch also Done cpu
+  already_within done _ _ _ _ = has_run (λ _ _. refl, done)
+
+  pub steady_within : {scratch also : ℕ → Bool} {Done : Stubs.Condition build}
+      → Steady (RunsWithin build scratch also Done)
+  steady_within {scratch} {Done} _ bytes quiet readable writable may_write may_read =
+      knows_image λ has_image.
+        before_quiet readable writable
+          (RunsTo build (plain readable writable) λ last.
+            ((address : ℕ) → scratch address ≡ false → last.bytes address ≡ bytes address)
+            × Done last)
+          (λ _ may_run next. runs_one may_run next) bytes has_image.0 quiet
+          λ _ runs. runs readable writable may_write may_read
+
+  pub joins_within : {scratch also : ℕ → Bool} {Done : Stubs.Condition build}
+      {cpu : Cpu chip.Registers}
+      → RunsWithin build scratch also (RunsWithin build scratch (λ _. false) Done) cpu
+      → RunsWithin build scratch also Done cpu
+  joins_within runs readable writable may_write may_read =
+      runs_then (runs readable writable may_write may_read) λ _ (same, next).
+        runs_then
+          (next readable writable may_write
+            λ address wanted. may_read address (grind_qf only wanted))
+          λ _ (still, done). has_run (λ address outside. still address outside ∙ same address outside,
+            done)
+
+  pub leaves_quietly : {registers : chip.Registers}
+      → Quietly chip image (Leaves build) registers
+      → Leaves build registers
+  leaves_quietly (is_quiet leaves) = leaves
+  leaves_quietly (steps_quietly may_run _ rest) =
+      let readable = λ (address : ℕ). is_some (image.bytes address) in
+      let writable = λ (_ : ℕ). false in
+      leaves_next
+        (built.is_linux.is_not_run (plain readable writable) _
+          (may_run readable writable (λ _. 0) λ _. omega))
+        (λ bytes has_image. may_run readable writable bytes has_image.0)
+        λ bytes after has_image step.
+          leaves_quietly (rest readable writable bytes after has_image.0 step)
 
   pub gets_reading :
       (readable scratch also : ℕ → Bool) (Done : Stubs.Condition build) (Then : Goal) (pc : ℕ)
@@ -118,58 +222,82 @@ mod _ {chip : Chip} {interface : Interface} {linked : Linked}
       → (HasImage build s.bytes
           → Runs image readable scratch (IsRequest image scratch words Next) pc s)
       → Means words service
-      → ((cpu : Cpu chip.Registers) → IsWaiting chip image scratch Next cpu → Done cpu)
+      → ((cpu : Cpu chip.Registers) → Waits scratch Next cpu → Done cpu)
       → At chip (Requests build scratch service Done) pc s
-  asks_reading {scratch} {words} {pc} {s} {service} readable Done is_readable runs means
-        afterwards =
-      gets_reading readable scratch (λ _. false)
-        (λ cpu. (build.host.kernel.service_at cpu.registers ≡ some service) × Done cpu) _ pc s
-        is_readable runs
-        λ end last _ request registers shows.
-          (built.is_linux.serves registers end words service request.call shows.is_at
-              (subst⁻¹ (Names words) shows.register request.names) means,
-            afterwards _ (record {
-              pc = end;
-              s = last;
-              shows = shows;
-              same_bytes = refl;
-              words = words;
-              request = request;
-            }))
+  asks_reading {scratch} {words} {pc} {s} {service} readable Done is_readable runs means afterwards
+        registers shows =
+      joins_within (
+        gets_reading readable scratch (λ _. false) (Requests build scratch service Done) _ pc s
+          is_readable runs
+          (λ end last _ request before shows.
+            steady_within before last.bytes (
+              quietly_map
+                (built.is_linux.serves before end words service request.call shows.is_at
+                  (subst⁻¹ (Names words) shows.register request.names) means)
+                λ _ calling.
+                  already_within (calling.asks,
+                    afterwards _ (record {
+                      before = before;
+                      pc = end;
+                      s = last;
+                      shows = shows;
+                      same_bytes = refl;
+                      words = words;
+                      request = request;
+                      service = service;
+                      calling = calling;
+                    }))))
+          registers shows)
 
   pub asks :
       {scratch : ℕ → Bool} {words : List ℕ} {Next : ℕ → Goal} {pc : ℕ} {s : Core}
       {service : Service} (Done : Stubs.Condition build)
       → CallsLinux image scratch words Next pc s
       → Means words service
-      → ((cpu : Cpu chip.Registers) → IsWaiting chip image scratch Next cpu → Done cpu)
+      → ((cpu : Cpu chip.Registers) → Waits scratch Next cpu → Done cpu)
       → At chip (Requests build scratch service Done) pc s
   asks {scratch} Done runs = asks_reading scratch Done (λ _ wanted. rw wanted) λ _. runs
 
-  pub on_result :
+  pub on_steady :
       {scratch : ℕ → Bool} {Next : ℕ → Goal} {cpu : Cpu chip.Registers} (result : ℤ)
       (Done : Stubs.Condition build)
-      → IsWaiting chip image scratch Next cpu
+      → Steady Done
+      → Waits scratch Next cpu
       → ((word pc : ℕ) (s : Core)
           → word < 2 ^ 64
           → from_bits i64 word ≡ result
           → Next word pc s
           → At chip Done pc s)
       → OnResult build scratch result Done cpu
-  on_result {cpu} result _ waiting afterwards after resumes same_bytes =
-      let (is_next, has_result, keeps) =
-        built.is_linux.resumes cpu.registers after.registers waiting.pc result waiting.request.call
-          waiting.shows.is_at resumes in
-      let other = core_of chip after in
-      let word = other.register Rax in
-      let is_word = built.follows.are_words after.registers Rax in
-      afterwards word waiting.request.call.next (resume word other waiting.s) is_word has_result
-        (waiting.request.after word other is_word λ address inside.
-          same_bytes address inside ∙ ap (λ bytes. bytes address) waiting.same_bytes)
-        after.registers (shows_resumed after built.follows waiting.shows is_next keeps)
+  on_steady result _ steady waiting afterwards after resumes same_bytes =
+      steady after.registers after.bytes (
+        quietly_map (waiting.calling.resumes after.registers result resumes)
+          λ last (is_next, has_result, keeps).
+            let now : Cpu chip.Registers = record { registers = last; bytes = after.bytes } in
+            let other = core_of chip now in
+            let word = other.register Rax in
+            let is_word = built.follows.are_words last Rax in
+            afterwards word waiting.request.call.next (resume word other waiting.s) is_word
+              has_result
+              (waiting.request.after word other is_word λ address inside.
+                same_bytes address inside ∙ ap (λ bytes. bytes address) waiting.same_bytes)
+              last (shows_resumed now built.follows waiting.shows is_next keeps))
+
+  pub on_result :
+      {scratch within also : ℕ → Bool} {Next : ℕ → Goal} {cpu : Cpu chip.Registers} (result : ℤ)
+      (Done : Stubs.Condition build)
+      → Waits scratch Next cpu
+      → ((word pc : ℕ) (s : Core)
+          → word < 2 ^ 64
+          → from_bits i64 word ≡ result
+          → Next word pc s
+          → At chip (RunsWithin build within also Done) pc s)
+      → OnResult build scratch result (RunsWithin build within also Done) cpu
+  on_result {within} {also} result Done =
+      on_steady result (RunsWithin build within also Done) steady_within
 
   leaves_after : {at : Placement} {r : Register} {n : IntN-ℤ} {from to : ℕ}
-      → HasCode image at.image
+      → HoldsCode image at.image
       → Is (Mov r (Imm n)) at from to
       → (registers : chip.Registers) → chip.program_counter registers ≡ from
       → ((after : chip.Registers) (s : Core)
@@ -177,24 +305,20 @@ mod _ {chip : Chip} {interface : Interface} {linked : Linked}
           → Leaves build after)
       → Leaves build registers
   leaves_after {at} {r} {n} {from} {to} has_code is registers is_at next =
-      let rights = plain (λ address. is_some (image.bytes address)) λ _. false in
-      let core =
-        λ (bytes : ℕ → ℕ). core_of chip (record { registers = registers; bytes = bytes }) in
-      let runs = λ (bytes : ℕ → ℕ) (are_bytes : AreBytes bytes).
-        built.follows.executes image at rights (Mov r (Imm n)) from to registers (core bytes)
-          has_code is
-          (record {
-            is_at = is_at;
-            register = refl;
-            xmm = refl;
-            wide = refl;
-            flags = built.follows.has_unknown_flags registers;
-          })
-          are_bytes built.has_bytes tt tt tt in
-      leaves_next (built.is_linux.is_not_run rights _ (runs (λ _. 0) λ _. omega).0)
-        (λ bytes has_image. (runs bytes has_image.0).0)
-        λ bytes after has_image step.
-          next after.registers (core bytes) ((runs bytes has_image.0).1 after step).2
+      let core = core_of chip (record { registers = registers; bytes = λ _. 0 }) in
+      leaves_quietly (
+        quietly_map
+          (built.follows.keeps_quiet image at (Mov r (Imm n)) from to registers core has_code.0
+            has_code.1 is
+            (record {
+              is_at = is_at;
+              register = refl;
+              xmm = refl;
+              wide = refl;
+              flags = built.follows.has_unknown_flags registers;
+            })
+            built.has_bytes sets_constant tt)
+          λ last. next last core)
 
   pub leaves : {pc : ℕ}
       → Exits image pc
@@ -203,12 +327,14 @@ mod _ {chip : Chip} {interface : Interface} {linked : Linked}
   leaves exits registers is_at =
       leaves_after exits.has_code exits.code.first registers is_at λ second _ shows.
         leaves_after exits.has_code exits.code.rest.first second shows.is_at λ third _ ready.
-          has_left (
-            built.is_linux.serves third _ [ 60 ] ends_thread
-              (record {
-                at = exits.at;
-                has_code = exits.has_code;
-                next = _;
-                is = exits.code.rest.rest;
-              })
-              ready.is_at (subst⁻¹ (Names [ 60 ]) ready.register refl) to_end_thread)
+          leaves_quietly (
+            quietly_map
+              (built.is_linux.serves third _ [ 60 ] ends_thread
+                (record {
+                  at = exits.at;
+                  has_code = exits.has_code;
+                  next = _;
+                  is = exits.code.rest.rest;
+                })
+                ready.is_at (subst⁻¹ (Names [ 60 ]) ready.register refl) to_end_thread)
+              λ _ calling. has_left calling.asks)

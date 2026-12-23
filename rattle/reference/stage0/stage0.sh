@@ -22,19 +22,23 @@ here=$(dirname "$(realpath "$0")") manifest=$(realpath "$1") output=$(realpath "
 rm -f "$output"
 for list in ${SKIPPED:-} ${UNCOMPILED:-}; do [ -f "$list" ] || { echo "error: there is no file $list" >&2; exit 2; }; done
 "$here/../mounts/generate.sh" --check
+source "$here/../../bootstrap/modules.sh"
 "$here/../../bootstrap/mounts/generate.sh"
+[ $ISA = x64 ] || "$here/../../bootstrap/isa/$ISA/generate.sh"
+backend=$(backend_folder "$here/../..")
+[ $ISA = x64 ] && own=$here || own=$backend/stage0
 mkdir -p "${WORK:=$(mktemp -d)}/src" && cd "$WORK"
 
 sed "s|: \"\\([.m]\\)|: \"$here/../\\1|; s|\"RattleReference\"|\"Build\"|
-  s|\"mounts\": {|& \"RattleReference\": \"$here/..\", \"RattleStage0\": \"$here\",\
- \"RattleMini\": \"$here/../../bootstrap/backend\", \"RattleMiniProof\": \"$here/../../bootstrap/proof\",\
+  s|\"mounts\": {|& \"RattleReference\": \"$here/..\", \"RattleStage0\": \"$own\",\
+ \"RattleMini\": \"$backend/backend\", \"RattleMiniCode\": \"$backend/code\", \"RattleMiniProof\": \"$backend/proof\",\
+ $([ $ISA = x64 ] || echo "\"A64Linux\": \"$here/../../compiler/backend/arm64/linux\",")\
  $(for it in link linux object; do printf '"Rattle.%s": "%s",' $it "$here/../../build/mounts/$it"; done)|" "$here/../antt-project.json" > antt-project.json
 touch src/Lib.antt
 export imports=$here/imports
-source "$here/../../bootstrap/modules.sh"
 
 # The backend's proof comes first, so that a broken one doesn't wait for the front end.
-"$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$here/../../bootstrap/proof/src/Theorem.antt" > proof.log 2>&1 ||
+"$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$backend/proof/src/Theorem.antt" > proof.log 2>&1 ||
   { cat proof.log >&2; exit 1; }
 
 # Writes "104 ∷ 105 ∷" as 'text "hi" ++', which antt checks and loads several times faster.

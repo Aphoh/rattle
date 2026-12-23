@@ -5,7 +5,7 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Assembler use Is, Placement
-from Rattle.assembler.specs.Follows use Chip, HasCode
+from Rattle.assembler.specs.Follows use Chip, HasCode, Quietly
 use Rattle.assembler.specs.Lemmas.Running
 from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Linked
 from Rattle.assembler.specs.Running use processor_of
@@ -17,6 +17,7 @@ from Rattle.linux.specs.Lemmas.Listed use list_service
 from Rattle.linux.specs.Lemmas.Operands use service_for
 from Rattle.linux.specs.Observe use is_page_advice
 from Rattle.runtime.specs.Object use breakpoint, ignore_action
+from Rattle.runtime.specs.Processor use call_number, isa
 from Rattle.x64_refinement.specs.Convention use callee_saved
 from RattleBehavior.Behavior use exited, overflowed, panicked
 from RattleFunction.Processor use Cpu, Image, Rights
@@ -37,7 +38,7 @@ from std.List use List, [], map, ◌∷◌
 from std.Option use none, some
 from std.Path use ◌≡◌
 
--- The service that a system call's number and arguments ask for.
+-- The service that a system call's number and arguments ask for. The number is that of x86-64.
 pub data Means : (words : List ℕ) → Service → Type 0 where
   to_transfer : {row : Row} {a b c d e f : ℕ} {service : Service}
       → row ∈ rows
@@ -84,14 +85,23 @@ pub data Means : (words : List ℕ) → Service → Type 0 where
   to_exit :
       {code : ℕ} {rest : List ℕ} → Means (231 ∷ code ∷ rest) (ends_process (exited (code % 256)))
 
+-- The processor's own number goes into the register.
+abbrev pub as_called : (words : List ℕ) → List ℕ
+as_called [] = []
+as_called (number ∷ arguments) = call_number number ∷ arguments
+
 abbrev pub Names : (words : List ℕ) → (Register → ℕ) → Type 0
 Names words register =
-    take (length words) (map register [ Rax, Rdi, Rsi, Rdx, R10, R8, R9 ]) ≡ words
+    take (length words) (map register [ Rax, Rdi, Rsi, Rdx, R10, R8, R9 ]) ≡ as_called words
+
+-- The image has the linked program's code, which is the processor's own.
+abbrev pub HoldsCode : Image → Linked → Type 0
+HoldsCode image linked = (linked.isa ≡ isa) × HasCode image linked
 
 -- This is the next instruction.
 pub record IsAt (image : Image) (i : Instruction) (pc : ℕ) : Type 0 where
   pub at : Placement
-  pub has_code : HasCode image at.image
+  pub has_code : HoldsCode image at.image
   pub next : ℕ
   pub is : Is i at pc next
 
@@ -101,49 +111,62 @@ survives_call Rcx = false
 survives_call R11 = false
 survives_call _ = true
 
-pub record IsLinux (chip : Chip) (abi : Running.Abi chip) (kernel : Kernel (processor_of chip abi))
-    (image : Image) : Type 0 where
-  pub is_not_run : (rights : Rights) (cpu : Cpu chip.Registers)
-      → chip.MayRun image rights cpu
-      → kernel.service_at cpu.registers ≡ none
-  pub panics : (registers : chip.Registers) (pc : ℕ)
-      → IsAt image Ud2 pc
-      → chip.program_counter registers ≡ pc
-      → kernel.service_at registers ≡ some (ends_process panicked)
-  pub overflows : (registers : chip.Registers) (pc : ℕ) (linked : Linked)
-      → HasCode image linked
-      → HasText linked.text pc breakpoint.bytes
-      → chip.program_counter registers ≡ pc
-      → kernel.service_at registers ≡ some (ends_process overflowed)
-  pub serves : (registers : chip.Registers) (pc : ℕ) (words : List ℕ) (service : Service)
-      → IsAt image Syscall pc
-      → chip.program_counter registers ≡ pc
-      → Names words (chip.register registers)
-      → Means words service
-      → kernel.service_at registers ≡ some service
-  pub ignores : (registers : chip.Registers) (pc action : ℕ) (linked : Linked)
-      → IsAt image Syscall pc
-      → chip.program_counter registers ≡ pc
-      → Names [ 13, 13, action, 0, 8 ] (chip.register registers)
-      → 0 < action
-      → HasCode image linked
-      → HasText linked.text action ignore_action.bytes
-      → kernel.service_at registers ≡ some (sets_up (range action 32))
-  pub resumes : (before after : chip.Registers) (pc : ℕ) (result : ℤ) (call : IsAt image Syscall pc)
-      → chip.program_counter before ≡ pc
-      → kernel.Resumes before result after
-      → (chip.program_counter after ≡ call.next)
-        × (from_bits i64 (chip.register after Rax) ≡ result)
-        × ((r : Register) → survives_call r ≡ true → chip.register after r ≡ chip.register before r)
-  pub forks : (parent child : chip.Registers) (pc : ℕ) (call : IsAt image Syscall pc)
-      → chip.program_counter parent ≡ pc
-      → kernel.Forks parent child
-      → (chip.program_counter child ≡ call.next)
-        × (chip.register child Rax ≡ 0)
-        × ((chip.register child Rdx ≡ chip.register parent Rdx)
-            × (chip.register child R8 ≡ chip.register parent R8)
-            × (chip.register child R9 ≡ chip.register parent R9)
-            × (chip.register child Rsi ≡ chip.register parent Rsi))
+mod _ (chip : Chip) (abi : Running.Abi chip) (kernel : Kernel (processor_of chip abi))
+    (image : Image) where
+  -- The code before the request may move the arguments to where Linux wants them, and the code after
+  -- it moves them back. `before` is at the start of that code, and `next` at its end.
+  pub record IsCalling (before : chip.Registers) (next : ℕ) (service : Service)
+      (now : chip.Registers) : Type 0 where
+    pub asks : kernel.service_at now ≡ some service
+    pub resumes : (after : chip.Registers) (result : ℤ)
+        → kernel.Resumes now result after
+        → Quietly chip image
+            (λ last.
+              (chip.program_counter last ≡ next)
+              × (from_bits i64 (chip.register last Rax) ≡ result)
+              × ((r : Register)
+                  → survives_call r ≡ true
+                  → chip.register last r ≡ chip.register before r))
+            after
+    pub forks : (child : chip.Registers)
+        → kernel.Forks now child
+        → Quietly chip image
+            (λ last.
+              (chip.program_counter last ≡ next)
+              × (chip.register last Rax ≡ 0)
+              × ((chip.register last Rdx ≡ chip.register before Rdx)
+                  × (chip.register last R8 ≡ chip.register before R8)
+                  × (chip.register last R9 ≡ chip.register before R9)
+                  × (chip.register last Rsi ≡ chip.register before Rsi)))
+            child
+
+  pub record IsLinux : Type 0 where
+    pub is_not_run : (rights : Rights) (cpu : Cpu chip.Registers)
+        → chip.MayRun image rights cpu
+        → kernel.service_at cpu.registers ≡ none
+    pub panics : (registers : chip.Registers) (pc : ℕ)
+        → IsAt image Ud2 pc
+        → chip.program_counter registers ≡ pc
+        → kernel.service_at registers ≡ some (ends_process panicked)
+    pub overflows : (registers : chip.Registers) (pc : ℕ) (linked : Linked)
+        → HoldsCode image linked
+        → HasText linked.text pc breakpoint.bytes
+        → chip.program_counter registers ≡ pc
+        → kernel.service_at registers ≡ some (ends_process overflowed)
+    pub serves : (registers : chip.Registers) (pc : ℕ) (words : List ℕ) (service : Service)
+        (call : IsAt image Syscall pc)
+        → chip.program_counter registers ≡ pc
+        → Names words (chip.register registers)
+        → Means words service
+        → Quietly chip image (IsCalling registers call.next service) registers
+    pub ignores : (registers : chip.Registers) (pc action : ℕ) (linked : Linked)
+        (call : IsAt image Syscall pc)
+        → chip.program_counter registers ≡ pc
+        → Names [ 13, 13, action, 0, 8 ] (chip.register registers)
+        → 0 < action
+        → HoldsCode image linked
+        → HasText linked.text action ignore_action.bytes
+        → Quietly chip image (IsCalling registers call.next (sets_up (range action 32))) registers
 
 -- A thread at an entry of the vDSO's clock asks for the time, and returns as from a C function.
 pub record HasClock (chip : Chip) (abi : Running.Abi chip) (kernel : Kernel (processor_of chip abi))
