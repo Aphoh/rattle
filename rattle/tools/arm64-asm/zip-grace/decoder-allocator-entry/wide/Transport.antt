@@ -1,0 +1,118 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Facts use read64_agree
+from AArch64.Linux.Load use Launch
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-perm, Mem-read64
+from Prim.Native.Nat use ℕ, ◌^◌
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, eqBits, subBits, ◌#◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌==◌
+use X86.Std.BitVec as BitVec
+from ZipGraceChecksumBlock.FixedPageSweepCall use spare_page
+from ZipGraceChecksumBlock.NativeDecoderStream use DecoderStreamConfig, NativeHeaderReady
+from ZipGraceChecksumBlock.MixedColdFullOutput use ColdOutputAtDecoder
+from ZipGraceChecksumBlock.MixedColdInitial use ColdRootReserve
+from ZipGraceChecksumBlock.MixedWarmDecoderEntry use WarmArenaInputs, WarmTlsArena, warm_builder_floor
+from ZipGraceChecksumBlock.MixedWarmLaunchResources use cold_output_establishes_first_warm_allocation
+from ZipGraceChecksumBlock.WarmCacheTableReturn use QueuedWarmMediumTablePage, queued_medium_page_preserved_below
+from std.Bool use Bool, false
+from std.Path use ap, subst, sym, ◌≡◌, ◌∙◌
+
+pub record HeapAtHeader (s : LinuxState) (arena segment : Bits 64) (third : Bool) : Type 0 where
+    pub low_stack : 0x490000 + 170816 ≤ toNat s.sp
+    pub present : (arena == 0 # 64) ≡ false
+    pub tls : WarmTlsArena s arena
+    pub words : WarmArenaInputs s arena
+    pub queue : QueuedWarmMediumTablePage s arena segment (warm_builder_floor s) third
+
+pub record HeaderHeapEffect (s h : LinuxState) : Type 0 where
+    pub stack : h.sp ≡ s.sp
+    pub tp : h.tpidrEl0 ≡ s.tpidrEl0
+    pub perms : (address : Bits 64) → Mem-perm h.mem address ≡ Mem-perm s.mem address
+    pub heap_cells : (address : Bits 64) → toNat address < toNat (warm_builder_floor s)
+        → h.mem.cells address ≡ s.mem.cells address
+
+pub preserves_warm_heap_at_header :
+    (s h : LinuxState) → (arena segment : Bits 64) → (third : Bool)
+    → HeapAtHeader s arena segment third → HeaderHeapEffect s h → HeapAtHeader h arena segment third
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+preserves_warm_heap_at_header s h a seg third input effect =
+    let floor = ap (λ sp. sp - 170816 # 64) effect.stack in
+    let low = input.low_stack in
+    let arena = input.words in
+    let tls = input.tls in
+    let stack_high = BitVec.toNat_lt s.sp in
+    let heap = λ (off : ℕ) (fits : off + 8 ≤ 2104).
+        read64_agree h.mem s.mem (a + off # 64) (λ i small.
+            effect.heap_cells (a + off # 64 + i # 64) (grind only (fits, small, arena.high, arena.below))) in
+    let new_tls : WarmTlsArena h a = record {
+        below = rw effect.tp tls.below;
+        writable = λ i small. ap (Mem-perm h.mem) (ap (λ p. p + i # 64) effect.tp) ∙
+            effect.perms (s.tpidrEl0 + i # 64) ∙ tls.writable i small;
+        cached = ap (Mem-read64 h.mem) (ap (λ p. p + 24 # 64) effect.tp) ∙
+            read64_agree h.mem s.mem (s.tpidrEl0 + 24 # 64) (λ i small.
+                effect.heap_cells (s.tpidrEl0 + 24 # 64 + i # 64) (grind only (low, small, tls.below, stack_high))) ∙ tls.cached;
+    } in
+    let new_words : WarmArenaInputs h a = record {
+        above = arena.above; high = arena.high; below = rw effect.stack arena.below;
+        mapped = λ i small. effect.perms (a + i # 64) ∙ arena.mapped i small;
+        aligned = arena.aligned;
+        waiting = heap 8 omega ∙ arena.waiting; empty = heap 728 omega ∙ arena.empty;
+        remote = heap 1872 omega ∙ arena.remote; identity = heap 1880 omega ∙ arena.identity;
+        gains = heap 2096 omega ∙ arena.gains; countdown = heap 1888 omega ∙ arena.countdown;
+        spare_rw = λ i small. effect.perms (spare_page + i # 64) ∙ arena.spare_rw i small;
+        spare = read64_agree h.mem s.mem spare_page (λ i small.
+            effect.heap_cells (spare_page + i # 64) (grind only (small, low, stack_high))) ∙ arena.spare;
+    } in
+    let queue = queued_medium_page_preserved_below s h a seg (warm_builder_floor s) third
+        input.queue effect.perms effect.heap_cells in
+    record {
+        low_stack = rw effect.stack low;
+        present = input.present;
+        tls = new_tls; words = new_words;
+        queue = subst (λ stack. QueuedWarmMediumTablePage h a seg stack third) (sym floor) queue;
+    }
+
+pub cold_output_establishes_header_heap :
+    (l : Launch) → (s h : LinuxState) → (segment : Bits 64) → (cold : ColdOutputAtDecoder l s segment)
+    → ColdRootReserve 170816 cold.refill.context.root cold.refill.context.at.0.0.3
+    → HeaderHeapEffect s h → HeapAtHeader h cold.refill.context.arena segment false
+cold_output_establishes_header_heap l s h segment cold reserve effect =
+    let (present, tls, words, queue) = cold_output_establishes_first_warm_allocation l s segment cold reserve in
+    let reached : HeapAtHeader s cold.refill.context.arena segment false = record {
+        low_stack = rw cold.decoder.same reserve.room;
+        present = present; tls = tls; words = words; queue = queue;
+    } in
+    preserves_warm_heap_at_header s h cold.refill.context.arena segment false reached effect
+
+-- The shared header parser's two write spans are above the allocator's floor.
+-- HeaderDispatchBacking does not report TP, so transport that register separately.
+pub warm_heap_survives_header_refill :
+    (config : DecoderStreamConfig) → (h : LinuxState) → (at : ℕ) → (end : Bits 64)
+    → (ready : NativeHeaderReady config h at end) → (arena segment : Bits 64) → (third : Bool)
+    → HeapAtHeader ready.before arena segment third → h.tpidrEl0 ≡ ready.before.tpidrEl0
+    → HeapAtHeader h arena segment third
+unfolding BitVec.toNat BitVec.ofNat BitVec.add BitVec.sub
+warm_heap_survives_header_refill config h at end ready a seg third heap tp =
+    let before = ready.before in
+    let effect = ready.header.memory in
+    let original_roof : toNat before.sp + 3656 < 2 ^ 64 = rw (sym effect.stack) ready.header.frame.roof in
+    let transport : HeaderHeapEffect before h = record {
+        stack = effect.stack;
+        tp = tp;
+        perms = effect.rights;
+        heap_cells = λ address low. effect.outside address
+            (grind only (low, heap.low_stack, BitVec.toNat_lt address, BitVec.toNat_lt before.sp))
+            (grind only (low, heap.low_stack, original_roof, BitVec.toNat_lt address, BitVec.toNat_lt before.sp));
+    } in
+    preserves_warm_heap_at_header before h a seg third heap transport
+
+pub cold_output_dispatch_has_warm_heap :
+    (config : DecoderStreamConfig) → (s h : LinuxState) → (at : ℕ) → (end segment : Bits 64)
+    → (cold : ColdOutputAtDecoder config.launch s segment)
+    → ColdRootReserve 170816 cold.refill.context.root cold.refill.context.at.0.0.3
+    → (ready : NativeHeaderReady config h at end)
+    → HeaderHeapEffect s ready.before → h.tpidrEl0 ≡ ready.before.tpidrEl0
+    → HeapAtHeader h cold.refill.context.arena segment false
+cold_output_dispatch_has_warm_heap config s h at end segment cold reserve ready setup tp =
+    let kept = cold_output_establishes_header_heap config.launch s ready.before segment cold reserve setup in
+    warm_heap_survives_header_refill config h at end ready cold.refill.context.arena segment false kept tp

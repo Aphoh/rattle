@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Process use LinuxState
+from AArch64.Memory use Mem-read64
+from AArch64.Proofs.Mem use Apart
+from GraceDecoderAllocatorEntry.Transport use HeapAtHeader
+from Prim.Native.Nat use ℕ, suc, ◌%◌
+from Rattle.lemmas.specs.Num use ahead, num
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Types use Declarations
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, divNat, ◌#◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+use X86.Std.BitVec as BitVec
+from ZipGraceChecksumBlock.ColdCacheInstall use OutsideMediumTableAllocation
+from ZipGraceChecksumBlock.DynamicStreamTransition use NativeStreamExpected
+from ZipGraceChecksumBlock.FirstColdCacheStep use MediumTableAllocationAt, first_dynamic_cache_miss_is_native_stream_step
+from ZipGraceChecksumBlock.MixedWarmSecondCapacity use medium_descriptor_offset, medium_payload_offset
+from ZipGraceChecksumBlock.MixedWarmDecoderEntry use warm_builder_floor
+from ZipGraceChecksumBlock.NativeDecoderStream use DecoderStreamConfig, NativeHeaderReady
+from native.List use length
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr
+from std.Path use ◌≡◌
+
+-- This placement allows the output to reside in the same segment as the
+-- future table, while keeping both the descriptor and table writes outside it.
+pub record MediumPlacement (config : DecoderStreamConfig) (a seg : Bits 64) (third : Bool) : Type 0 where
+    pub arena_above : 0x441d84 ≤ toNat a
+    pub segment_above : 0x441d84 ≤ toNat seg
+    pub input_before_arena : toNat config.base + 2 + suc (length config.input) ≤ toNat a
+    pub input_before_segment : toNat config.base + 2 + suc (length config.input) ≤ toNat seg
+    pub output_after_descriptor : toNat seg + medium_descriptor_offset third + 121 ≤ toNat config.window
+    pub output_before_table : toNat config.window + toNat config.capacity ≤ toNat seg + medium_payload_offset third
+    pub output_nonempty : 0 < toNat config.capacity
+
+pub medium_allocation_from_header_heap :
+    (config : DecoderStreamConfig) → (h : LinuxState) → (a seg : Bits 64) → (third : Bool)
+    → HeapAtHeader h a seg third → MediumPlacement config a seg third → 170816 ≤ config.reserve
+    → MediumTableAllocationAt config h a seg third
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+medium_allocation_from_header_heap config h a seg third heap place covered =
+    let queue = heap.queue in
+    let table = seg + medium_payload_offset third # 64 in
+    let source = config.base + 2 # 64 in
+    let segment_low : toNat seg ≤ toNat table = grind only queue.segment_high in
+    let source_end : toNat source + suc (length config.input) ≤ toNat seg =
+        grind only (place.input_before_segment, queue.segment_high) in
+    let table_end : toNat table + 56352 ≤ toNat (warm_builder_floor h) =
+        grind only (queue.segment_high, queue.segment_below) in
+    let output_end : toNat config.window + toNat config.capacity ≤ toNat table =
+        grind only (place.output_before_table, queue.segment_high) in
+    let input_apart : Apart table 56352 source (suc (length config.input)) =
+        (grind only (source_end, segment_low, queue.segment_high), grind only (source_end, segment_low)) in
+    let output_apart : Apart table 56352 config.window (toNat config.capacity) =
+        (grind only (output_end, queue.segment_high, place.output_nonempty), grind only output_end) in
+    let input = λ (i : ℕ) (small : i < length config.input).
+        let addr = config.base + (2 + i) # 64 in
+        let earlier : toNat addr < toNat a = grind only (small, place.input_before_arena, queue.arena_high) in
+        let before : toNat addr < toNat seg = grind only (small, place.input_before_segment, queue.segment_high) in
+        let descriptor_room = elim third as (λ b. medium_descriptor_offset b + 121 ≤ medium_payload_offset b)
+            [ true ↦ omega | false ↦ omega ] in
+        let avoided : OutsideMediumTableAllocation h a seg addr third = record {
+            below = omega (earlier, queue.arena_below);
+            arena = grind only (earlier, queue.arena_high);
+            segment = grind only (before, descriptor_room, queue.segment_high);
+            table = grind only (before, segment_low, queue.segment_high);
+        } in avoided in
+    let output = λ (i : ℕ) (small : i < toNat config.capacity).
+        let addr = config.window + i # 64 in
+        let within : toNat addr < toNat table = grind only (small, output_end, queue.segment_high) in
+        let above : toNat seg + medium_descriptor_offset third + 121 ≤ toNat addr =
+            grind only (small, output_end, queue.segment_high, place.output_after_descriptor) in
+        let avoided : OutsideMediumTableAllocation h a seg addr third = record {
+            below = omega (within, table_end);
+            arena = elim queue.separate [
+                inl earlier ↦ grind only (earlier, above, queue.arena_high, within, queue.segment_high)
+              | inr later ↦ grind only (later, within, queue.arena_high, queue.segment_high)
+            ];
+            segment = grind only (above, queue.segment_high, within);
+            table = grind only (within, queue.segment_high);
+        } in avoided in
+    record {
+        reserve = covered;
+        arena_above = place.arena_above; segment_above = place.segment_above;
+        arena_present = heap.present; tls = heap.tls; allocator = heap.words; queue = queue;
+        input = input_apart; output = output_apart;
+        buffers = record { input = input; output = output; };
+    }
+
+pub first_dynamic_miss_from_placed_header_heap :
+    (config : DecoderStreamConfig) → (h : LinuxState) → (at fuel : ℕ) → (end : Bits 64)
+    → NativeHeaderReady config h at end
+    → length (ahead config.input at) < suc fuel → (num config.input at % 8) / 2 ≡ 2
+    → Mem-read64 h.mem (h.sp + 3128 # 64) ≡ 0 # 64 → Mem-read64 h.mem (h.sp + 3120 # 64) ≡ 0 # 64
+    → (arena segment : Bits 64) → HeapAtHeader h arena segment false
+    → MediumPlacement config arena segment false → 170816 ≤ config.reserve
+    → (d : Declarations) → (before : Locals) → NativeStreamExpected config h end at fuel
+first_dynamic_miss_from_placed_header_heap config h at fuel end ready enough kind dynamic_empty fixed_empty a seg heap place reserve d before =
+    first_dynamic_cache_miss_is_native_stream_step config h at fuel end ready enough kind dynamic_empty fixed_empty a seg
+        (medium_allocation_from_header_heap config h a seg false heap place reserve) d before
