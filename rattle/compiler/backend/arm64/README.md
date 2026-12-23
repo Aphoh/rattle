@@ -29,7 +29,8 @@ The claim, the program proof and the MIR are the same for both processors. The M
 [`Arm64.antt`](../x86/assembler/specs/Arm64.antt) has one table, from each virtual instruction to its AArch64 words. The table has no words for these instructions:
 
 - `Popcnt`, `Idiv`, `Rorx` and `Div`. `DivWord` divides a number of one word, and it has words.
-- The instructions on floats, vectors and wide values.
+- The arithmetic, comparisons and conversions of floats. The moves between integer and float registers have words.
+- The instructions on wide values, which the backend uses for vectors.
 
 The backend does not compile a function that needs one of them. That function overflows when the program calls it, and the theorem permits this. `assemble.sh` lists these functions in the file `stubs`.
 
@@ -51,6 +52,8 @@ The spellings are simple and not yet short. For example, `ShiftImm` puts its cou
 |---|---|
 | The 16 registers, by number | `x0` to `x15` |
 | `Rsp` | `x4`. The hardware `sp` must have alignment, and `Rsp` has no such rule. |
+| The 8 float registers, by number | The low halves of `v0` to `v7` |
+| The wide register | `v30` and `v31` |
 | Scratch | `x16` for constants and offsets, `x17` for addresses and for an operand from memory |
 
 ## Atomics
