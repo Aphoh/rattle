@@ -13,9 +13,10 @@ from A64Chip.Line use Executes, Gives, HasInstr, Line, advance, advances, ends, 
 from A64Chip.Processor use HasImage, MayRun, Registers, Step, lift, lower
 from A64Chip.Steps use fetches, same_bytes, takes
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Follows use Allows, IsDone, Moves, Shows, runs_on, settled
+from Rattle.assembler.specs.Follows use
+    Allows, IsDone, Moves, Quietly, Shows, is_quiet, runs_on, settled, steps_quietly
 from Rattle.assembler.specs.Instructions use Instruction
-from Rattle.assembler.specs.Machine use CanExecute, Core, access_of
+from Rattle.assembler.specs.Machine use CanExecute, Core, MayGive, access_of, destination, execute
 from RattleFunction.Processor use Cpu, Image, Rights, plain
 from std.Bool use Bool, false
 from std.List use List
@@ -208,3 +209,131 @@ by_jump {image} {to = to} i aligned low leaves readable writable r s shows are_b
     let is_at = path_at image readable writable it.path shows.is_at (omega only room) in
     begins image readable writable it.path shows.is_at aligned (omega only room)
       (starts_with image readable writable is_at it.is_aligned room it.has it.turns (settled (it.done is_at)))
+
+-- ## Code that no other thread can disturb
+
+mod _ (image : Image) where
+  -- The instruction takes these registers to those, whatever else is in memory.
+  abbrev pub TurnsQuietly : Instr → (before after : Registers) → Type 0
+  TurnsQuietly i before after =
+      (readable writable : (address : ℕ) → Bool) (bytes : ℕ → ℕ)
+      → ((address : ℕ) → bytes address < 256)
+      → Turns image readable writable i
+          (record { registers = before; bytes = bytes }) (record { registers = after; bytes = bytes })
+
+  pub any_bytes : {i : Instr} {r next : Registers} → Gives i r next → TurnsQuietly i r next
+  any_bytes gives readable writable bytes are_bytes = quietly image readable writable bytes are_bytes gives
+
+  pub data QuietPath : (from to : ℕ) → (before after : Registers) → Type 0 where
+    rests : {at : ℕ} {r : Registers} → QuietPath at at r r
+    moves : {from to : ℕ} {r next last : Registers} (i : Instr)
+        → HasInstr image from i
+        → TurnsQuietly i r next
+        → next.pc ≡ advance r.pc
+        → QuietPath (from + 4) to next last
+        → QuietPath from to r last
+
+  pub as_path : {from to : ℕ} {r last : Registers} (readable writable : (address : ℕ) → Bool)
+      (bytes : ℕ → ℕ)
+      → ((address : ℕ) → bytes address < 256)
+      → QuietPath from to r last
+      → Path image readable writable from to
+          (record { registers = r; bytes = bytes }) (record { registers = last; bytes = bytes })
+  as_path readable writable bytes are_bytes rests = stays
+  as_path readable writable bytes are_bytes (moves i has turns next path) =
+      steps i has (turns readable writable bytes are_bytes) next (as_path readable writable bytes are_bytes path)
+
+  pub quiet_line : {from to : ℕ} {r last : Registers} → Line image from to r last → QuietPath from to r last
+  quiet_line ends = rests
+  quiet_line (goes i has gives next line) = moves i has (any_bytes gives) next (quiet_line line)
+
+  pub joins_quietly : {from middle to : ℕ} {r next last : Registers}
+      → QuietPath from middle r next
+      → QuietPath middle to next last
+      → QuietPath from to r last
+  joins_quietly rests rest = rest
+  joins_quietly (moves i has turns next path) rest = moves i has turns next (joins_quietly path rest)
+
+  climbs : {from to : ℕ} {r last : Registers} → QuietPath from to r last → from ≤ to
+  climbs rests = omega
+  climbs (moves _ _ _ _ path) = omega (climbs path)
+
+  mod _ {Then : Registers → Type 0} where
+    pub turns_first : {i : Instr} {from : ℕ} {r next : Registers}
+        → Bits.toNat r.pc ≡ from
+        → from % 4 ≡ 0
+        → from + 4 < 2 ^ 47
+        → HasInstr image from i
+        → TurnsQuietly i r next
+        → Quietly a64_chip image Then next
+        → Quietly a64_chip image Then r
+    turns_first {r = r} {next = next} is_at aligned low has turns rest =
+        let step = λ (readable writable : (address : ℕ) → Bool) (bytes : ℕ → ℕ)
+            (are_bytes : (address : ℕ) → bytes address < 256).
+          one image readable writable is_at aligned low has (turns readable writable bytes are_bytes) in
+        steps_quietly (λ readable writable bytes are_bytes. (step readable writable bytes are_bytes).0)
+          (λ readable writable bytes after are_bytes went.
+            ap (λ (it : Cpu Registers). it.bytes) ((step readable writable bytes are_bytes).1 after went))
+          λ readable writable bytes after are_bytes went.
+            subst⁻¹ (Quietly a64_chip image Then)
+              (ap (λ (it : Cpu Registers). it.registers)
+                ((step readable writable bytes are_bytes).1 after went))
+              rest
+
+    pub runs_quietly : {from to : ℕ} {r last : Registers}
+        → QuietPath from to r last
+        → Bits.toNat r.pc ≡ from
+        → from % 4 ≡ 0
+        → to < 2 ^ 47
+        → (Bits.toNat last.pc ≡ to → Quietly a64_chip image Then last)
+        → Quietly a64_chip image Then r
+    runs_quietly rests is_at _ _ rest = rest is_at
+    runs_quietly {from} {r = r} (moves i has turns next path) is_at aligned low rest =
+        let fits : from + 4 < 2 ^ 47 = omega only (climbs path, low) in
+        turns_first is_at aligned fits has turns
+          (runs_quietly path (ap Bits.toNat next ∙ advances r.pc from is_at fits) (omega only aligned) low rest)
+
+-- `Jumps` for code that uses registers only.
+pub record JumpsQuietly (image : Image) (i : Instruction) (from to : ℕ) (r : Registers) (s : Core)
+    : Type 0 where
+  pub middle : ℕ
+  pub is_aligned : middle % 4 ≡ 0
+  pub fits : middle + 4 ≤ to
+  pub before : Registers
+  pub last : Registers
+  pub jump : Instr
+  pub path : QuietPath image from middle r before
+  pub has : HasInstr image middle jump
+  pub turns : TurnsQuietly image jump before last
+  pub may_give : MayGive i s 0
+  pub shows : Shows a64_chip last (destination i to s) (execute i to 0 s)
+  pub same_bytes : s.bytes ≡ (execute i to 0 s).bytes
+
+pub as_jumps : {image : Image} {i : Instruction} {from to : ℕ} {r : Registers} {s : Core}
+    (readable writable : (address : ℕ) → Bool)
+    → ((address : ℕ) → s.bytes address < 256)
+    → JumpsQuietly image i from to r s
+    → Jumps image i from to readable writable r s
+as_jumps {image} {s = s} readable writable are_bytes it = record {
+  middle = it.middle;
+  is_aligned = it.is_aligned;
+  fits = it.fits;
+  before = record { registers = it.before; bytes = s.bytes };
+  last = record { registers = it.last; bytes = s.bytes };
+  jump = it.jump;
+  path = as_path image readable writable s.bytes are_bytes it.path;
+  has = it.has;
+  turns = it.turns readable writable s.bytes are_bytes;
+  done = λ _. record { result = 0; may_give = it.may_give; shows = it.shows; bytes = it.same_bytes };
+}
+
+pub jumps_quietly : {image : Image} {i : Instruction} {from to : ℕ} {r : Registers} {s : Core}
+    → from % 4 ≡ 0
+    → to < 2 ^ 47
+    → Bits.toNat r.pc ≡ from
+    → JumpsQuietly image i from to r s
+    → Quietly a64_chip image (λ last. Shows a64_chip last (destination i to s) (execute i to 0 s)) r
+jumps_quietly {image} {to = to} aligned low is_at it =
+    let room : it.middle + 4 < 2 ^ 47 = omega only (it.fits, low) in
+    runs_quietly image it.path is_at aligned (omega only room) λ there.
+      turns_first image there it.is_aligned room it.has it.turns (is_quiet it.shows)
