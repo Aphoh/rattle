@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use PageSize, sys_read
+from AArch64.Linux.Process use x, LinuxState
+from AArch64.Linux.Threads use ProcessState, ThreadState, InCall, threadAt, threadCpu, tx
+from AArch64.Proofs.Mem use add_zero, toNat_add
+from Arm64Refinement.A64Bridge use MatchesAt, TaskIsAt, regs_of
+from Arm64Refinement.A64Dispatch use reg_is
+from Arm64Refinement.A64Kernel use reg
+from Arm64Refinement.A64Plain use finds_of, read_num, x_tx
+from Arm64Refinement.A64SysRead use read_call_at, read_found, read_row, read_transfer
+from Arm64Refinement.Processor use Abi, aarch64
+from GraceZipLinkRegister.Stack use link_slot
+from GraceZipReturnSlotSyscalls.Memory use OutsideWrites
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBehavior.Budget use MappingBudget
+from RattleFunction.Agreement use IsWellFormedBelow, has_byte, own_part
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Frame use Start, stack_below_call_is_private
+from RattleLanguage.Bytes use in_range, range, Range
+from RattleLanguage.Options use any
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Build use Build, setting_of
+from RattleThreads.Proofs.Steps.Invariant use Ghost, scene_of, whole_of
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Kernel use Transfer, finds_transfer, in_ranges, transfers
+from RattleThreads.Machine use Host, Process, asking, in_kernel
+from RattleThreads.Proofs.SharingLaws use HoldsBuffers, Whole, Local
+from Rattle.linux.specs.Lemmas.Operands use find_transfer, itself
+from ReachedNative.ReadInput use Destination
+from X86.Base.Bits use Bits, toNat
+from X86.Init use ◌#◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.BitVec
+from native.Bool use leb
+from std.Bool use true, false, false≢true
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A suspended caller has its link above a callee's top. The read
+-- stub's own saved word is below its incoming SP, hence private at entry.
+pub private_excludes_buffer : (setting : Setting) (start : Start setting) (base count slot : Bits 64) →
+    (end : ℕ) → end ≤ 2 ^ 64 → IsWellFormedBelow setting end start.memory start.bytes →
+    ((j : ℕ) → j < 8 → in_range setting.stack (toNat slot + j) ≡ true) →
+    toNat slot + 8 ≤ start.top → start.top ≤ 2 ^ 64 →
+    ((a : ℕ) → in_range (range (toNat base) (toNat count)) a ≡ true →
+        any (has_byte a) start.memory ≡ true) →
+    OutsideWrites base (toNat count) slot
+unfolding BitVec.toNat BitVec.ofNat
+private_excludes_buffer setting start base count slot end bound wf stack below roof filled j small =
+    let a = toNat slot + j in
+    let private = stack_below_call_is_private setting start.memory start.bytes start.top a
+        wf (stack j small) (omega (below, small)) start.stack_is_free in
+    let misses : in_range (range (toNat base) (toNat count)) a ≡ false =
+        by_cases (in_range (range (toNat base) (toNat count)) a)
+          (λ yes. absurd (grind_qf only (private, filled a yes))) (λ no. no) in
+    let room : toNat base + toNat count ≤ 2 ^ 64 =
+        by_cases (leb (toNat base + toNat count) (2 ^ 64)) (λ yes. grind yes)
+          (λ no.
+             let has = filled (2 ^ 64) (grind (no, BitVec.toNat_lt base)) in
+             let mapped = wf.is_mapped (2 ^ 64) (grind_qf only has) in
+             absurd (omega (mapped.1, bound))) in
+    grind (misses, room, below, roof, small, toNat_add slot (j # 64), BitVec.toNat_lt base)
+
+-- Recover the exact transfer from the reached actor, with no assumed
+-- equality between its x1/x2 registers and an unrelated footprint.
+pub read_is_matched : {abi : Abi} (host : Host (aarch64 abi)) (pg : PageSize) (budget : MappingBudget)
+    (p : ProcessState) (m : Process (aarch64 abi)) (i : ℕ) (t : ThreadState) (sent : List (List (Bits 8))) →
+    MatchesAt host pg budget p m → threadAt p i ≡ some t → t.wait ≡ InCall sent →
+    x (threadCpu p t) 8 ≡ sys_read →
+    (given : List (List ℕ)) ×
+      (m.tasks i ≡ in_kernel (regs_of t) (transfers (read_transfer (reg (regs_of t)))) (asking given))
+unfolding threadAt
+read_is_matched host pg budget p m i t sent mt found wait nr =
+    let u = threadCpu p t in
+    let calls : TaskIsAt host budget (InCall sent) (regs_of t) (m.tasks i) =
+        subst (λ q. TaskIsAt host budget q (regs_of t) (m.tasks i)) wait (mt.tasks i t found) in
+    let w = reg (regs_of t) in
+    let number = reg_is t 8 (tx t 8) refl ∙ ap toNat (sym (x_tx p t 8)) ∙ ap toNat nr ∙ read_num in
+    let pc = read_call_at budget host.image host.is_loaded host.is_loaded_writable (regs_of t)
+        (finds_transfer calls.1) calls.5 number in
+    let fnd : find_transfer itself read_row w calls.2 ≡ some calls.0 =
+        ap (λ z. finds_of z calls.2) (sym pc.0) ∙ calls.6 in
+    let same = read_found w calls.2 calls.0 fnd in
+    (_, rw same at calls.3)
+
+-- The input to this adapter is a shared transfer footprint with its MIR byte
+-- ownership certificate. It cannot be replaced by Linux writability.
+pub matched_destination : {abi : Abi} (host : Host (aarch64 abi)) (pg : PageSize) (budget : MappingBudget)
+    (p : ProcessState) (m : Process (aarch64 abi)) (i : ℕ) (t : ThreadState) (sent : List (List (Bits 8))) →
+    MatchesAt host pg budget p m → threadAt p i ≡ some t → t.wait ≡ InCall sent →
+    x (threadCpu p t) 8 ≡ sys_read →
+    (setting : Setting) (start : Start setting) →
+    (end : ℕ) → end ≤ 2 ^ 64 → IsWellFormedBelow setting end start.memory start.bytes →
+    ((j : ℕ) → j < 8 → in_range setting.stack (toNat (link_slot t.sp) + j) ≡ true) →
+    toNat (link_slot t.sp) + 8 ≤ start.top → start.top ≤ 2 ^ 64 →
+    ((it : Transfer) (given : List (List ℕ)) →
+        m.tasks i ≡ in_kernel (regs_of t) (transfers it) (asking given) →
+        (a : ℕ) → in_ranges it.filled a ≡ true → any (has_byte a) start.memory ≡ true) →
+    Destination (threadCpu p t)
+unfolding threadCpu x tx
+matched_destination host pg budget p m i t sent match found wait nr setting start end bound wf stack below roof owns =
+    let reached = read_is_matched host pg budget p m i t sent match found wait nr in
+    let w = reg (regs_of t) in
+    let live = owns (read_transfer w) reached.0 reached.1 in
+    private_excludes_buffer setting start (x (threadCpu p t) 1) (x (threadCpu p t) 2)
+      (link_slot t.sp) end bound wf stack below roof
+      (λ a inside. live a (grind_qf only inside))
+
+pub held_bytes : {processor : RattleFunction.Processor.Processor} (build : Build processor)
+    (Shared : Whole processor → Type 0) (whole : Whole processor) (id : ThreadId)
+    (own : Local processor) (world : World) (it : Transfer) (bytes : ℕ → ℕ)
+    (held : HoldsBuffers build Shared whole id own world it.sent it.filled bytes) →
+    (a : ℕ) → in_ranges it.filled a ≡ true → any (has_byte a) held.memory ≡ true
+held_bytes build shared whole id own world it bytes held = held.has_filled
+
+-- For a completed buffer proof, the evolution of the thread preserves
+-- call-entry stack ownership. No equality of the two memories is required.
+pub held_destination : {abi : Abi} (build : Build (aarch64 abi)) (pg : PageSize) (budget : MappingBudget)
+    (p : ProcessState) (m : Process (aarch64 abi)) (i : ℕ) (t : ThreadState) (sent : List (List (Bits 8))) →
+    MatchesAt build.host pg budget p m → threadAt p i ≡ some t → t.wait ≡ InCall sent →
+    x (threadCpu p t) 8 ≡ sys_read →
+    (Shared : Whole (aarch64 abi) → Type 0) (tags : Tags) (ghost : Ghost (aarch64 abi))
+    (own : Local (aarch64 abi)) (end : ℕ) → end ≤ 2 ^ 64 →
+    let setting = setting_of build own.region in
+    (start : Start setting) → start.memory ≡ own.memory →
+    ((j : ℕ) → j < 8 → in_range setting.stack (toNat (link_slot t.sp) + j) ≡ true) →
+    toNat (link_slot t.sp) + 8 ≤ start.top → start.top ≤ 2 ^ 64 →
+    ((it : Transfer) (given : List (List ℕ)) →
+        m.tasks i ≡ in_kernel (regs_of t) (transfers it) (asking given) →
+        (world : World) × (bytes : ℕ → ℕ) ×
+        (held : HoldsBuffers build Shared (whole_of (scene_of m tags) ghost) i own world it.sent it.filled bytes) ×
+        IsWellFormedBelow setting end held.memory bytes) →
+    Destination (threadCpu p t)
+unfolding threadCpu x tx
+held_destination build pg budget p m i t sent match found wait nr shared tags ghost own end bound start init stack below roof holds =
+    let setting = setting_of build own.region in
+    let reached = read_is_matched build.host pg budget p m i t sent match found wait nr in
+    let it = read_transfer (reg (regs_of t)) in
+    let witness = holds it reached.0 reached.1 in
+    let held = witness.2 in
+    let current : Start setting = record {
+        top = start.top; is_lent = start.is_lent; memory = held.memory; bytes = witness.1;
+        stack_is_free = λ id block has. start.stack_is_free id block
+            (ap (λ memory. own_part setting memory id) init ∙ sym (held.may_become.same_stack_blocks id) ∙ has);
+    } in
+    private_excludes_buffer setting current (x (threadCpu p t) 1) (x (threadCpu p t) 2)
+      (link_slot t.sp) end bound witness.3 stack below roof
+      (λ a inside. held.has_filled a (grind_qf only inside))
+
+-- A destination starting on the saved word cannot meet the policy for a
+-- positive count. A zero-length request needs no extra buffer assumption.
+pub rejects_alias : (s : LinuxState) →
+    x s 1 ≡ link_slot s.sp → 0 < toNat (x s 2) → Destination s → ⊥
+rejects_alias s alias nonempty valid =
+    let outside = valid 0 omega in
+    let same = add_zero (link_slot s.sp) in
+    grind (rw (alias, same) at outside, nonempty, BitVec.toNat_lt (link_slot s.sp))
+
+pub empty_ok : (s : LinuxState) → toNat (x s 2) ≡ 0 → Destination s
+empty_ok s empty j small = omega empty
+
