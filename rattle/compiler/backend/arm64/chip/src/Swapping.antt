@@ -1,0 +1,243 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Locked Swap` of a whole word. Its address goes to x17 by steps that use registers only, and then
+-- one `swpal` makes the access.
+
+use AArch64.Eval.{MemWidth-regWidth, checkRegSPAligned, execAtomicRmw, execInstPure}
+use AArch64.Memory.{Mem-canRead, Mem-canWrite, Mem-readSized, Mem-writeSized, vmMetaUnit}
+use AArch64.Ops.{MemWidth-bytes, MemWidth-isAligned, SWP, X64, atomicResult, evalAtomicOp}
+use AArch64.State.{Running, advancePC, readReg64, setMem, writeReg, writeReg64, writeRegs, writeSp}
+use AArch64.Syntax.{Instr, atomicRmw, gpr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{◌#◌, ◌&&&◌, ◌==◌}
+use X86.Std.BitVec
+from A64Chip.Access use from_nat, is_whole, load_fits, load_small, lowers
+from A64Chip.Chip use a64_chip, index
+from A64Chip.Computing use Sum, gives_sum, is_sum, sum
+from A64Chip.Line use HasInstr, Line, Sets, advance, advances, isn't_zero, number-lt, put, read_other, read_own, shows_set
+from A64Chip.Memory use leaves_bytes, may_read_all, may_write, reads_word
+from A64Chip.Path use any_bytes, joins_quietly, moves, quiet_line, rests, runs_quietly
+from A64Chip.Processor use Fits, HasImage, MayRun, Registers, Step, lift, lower
+from A64Chip.Registers use nothing_known
+from A64Chip.Steps use Model, fetches, isn't_request, takes_with, with
+from A64Chip.Wide use IsWord, word_line
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Encoding use number
+from Rattle.assembler.specs.Follows use Accesses, Allows, Quietly, Shows, is_quiet
+from Rattle.assembler.specs.Instructions use Address, Bits64, Locked, Register
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, MayGive, effective, execute, immediate_word, load, stored, unknown_flags
+from Rattle.assembler.types use Swap
+from RattleFunction.Processor use Access, Cpu, Image, atomic, updates
+from RattleLanguage.Bytes use end_of, in_range, range
+from native.Bits use bit_and-zero, bit_and_run
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Both an acquire and a release, so that it orders the memory that a lock guards.
+abbrev pub SwapWord : (register base : ℕ) → Instr
+SwapWord register base =
+    atomicRmw SWP X64 true true (gpr (index register)) (gpr (index base)) (gpr (index register))
+
+swaps_word : (old new : Bits 64) → evalAtomicOp SWP X64 old new ≡ new
+unfolding evalAtomicOp atomicResult MemWidth-bytes Bits.allOnes BitVec.allOnes BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+swaps_word old new =
+    let n = Bits.toNat new in
+    let same : bit_and n (2 ^ 64 - 1) ≡ n % 2 ^ 64 = omega (bit_and_run n (2 ^ 64 - 1), bit_and-zero n) in
+    BitVec.ext _ _ (grind (same, BitVec.toNat_lt new))
+
+is_aligned : (ea : Bits 64) → Bits.toNat ea % 8 ≡ 0 → MemWidth-isAligned X64 ea ≡ true
+unfolding MemWidth-isAligned BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+is_aligned ea aligned =
+    let n = Bits.toNat ea in
+    let same : bit_and n 7 ≡ n % 8 = omega (bit_and_run n 7, bit_and-zero n) in
+    grind (same, aligned)
+
+mod _ (r : ℕ) (small : r < 31) (q : Registers) (s : Model) where
+  abbrev ea : Bits 64
+  ea = q.regs (index 17)
+
+  swap_step : (old : Bits 64)
+      → MemWidth-isAligned X64 ea ≡ true
+      → Mem-canRead s.mem ea 8 ≡ true
+      → Mem-canWrite s.mem ea 8 ≡ true
+      → Mem-readSized s.mem X64 false ea ≡ old
+      → execInstPure (SwapWord r 17) (with q s)
+        ≡ with (put r old q) (setMem s (Mem-writeSized s.mem X64 ea (q.regs (index r))))
+  unfolding execInstPure execAtomicRmw advancePC setMem readReg64 writeReg writeReg64 writeRegs writeSp
+      checkRegSPAligned MemWidth-regWidth MemWidth-bytes
+  swap_step old aligned can_read can_write is =
+      rw (isn't_zero 17 omega, aligned, can_read, can_write, is, isn't_zero r small,
+        swaps_word old (q.regs (index r))) refl
+
+abbrev pub swapped : (r : ℕ) (q : Registers) (bytes : ℕ → ℕ) (start : ℕ) → Cpu Registers
+swapped r q bytes start = record {
+  registers = put r (Bits.ofNat 64 (load 8 start bytes)) q;
+  bytes = stored 8 start (Bits.toNat (q.regs (index r))) bytes;
+}
+
+-- The one access.
+mod _ {image : Image} (r : ℕ) (small : r < 31) (q : Registers) (bytes : ℕ → ℕ) (start : ℕ)
+    (is_there : Bits.toNat (q.regs (index 17)) ≡ start) (are_bytes : (address : ℕ) → bytes address < 256) where
+  abbrev cpu : Cpu Registers
+  cpu = record { registers = q; bytes = bytes }
+
+  fits_rights : Fits (atomic (updates (range start 8))) (SwapWord r 17)
+      (lift image (atomic (updates (range start 8))) cpu [])
+  unfolding lift readReg64 MemWidth-bytes
+  fits_rights = rw (isn't_zero 17 omega, is_there) refl
+
+  pub swaps : {from : ℕ}
+      → HasInstr image from (SwapWord r 17)
+      → Bits.toNat q.pc ≡ from
+      → from % 4 ≡ 0
+      → from + 4 < 2 ^ 47
+      → start % 8 ≡ 0
+      → IsUserAddress (start + 8)
+      → MayRun image (atomic (updates (range start 8))) cpu
+        × ((after : Cpu Registers)
+            → Step image (atomic (updates (range start 8))) cpu after
+            → after ≡ swapped r q bytes start)
+  unfolding lift setMem
+  swaps has is_at aligned low whole user =
+      takes_with (swapped r q bytes start)
+        (isn't_request image is_at has.has_word has.is_small has.decodes refl)
+        (λ true_to.
+          fetches image _ cpu is_at (omega only low) has.has_word true_to aligned has.is_small has.decodes)
+        refl
+        (λ has_image fails.
+          let rights = atomic (updates (range start 8)) in
+          let s = lift image rights cpu fails in
+          let word = load 8 start bytes in
+          let new = q.regs (index r) in
+          let there = q.regs (index 17) in
+          let fits : start + 8 ≤ 2 ^ 64 = omega only user in
+          let granted : (k : ℕ) → k < 8 → in_range (range start 8) (start + k) ≡ true = λ k inside. grind_qf inside in
+          let same = swap_step r small q s (Bits.ofNat 64 word)
+              (is_aligned there (rw is_there whole))
+              (may_read_all image rights cpu fails there start is_there 8 fits omega λ k inside.
+                rw (granted k inside) refl)
+              (may_write image rights cpu fails there start is_there 8 fits omega has_image granted)
+              (from_nat _ word (reads_word image rights cpu fails there start is_there are_bytes Bits64 fits)) in
+          let left = setMem s (Mem-writeSized s.mem X64 there new) in
+          let now = put r (Bits.ofNat 64 word) q in
+          (ap (λ (s : Model). s.status) same,
+            ap (lower image rights cpu) same
+            ∙ lowers image rights cpu left now _
+                (leaves_bytes image rights cpu fails there start is_there are_bytes Bits64 new (with now left)
+                  fits granted refl)))
+        λ _. fits_rights
+
+pub record SwapCode (image : Image) (a : Address) (r from to : ℕ) : Type 0 where
+  pub word : IsWord image 16 (immediate_word a.offset) from
+  pub fits : immediate_word a.offset < 2 ^ 64
+  pub adds : HasInstr image (from + 4 + 4 + 4 + 4) (Sum 17 (number a.base) 16)
+  pub swaps : HasInstr image (from + 4 + 4 + 4 + 4 + 4) (SwapWord r 17)
+  pub ends : to ≡ from + 4 + 4 + 4 + 4 + 4 + 4
+
+pub synchronizes_swap : {image : Image} {access : Access} {a : Address} {r : Register} {from to : ℕ}
+    → SwapCode image a (number r) from to
+    → from % 4 ≡ 0
+    → to < 2 ^ 47
+    → (q : Registers) (s : Core)
+    → Shows a64_chip q from s
+    → Quietly a64_chip image
+        (λ ready. (bytes : ℕ → ℕ)
+          → Accesses a64_chip image (Locked Swap Bits64 a r) to access (record s { bytes = bytes }) ready)
+        q
+synchronizes_swap {image} {access} {a} {r} {from} {to} code aligned low q s shows =
+    runs_quietly image
+      (joins_quietly image (quiet_line image line)
+        (moves _ code.adds
+          (any_bytes image (gives_sum 17 now omega base 16 (omega only (number-lt a.base)) omega)) refl rests))
+      shows.is_at aligned (omega only (low, code.ends)) λ is_at. is_quiet λ bytes are_bytes _ allows.
+        subst
+          (λ access.
+            let cpu : Cpu Registers = record { registers = ready; bytes = bytes } in
+            MayRun image (atomic access) cpu
+            × ((after : Cpu Registers)
+                → Step image (atomic access) cpu after
+                → Left bytes after))
+          allows.0
+          (let turns = swaps {image = image} (number r) (small r) ready bytes start is_there are_bytes code.swaps
+               is_at (omega only aligned) (omega only (low, code.ends)) allows.1 allows.2 in
+            (turns.0, λ after went.
+              subst⁻¹ (Left bytes) (turns.1 after went) (done bytes is_at)))
+  where
+    base : ℕ
+    base = number a.base
+
+    start : ℕ
+    start = effective a s
+
+    small : (x : Register) → number x < 31
+    small x = omega (number-lt x)
+
+    ran : (last : Registers)
+        × Line image from (from + 4 + 4 + 4 + 4) q last
+        × Sets 16 (immediate_word a.offset) q last
+        × (last.pstate ≡ q.pstate)
+        × ((k : ℕ) → k < 32 → eqb k 16 ≡ false → last.regs (index k) ≡ q.regs (index k))
+    ran = word_line q omega code.fits code.word
+
+    now : Registers
+    now = ran.0
+
+    line : Line image from (from + 4 + 4 + 4 + 4) q now
+    line = ran.1
+
+    place : Bits 64
+    place = sum (now.regs (index base)) (now.regs (index 16))
+
+    ready : Registers
+    ready = put 17 place now
+
+    same : (n : ℕ) → n < 16 → ready.regs (index n) ≡ q.regs (index n)
+    same n is_low =
+        read_other 17 n place now omega (omega only is_low) (grind only is_low)
+        ∙ ran.4 n (omega only is_low) (grind only is_low)
+
+    is_there : Bits.toNat (ready.regs (index 17)) ≡ start
+    is_there =
+        ap Bits.toNat (read_own 17 place now omega)
+        ∙ is_sum (now.regs (index base)) (now.regs (index 16))
+        ∙ rw (ran.2.own, ran.4 base (omega only (number-lt a.base)) (grind only (number-lt a.base)),
+            ap (λ (register : Register → ℕ). register a.base) shows.register) refl
+
+    Left : (ℕ → ℕ) → Cpu Registers → Type 0
+    Left bytes after =
+        let given = record s { bytes = bytes } in
+        (result : ℕ)
+        × MayGive (Locked Swap Bits64 a r) given result
+        × (after.bytes ≡ (execute (Locked Swap Bits64 a r) to result given).bytes)
+        × Quietly a64_chip image
+            (λ last. Shows a64_chip last to (execute (Locked Swap Bits64 a r) to result given))
+            after.registers
+
+    is_word : Bits.toNat (ready.regs (index (number r))) ≡ s.register r
+    is_word =
+        ap Bits.toNat (same (number r) (number-lt r))
+        ∙ ap (λ (register : Register → ℕ). register r) shows.register
+
+    done : (bytes : ℕ → ℕ)
+        → Bits.toNat ready.pc ≡ from + 4 + 4 + 4 + 4 + 4
+        → Left bytes (swapped (number r) ready bytes start)
+    done bytes is_at =
+        let word = load 8 start bytes in
+        let last = put (number r) (Bits.ofNat 64 word) ready in
+        let sets : Sets (number r) word q last = record {
+          own = ap Bits.toNat (read_own (number r) (Bits.ofNat 64 word) ready (omega (number-lt r)))
+            ∙ is_whole word (load_fits Bits64 start bytes);
+          others = λ n is_low differs.
+            read_other (number r) n (Bits.ofNat 64 word) ready (omega (number-lt r)) (omega only is_low) differs
+            ∙ same n is_low;
+          vregs = ran.2.vregs;
+        } in
+        let ends : Bits.toNat last.pc ≡ to =
+          advances ready.pc (from + 4 + 4 + 4 + 4 + 4) is_at (omega only (low, code.ends)) ∙ sym code.ends in
+        let all = shows_set r word unknown_flags shows sets (nothing_known last.pstate) ends in
+        (word, omega (load_small Bits64 start bytes), rw is_word refl,
+          is_quiet (record { is_at = all.is_at; register = all.register; xmm = all.xmm; wide = all.wide; flags = all.flags }))
