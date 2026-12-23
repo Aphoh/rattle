@@ -7,17 +7,20 @@ The full process theorem remains open. [Tracking issue](https://github.com/Aphoh
 | Obligation | Checked in this checkpoint | Remaining |
 | --- | --- | --- |
 | Original MIR projection | Four lookups for each of 657 selected names, plus main and all 54 statics through pruning and vacating. Safety, whole releases and the source contract follow for that program. | Discharge the remaining optimizer rows and connect the resulting behavior to linked execution. [Source replay](source-verdict/projection/compacted/) |
-| Optimization | Eight of the 80 changed function rows selected from the original 635. Both kernels accept the exact original contract through the optimizer under the 72 remaining row premises. | Certify each pending row in the exact program, including its intermediate inlining. [Sealed optimizer replay](source-verdict/projection/optimized/resize-sealed/) [Exact output rows](source-verdict/projection/optimized/resize-source/) |
+| Optimization | Nine of the 80 changed function rows selected from the original 635. Both kernels accept the exact original contract through the optimizer under the 71 remaining row premises. | Certify each pending row in the exact program, including its intermediate inlining. [Sealed optimizer replay](source-verdict/projection/optimized/tls-sealed/) [Exact output rows](source-verdict/projection/optimized/tls-source/) |
 | Static layout and initialization | All 54 ordered MIR blocks. The 31 retained blocks include 29 matched native symbols and two logical placements. The proof checks all 11 BSS objects and all 18 bytes of file-backed initializers and preserves all 54 ranges through successful startup to the linked main entry. | Maintain the relation during application execution. Establish the reachable native uses for the logical placements. [Static inventory](static-placement/) [Main-entry replay](static-main/) |
 | Runtime calls | Nine frozen symbol bindings. Entered unmap and remap are checked under their ABI and kernel premises. Map includes the entered request and grant and the actual first ENOMEM path to a null return. Both cleanup slots and service sites have a shared page-width contract and checked native bindings. | Connect later refusal and retry paths and preserve the matched source/runtime state. [Integrated replay](replay.log) [First refusal](static-main/first-refusal/) [Cleanup contract](map-cleanup/) [Reached slots](reached-slots/) |
 | Changed native output | Both rebuilt variants replayed with the existing function proofs. Table::new changes its frame and scratch register. Bits::fill_last changes registers in two condition sequences that govern a linked copy call. | Replay the same caller and heap proof on x86, Grace, and changed Grace output. [Rebuild and replay](perturbed-rebuild/) |
-| Single-threaded execution | The integrated proof excludes attempts within simulated prefixes. The independent decoder scan checks every aligned word in all three executable pages and binds the scan to native fetch. A 38,206-address candidate set contains the entry and excludes the spawn stub and every BR and BLR. The whole-prefix native theorem now excludes both Linux thread-creation numbers using the low 32 bits of x8, under the explicit reached saved-word premise. The graph matches the previous native mask at every address. | Prove that every reached successful paired restore reads a valid saved continuation. The audit reports 76 candidate restore sites. [Control graph](native-thread-scan/control/) [Native prefix replay and premise](native-thread-scan/reached-prefix/) [Thread proof inventory](NATIVE-ATTEMPTS.md) |
+| Single-threaded execution | The integrated proof excludes attempts within simulated prefixes. The independent decoder scan checks every aligned word in all three executable pages and binds the scan to native fetch. A 38,206-address candidate set contains the entry and excludes the spawn stub and every BR and BLR. The whole-prefix native theorem now excludes both Linux thread-creation numbers using the low 32 bits of x8, under the explicit reached saved-word premise. The graph matches the previous native mask at every address. | Prove that every reached successful paired restore reads a valid saved continuation. The audit reports 76 candidate restore sites. Two output stub restores now have whole-prefix certificates, leaving 74 conditional sites. [Write and report restore replay](native-thread-scan/reached-prefix/write-restores/) [Control graph](native-thread-scan/control/) [Native prefix replay and premise](native-thread-scan/reached-prefix/) [Thread proof inventory](NATIVE-ATTEMPTS.md) |
 | Grace fixtures | Eighteen independent valid, corrupt and boundary cases ran on the frozen bytes. | Preserve the exact ELF through final proof replay. [Grace receipt](fixture/grace-fast-prefix-recheck.log) |
 
 Successful startup preserves every inherited signal disposition except SIGPIPE,
 which becomes ignored. The original exit continuation at 0x410034 is in x30
-at main entry. Later caught dispositions remain a separate reached-state
-obligation. [Startup handlers](static-main/startup-handlers/)
+at main entry. The six-instruction local window gives the same SIGPIPE-ignore action
+for any caller, with checked direct, call-return and syscall-resume ingress
+constraints. Whole-prefix preservation still needs the final trace
+composition. [Startup handlers](static-main/startup-handlers/)
+[Sigaction window](static-main/startup-handlers/window/)
 
 The reached syscall proof also localizes number 134 to the specific
 SIGPIPE setup trap. The existing restore premise covers that result.
@@ -27,3 +30,14 @@ preserves suspended caller words. It leaves local save-to-restore
 protection for the active frame as a separate obligation.
 [Sigaction site](native-thread-scan/reached-prefix/sigaction/)
 [Shared frame replay](static-main/frames/)
+
+The two restores on the first reached map-refusal path read the checked
+continuations at both actual LDP instructions. The native prefix proof
+also identifies the only modeled actor as thread index 0 with tid 1
+under the remaining saved-word premises.
+[First refusal restore states](static-main/refusal-restores/)
+[Single-actor replay](native-thread-scan/reached-prefix/write-restores/single-actor/)
+
+The compiler models x86-64 and AArch64 Linux with the same LP64
+little-endian source convention. The host page width is separate and
+enters through the shared mapping budget.

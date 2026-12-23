@@ -1,0 +1,138 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Eval use execInstPure
+from AArch64.Linux.Abi use k64
+from AArch64.Linux.Load use Launch, launchOk
+from AArch64.Linux.Process use Proc
+from AArch64.Linux.Threads use KernelEvent, ProcStep, ProcSteps, ProcessState, Ready, ThreadState,
+    procSteps_trans, startProcess, threadAt, threadCpu,
+    p_brk0, p_clone, p_clone_refused, p_exec, p_exit_group, p_exit_thread, p_futex_again, p_futex_eintr,
+    p_futex_fault, p_futex_invalid, p_futex_timeout, p_futex_wait, p_futex_wake, p_halt_unmapped,
+    p_sigprocmask, p_signal_fatal, p_signal_ignore, p_signal_kill, p_stack_probe, p_stay, p_step, p_svc_call,
+    p_svc_plain, p_svc_return, p_svc_unmodelled
+from AArch64.Memory use Mem-read64, vmMetaUnit
+from AArch64.Semantics use fetchMem
+from AArch64.State use Running
+from GraceZipElf.Fresh use image
+from GraceZipLinkRegister.LinkFlow use Landing
+from GraceZipLinkRegister.Slots use Slot, Tracked, advance, via_frames
+from GraceZipLinkRegister.Stack use link_slot, restore_pair
+from GraceZipReturnSlotSyscalls.ActiveFrame use load, normal_caller
+from GraceZipWholeSvc.Scan use in_output
+from GraceZipWholeSvc.Single use Single, launch_single
+from Prim.Native.Nat use ℕ, ◌<◌
+from ReachedNative.Output use at_pop
+from ReachedNative.OutputStep use OutputAt, actor, advance_output, at_launch, watched
+from ReachedNative.Prefix use Prefix, ReachedRestores, attempts_from_launch, initial_watch, linux_from_launch
+from X86.Base.Bits use Bits, toNat
+from X86.Init use ◌#◌
+from X86.Proofs.Basics use by_cases
+from ZipGraceNativeAttempts.Trace use NoReachedLinuxThreadSvc
+from ZipGraceProcessStartup.CloneEvents use NoCloneAttempts
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+-- The actual saved word follows from the reached output invariant and
+-- the normal caller phase, independently of any restore law.
+pub output_landing : (p : ProcessState) → Tracked p → OutputAt p →
+    (i : ℕ) (t : ThreadState) → p.status ≡ Running → threadAt p i ≡ some t →
+    at_pop (toNat t.pc) ≡ true → Landing (Mem-read64 p.mem (link_slot t.sp))
+unfolding threadCpu
+output_landing p known state i t running found pop =
+    let same : t ≡ known.0 = (actor p state i t found).1 ∙ cc (sym state.1 ∙ known.1) in
+    let high : 0x4103b8 < toNat t.pc =
+        by_cases (eqb (toNat t.pc) 0x4383d0)
+          (λ left. omega ((eqb-eq-true_iff (toNat t.pc) 0x4383d0).0 left))
+          (λ left. omega ((eqb-eq-true_iff (toNat t.pc) 0x4383e8).0 (grind_qf (left, pop)))) in
+    let zone : in_output (toNat t.pc) ≡ true = grind_qf (pop) in
+    let saved = (watched p state i t found running zone).0 in
+    let link = normal_caller t.pc (t.regs (30 # 5)) (t.regs (7 # 5)) high (rw same (known.2 running)) in
+    subst Landing (sym saved) link
+
+pub output_slot : (p : ProcessState) → Tracked p → OutputAt p →
+    (i : ℕ) (t : ThreadState) (off : Bits 64) → at_pop (toNat t.pc) ≡ true →
+    (running : p.status ≡ Running) → (found : threadAt p i ≡ some t) → (ready : t.wait ≡ Ready) →
+    (fetch : fetchMem {OsExt = Proc} p.mem t.pc ≡ some (restore_pair off)) →
+    Slot (p_exec {p = p} i {t = t} {inst = restore_pair off} running found ready fetch
+        (unfold AArch64.Unfold.all in refl) (unfold AArch64.Unfold.all in refl))
+unfolding AArch64.Unfold.all
+output_slot p known state i t off pop running found ready fetch =
+    load p i t off running found ready fetch (output_landing p known state i t running found pop)
+
+-- Only successful, actually fetched restores outside the two output stubs.
+abbrev pub OtherRestores : ProcessState → Type 0
+OtherRestores first = (p : ProcessState) → Prefix first p → Single p → Tracked p →
+    (i : ℕ) (t : ThreadState) (off : Bits 64) → p.status ≡ Running →
+    threadAt p i ≡ some t → t.wait ≡ Ready → at_pop (toNat t.pc) ≡ false →
+    fetchMem {OsExt = Proc} p.mem t.pc ≡ some (restore_pair off) →
+    (execInstPure (restore_pair off) (threadCpu p t)).status ≡ Running →
+    Landing (Mem-read64 p.mem (link_slot t.sp))
+
+mod _ (first : ProcessState) (other : OtherRestores first) where
+  discharge : {p q : ProcessState} {e : KernelEvent} → (step : ProcStep p e q) →
+      Prefix first p → Single p → Tracked p → OutputAt p → Slot step
+  unfolding Slot threadCpu
+  discharge {p} (p_exec i {t} {inst} running found ready fetch _ _) prefix one known state = λ off eq after.
+      by_cases (at_pop (toNat t.pc))
+        (output_landing p known state i t running found)
+        (λ out. other p prefix one known i t off running found ready out (rw eq at fetch) (rw eq at after))
+
+  discharge (p_svc_plain _ _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_stack_probe _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_svc_call _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_svc_return _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_exit_thread _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_sigprocmask _ _ _ _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_clone _ _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_clone_refused _ _ _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_futex_wait _ _ _ _ _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_futex_again _ _ _ _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_futex_fault _ _ _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_futex_invalid _ _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_futex_wake _ _ _ _ _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_futex_timeout _ _ _ _) _ _ _ _ = tt
+  discharge (p_futex_eintr _ _ _ _) _ _ _ _ = tt
+  discharge (p_brk0 _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_halt_unmapped _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_exit_group _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_svc_unmodelled _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_signal_kill _) _ _ _ _ = tt
+  discharge (p_signal_fatal _ _ _ _ _ _) _ _ _ _ = tt
+  discharge (p_signal_ignore _ _ _ _) _ _ _ _ = tt
+
+  abbrev Frame : ProcessState → Type 0
+  Frame p = Prefix first p × OutputAt p
+
+  carry : (p q : ProcessState) (e : KernelEvent) (step : ProcStep p e q) →
+      Single p → Tracked p → Frame p → Slot step × Frame q
+  carry p q e step one known before =
+      let here = discharge step before.0 one known before.1 in
+      let ret = (advance step here one known).0 in
+      (here, ((before.0.0 ++ [ e ], procSteps_trans before.0.1 (p_step step (p_stay q))),
+       advance_output step ret one before.1))
+
+  pub output_after : Single first → Tracked first → OutputAt first →
+      (p : ProcessState) → Prefix first p → OutputAt p
+  output_after one known initial p prefix =
+      (via_frames Frame carry prefix.1 one known (([], p_stay first), initial)).2.1
+
+  pub restores : Single first → Tracked first → OutputAt first → ReachedRestores first
+  restores one known initial p q e step prefix single tracked =
+      discharge step prefix single tracked (output_after one known initial p prefix)
+
+mod _ (l : Launch) (ok : launchOk k64 image l ≡ true)
+    (remaining : OtherRestores (startProcess k64 image l)) where
+  pub reduced : ReachedRestores (startProcess k64 image l)
+  reduced = restores _ remaining (launch_single l ok) (initial_watch l ok) (at_launch l)
+
+  pub linux_on_remaining : NoReachedLinuxThreadSvc (startProcess k64 image l)
+  linux_on_remaining = linux_from_launch l ok reduced
+
+  pub attempts_on_remaining : (events : List KernelEvent) (p : ProcessState)
+      → ProcSteps (startProcess k64 image l) events p
+      → NoCloneAttempts events × (length p.threads ≡ 1)
+  attempts_on_remaining = attempts_from_launch l ok reduced
+
