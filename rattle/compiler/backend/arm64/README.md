@@ -12,6 +12,7 @@ This folder has the AArch64 side of that statement. No file here names a program
 | `a64_chip`: registers, flags and wide values of the virtual machine on AArch64 | Defined |
 | Straight lines of register instructions (`chip/src/Line.antt`) | Proved for any code at any address |
 | `Mov` from a register or a constant, `MovAbs`, `Lea`, `LeaWide`, `Alu Xor` and `Imul` with a register, `Mul`, `Cqo`, `Shift`, `ShiftImm` | Proved for all registers, values and addresses (`chip/src/Registers.antt`) |
+| `Alu` with `Add`, `Sub`, `And`, `Or` and `Cmp`, for a register or a constant, with their flags. `Cmov` between registers. | Proved for all registers, values and addresses (`chip/src/Alu.antt`) |
 | The other virtual instructions | Open |
 | `IsA64`, the encoding of each virtual instruction | Placeholder. It contains `unproved : ⊥`, so no AArch64 program meets it. |
 | Startup, system calls and 64 KiB pages | Open |
@@ -23,6 +24,8 @@ This folder has the AArch64 side of that statement. No file here names a program
 3. Use `sets` if it keeps the flags, or `computes` if it leaves the flags unknown.
 4. Give the line with `by_one` for one instruction, or with `by_word` if a constant goes through `x16`.
 5. Add a word from an assembler to `chip/src/WordTest.antt`.
+
+AArch64 sets its carry after a subtraction when x86-64 clears it. `HasFlags` in `chip/src/Chip.antt` keeps AArch64's rule, so `Add` turns its carry around with two more instructions.
 
 `executes_line` in `chip/src/Line.antt` does the work that all of them share. It turns a line of code into the statement that `Follows` asks for.
 
