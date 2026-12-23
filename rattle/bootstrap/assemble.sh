@@ -4,6 +4,8 @@
 
 # assemble.sh OUTPUT: compiles the MIR in this folder's module Whole, a `Source`, to an executable.
 #
+# `ISA` names the processor, as modules.sh says, and the project has to mount the backend and the proof for it.
+#
 # The program has the statics that it reaches, or those whose ids are in the file `statics`, in order.
 
 set -euo pipefail
@@ -49,6 +51,7 @@ echo "$(wc -l < stubs) functions aren't compiled, and overflow if they are calle
 # Writes a module of entries for each batch, and the term for the hints.
 awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" '
   function pages(size) { return (int(size / 4096) + 1) * 4096 }
+  function on_large_page(after) { return (int(after / 65536) + 1) * 65536 }
   function entries(low, high,   middle) {
     if (low > high) return "no_entries"
     middle = int((low + high) / 2)
@@ -78,7 +81,8 @@ awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" '
   function slot(size, align,   room) { room = int((size + align + 14) / 16) * 16; return room < 16 ? 16 : room }
   { section = $1 == "stub" ? "code" : $1; line[section, ++lines[section]] = $0; size[section] += slot($3, $4); pointers += 24 * $5 }
   END {
-    rodata = 4096 + pages(pointers); text = rodata + pages(size["constant"]); data = text + pages(size["code"])
+    rodata = 4096 + pages(pointers); text = on_large_page(rodata + size["constant"])
+    data = on_large_page(text + size["code"])
     bss = data + pages(size["data"]); locals = bss + pages(size["zeros"]) + 4096
     printf "record { sizes = record { pointers = %d; rodata = %d; text = %d; variables = %d; bss = %d; locals = %d };",
       pointers, size["constant"], size["code"], size["data"], size["zeros"], size["local"]
@@ -99,7 +103,7 @@ grep -qx 'pub mod Target' src/Lib.antt || echo 'pub mod Target' >> src/Lib.antt
 "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB src/Target.antt > target.log 2>&1 || { cat target.log >&2; exit 1; }
 
 # The theorem, for the modules that the pieces are computed from, in the same cache.
-cp "$here/Compiled.antt" src
+cp "$(for_isa "$here" Compiled.antt)" src
 echo 'pub mod Compiled' >> src/Lib.antt
 "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB src/Compiled.antt > proof.log 2>&1 || { cat proof.log >&2; exit 1; }
 

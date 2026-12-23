@@ -7,6 +7,8 @@
 # Each CACHE is a folder of checked files, which some compiler left as it proved the program. List them
 # after those that they use, and the verdict's last. Neither they nor that compiler are trusted.
 #
+# With ISA=a64 the executable is for AArch64. The claim, the proofs and the MIR are the same.
+#
 # That compiler must not have been able to change this tree, or antt.
 #
 # With MIR and LISTING set, to the whole paths of a file of the program's MIR and of compiler/cli/listing's
@@ -29,7 +31,9 @@ if [ -z "${ANTT_CORE:-}" ]; then
   env -C "$root/../antt" CARGO_TARGET_DIR="$root/build/cargo" cargo build --release --locked --package antt-core
   ANTT_CORE=$root/build/cargo/release/antt-core
 fi
+source "$root/bootstrap/modules.sh"
 "$root/bootstrap/mounts/generate.sh"
+[ $ISA = x64 ] || "$root/bootstrap/isa/$ISA/generate.sh"
 mkdir -p "${WORK:=$(mktemp -d)}" && cd "$WORK"
 rm -rf src claim quoted ./*.cache
 mkdir src claim quoted
@@ -81,9 +85,9 @@ theorem=$(cut -d'"' -f2 <<< "$statement")
 crates=$(grep -oE "Quoted$name" <<< "$statement" | paste -sd' ')
 number() { grep -oE "$1"' \(lit nat \[[0-9a-f ]*' <<< "$statement" | sed 's/.*\[//' | tr ' ' '\n' | tac | paste -sd '' | sed 's/^/0x0/'; }
 cp "$verdict"/Quoted*.oantt quoted
-mounts "$root/bootstrap/proof" "$root/logic/generated" | project Build src > antt-project.json
+mounts "$(backend_folder "$root")/proof" "$root/logic/generated" | project Build src > antt-project.json
 printf 'pub mod %s\n' Terms Loaded Crates Indices Whole Statics Result All > src/Lib.antt
-cp "$here"/{Terms,Result}.antt src
+cp "$here/Terms.antt" "$(for_isa "$root/bootstrap" recheck/Result.antt)" src
 printf 'use Build.Terms\nuse RattleGenerated.Terms as Quoting\nuse RattleGuarantees.Crates\n' > src/Loaded.antt
 check terms.cache src/Loaded.antt
 code='"RattleGuarantees.Crates.CrateCode"'
@@ -128,7 +132,6 @@ abbrev pub value : Source
 value = source_of limits indices main
 END
 ! grep -qvxE '[0-9]+' statics || { echo "error: a static has no id" >&2; exit 1; }
-source "$root/bootstrap/modules.sh"
 list $(< statics) | imports=$root/bootstrap/imports define Statics 'List ℕ'
 echo 'use Build.Result' > src/All.antt
 

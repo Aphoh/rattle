@@ -14,6 +14,8 @@ The proof has to be for the compiler's default type depth, unless `MAX_TYPE_DEPT
 
 Set `KERNEL=both` for a release too. By default only the kernel that AnTT itself uses runs, so proofs or caches that were crafted against a fault in it could pass. `both` adds AnTT's proved kernel, whose theorem doesn't cover sealing.
 
+With `ISA=a64` the executable is for [AArch64](../../compiler/backend/arm64/README.md). The caches, the claim and the MIR stay the same.
+
 ## From source to a proved compiler
 
 ```sh

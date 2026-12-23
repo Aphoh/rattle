@@ -3,16 +3,19 @@
 
 -- Expressions that compute a number from numbers. They also run in the lanes of a vector.
 
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌^◌
 from RattleDenotation.Context use Context, concrete
-from RattleIeee.Bits use top
-from RattleIeee.Float use Format
+from RattleIeee.Bits use hid, top
+from RattleIeee.Float use Format, emax, prec
+from RattleLanguage.Floats use FloatTy, as_float_type
 from RattleLanguage.Options use bind, ◌>>=◌
 from RattleLanguage.Syntax use
     BinaryOp, IntTy, Intrinsic, Operand, Rvalue, Ty, UnaryOp, abs, addr, binary, bit_cast, bool,
     cast, distance, funnel_shl, funnel_shr, int, intrinsic, neg, non_null, offset, operand,
-    raw_pointer, saturating_cast, strict, truncating_cast, u64, unary, with_addr
+    raw_pointer, rounding_cast, saturating_cast, strict, truncating_cast, u64, unary, with_addr
 from RattleLanguage.Types use Concrete, scalar
 use RattleMini.Arithmetic
+from RattleMini.Arithmetic.Terms use pick
 from RattleMini.Numbers use Number, of_word
 from RattleMini.Operands use Reader
 use RattleMini.Words
@@ -40,6 +43,38 @@ negated format a =
 
 abbrev pub absolute : Format → Number → Number
 absolute format a = by_sign format a.low a.low (without_sign format a.low)
+
+abbrev pub as_float : Concrete → Option FloatTy
+as_float (scalar ty) = as_float_type ty
+as_float _ = none
+
+-- The pattern of the float nearest to a word that isn't zero. Its digits move up until the first is
+-- the highest. Then `prec` of them are kept, and the rest say whether to round up: they are more
+-- than a half, or they are a half and what is kept is odd. The hidden digit adds 1 to the exponent.
+unfoldable pub nearest_pattern : Format → Words.Word → Words.Word
+nearest_pattern format m =
+    let zeros = Words.unary Words.leading_zeros m in
+    let digits = Words.binary Words.shift_left m zeros in
+    let kept = Words.binary Words.shift_right digits (Words.number (64 - prec format)) in
+    let rest = Words.binary Words.shift_left digits (Words.number (prec format)) in
+    let rounds_up =
+      Words.binary Words.is_below (Words.number (2 ^ 63))
+        (Words.binary Words.add rest (Words.binary Words.and kept (Words.number 1))) in
+    let exponent = Words.binary Words.subtract (Words.number (emax format + 62)) zeros in
+    Words.binary Words.add
+      (Words.binary Words.multiply exponent (Words.number (hid format)))
+      (Words.binary Words.add kept rounds_up)
+
+unfoldable pub rounded_int : IntTy → Format → Number → Number
+rounded_int ty format a =
+    let m = (Arithmetic.magnitude ty a).low in
+    of_word (Words.binary Words.add
+      (Words.binary Words.multiply (Arithmetic.is_negative ty a) (Words.number (top format)))
+      (pick m (nearest_pattern format m) (Words.number 0)))
+
+abbrev pub if_rounds : IntTy → Format → Number → Option Number
+if_rounds ty format a =
+    elim (Arithmetic.is_long ty) [ true ↦ none | false ↦ some (rounded_int ty format a) ]
 
 abbrev pub apply_unary : UnaryOp → Concrete → Number → Option Number
 apply_unary op (scalar (int ty)) a = Arithmetic.unary ty op a
@@ -72,6 +107,19 @@ mod _ (context : Context) (reader : Reader) where
     _ ← concrete context to >>= as_int
     reader.number a >>= if_whole old
 
+  -- An integer as a float.
+  abbrev pub floated : (from to : Ty) → Operand → Option Number
+  floated from to a = do
+    old ← concrete context from >>= as_int
+    new ← concrete context to >>= as_float
+    reader.number a >>= if_rounds old new.format
+
+  abbrev pub converted : (from to : Ty) → Operand → Option Number
+  converted from to a = elim (concrete context to >>= as_float) [
+    | some _ ↦ floated from to a
+    | none ↦ resized from to a
+  ]
+
   abbrev pub on_words : Words.Binary → Operand → Operand → Option Number
   on_words op a b =
       bind (reader.number a)
@@ -101,12 +149,13 @@ mod _ (context : Context) (reader : Reader) where
     own ← concrete context ty
     x ← reader.number a
     reader.number b >>= apply_binary op own x
-  computed (cast from to a) = resized from to a
+  computed (cast from to a) = converted from to a
   computed (truncating_cast from to a) = resized from to a
   computed (saturating_cast from to a) = do
     old ← concrete context from >>= as_int
     new ← concrete context to >>= as_int
     bind (reader.number a) λ x. some (Arithmetic.saturating_cast old new x)
+  computed (rounding_cast strict from to a) = floated from to a
   computed (bit_cast _ _ a) = reader.number a
   computed (intrinsic name operands) = computed_intrinsic name operands
   computed _ = none
