@@ -20,13 +20,15 @@ Set `ISA=a64`. The scripts are the same as for x86-64.
 - [`stage0.sh`](../../../reference/stage0/README.md) compiles a program from its source. No contract is proved.
 - [`recheck.sh`](../../../bootstrap/recheck/README.md) makes an executable that keeps the claim of a proved program.
 
+Three programs have a claim, a proof and code for each function: `cat`, and lean-zip's `compress` and `decompress`. No file of them is about AArch64.
+
 The claim, the program proof and the MIR are the same for both processors. The MIR has the target `x86_64` for both.
 
 ## Instructions without a spelling
 
 [`Arm64.antt`](../x86/assembler/specs/Arm64.antt) has one table, from each virtual instruction to its AArch64 words. The table has no words for these instructions:
 
-- `Popcnt`, `Idiv` and `Rorx`.
+- `Popcnt`, `Idiv`, `Rorx` and `Div`. `DivWord` divides a number of one word, and it has words.
 - The instructions on floats, vectors and wide values.
 
 The backend does not compile a function that needs one of them. That function overflows when the program calls it, and the theorem permits this. `assemble.sh` lists these functions in the file `stubs`.
@@ -63,7 +65,13 @@ The model runs one instruction at a time. So the proof does not cover the weak m
 - `epoll_ctl`, `epoll_pwait` and `epoll_pwait2` also give `ENOSYS`, because the layout of their event differs.
 - The numbers of some `open` flags differ. The runtime sends the number that the program gave.
 - `brk #1` ends a program that panicked. `brk #0` ends a program that overflowed.
-- The proof is for pages of 4 KiB and for addresses below 2^47.
+- The proof is for a kernel with pages of 4 KiB and for addresses below 2^47.
+
+## Pages of 64 KiB
+
+Some AArch64 kernels have pages of 64 KiB. The linker starts the code and the variables on a border of 64 KiB, so such a kernel can load the file. The runtime gives Linux only lengths and lets Linux choose the addresses.
+
+No theorem covers such a kernel. The kernel model is the x86 model, and its page size is the constant `pageBytes`.
 
 ## Check the proof
 
