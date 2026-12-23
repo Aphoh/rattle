@@ -1,0 +1,232 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- AArch64 as a `Processor` of `compiler/backend/refinement/function`, by the AnTT mirror of
+-- DeepMind's A64 model. A thread runs alone there, so this is the model's sequential semantics. The
+-- instruction sees just the bytes that its rights grant, and the image's code. The backend supplies
+-- the ABI. Under atomic rights only an atomic instruction may run, and only on the word granted: its
+-- base register must point there, and the model's permissions fault any other access. How these
+-- order against other threads is the weak-memory layer's, not this one's. `SVC` is not a step, as
+-- Linux calls are routines that the linker supplies.
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem-read8, Perm, vmMetaUnit}
+use AArch64.Ops.{PState}
+use AArch64.Semantics.{exec, fetchMem, isSvc0}
+use AArch64.Semantics as Model
+use AArch64.State.{CpuState, Running}
+use AArch64.Ops.{MemWidth-bytes}
+use AArch64.State.{readReg64}
+use AArch64.Syntax.{Instr, system, atomicRmw, cas, casp, ldapr, ldarStlr, ldxp, ldxr, stxp, stxr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from RattleDenotation.Program use Program
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use
+    Access, Cpu, Encoding, Image, Processor, Rights, Routine, Setting, atomic, plain, reads, updates,
+    writes
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use Value
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- The registers that compiled code uses. The schedule of spurious store-exclusive failures is
+-- chosen afresh at each step.
+pub record Registers : Type 0 where
+  pub regs : Bits 5 → Bits 64
+  pub vregs : Bits 5 → Bits 128
+  pub sp : Bits 64
+  pub pc : Bits 64
+  pub pstate : PState
+  pub tpidr : Bits 64
+  pub fpsr : Bits 32
+  pub dit : Bool
+
+abbrev pub grants_write : Rights → (address : ℕ) → Bool
+grants_write (plain _ writable) = writable
+grants_write (atomic (reads _)) = λ _. false
+grants_write (atomic (writes word)) = in_range word
+grants_write (atomic (updates word)) = in_range word
+
+abbrev pub grants_read : Rights → (address : ℕ) → Bool
+grants_read (plain readable _) = readable
+grants_read (atomic (reads word)) = in_range word
+grants_read (atomic _) = λ _. false
+
+abbrev pub is_code : Image → (address : ℕ) → Bool
+is_code image address = is_some (image.bytes address) && in_range image.code address
+
+abbrev pub is_plain : Rights → Bool
+is_plain (plain _ _) = true
+is_plain (atomic _) = false
+
+-- What the model's memory says of a byte: code may be run and read, and the rest as granted.
+unfoldable pub perm : Image → Rights → ℕ → Option (Perm × Unit {0})
+perm image rights n =
+    let x = is_code image n in
+    let w = grants_write rights n in
+    let r = w || x || grants_read rights n in
+    cond r (some (record { r = r; w = w; x = x }, tt)) none
+
+-- Memory has the image, and code may not be written. The x86-64 processor asks for the same.
+abbrev pub HasImage : Image → Rights → Cpu Registers → Type 0
+HasImage image rights cpu =
+    (address n : ℕ)
+    → image.bytes address ≡ some n
+    → in_range image.code address ≡ true
+    → (cpu.bytes address ≡ n) × (grants_write rights address ≡ false)
+
+-- The model's state for `cpu`.
+unfoldable pub lift : Image → Rights → Cpu Registers → List Bool → CpuState (Unit {0}) (Unit {0})
+lift image rights cpu fails = record {
+  regs = cpu.registers.regs;
+  vregs = cpu.registers.vregs;
+  sp = cpu.registers.sp;
+  pc = cpu.registers.pc;
+  pstate = cpu.registers.pstate;
+  mem = record {
+    cells = λ a. some (perm image rights (Bits.toNat a), Bits.ofNat 8 (cpu.bytes (Bits.toNat a))) };
+  tpidrEl0 = cpu.registers.tpidr;
+  fpsr = cpu.registers.fpsr;
+  dit = cpu.registers.dit;
+  exclFails = fails;
+  status = Running;
+  os = tt;
+}
+
+-- Back from the model: only granted bytes may change.
+unfoldable pub lower : Image → Rights → Cpu Registers → CpuState (Unit {0}) (Unit {0}) → Cpu Registers
+lower image rights cpu s = record {
+  registers = record {
+    regs = s.regs; vregs = s.vregs; sp = s.sp; pc = s.pc; pstate = s.pstate; tpidr = s.tpidrEl0;
+    fpsr = s.fpsr; dit = s.dit };
+  bytes = λ n. cond (grants_write rights n && ltb n (2 ^ 64))
+    (Bits.toNat (Mem-read8 s.mem (Bits.ofNat 64 n))) (cpu.bytes n);
+}
+
+unfoldable pub fetched : Image → Rights → Cpu Registers → Option Instr
+fetched image rights cpu = fetchMem {OsExt = Unit {0}} (lift image rights cpu []).mem cpu.registers.pc
+
+-- The one access an atomic instruction makes: `width` bytes from its base register.
+abbrev pub access_of : Instr → CpuState (Unit {0}) (Unit {0}) → Option Access
+access_of (ldarStlr sz true rn _) s = some (reads (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (ldarStlr sz false rn _) s = some (writes (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (ldapr sz rn _) s = some (reads (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (ldxr sz _ rn _) s = some (reads (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (ldxp sz _ rn _ _) s = some (reads (range (Bits.toNat (readReg64 s rn)) (2 * MemWidth-bytes sz)))
+access_of (stxr sz _ _ rn _) s = some (writes (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (stxp sz _ _ rn _ _) s = some (writes (range (Bits.toNat (readReg64 s rn)) (2 * MemWidth-bytes sz)))
+access_of (cas sz _ _ _ rn _) s = some (updates (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of (casp sz _ _ _ _ rn _ _) s = some (updates (range (Bits.toNat (readReg64 s rn)) (2 * MemWidth-bytes sz)))
+access_of (atomicRmw _ sz _ _ _ rn _) s = some (updates (range (Bits.toNat (readReg64 s rn)) (MemWidth-bytes sz)))
+access_of _ _ = none
+
+-- Plain rights let any instruction run; atomic ones only the instruction that makes that access.
+abbrev pub Fits : Rights → Instr → CpuState (Unit {0}) (Unit {0}) → Type 0
+Fits (plain _ _) _ _ = Unit
+Fits (atomic access) inst s = access_of inst s ≡ some access
+
+-- `svc` and `brk` ask something of the kernel. They are requests and not steps.
+abbrev pub is_request : Instr → Bool
+is_request (system _ _) = true
+is_request _ = false
+
+abbrev pub has_byte : Image → (address byte : ℕ) → Bool
+has_byte image address byte =
+    in_range image.code address && elim (image.bytes address) [ some n ↦ eqb n byte | none ↦ false ]
+
+abbrev pub has_bytes : Image → (address : ℕ) → List ℕ → Bool
+has_bytes _ _ [] = true
+has_bytes image address (first ∷ rest) = has_byte image address first && has_bytes image (address + 1) rest
+
+-- `svc #0`, `brk #1` and `brk #0`.
+abbrev pub svc_0 : List ℕ
+svc_0 = [ 0x01, 0x00, 0x00, 0xD4 ]
+
+abbrev pub brk_1 : List ℕ
+brk_1 = [ 0x20, 0x00, 0x20, 0xD4 ]
+
+abbrev pub brk_0 : List ℕ
+brk_0 = [ 0x00, 0x00, 0x20, 0xD4 ]
+
+-- The code has a request here that the kernel answers.
+abbrev pub is_request_at : Image → (address : ℕ) → Bool
+is_request_at image address =
+    has_bytes image address svc_0 || (has_bytes image address brk_1 || has_bytes image address brk_0)
+
+-- No request is here. If memory has the image, the instruction at pc is in it, doesn't fault under
+-- any schedule, and fits the rights.
+abbrev pub MayRun : Image → Rights → Cpu Registers → Type 0
+MayRun image rights cpu =
+    (is_request_at image (Bits.toNat cpu.registers.pc) ≡ false)
+    × (HasImage image rights cpu
+    → (inst : Instr) × (fetched image rights cpu ≡ some inst) × (is_request inst ≡ false)
+    × ((fails : List Bool) → (execInstPure inst (lift image rights cpu fails)).status ≡ Running)
+    × Fits rights inst (lift image rights cpu []))
+
+abbrev pub after : Image → Rights → Cpu Registers → Instr → List Bool → Cpu Registers
+after image rights cpu inst fails = lower image rights cpu (execInstPure inst (lift image rights cpu fails))
+
+abbrev pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
+Step image rights before next =
+    HasImage image rights before
+    × (inst : Instr) × (fetched image rights before ≡ some inst) × (is_request inst ≡ false)
+    × (fails : List Bool) × ((execInstPure inst (lift image rights before fails)).status ≡ Running)
+    × (next ≡ after image rights before inst fails)
+
+-- `Processor` describes these.
+pub record Abi : Type 1 where
+  pub Tables : Type 0
+  pub Passes :
+      Setting → Tables → Encoding → (is_private : ℕ → Bool) → Routine → List Value → Cpu Registers
+      → Type 0
+  pub Returns :
+      Setting → Encoding → Routine → List Value → Cpu Registers → Value → Cpu Registers → Type 0
+  pub frame_top : Setting → Routine → List Value → Cpu Registers → ℕ
+  pub is_lent : Setting → Routine → List Value → Cpu Registers → ℕ → Bool
+  pub cache : Program → Image → Cache Tables
+
+abbrev pub aarch64 : Abi → Processor
+aarch64 abi = record {
+  Registers = Registers;
+  program_counter = λ r. Bits.toNat r.pc;
+  MayRun = MayRun;
+  Step = Step;
+  Passes = abi.Passes;
+  Returns = abi.Returns;
+  frame_top = abi.frame_top;
+  is_lent = abi.is_lent;
+  Tables = abi.Tables;
+  cache = abi.cache;
+}
+
+-- Code that may run can take a step, for any schedule.
+pub runs : (image : Image) (rights : Rights) (cpu : Cpu Registers)
+    → (has : HasImage image rights cpu)
+    → (m : MayRun image rights cpu)
+    → (fails : List Bool)
+    → Step image rights cpu (after image rights cpu (m.1 has).0 fails)
+runs image rights cpu has m fails =
+    let it = m.1 has in (has, it.0, it.1, it.2, fails, it.3 fails, refl)
+
+-- A step leaves the bytes that it may not write.
+pub keeps : (image : Image) (rights : Rights) (before next : Cpu Registers) (n : ℕ)
+    → Step image rights before next → grants_write rights n ≡ false → next.bytes n ≡ before.bytes n
+unfolding lower
+keeps image rights before next n h nw = rw (h.6, nw) refl
+
+is_no_svc : (i : Instr) → is_request i ≡ false → isSvc0 i ≡ false
+unfolding isSvc0
+is_no_svc (system _ _) never = absurd (cc only never)
+is_no_svc _ _ = refl
+
+-- Each step is one of the model's own, from the state that the rights describe.
+pub is_model_step : (svc : Model.SvcRel (Unit {0}) (Unit {0})) (image : Image) (rights : Rights)
+    (before next : Cpu Registers) → (h : Step image rights before next)
+    → (s : CpuState (Unit {0}) (Unit {0})) × Model.Step svc (lift image rights before h.4) s
+      × (next ≡ lower image rights before s)
+unfolding lift fetched
+is_model_step svc image rights before next h =
+    (execInstPure h.1 (lift image rights before h.4), exec refl h.2 (is_no_svc h.1 h.3), h.6)

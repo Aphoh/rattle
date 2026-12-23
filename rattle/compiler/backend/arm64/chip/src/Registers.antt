@@ -1,0 +1,490 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions of `Machine.antt` that only compute registers: how AArch64 spells them, and that
+-- it does as the machine says. A constant goes through x16.
+
+use AArch64.Ops.{PState}
+use AArch64.Syntax.{ASRV, DataProc2Op, Instr, LSLV, LSRV, ORR}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{◌#◌}
+from A64Chip.Chip use Answers, a64_chip, index
+from A64Chip.Computing use
+    ExclusiveOr, HighProduct, Move, Product, Sum, Two, gives_high_product, gives_product, gives_sum,
+    gives_two, high_product, logical, product, two, gives_xor, is_high_product, is_moved, is_product, is_sar, is_shl, is_shr, is_sum,
+    is_xor, moves
+from A64Chip.Line use
+    Executes, Gives, HasInstr, Leaves, Line, Sets, ends, executes_line, goes, joins, number-lt, put,
+    read_other, read_own, shows_set
+from A64Chip.Processor use Registers
+from A64Chip.Wide use IsWord, word_line
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Encoding use number
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Instructions use
+    Address, Alu, Cqo, Imm, Imul, Instruction, Lea, LeaWide, Mov, MovAbs, Mul, R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg,
+    Register, Rsi, Rsp,
+    Sar, Shift, ShiftImm, ShiftOp, Shl, Shr, Xor
+from Rattle.assembler.specs.Loaded use displace, sign_extend
+from Rattle.assembler.specs.Machine use
+    Core, Flags, MayGive, compute, destination, effective, execute, immediate_word, set_flags, set_register, signed_shr, unknown_flags, wrap
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb
+from std.Bool use false
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+-- ## Lines that end by giving one register a word
+
+-- A line that keeps the flags and does this to the registers.
+abbrev pub Gets : Image → (from to target word : ℕ) → Registers → Type 0
+Gets image from to target word r =
+    (last : Registers) × Line image from to r last × Sets target word r last
+    × (last.pstate ≡ r.pstate)
+
+mod _ {image : Image} (target : ℕ) (small : target < 16) where
+  pub gets_one : {from : ℕ} (i : Instr) (word : Bits 64) (r : Registers)
+      → HasInstr image from i
+      → Gives i r (put target word r)
+      → Gets image from (from + 4) target (Bits.toNat word) r
+  gets_one i word r has gives =
+      (put target word r,
+        goes i has gives refl ends,
+        record {
+          own = ap Bits.toNat (read_own target word r (omega only small));
+          others = λ n low differs. read_other target n word r (omega only small) (omega only low) differs;
+          vregs = refl;
+        },
+        refl)
+
+  -- The same after x16 gets a constant.
+  pub gets_with : {from n : ℕ} (i : Instr) (f : Registers → Bits 64) (r : Registers) (word : ℕ)
+      → n < 2 ^ 64
+      → IsWord image 16 n from
+      → HasInstr image (from + 4 + 4 + 4 + 4) i
+      → ((r : Registers) → Gives i r (put target (f r) r))
+      → ((middle : Registers)
+          → Bits.toNat (middle.regs (index 16)) ≡ n
+          → ((k : ℕ) → k < 16 → middle.regs (index k) ≡ r.regs (index k))
+          → Bits.toNat (f middle) ≡ word)
+      → Gets image from (from + 4 + 4 + 4 + 4 + 4) target word r
+  gets_with i f r word fits is_word has gives means =
+      let (middle, line, sets, same_flags, others) = word_line r omega fits is_word in
+      let keeps : (k : ℕ) → k < 16 → middle.regs (index k) ≡ r.regs (index k) =
+        λ k low. others k (omega only low) (grind only low) in
+      let (last, step, own, keeps_flags) = gets_one i (f middle) middle has (gives middle) in
+      (last,
+        joins line step,
+        record {
+          own = own.own ∙ means middle sets.own keeps;
+          others = λ n low differs. own.others n low differs ∙ keeps n low;
+          vregs = own.vregs ∙ sets.vregs;
+        },
+        keeps_flags ∙ same_flags)
+
+pub nothing_known : (pstate : PState) → Answers pstate unknown_flags
+nothing_known pstate c = grind_qf
+
+mod _ {r : Registers} {from : ℕ} {s : Core} (shows : Shows a64_chip r from s) where
+  pub reads : (x : Register) → Bits.toNat (r.regs (index (number x))) ≡ s.register x
+  reads x = ap (λ (register : Register → ℕ). register x) shows.register
+
+-- ## How they are spelled
+
+abbrev pub shifts : ShiftOp → DataProc2Op
+shifts Shl = LSLV
+shifts Shr = LSRV
+shifts Sar = ASRV
+
+-- A constant in x16, then this instruction.
+pub record WithWord (image : Image) (n : ℕ) (i : Instr) (from to : ℕ) : Type 0 where
+  pub word : IsWord image 16 n from
+  pub next : HasInstr image (from + 4 + 4 + 4 + 4) i
+  pub ends : to ≡ from + 4 + 4 + 4 + 4 + 4
+
+pub record Single (image : Image) (i : Instr) (from to : ℕ) : Type 0 where
+  pub only_one : HasInstr image from i
+  pub ends : to ≡ from + 4
+
+-- The high half waits in x16, since the factor may be `Rdx`.
+pub record IsMul (image : Image) (factor from : ℕ) : Type 0 where
+  pub high : HasInstr image from (HighProduct 16 0 factor)
+  pub low : HasInstr image (from + 4) (Product 0 0 factor)
+  pub moved : HasInstr image (from + 4 + 4) (Move 2 16)
+
+-- The spelling of each instruction that this file proves.
+abbrev pub IsSpelled : Image → Instruction → (from to : ℕ) → Type 0
+IsSpelled image (Mov r (Reg x)) from to = Single image (Move (number r) (number x)) from to
+IsSpelled image (Mov r (Imm n)) from to =
+    IsWord image (number r) (immediate_word n) from × (to ≡ from + 4 + 4 + 4 + 4)
+    × (immediate_word n < 2 ^ 64)
+IsSpelled image (MovAbs r n) from to =
+    IsWord image (number r) n from × (to ≡ from + 4 + 4 + 4 + 4) × (n < 2 ^ 64)
+IsSpelled image (Lea r a) from to =
+    WithWord image (immediate_word a.offset) (Sum (number r) (number a.base) 16) from to
+    × (immediate_word a.offset < 2 ^ 64)
+IsSpelled image (LeaWide r n) from to =
+    WithWord image (sign_extend 32 n) (Sum (number r) (number r) 16) from to
+IsSpelled image (Alu Xor r (Reg x)) from to =
+    Single image (ExclusiveOr (number r) (number r) (number x)) from to
+IsSpelled image (Imul r (Reg x)) from to =
+    Single image (Product (number r) (number r) (number x)) from to
+IsSpelled image (Mul r) from to = IsMul image (number r) from × (to ≡ from + 4 + 4 + 4)
+IsSpelled image Cqo from to = WithWord image 63 (Two ASRV 2 0 16) from to
+IsSpelled image (Shift op r) from to = Single image (Two (shifts op) (number r) (number r) 1) from to
+IsSpelled image (ShiftImm op r count) from to =
+    WithWord image (count % 64) (Two (shifts op) (number r) (number r) 16) from to
+IsSpelled _ _ _ _ = ⊥
+
+-- ## Each does as the machine says
+
+-- What is left once a line gives `target` this word.
+pub leaves_register : (i : Instruction) (target : Register) (word : ℕ) (flags : Flags) {from to : ℕ}
+    {r last : Registers} {s : Core}
+    → Shows a64_chip r from s
+    → Sets (number target) word r last
+    → Answers last.pstate flags
+    → MayGive i s 0
+    → execute i to 0 s ≡ set_flags flags (set_register target word s)
+    → destination i to s ≡ to
+    → Leaves i to s last
+leaves_register i target word flags {to = to} {last = last} {s = s} shows sets answers may same goes_on =
+    record {
+      result = 0;
+      may_give = may;
+      shows = λ is_at.
+        rw (same, goes_on) (shows_set target word flags shows sets answers is_at);
+      same_bytes = rw same refl;
+    }
+
+mod _ {image : Image} {from to : ℕ} (aligned : from % 4 ≡ 0) (low : to < 2 ^ 47) where
+  -- An instruction that keeps the flags and gives one register a word.
+  pub sets : (i : Instruction) (target : Register) (word : Core → ℕ)
+      → from < to
+      → ((r : Registers) (s : Core) → Shows a64_chip r from s → Gets image from to (number target) (word s) r)
+      → ((s : Core) → execute i to 0 s ≡ set_register target (word s) s)
+      → ((s : Core) → MayGive i s 0 × (destination i to s ≡ to))
+      → Executes image i from to
+  sets i target word room gets same plainly =
+      executes_line i aligned room low λ r s shows _.
+        let (last, line, sets, keeps) = gets r s shows in
+        (last, line,
+          leaves_register i target (word s) s.flags shows sets
+            (rw keeps shows.flags) (plainly s).0 (same s) (plainly s).1)
+
+  -- One that leaves the flags unknown.
+  pub computes : (i : Instruction) (target : Register) (word : Core → ℕ)
+      → from < to
+      → ((r : Registers) (s : Core) → Shows a64_chip r from s → Gets image from to (number target) (word s) r)
+      → ((s : Core) → execute i to 0 s ≡ set_flags unknown_flags (set_register target (word s) s))
+      → ((s : Core) → MayGive i s 0 × (destination i to s ≡ to))
+      → Executes image i from to
+  computes i target word room gets same plainly =
+      executes_line i aligned room low λ r s shows _.
+        let (last, line, sets, _) = gets r s shows in
+        (last, line,
+          leaves_register i target (word s) unknown_flags shows sets
+            (nothing_known last.pstate) (plainly s).0 (same s) (plainly s).1)
+
+-- ### Shifts
+
+abbrev shifted : ShiftOp → (word count : ℕ) → ℕ
+shifted Shl word count = wrap (word * 2 ^ count)
+shifted Shr word count = word / 2 ^ count
+shifted Sar word count = signed_shr word count
+
+is_shifted : (op : ShiftOp) (x y : Bits 64)
+    → Bits.toNat (two (shifts op) x y) ≡ shifted op (Bits.toNat x) (Bits.toNat y % 64)
+is_shifted Shl x y = is_shl x y
+is_shifted Shr x y = is_shr x y
+is_shifted Sar x y = is_sar x y
+
+shift_is : (op : ShiftOp) (r : Register) (to : ℕ) (s : Core)
+    → execute (Shift op r) to 0 s
+      ≡ set_flags unknown_flags
+          (set_register r (shifted op (s.register r) (s.register Rcx % 64)) s)
+shift_is Shl r to s = refl
+shift_is Shr r to s = refl
+shift_is Sar r to s = refl
+
+shift_goes_on : (op : ShiftOp) (r : Register) (to : ℕ) (s : Core)
+    → MayGive (Shift op r) s 0 × (destination (Shift op r) to s ≡ to)
+shift_goes_on op r to s = (tt, refl)
+
+shift_imm_is : (op : ShiftOp) (r : Register) (count to : ℕ) (s : Core)
+    → execute (ShiftImm op r count) to 0 s
+      ≡ set_flags unknown_flags (set_register r (shifted op (s.register r) (count % 64)) s)
+shift_imm_is Shl r count to s = refl
+shift_imm_is Shr r count to s = refl
+shift_imm_is Sar r count to s = refl
+
+shift_imm_goes_on : (op : ShiftOp) (r : Register) (count to : ℕ) (s : Core)
+    → MayGive (ShiftImm op r count) s 0 × (destination (ShiftImm op r count) to s ≡ to)
+shift_imm_goes_on op r count to s = (tt, refl)
+
+pub sign_extend_fits : (n : ℕ) → sign_extend 32 n < 2 ^ 64
+unfolding sign_extend
+sign_extend_fits n = grind_qf
+
+-- ### The rest
+
+-- What a virtual register's word becomes, from each state that shows the machine's.
+abbrev pub GetsFrom : Image → (from to target : ℕ) → (Core → ℕ) → Type 0
+GetsFrom image from to target word =
+    (r : Registers) (s : Core) → Shows a64_chip r from s → Gets image from to target (word s) r
+
+pub by_one : {image : Image} {from to : ℕ} (target : Register) (i : Instr) (f : Registers → Bits 64)
+    (word : Core → ℕ)
+    → Single image i from to
+    → ((r : Registers) → Gives i r (put (number target) (f r) r))
+    → ((r : Registers) (s : Core) → Shows a64_chip r from s → Bits.toNat (f r) ≡ word s)
+    → GetsFrom image from to (number target) word
+by_one target i f word code gives means r s shows =
+    let (last, line, sets, keeps) =
+      gets_one (number target) (number-lt target) i (f r) r code.only_one (gives r) in
+    (last, rw code.ends line, rw (← (means r s shows)) sets, keeps)
+
+-- The constant is in x16 by then, and the registers of the machine are as they were.
+pub by_word : {image : Image} {from to : ℕ} (target : Register) (n : ℕ) (i : Instr)
+    (f : Registers → Bits 64) (word : Core → ℕ)
+    → n < 2 ^ 64
+    → WithWord image n i from to
+    → ((r : Registers) → Gives i r (put (number target) (f r) r))
+    → ((r : Registers) (s : Core)
+        → Bits.toNat (r.regs (index 16)) ≡ n
+        → ((x : Register) → Bits.toNat (r.regs (index (number x))) ≡ s.register x)
+        → Bits.toNat (f r) ≡ word s)
+    → GetsFrom image from to (number target) word
+by_word target n i f word fits code gives means r s shows =
+    let (last, line, sets, keeps) =
+      gets_with (number target) (number-lt target) i f r (word s) fits code.word code.next gives
+        λ middle is_word same.
+          means middle s is_word λ x.
+            ap Bits.toNat (same (number x) (number-lt x)) ∙ reads shows x in
+    (last, rw code.ends line, sets, keeps)
+
+pub gives_both : (r last : Registers) (s : Core) {low high : ℕ}
+    → ((x : Register) → Bits.toNat (r.regs (index (number x))) ≡ s.register x)
+    → Bits.toNat (last.regs (index 0)) ≡ low
+    → Bits.toNat (last.regs (index 2)) ≡ high
+    → ((n : ℕ) → n < 16 → eqb n 0 ≡ false → eqb n 2 ≡ false → last.regs (index n) ≡ r.regs (index n))
+    → (x : Register)
+    → Bits.toNat (last.regs (index (number x)))
+      ≡ (compute Rax low (set_register Rdx high s)).register x
+gives_both r last s shown is_low is_high same Rax = is_low
+gives_both r last s shown is_low is_high same Rdx = is_high
+gives_both r last s shown is_low is_high same Rcx = ap Bits.toNat (same 1 omega refl refl) ∙ shown Rcx
+gives_both r last s shown is_low is_high same Rbx = ap Bits.toNat (same 3 omega refl refl) ∙ shown Rbx
+gives_both r last s shown is_low is_high same Rsp = ap Bits.toNat (same 4 omega refl refl) ∙ shown Rsp
+gives_both r last s shown is_low is_high same Rbp = ap Bits.toNat (same 5 omega refl refl) ∙ shown Rbp
+gives_both r last s shown is_low is_high same Rsi = ap Bits.toNat (same 6 omega refl refl) ∙ shown Rsi
+gives_both r last s shown is_low is_high same Rdi = ap Bits.toNat (same 7 omega refl refl) ∙ shown Rdi
+gives_both r last s shown is_low is_high same R8 = ap Bits.toNat (same 8 omega refl refl) ∙ shown R8
+gives_both r last s shown is_low is_high same R9 = ap Bits.toNat (same 9 omega refl refl) ∙ shown R9
+gives_both r last s shown is_low is_high same R10 = ap Bits.toNat (same 10 omega refl refl) ∙ shown R10
+gives_both r last s shown is_low is_high same R11 = ap Bits.toNat (same 11 omega refl refl) ∙ shown R11
+gives_both r last s shown is_low is_high same R12 = ap Bits.toNat (same 12 omega refl refl) ∙ shown R12
+gives_both r last s shown is_low is_high same R13 = ap Bits.toNat (same 13 omega refl refl) ∙ shown R13
+gives_both r last s shown is_low is_high same R14 = ap Bits.toNat (same 14 omega refl refl) ∙ shown R14
+gives_both r last s shown is_low is_high same R15 = ap Bits.toNat (same 15 omega refl refl) ∙ shown R15
+
+pub small : (x : Register) → number x < 31
+small x = omega (number-lt x)
+
+mod _ {image : Image} {from to : ℕ} (aligned : from % 4 ≡ 0) (low : to < 2 ^ 47) where
+  pub executes_mov : (r x : Register)
+      → IsSpelled image (Mov r (Reg x)) from to
+      → Executes image (Mov r (Reg x)) from to
+  executes_mov r x code =
+      sets aligned low (Mov r (Reg x)) r (λ s. s.register x) (omega code.ends)
+        (by_one r _ _ _ code (λ q. moves (number r) q (small r) (number x) (small x))
+          λ q s shows. is_moved (0 # 64) (q.regs (index (number x))) ∙ reads shows x)
+        (λ s. refl) (λ s. (tt, refl))
+
+  constant : (i : Instruction) (r : Register) (n : ℕ)
+      → IsWord image (number r) n from × (to ≡ from + 4 + 4 + 4 + 4) × (n < 2 ^ 64)
+      → ((s : Core) → execute i to 0 s ≡ set_register r n s)
+      → ((s : Core) → MayGive i s 0 × (destination i to s ≡ to))
+      → Executes image i from to
+  constant i r n (is_word, at_end, fits) =
+      sets aligned low i r (λ _. n) (omega at_end) λ q s shows.
+        let (last, line, sets, keeps, _) = word_line q (small r) fits is_word in
+        (last, rw at_end line, sets, keeps)
+
+  pub executes_mov_imm : (r : Register) (n : ℤ)
+      → IsSpelled image (Mov r (Imm n)) from to
+      → Executes image (Mov r (Imm n)) from to
+  executes_mov_imm r n code =
+      constant (Mov r (Imm n)) r (immediate_word n) code (λ s. refl) (λ s. (tt, refl))
+
+  pub executes_mov_abs : (r : Register) (n : ℕ)
+      → IsSpelled image (MovAbs r n) from to
+      → Executes image (MovAbs r n) from to
+  executes_mov_abs r n code = constant (MovAbs r n) r n code (λ s. refl) (λ s. (tt, refl))
+
+  pub executes_lea : (r : Register) (a : Address)
+      → IsSpelled image (Lea r a) from to
+      → Executes image (Lea r a) from to
+  executes_lea r a (code, fits) =
+      sets aligned low (Lea r a) r (effective a) (omega code.ends)
+        (by_word r _ _ _ _ fits code
+          (λ q. gives_sum (number r) q (small r) (number a.base) 16 (small a.base) omega)
+          λ q s is_word same.
+            is_sum (q.regs (index (number a.base))) (q.regs (index 16)) ∙ rw (is_word, same a.base) refl)
+        (λ s. refl) (λ s. (tt, refl))
+
+  pub executes_lea_wide : (r : Register) (n : ℕ)
+      → IsSpelled image (LeaWide r n) from to
+      → Executes image (LeaWide r n) from to
+  executes_lea_wide r n code =
+      sets aligned low (LeaWide r n) r (λ s. displace (s.register r) n) (omega code.ends)
+        (by_word r _ _ _ _ (sign_extend_fits n) code
+          (λ q. gives_sum (number r) q (small r) (number r) 16 (small r) omega)
+          λ q s is_word same.
+            is_sum (q.regs (index (number r))) (q.regs (index 16)) ∙ rw (is_word, same r) refl)
+        (λ s. refl) (λ s. (tt, refl))
+
+  pub executes_xor : (r x : Register)
+      → IsSpelled image (Alu Xor r (Reg x)) from to
+      → Executes image (Alu Xor r (Reg x)) from to
+  executes_xor r x code =
+      computes aligned low (Alu Xor r (Reg x)) r (λ s. bit_xor (s.register r) (s.register x))
+        (omega code.ends)
+        (by_one r _ _ _ code
+          (λ q. gives_xor (number r) q (small r) (number r) (number x) (small r) (small x))
+          λ q s shows.
+            is_xor (q.regs (index (number r))) (q.regs (index (number x)))
+            ∙ rw (reads shows r, reads shows x) refl)
+        (λ s. refl) (λ s. (tt, refl))
+
+  pub executes_imul : (r x : Register)
+      → IsSpelled image (Imul r (Reg x)) from to
+      → Executes image (Imul r (Reg x)) from to
+  executes_imul r x code =
+      computes aligned low (Imul r (Reg x)) r (λ s. wrap (s.register r * s.register x))
+        (omega code.ends)
+        (by_one r _ _ _ code
+          (λ q. gives_product (number r) q (small r) (number r) (number x) (small r) (small x))
+          λ q s shows.
+            is_product (q.regs (index (number r))) (q.regs (index (number x)))
+            ∙ rw (reads shows r, reads shows x) refl)
+        (λ s. refl) (λ s. (tt, refl))
+
+  pub executes_cqo : IsSpelled image Cqo from to → Executes image Cqo from to
+  executes_cqo code =
+      sets aligned low Cqo Rdx (λ s. signed_shr (s.register Rax) 63) (omega code.ends)
+        (by_word Rdx _ _ _ _ omega code
+          (λ q. gives_two 2 q omega 0 16 omega omega ASRV)
+          λ q s is_word same.
+            is_sar (q.regs (index 0)) (q.regs (index 16)) ∙ rw (is_word, same Rax) refl)
+        (λ s. refl) (λ s. (tt, refl))
+
+  pub executes_shift : (op : ShiftOp) (r : Register)
+      → IsSpelled image (Shift op r) from to
+      → Executes image (Shift op r) from to
+  executes_shift op r code =
+      computes aligned low (Shift op r) r (λ s. shifted op (s.register r) (s.register Rcx % 64))
+        (omega code.ends)
+        (by_one r _ _ _ code
+          (λ q. gives_two (number r) q (small r) (number r) 1 (small r) omega (shifts op))
+          λ q s shows.
+            is_shifted op (q.regs (index (number r))) (q.regs (index 1))
+            ∙ rw (reads shows r, reads shows Rcx) refl)
+        (λ s. shift_is op r to s) (λ s. shift_goes_on op r to s)
+
+  pub executes_shift_imm : (op : ShiftOp) (r : Register) (count : ℕ)
+      → IsSpelled image (ShiftImm op r count) from to
+      → Executes image (ShiftImm op r count) from to
+  executes_shift_imm op r count code =
+      computes aligned low (ShiftImm op r count) r (λ s. shifted op (s.register r) (count % 64))
+        (omega code.ends)
+        (by_word r _ _ _ _ omega code
+          (λ q. gives_two (number r) q (small r) (number r) 16 (small r) omega (shifts op))
+          λ q s is_word same.
+            is_shifted op (q.regs (index (number r))) (q.regs (index 16))
+            ∙ rw (is_word, same r) (ap (shifted op (s.register r)) omega))
+        (λ s. shift_imm_is op r count to s) (λ s. shift_imm_goes_on op r count to s)
+
+  pub executes_mul : (r : Register)
+      → IsSpelled image (Mul r) from to
+      → Executes image (Mul r) from to
+  executes_mul r (code, at_end) =
+      executes_line (Mul r) aligned (omega at_end) low λ q s shows _.
+        let k = number r in
+        let x = q.regs (index 0) in
+        let y = q.regs (index k) in
+        let q1 = put 16 (high_product x y) q in
+        let q2 = put 0 (product (q1.regs (index 0)) (q1.regs (index k))) q1 in
+        let q3 = put 2 (logical ORR (0 # 64) (q2.regs (index 16))) q2 in
+        let kept : (n : ℕ) → n < 16 → q1.regs (index n) ≡ q.regs (index n) =
+          λ n small_n. read_other 16 n _ q omega (omega only small_n) (grind only small_n) in
+        let line : Line image from (from + 4 + 4 + 4) q q3 =
+          goes _ code.high (gives_high_product 16 q omega 0 k omega (small r)) refl (
+            goes _ code.low (gives_product 0 q1 omega 0 k omega (small r)) refl (
+              goes _ code.moved (moves 2 q2 omega 16 omega) refl ends)) in
+        let is_low : Bits.toNat (q2.regs (index 0)) ≡ wrap (s.register Rax * s.register r) =
+          ap Bits.toNat (read_own 0 _ q1 omega) ∙ is_product (q1.regs (index 0)) (q1.regs (index k))
+          ∙ rw (kept 0 omega, kept k (number-lt r), reads shows Rax, reads shows r) refl in
+        let is_high : Bits.toNat (q3.regs (index 2)) ≡ s.register Rax * s.register r / 2 ^ 64 =
+          ap Bits.toNat (read_own 2 _ q2 omega) ∙ is_moved (0 # 64) (q2.regs (index 16))
+          ∙ ap Bits.toNat (read_other 0 16 _ q1 omega omega refl ∙ read_own 16 _ q omega)
+          ∙ is_high_product x y ∙ rw (reads shows Rax, reads shows r) refl in
+        let same : (n : ℕ) → n < 16 → eqb n 0 ≡ false → eqb n 2 ≡ false → q3.regs (index n) ≡ q.regs (index n) =
+          λ n small_n not_low not_high.
+            read_other 2 n _ q2 omega (omega only small_n) not_high
+            ∙ read_other 0 n _ q1 omega (omega only small_n) not_low ∙ kept n small_n in
+        (q3, rw at_end line,
+          record {
+            result = 0;
+            may_give = tt;
+            shows = λ is_at. record {
+              is_at = is_at;
+              register = fun_ext λ other.
+                gives_both q q3 s (reads shows) (ap Bits.toNat (read_other 2 0 _ q2 omega omega refl) ∙ is_low)
+                  is_high same other;
+              xmm = shows.xmm;
+              wide = shows.wide;
+              flags = nothing_known q3.pstate;
+            };
+            same_bytes = refl;
+          })
+
+-- The instructions that this file proves, each with its spelling.
+pub data Computes (image : Image) (from to : ℕ) : Instruction → Type 0 where
+  mov : (r x : Register) → IsSpelled image (Mov r (Reg x)) from to → Computes image from to (Mov r (Reg x))
+  mov_imm : (r : Register) (n : ℤ) → IsSpelled image (Mov r (Imm n)) from to
+      → Computes image from to (Mov r (Imm n))
+  mov_abs : (r : Register) (n : ℕ) → IsSpelled image (MovAbs r n) from to
+      → Computes image from to (MovAbs r n)
+  lea : (r : Register) (a : Address) → IsSpelled image (Lea r a) from to → Computes image from to (Lea r a)
+  lea_wide : (r : Register) (n : ℕ) → IsSpelled image (LeaWide r n) from to
+      → Computes image from to (LeaWide r n)
+  xor : (r x : Register) → IsSpelled image (Alu Xor r (Reg x)) from to
+      → Computes image from to (Alu Xor r (Reg x))
+  imul : (r x : Register) → IsSpelled image (Imul r (Reg x)) from to
+      → Computes image from to (Imul r (Reg x))
+  mul : (r : Register) → IsSpelled image (Mul r) from to → Computes image from to (Mul r)
+  cqo : IsSpelled image Cqo from to → Computes image from to Cqo
+  shift : (op : ShiftOp) (r : Register) → IsSpelled image (Shift op r) from to
+      → Computes image from to (Shift op r)
+  shift_imm : (op : ShiftOp) (r : Register) (count : ℕ) → IsSpelled image (ShiftImm op r count) from to
+      → Computes image from to (ShiftImm op r count)
+
+-- All of them at once.
+pub executes_computing : {image : Image} {from to : ℕ} {i : Instruction}
+    → from % 4 ≡ 0
+    → to < 2 ^ 47
+    → Computes image from to i
+    → Executes image i from to
+executes_computing aligned low (mov r x code) = executes_mov aligned low r x code
+executes_computing aligned low (mov_imm r n code) = executes_mov_imm aligned low r n code
+executes_computing aligned low (mov_abs r n code) = executes_mov_abs aligned low r n code
+executes_computing aligned low (lea r a code) = executes_lea aligned low r a code
+executes_computing aligned low (lea_wide r n code) = executes_lea_wide aligned low r n code
+executes_computing aligned low (xor r x code) = executes_xor aligned low r x code
+executes_computing aligned low (imul r x code) = executes_imul aligned low r x code
+executes_computing aligned low (mul r code) = executes_mul aligned low r code
+executes_computing aligned low (cqo code) = executes_cqo aligned low code
+executes_computing aligned low (shift op r code) = executes_shift aligned low op r code
+executes_computing aligned low (shift_imm op r count code) =
+    executes_shift_imm aligned low op r count code

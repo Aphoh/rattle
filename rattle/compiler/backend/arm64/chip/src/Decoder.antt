@@ -1,0 +1,526 @@
+-- Copyright 2026 Google LLC
+-- SPDX-License-Identifier: Apache-2.0
+-- `decode` of `arm64-model/antt/AArch64/Decode.antt`, with every question that it asks about the word
+-- as an argument. `is_decode` says that it is the same function, so nothing here is trusted.
+use AArch64.Decode.{
+    decode, decodeBitMasks, decodeSimdLoadStoreType, matches, mkLoadStoreInst, pairAddr, pairInst
+}
+use AArch64.Ops.{
+    B8, BFM, D64, H16, M32, MemWidth, MemWidth-ofBits, Q128, RegWidth-ofBool, S32, SB8, SBFM, SH16,
+    SWP, SimdMemSize, UBFM, W32, W64, X64, AtomicOp-ofBits, CondCode-ofBits
+}
+use AArch64.Syntax.{
+    ASRV, AddSubOp-ofBits, AddSubOp-setsFlags, AddrMode, CLS, CLZ, CondSelectOp-ofBits, ExtendType-ofBits,
+    Instr, LSLV, LSRV, LogicalOp-ofBits, MADD, MOVK, MOVN, MOVZ, MSUB, Offset, PostIndex, PreIndex, RBIT,
+    REV, REV16, REV32, RORV, Reg, Reg-fromSPBits, Reg-fromZRBits, RegOffset, SDIV, SMADDL, SMSUBL, SMULH,
+    ShiftType-ofBits, UDIV, UMADDL, UMSUBL, UMULH, UnscaledOffset, addSubCarry, addSubExt, addSubImm,
+    addSubShift, adr, atomicRmw, b, bCond, barrier, bitfield, bl, blr, br, cas, casp, cbz, condCompareImm,
+    condCompareReg, condSelect, dataProc1, dataProc2, dataProc3, extr, fmovGprVec, fpCompare,
+    fpCondCompare, fpCondSelect, fpDataProc1, fpDataProc2, fpDataProc3, fpImm, hint, ldapr, ldapurStlur,
+    ldarStlr, ldnp, ldp, ldpSimd, ldr, ldrLit, ldrSimd, ldxp, ldxr, logicalImm, logicalShift, moveWide,
+    msrDitImm, nop, prfm, prfmLit, ret, simdImmShift, simdInsDup, simdThreeSame, simdTwoRegMisc, stnp,
+    stp, stpSimd, str, strSimd, stxp, stxr, sysReg, system, tbz, udf, unmodelled, xzr
+}
+use AArch64.Unfold
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Init.{
+    Bool, Nat, Option, addBits, addNat, eqBits, eqBool, eqNat, false, if◌then◌else◌, mulNat, none, some,
+    subBits, true, !◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌-◌, ◌<<<◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌||◌
+}
+
+from std.Path use refl, ◌≡◌
+
+-- What a decoder may ask of a word.
+pub record View : Type 0 where
+  pub is : (value : Nat) → Bool
+  pub matches : (mask value : Nat) → Bool
+  pub bit : (at : Nat) → Bool
+  pub slice : (low len : Nat) → Bits len
+
+abbrev pub view_of : Bits 32 → View
+view_of w = record {
+  is = λ value. w == value # 32;
+  matches = λ mask value. matches w mask value;
+  bit = λ at. Bits.bit w at;
+  slice = λ low len. Bits.slice w low len;
+}
+
+-- A signed field, shifted left by `scale`.
+unfoldable pub signed : {len : Nat} (field : Bits len) (scale : Nat) → Bits 64
+signed field scale = Bits.sext 64 field <<< scale
+
+unfoldable pub decodeAdr-by : View → Bits 32 → Option Instr
+decodeAdr-by v w =
+  let page = v.bit 31 in
+  let imm21 : Bits 21 = v.slice 5 19 +++ v.slice 29 2 in
+  let offset : Bits 64 = if page then Bits.sext 64 imm21 <<< 12 else Bits.sext 64 imm21 in
+  some (adr page (Reg-fromZRBits (v.slice 0 5)) offset)
+
+unfoldable pub decodeAddSubImm-by : View → Bits 32 → Option Instr
+decodeAddSubImm-by v w =
+  let op = AddSubOp-ofBits (v.bit 30) (v.bit 29) in
+  let rd = if AddSubOp-setsFlags op then Reg-fromZRBits (v.slice 0 5) else Reg-fromSPBits (v.slice 0 5) in
+  some (addSubImm (RegWidth-ofBool (v.bit 31)) op rd (Reg-fromSPBits (v.slice 5 5)) (v.slice 10 12) (v.bit 22))
+
+unfoldable pub decodeLogicalImm-by : View → Bits 32 → Option Instr
+decodeLogicalImm-by v w =
+  let opc : Bits 2 = v.slice 29 2 in
+  let immN = v.bit 22 in
+  if ! v.bit 31 && immN then none
+  else elim (decodeBitMasks immN (v.slice 10 6) (v.slice 16 6)) [
+    none ↦ none
+  | some mask ↦
+      some (logicalImm (RegWidth-ofBool (v.bit 31)) (LogicalOp-ofBits opc false)
+        (if opc == 3 # 2 then Reg-fromZRBits (v.slice 0 5) else Reg-fromSPBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 5 5)) mask) ]
+
+unfoldable pub decodeMoveWide-by : View → Bits 32 → Option Instr
+decodeMoveWide-by v w =
+  let opc = Bits.toNat (v.slice 29 2) in
+  let hwBits = Bits.toNat (v.slice 21 2) in
+  let width = RegWidth-ofBool (v.bit 31) in
+  let imm16 : Bits 16 = v.slice 5 16 in
+  if ! v.bit 31 && 2 ≤ᵇ hwBits then none
+  else if opc == 0 then some (moveWide width MOVN (Reg-fromZRBits (v.slice 0 5)) imm16 (hwBits * 16))
+  else if opc == 2 then some (moveWide width MOVZ (Reg-fromZRBits (v.slice 0 5)) imm16 (hwBits * 16))
+  else if opc == 3 then some (moveWide width MOVK (Reg-fromZRBits (v.slice 0 5)) imm16 (hwBits * 16))
+  else none
+
+unfoldable pub decodeBitfield-by : View → Bits 32 → Option Instr
+decodeBitfield-by v w =
+  let sf = v.bit 31 in
+  let opc = Bits.toNat (v.slice 29 2) in
+  let immr = Bits.toNat (v.slice 16 6) in
+  let imms = Bits.toNat (v.slice 10 6) in
+  let width = RegWidth-ofBool sf in
+  if sf != v.bit 22 then none
+  else if ! sf && (32 ≤ᵇ immr || 32 ≤ᵇ imms) then none
+  else if opc == 0 then some (bitfield width SBFM (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 5 5)) immr imms)
+  else if opc == 1 then some (bitfield width BFM (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 5 5)) immr imms)
+  else if opc == 2 then some (bitfield width UBFM (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 5 5)) immr imms)
+  else none
+
+unfoldable pub decodeExtr-by : View → Bits 32 → Option Instr
+decodeExtr-by v w =
+  let sf = v.bit 31 in
+  let imms = Bits.toNat (v.slice 10 6) in
+  if sf != v.bit 22 || v.bit 21 || (! sf && 32 ≤ᵇ imms) then none
+  else some (extr (RegWidth-ofBool sf) (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 16 5)) imms)
+
+unfoldable pub decodeB-by : View → Bits 32 → Option Instr
+decodeB-by v w = if v.bit 31 then some (bl (signed (v.slice 0 26) 2)) else some (b (signed (v.slice 0 26) 2))
+
+unfoldable pub decodeTbz-by : View → Bits 32 → Option Instr
+decodeTbz-by v w =
+  let b5 = v.bit 31 in
+  let bitPos = (if b5 then 32 else 0) + Bits.toNat (v.slice 19 5) in
+  some (tbz (if b5 then W64 else W32) (v.bit 24) (Reg-fromZRBits (v.slice 0 5)) bitPos (signed (v.slice 5 14) 2))
+
+unfoldable pub decodeBranchReg-by : View → Bits 32 → Option Instr
+decodeBranchReg-by v w =
+  let opc = Bits.toNat (v.slice 21 2) in
+  if opc == 0 then some (br (Reg-fromZRBits (v.slice 5 5)))
+  else if opc == 1 then some (blr (Reg-fromZRBits (v.slice 5 5)))
+  else if opc == 2 then some (ret (Reg-fromZRBits (v.slice 5 5)))
+  else none
+
+unfoldable pub decodeLogicalShift-by : View → Bits 32 → Option Instr
+decodeLogicalShift-by v w =
+  let imm6 = Bits.toNat (v.slice 10 6) in
+  if ! v.bit 31 && 32 ≤ᵇ imm6 then none
+  else
+    some (logicalShift (RegWidth-ofBool (v.bit 31)) (LogicalOp-ofBits (v.slice 29 2) (v.bit 21))
+      (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 16 5)) (ShiftType-ofBits (v.slice 22 2)) imm6)
+
+unfoldable pub decodeAddSubShift-by : View → Bits 32 → Option Instr
+decodeAddSubShift-by v w =
+  let shiftBits : Bits 2 = v.slice 22 2 in
+  let imm6 = Bits.toNat (v.slice 10 6) in
+  if shiftBits == 3 # 2 then none
+  else if ! v.bit 31 && 32 ≤ᵇ imm6 then none
+  else
+    some (addSubShift (RegWidth-ofBool (v.bit 31)) (AddSubOp-ofBits (v.bit 30) (v.bit 29))
+      (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 16 5)) (ShiftType-ofBits shiftBits) imm6)
+
+unfoldable pub decodeAddSubExt-by : View → Bits 32 → Option Instr
+decodeAddSubExt-by v w =
+  let op = AddSubOp-ofBits (v.bit 30) (v.bit 29) in
+  let imm3 = Bits.toNat (v.slice 10 3) in
+  if 4 <ᵇ imm3 then none
+  else
+    some (addSubExt (RegWidth-ofBool (v.bit 31)) op (if AddSubOp-setsFlags op then Reg-fromZRBits (v.slice 0 5) else Reg-fromSPBits (v.slice 0 5))
+      (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 16 5)) (ExtendType-ofBits (v.slice 13 3)) imm3)
+
+unfoldable pub decodeCondCompare-by : View → Bits 32 → Option Instr
+decodeCondCompare-by v w =
+  let width = RegWidth-ofBool (v.bit 31) in
+  let cond = CondCode-ofBits (v.slice 12 4) in
+  let rmOrImm : Bits 5 = v.slice 16 5 in
+  let nzcv : Bits 4 = v.slice 0 4 in
+  if v.bit 11 then some (condCompareImm width (v.bit 30) (Reg-fromZRBits (v.slice 5 5)) rmOrImm nzcv cond)
+  else some (condCompareReg width (v.bit 30) (Reg-fromZRBits (v.slice 5 5)) (Reg-fromZRBits rmOrImm) nzcv cond)
+
+unfoldable pub decodeDataProc1-by : View → Bits 32 → Option Instr
+decodeDataProc1-by v w =
+  let sf = v.bit 31 in
+  let width = RegWidth-ofBool sf in
+  let opcode = Bits.toNat (v.slice 10 6) in
+  let rd = Reg-fromZRBits (v.slice 0 5) in
+  let rn = Reg-fromZRBits (v.slice 5 5) in
+  if opcode == 0 then some (dataProc1 width RBIT rd rn)
+  else if opcode == 1 then some (dataProc1 width REV16 rd rn)
+  else if opcode == 2 then (if sf then some (dataProc1 W64 REV32 rd rn) else some (dataProc1 W32 REV rd rn))
+  else if opcode == 3 then (if sf then some (dataProc1 W64 REV rd rn) else none)
+  else if opcode == 4 then some (dataProc1 width CLZ rd rn)
+  else if opcode == 5 then some (dataProc1 width CLS rd rn)
+  else none
+
+unfoldable pub decodeDataProc2-by : View → Bits 32 → Option Instr
+decodeDataProc2-by v w =
+  let width = RegWidth-ofBool (v.bit 31) in
+  let opcode = Bits.toNat (v.slice 10 6) in
+  let rd = Reg-fromZRBits (v.slice 0 5) in
+  let rn = Reg-fromZRBits (v.slice 5 5) in
+  let rm = Reg-fromZRBits (v.slice 16 5) in
+  if opcode == 2 then some (dataProc2 width UDIV rd rn rm)
+  else if opcode == 3 then some (dataProc2 width SDIV rd rn rm)
+  else if opcode == 8 then some (dataProc2 width LSLV rd rn rm)
+  else if opcode == 9 then some (dataProc2 width LSRV rd rn rm)
+  else if opcode == 10 then some (dataProc2 width ASRV rd rn rm)
+  else if opcode == 11 then some (dataProc2 width RORV rd rn rm)
+  else none
+
+unfoldable pub decodeDataProc3-by : View → Bits 32 → Option Instr
+decodeDataProc3-by v w =
+  let sf = v.bit 31 in
+  let width = RegWidth-ofBool sf in
+  let op31 = Bits.toNat (v.slice 21 3) in
+  let o0 = v.bit 15 in
+  let raBits : Bits 5 = v.slice 10 5 in
+  let rd = Reg-fromZRBits (v.slice 0 5) in
+  let rn = Reg-fromZRBits (v.slice 5 5) in
+  let rm = Reg-fromZRBits (v.slice 16 5) in
+  let ra = Reg-fromZRBits raBits in
+  if op31 == 0 && ! o0 then some (dataProc3 width MADD rd rn rm ra)
+  else if op31 == 0 && o0 then some (dataProc3 width MSUB rd rn rm ra)
+  else if ! sf then none
+  else if op31 == 1 && ! o0 then some (dataProc3 W64 SMADDL rd rn rm ra)
+  else if op31 == 1 && o0 then some (dataProc3 W64 SMSUBL rd rn rm ra)
+  else if op31 == 2 && ! o0 then (if raBits == 31 # 5 then some (dataProc3 W64 SMULH rd rn rm xzr) else none)
+  else if op31 == 5 && ! o0 then some (dataProc3 W64 UMADDL rd rn rm ra)
+  else if op31 == 5 && o0 then some (dataProc3 W64 UMSUBL rd rn rm ra)
+  else if op31 == 6 && ! o0 then (if raBits == 31 # 5 then some (dataProc3 W64 UMULH rd rn rm xzr) else none)
+  else none
+
+unfoldable pub decodeLdnpStnp-by : View → Bits 32 → Option Instr
+decodeLdnpStnp-by v w =
+  let is64 = v.bit 31 in
+  let sz : MemWidth = if is64 then X64 else M32 in
+  let offset = signed (v.slice 15 7) (if is64 then 3 else 2) in
+  if v.bit 22 then (
+    if v.slice 0 5 == v.slice 10 5 then none
+    else some (ldnp sz (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 10 5)) offset))
+  else some (stnp sz (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 10 5)) offset)
+
+unfoldable pub decodePair-by : View → Bits 32 → Option Instr
+decodePair-by v w =
+  let opc = Bits.toNat (v.slice 30 2) in
+  let modeBits = Bits.toNat (v.slice 23 2) in
+  let isLoad = v.bit 22 in
+  let rt2Bits : Bits 5 = v.slice 10 5 in
+  let rnBits : Bits 5 = v.slice 5 5 in
+  let rt1Bits : Bits 5 = v.slice 0 5 in
+  let offset = signed (v.slice 15 7) (if opc == 2 then 3 else 2) in
+  let wbOverlap =
+      (modeBits == 1 || modeBits == 3) && rnBits != 31 # 5 && (rt1Bits == rnBits || rt2Bits == rnBits) in
+  let loadPairOverlap = isLoad && rt1Bits == rt2Bits in
+  elim (pairAddr modeBits (Reg-fromSPBits rnBits) offset) [
+    none ↦ none
+  | some addr ↦
+      if wbOverlap || loadPairOverlap then none
+      else pairInst opc isLoad (Reg-fromZRBits rt1Bits) (Reg-fromZRBits rt2Bits) addr ]
+
+unfoldable pub decodePrfmReg-by : View → Bits 32 → Option Instr
+decodePrfmReg-by v w =
+  let extBits : Bits 3 = v.slice 13 3 in
+  if ! Bits.bit extBits 1 || Bits.toNat (v.slice 3 2) == 3 then none
+  else
+    some (prfm (v.slice 0 5)
+      (RegOffset (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 16 5)) (ExtendType-ofBits extBits) (if v.bit 12 then 3 else 0)))
+
+unfoldable pub decodeAtomic-by : View → Bits 32 → Option Instr
+decodeAtomic-by v w =
+  let sz = MemWidth-ofBits (v.slice 30 2) in
+  let acq = v.bit 23 in
+  let rel = v.bit 22 in
+  let rsBits : Bits 5 = v.slice 16 5 in
+  let opc : Bits 3 = v.slice 12 3 in
+  if ! v.bit 15 then some (atomicRmw (AtomicOp-ofBits opc) sz acq rel (Reg-fromZRBits rsBits) (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 0 5)))
+  else if opc == 0 # 3 then some (atomicRmw SWP sz acq rel (Reg-fromZRBits rsBits) (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 0 5)))
+  else if opc == 4 # 3 && acq && ! rel && rsBits == 31 # 5 then some (ldapr sz (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 0 5)))
+  else none
+
+unfoldable pub decodeLdapur-by : View → Bits 32 → Option Instr
+decodeLdapur-by v w =
+  let sizeBits : Bits 2 = v.slice 30 2 in
+  let opc : Bits 2 = v.slice 22 2 in
+  if (sizeBits == 3 # 2 && Bits.bit opc 1) || (sizeBits == 2 # 2 && opc == 3 # 2) then none
+  else some (ldapurStlur (MemWidth-ofBits sizeBits) opc (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 0 5)) (signed (v.slice 12 9) 0))
+
+unfoldable pub decodeLdStUImm-by : View → Bits 32 → Option Instr
+decodeLdStUImm-by v w =
+  let sizeBits = Bits.toNat (v.slice 30 2) in
+  mkLoadStoreInst sizeBits (Bits.toNat (v.slice 22 2)) (Reg-fromZRBits (v.slice 0 5))
+    (Offset (Reg-fromSPBits (v.slice 5 5)) (Bits.zext 64 (v.slice 10 12) <<< sizeBits))
+
+unfoldable pub decodeLdSt-by : View → Bits 32 → Option Instr
+decodeLdSt-by v w =
+  let sizeBits = Bits.toNat (v.slice 30 2) in
+  let opc = Bits.toNat (v.slice 22 2) in
+  let rnBits : Bits 5 = v.slice 5 5 in
+  let rtBits : Bits 5 = v.slice 0 5 in
+  let rn = Reg-fromSPBits rnBits in
+  let rt = Reg-fromZRBits rtBits in
+  if ! v.bit 21 then (
+    let offset = signed (v.slice 12 9) 0 in
+    let mode2 = Bits.toNat (v.slice 10 2) in
+    if (mode2 == 1 || mode2 == 3) && rnBits != 31 # 5 && rtBits == rnBits then none
+    else if mode2 == 0 then mkLoadStoreInst sizeBits opc rt (UnscaledOffset rn offset)
+    else if mode2 == 1 then mkLoadStoreInst sizeBits opc rt (PostIndex rn offset)
+    else if mode2 == 3 then mkLoadStoreInst sizeBits opc rt (PreIndex rn offset)
+    else none)
+  else if Bits.toNat (v.slice 10 2) == 2 then (
+    let extBits : Bits 3 = v.slice 13 3 in
+    let sBit = v.bit 12 in
+    if ! Bits.bit extBits 1 || (sizeBits == 0 && sBit) then none
+    else
+      mkLoadStoreInst sizeBits opc rt
+        (RegOffset rn (Reg-fromZRBits (v.slice 16 5)) (ExtendType-ofBits extBits) (if sBit then sizeBits else 0)))
+  else none
+
+unfoldable pub decodeLdrLit-by : View → Bits 32 → Option Instr
+decodeLdrLit-by v w =
+  let opc = Bits.toNat (v.slice 30 2) in
+  let offset = signed (v.slice 5 19) 2 in
+  if opc == 0 then some (ldrLit W32 false (Reg-fromZRBits (v.slice 0 5)) offset)
+  else if opc == 1 then some (ldrLit W64 false (Reg-fromZRBits (v.slice 0 5)) offset)
+  else if opc == 2 then some (ldrLit W64 true (Reg-fromZRBits (v.slice 0 5)) offset)
+  else some (prfmLit (v.slice 0 5) offset)
+
+unfoldable pub decodeStxr-by : View → Bits 32 → Option Instr
+decodeStxr-by v w =
+  let rsBits : Bits 5 = v.slice 16 5 in
+  let rnBits : Bits 5 = v.slice 5 5 in
+  let rtBits : Bits 5 = v.slice 0 5 in
+  if rsBits == rtBits || (rsBits == rnBits && rnBits != 31 # 5) then none
+  else
+    some (stxr (MemWidth-ofBits (v.slice 30 2)) (v.bit 15) (Reg-fromZRBits rsBits)
+      (Reg-fromSPBits rnBits) (Reg-fromZRBits rtBits))
+
+unfoldable pub decodeLdxp-by : View → Bits 32 → Option Instr
+decodeLdxp-by v w =
+  let t2Bits : Bits 5 = v.slice 10 5 in
+  let tBits : Bits 5 = v.slice 0 5 in
+  if tBits == t2Bits then none
+  else
+    some (ldxp (if v.bit 30 then X64 else M32) (v.bit 15) (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits tBits)
+      (Reg-fromZRBits t2Bits))
+
+unfoldable pub decodeStxp-by : View → Bits 32 → Option Instr
+decodeStxp-by v w =
+  let sBits : Bits 5 = v.slice 16 5 in
+  let t2Bits : Bits 5 = v.slice 10 5 in
+  let nBits : Bits 5 = v.slice 5 5 in
+  let tBits : Bits 5 = v.slice 0 5 in
+  if sBits == tBits || sBits == t2Bits || (sBits == nBits && nBits != 31 # 5) then none
+  else
+    some (stxp (if v.bit 30 then X64 else M32) (v.bit 15) (Reg-fromZRBits sBits)
+      (Reg-fromSPBits nBits) (Reg-fromZRBits tBits) (Reg-fromZRBits t2Bits))
+
+unfoldable pub decodeCasp-by : View → Bits 32 → Option Instr
+decodeCasp-by v w =
+  let sBits : Bits 5 = v.slice 16 5 in
+  let tBits : Bits 5 = v.slice 0 5 in
+  if Bits.bit sBits 0 || Bits.bit tBits 0 then none
+  else
+    some (casp (if v.bit 30 then X64 else M32) (v.bit 22) (v.bit 15) (Reg-fromZRBits sBits)
+      (Reg-fromZRBits (sBits + 1 # 5)) (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits tBits) (Reg-fromZRBits (tBits + 1 # 5)))
+
+unfoldable pub decodeBarrier-by : View → Bits 32 → Option Instr
+decodeBarrier-by v w =
+  let op2 : Bits 3 = v.slice 5 3 in
+  if op2 == 2 # 3 || op2 == 4 # 3 || op2 == 5 # 3 || op2 == 6 # 3 then some (barrier (v.slice 8 4) op2)
+  else none
+
+unfoldable pub decodeLdpStpSimd-by : View → Bits 32 → Option Instr
+decodeLdpStpSimd-by v w =
+  let opc = Bits.toNat (v.slice 30 2) in
+  let modeBits = Bits.toNat (v.slice 23 2) in
+  let isLoad = v.bit 22 in
+  let szScale : Option (SimdMemSize × Nat) =
+    if opc == 0 then some (S32, 2)
+    else if opc == 1 then some (D64, 3)
+    else if opc == 2 then some (Q128, 4)
+    else none in
+  elim szScale [
+    none ↦ none
+  | some p ↦
+      let sz = p.0 in
+      let scale = p.1 in
+      let offset = signed (v.slice 15 7) scale in
+      let vt2 = v.slice 10 5 in
+      let rn = Reg-fromSPBits (v.slice 5 5) in
+      let vt1 = v.slice 0 5 in
+      let addrOpt : Option AddrMode =
+        if modeBits == 1 then some (PostIndex rn offset)
+        else if modeBits == 2 then some (Offset rn offset)
+        else if modeBits == 3 then some (PreIndex rn offset)
+        else none in
+      elim addrOpt [
+        none ↦ none
+      | some addr ↦
+          if isLoad then
+            if vt1 == vt2 then none else some (ldpSimd sz vt1 vt2 addr)
+          else some (stpSimd sz vt1 vt2 addr) ] ]
+
+unfoldable pub decodeLdrStrSimdUImm-by : View → Bits 32 → Option Instr
+decodeLdrStrSimdUImm-by v w =
+  let sizeBits = Bits.toNat (v.slice 30 2) in
+  let opc = Bits.toNat (v.slice 22 2) in
+  elim (decodeSimdLoadStoreType sizeBits opc) [
+    none ↦ none
+  | some t ↦
+      let isLoad = t.0 in
+      let sz = t.1 in
+      let scale = t.2 in
+      let offset = Bits.zext 64 (v.slice 10 12) <<< scale in
+      let addr = Offset (Reg-fromSPBits (v.slice 5 5)) offset in
+      let vt = v.slice 0 5 in
+      if isLoad then some (ldrSimd sz vt addr) else some (strSimd sz vt addr) ]
+
+unfoldable pub decodeLdrStrSimd-by : View → Bits 32 → Option Instr
+decodeLdrStrSimd-by v w =
+  let sizeBits = Bits.toNat (v.slice 30 2) in
+  let opc = Bits.toNat (v.slice 22 2) in
+  elim (decodeSimdLoadStoreType sizeBits opc) [
+    none ↦ none
+  | some t ↦
+      let isLoad = t.0 in
+      let sz = t.1 in
+      let scale = t.2 in
+      let rn = Reg-fromSPBits (v.slice 5 5) in
+      let vt = v.slice 0 5 in
+      let addrOpt : Option AddrMode =
+        if ! v.bit 21 then
+          (let offset = signed (v.slice 12 9) 0 in
+           let m = Bits.toNat (v.slice 10 2) in
+           if m == 0 then some (UnscaledOffset rn offset)
+           else if m == 1 then some (PostIndex rn offset)
+           else if m == 3 then some (PreIndex rn offset)
+           else none)
+        else if v.slice 10 2 == 2 # 2 then
+          (let extBits = v.slice 13 3 in
+           let sBit = v.bit 12 in
+           if ! Bits.bit extBits 1 || (scale == 0 && sBit) then none
+           else some (RegOffset rn (Reg-fromZRBits (v.slice 16 5)) (ExtendType-ofBits extBits) (if sBit then scale else 0)))
+        else none in
+      elim addrOpt [
+        none ↦ none
+      | some addr ↦ if isLoad then some (ldrSimd sz vt addr) else some (strSimd sz vt addr) ] ]
+
+unfoldable pub decode_by : View → Bits 32 → Option Instr
+decode_by v w =
+  let sf = v.bit 31 in
+  let width = RegWidth-ofBool sf in
+  if v.is 0xd503201f then some nop
+  else if v.matches 0xffe0001f 0xd4000001 then some (system false (v.slice 5 16))
+  else if v.matches 0xffe0001f 0xd4200000 then some (system true (v.slice 5 16))
+  else if v.matches 0xfffff01f 0xd503201f then some (hint (v.slice 5 7))
+  else if v.matches 0xffff0000 0x00000000 && ! v.is 0 then some (udf (v.slice 0 16))
+  else if v.matches 0xffffffe0 0xd50b7420 then some (unmodelled w)
+  else if v.matches 0x1f000000 0x10000000 then decodeAdr-by v w
+  else if v.matches 0x1f800000 0x11000000 then decodeAddSubImm-by v w
+  else if v.matches 0x1f800000 0x12000000 then decodeLogicalImm-by v w
+  else if v.matches 0x1f800000 0x12800000 then decodeMoveWide-by v w
+  else if v.matches 0x1f800000 0x13000000 then decodeBitfield-by v w
+  else if v.matches 0x7f800000 0x13800000 then decodeExtr-by v w
+  else if v.matches 0x7c000000 0x14000000 then decodeB-by v w
+  else if v.matches 0x7e000000 0x34000000 then some (cbz width (v.bit 24) (Reg-fromZRBits (v.slice 0 5)) (signed (v.slice 5 19) 2))
+  else if v.matches 0x7e000000 0x36000000 then decodeTbz-by v w
+  else if v.matches 0xff000010 0x54000000 then
+    some (bCond (CondCode-ofBits (v.slice 0 4)) (signed (v.slice 5 19) 2))
+  else if v.matches 0xff9ffc1f 0xd61f0000 then decodeBranchReg-by v w
+  else if v.matches 0x1f000000 0x0a000000 then decodeLogicalShift-by v w
+  else if v.matches 0x1f200000 0x0b000000 then decodeAddSubShift-by v w
+  else if v.matches 0x1fe00000 0x0b200000 then decodeAddSubExt-by v w
+  else if v.matches 0x1fe0fc00 0x1a000000 then
+    some (addSubCarry width (AddSubOp-ofBits (v.bit 30) (v.bit 29)) (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 16 5)))
+  else if v.matches 0x3fe00410 0x3a400000 then decodeCondCompare-by v w
+  else if v.matches 0x3fe00800 0x1a800000 then
+    some (condSelect width (CondSelectOp-ofBits (v.bit 30) (v.bit 10)) (Reg-fromZRBits (v.slice 0 5)) (Reg-fromZRBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 16 5))
+      (CondCode-ofBits (v.slice 12 4)))
+  else if v.matches 0x7fff0000 0x5ac00000 then decodeDataProc1-by v w
+  else if v.matches 0x7fe0e000 0x1ac04000 then some (unmodelled w)
+  else if v.matches 0x7fe00000 0x1ac00000 then decodeDataProc2-by v w
+  else if v.matches 0x7f000000 0x1b000000 then decodeDataProc3-by v w
+  else if v.matches 0x7f800000 0x28000000 then decodeLdnpStnp-by v w
+  else if v.matches 0x3e000000 0x28000000 then decodePair-by v w
+  else if v.matches 0xffc00000 0xf9800000 then
+    some (prfm (v.slice 0 5) (Offset (Reg-fromSPBits (v.slice 5 5)) (Bits.zext 64 (v.slice 10 12) <<< 3)))
+  else if v.matches 0xffe00c00 0xf8800000 then
+    some (prfm (v.slice 0 5) (UnscaledOffset (Reg-fromSPBits (v.slice 5 5)) (signed (v.slice 12 9) 0)))
+  else if v.matches 0xffe00c00 0xf8a00800 then decodePrfmReg-by v w
+  else if v.matches 0x3f200c00 0x38200000 then decodeAtomic-by v w
+  else if v.matches 0x3f200c00 0x19000000 then decodeLdapur-by v w
+  else if v.matches 0x3f000000 0x39000000 then decodeLdStUImm-by v w
+  else if v.matches 0x3f000000 0x38000000 then decodeLdSt-by v w
+  else if v.matches 0x3f000000 0x18000000 then decodeLdrLit-by v w
+  else if v.matches 0x3f000000 0x1c000000 then some (unmodelled w)
+  else if v.matches 0x3fbffc00 0x089ffc00 then
+    some (ldarStlr (MemWidth-ofBits (v.slice 30 2)) (v.bit 22) (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 0 5)))
+  else if v.matches 0x3fff7c00 0x085f7c00 then
+    some (ldxr (MemWidth-ofBits (v.slice 30 2)) (v.bit 15) (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 0 5)))
+  else if v.matches 0x3fe07c00 0x08007c00 then decodeStxr-by v w
+  else if v.matches 0xbfff0000 0x887f0000 then decodeLdxp-by v w
+  else if v.matches 0xbfe00000 0x88200000 then decodeStxp-by v w
+  else if v.matches 0x3fa07c00 0x08a07c00 then
+    some (cas (MemWidth-ofBits (v.slice 30 2)) (v.bit 22) (v.bit 15) (Reg-fromZRBits (v.slice 16 5)) (Reg-fromSPBits (v.slice 5 5)) (Reg-fromZRBits (v.slice 0 5)))
+  else if v.matches 0xbfa07c00 0x08207c00 then decodeCasp-by v w
+  else if v.matches 0xffd00000 0xd5100000 then some (sysReg (v.bit 21) (v.slice 5 15) (Reg-fromZRBits (v.slice 0 5)))
+  else if v.matches 0xfffff01f 0xd503301f then decodeBarrier-by v w
+  else if v.matches 0xfffff0ff 0xd503405f then some (msrDitImm (v.slice 8 4))
+  else if v.matches 0x3f800000 0x2c000000 then some (unmodelled w)
+  else if v.matches 0x3e000000 0x2c000000 then decodeLdpStpSimd-by v w
+  else if v.matches 0x3f000000 0x3d000000 then decodeLdrStrSimdUImm-by v w
+  else if v.matches 0x3f000000 0x3c000000 then decodeLdrStrSimd-by v w
+  else if v.matches 0x7f20fc00 0x1e200000 then
+    some (fmovGprVec sf (v.slice 22 2) (v.slice 19 2) (v.slice 16 3) (v.slice 5 5) (v.slice 0 5))
+  else if v.matches 0x9f800400 0x0f000400 then
+    some (simdImmShift (v.bit 30) (v.bit 29) (v.slice 19 4) (v.slice 16 3) (v.slice 11 5) (v.slice 5 5) (v.slice 0 5))
+  else if v.matches 0x9fe08400 0x0e000400 then
+    some (simdInsDup (v.bit 30) (v.bit 29) (v.slice 16 5) (v.slice 11 4) (v.slice 5 5) (v.slice 0 5))
+  else if v.matches 0x9f200400 0x0e200400 then
+    some (simdThreeSame (v.bit 30) (v.bit 29) (v.slice 22 2) (v.slice 16 5) (v.slice 11 5) (v.slice 5 5) (v.slice 0 5))
+  else if v.matches 0x9f3e0c00 0x0e200800 then
+    some (simdTwoRegMisc (v.bit 30) (v.bit 29) (v.slice 22 2) (v.slice 12 5) (v.slice 5 5) (v.slice 0 5))
+  else if v.matches 0xff207c00 0x1e204000 then
+    some (fpDataProc1 (v.slice 22 2) (v.slice 15 6) (v.slice 5 5) (v.slice 0 5))
+  else if v.matches 0xff200c00 0x1e200800 then
+    some (fpDataProc2 (v.slice 22 2) (v.slice 16 5) (v.slice 12 4) (v.slice 5 5) (v.slice 0 5))
+  else if v.matches 0xff203c00 0x1e202000 then
+    some (fpCompare (v.slice 22 2) (v.slice 16 5) (v.slice 14 2) (v.slice 5 5) (v.slice 0 5))
+  else if v.matches 0xff201fe0 0x1e201000 then
+    some (fpImm (v.slice 22 2) (v.slice 13 8) (v.slice 0 5))
+  else if v.matches 0xff200c00 0x1e200400 then
+    some (fpCondCompare (v.slice 22 2) (v.slice 16 5) (v.slice 12 4) (v.slice 5 5) (v.bit 4) (v.slice 0 4))
+  else if v.matches 0xff200c00 0x1e200c00 then
+    some (fpCondSelect (v.slice 22 2) (v.slice 16 5) (v.slice 12 4) (v.slice 5 5) (v.slice 0 5))
+  else if v.matches 0xff000000 0x1f000000 then
+    some (fpDataProc3 (v.slice 22 2) (v.bit 21) (v.slice 16 5) (v.bit 15) (v.slice 10 5) (v.slice 5 5) (v.slice 0 5))
+  else if v.is 0 then none
+  else some (unmodelled w)
+
+pub is_decode : (w : Bits 32) → decode w ≡ decode_by (view_of w) w
+unfolding AArch64.Unfold.all decode_by signed decodeAdr-by decodeAddSubImm-by decodeLogicalImm-by decodeMoveWide-by decodeBitfield-by decodeExtr-by decodeB-by decodeTbz-by decodeBranchReg-by decodeLogicalShift-by decodeAddSubShift-by decodeAddSubExt-by decodeCondCompare-by decodeDataProc1-by decodeDataProc2-by decodeDataProc3-by decodeLdnpStnp-by decodePair-by decodePrfmReg-by decodeAtomic-by decodeLdapur-by decodeLdStUImm-by decodeLdSt-by decodeLdrLit-by decodeStxr-by decodeLdxp-by decodeStxp-by decodeCasp-by decodeBarrier-by decodeLdpStpSimd-by decodeLdrStrSimdUImm-by decodeLdrStrSimd-by
+is_decode w = refl

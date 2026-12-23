@@ -1,0 +1,84 @@
+# The AArch64 processor for the shared backend proof
+
+The backend proof does not know which processor runs the program. It uses a small virtual machine of about 43 instructions, [`Machine.antt`](../x86/assembler/specs/Machine.antt). A processor joins the proof through one statement, `Follows chip isa` in [`Follows.antt`](../x86/assembler/specs/Follows.antt). The statement says that the processor does what the virtual machine says.
+
+An operating system joins the proof through a second statement, `Platform` in [`Platform.antt`](../runtime/theory/specs/Platform.antt).
+
+This folder has both statements for AArch64 Linux. No file here names a program, an address of a program, or an ELF hash. So a new program needs no AArch64 proof.
+
+| Part | What it proves |
+|---|---|
+| `chip/` | `follows_a64 : Follows a64_chip a64`. Each virtual instruction with a spelling does its work on the AArch64 model. |
+| `linux/` | The runtime's theorem for AArch64 Linux: the start, the system calls and the traps. |
+| [`linux/src/Executable.antt`](linux/src/Executable.antt) | The meaning of an AArch64 executable that has a claim |
+| [`../../../bootstrap/isa/a64/`](../../../bootstrap/isa/a64) | The small backend for AArch64, and its end theorem |
+
+## Compile a program
+
+Set `ISA=a64`. The scripts are the same as for x86-64.
+
+- [`stage0.sh`](../../../reference/stage0/README.md) compiles a program from its source. No contract is proved.
+- [`recheck.sh`](../../../bootstrap/recheck/README.md) makes an executable that keeps the claim of a proved program.
+
+Three programs have a claim, a proof and code for each function: `cat`, and lean-zip's `compress` and `decompress`. No file of them is about AArch64.
+
+The claim, the program proof and the MIR are the same for both processors. The MIR has the target `x86_64` for both.
+
+## Instructions without a spelling
+
+[`Arm64.antt`](../x86/assembler/specs/Arm64.antt) has one table, from each virtual instruction to its AArch64 words. The table has no words for these instructions:
+
+- `Popcnt`, `Idiv`, `Rorx` and `Div`. `DivWord` divides a number of one word, and it has words.
+- The instructions on floats, vectors and wide values.
+
+The backend does not compile a function that needs one of them. That function overflows when the program calls it, and the theorem permits this. `assemble.sh` lists these functions in the file `stubs`.
+
+## Add one more instruction
+
+1. If the AArch64 instruction is new, add its effect as a `Gives` fact and its result as a number to `chip/src/Computing.antt`.
+2. Add its words to the table in `Arm64.antt`.
+3. Prove that the words do the work, as `chip/src/Alu.antt` does for `Alu`.
+4. Add the case to `chip/src/Whole.antt`.
+5. Add a word from an assembler to `chip/src/WordTest.antt`.
+
+AArch64 sets its carry after a subtraction when x86-64 clears it. `HasFlags` in `chip/src/Chip.antt` keeps the AArch64 rule, so `Add` inverts its carry with two more instructions.
+
+The spellings are simple and not yet short. For example, `ShiftImm` puts its count in `x16` first. A shorter spelling changes only its own proof.
+
+## Register use
+
+| Virtual machine | AArch64 |
+|---|---|
+| The 16 registers, by number | `x0` to `x15` |
+| `Rsp` | `x4`. The hardware `sp` must have alignment, and `Rsp` has no such rule. |
+| Scratch | `x16` for constants and offsets, `x17` for addresses and for an operand from memory |
+
+## Atomics
+
+The processor must have the Large System Extensions (LSE) of ARMv8.1. The spellings are `LDAR`, `SWPAL`, `LDADDAL` and `CASAL`. They acquire and release, because each Rattle atomic is sequentially consistent.
+
+The model runs one instruction at a time. So the proof does not cover the weak memory of AArch64 for a program with threads.
+
+## Differences from x86-64 Linux
+
+- AArch64 has no system call for some old x86-64 calls. The program gets `ENOSYS` for them.
+- `epoll_ctl`, `epoll_pwait` and `epoll_pwait2` also give `ENOSYS`, because the layout of their event differs.
+- The numbers of some `open` flags differ. The runtime sends the number that the program gave.
+- `brk #1` ends a program that panicked. `brk #0` ends a program that overflowed.
+- The proof is for a kernel with pages of 4 KiB and for addresses below 2^47.
+
+## Pages of 64 KiB
+
+Some AArch64 kernels have pages of 64 KiB. The linker starts the code and the variables on a border of 64 KiB, so such a kernel can load the file. The runtime gives Linux only lengths and lets Linux choose the addresses.
+
+No theorem covers such a kernel. The kernel model is the x86 model, and its page size is the constant `pageBytes`.
+
+## Check the proof
+
+Put `antt` on `PATH`. Then run this command from any folder:
+
+```sh
+rattle/compiler/backend/arm64/check.sh
+```
+
+The script checks the shared theorem and the end theorem for both processors. Bazel does not run these AArch64 files yet.
