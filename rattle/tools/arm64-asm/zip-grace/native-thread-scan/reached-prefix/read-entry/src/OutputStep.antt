@@ -1,0 +1,140 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Eval use execInstPure
+from AArch64.Linux.Abi use k64, sys_read, sys_write, sys_rt_sigprocmask
+from AArch64.Linux.Load use Launch, start
+from AArch64.Linux.Threads use Dead, InCall, KernelEvent, ProcStep, claimProbeArguments, ProcessState, Ready,
+    ThreadState, applyCpu, fromCpu, nthThread, retThread, setThread,
+    startProcess, threadAt, threadCpu, updateThread,
+    p_brk0, p_clone, p_clone_refused, p_exec, p_exit_group, p_exit_thread, p_futex_again, p_futex_eintr,
+    p_futex_fault, p_futex_invalid, p_futex_timeout, p_futex_wait, p_futex_wake, p_halt_unmapped,
+    p_sigprocmask, p_signal_fatal, p_signal_ignore, p_signal_kill, p_stack_probe, p_stay, p_step, p_svc_call,
+    p_svc_plain, p_svc_return, p_svc_unmodelled
+from AArch64.Memory use vmMetaUnit
+from AArch64.Linux.Process use LinuxState, x
+from Arm64Refinement.A64Plain use read_blocks
+from ReachedNative.ReadInput use Destination
+from ReachedNative.ReadMachine use Input, pure_input, reply_input, read_at
+from X86.Base.Bits use Bits
+from AArch64.State use Running
+from GraceZipElf.Fresh use image, image_of, parsed
+from GraceZipWholeSvc.Single use ReturnStep, Single, WaitSafe, only_actor
+from Prim.Native.Nat use ℕ, suc, zero
+from X86.Init use ◌#◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+
+from ReachedNative.Output use Output, call_number, pure_output, reply_output
+from X86.Base.Bits use toNat
+use X86.Std.BitVec
+
+-- Conditional allowance for exactly one reached service. It says
+-- nothing about registers or memory contents after the kernel reply.
+abbrev pub ReadBuffer : ProcessState → Type 0
+ReadBuffer p = (i : ℕ) (t : ThreadState) (sent : List (List (Bits 8))) →
+    p.status ≡ Running → threadAt p i ≡ some t → t.wait ≡ InCall sent →
+    toNat t.pc ≡ 0x4383b4 → x (threadCpu p t) 8 ≡ sys_read → Destination (threadCpu p t)
+
+abbrev pub Protected : LinuxState → Type 0
+Protected s = Output s × Input s
+
+abbrev pub OutputAt : ProcessState → Type 0
+OutputAt p = (t : ThreadState) × (p.threads ≡ [ t ]) × (p.status ≡ Running → Protected (threadCpu p t))
+
+pub at_launch : (l : Launch) → OutputAt (startProcess k64 image l)
+unfolding startProcess start threadCpu image image_of parsed AArch64.Unfold.all
+at_launch l = (_, refl, λ _. (λ zone. absurd (cc zone), λ zone. absurd (cc zone)))
+
+pub actor : (p : ProcessState) (v : OutputAt p) (i : ℕ) (t : ThreadState) → threadAt p i ≡ some t →
+    (i ≡ 0) × (t ≡ v.0)
+unfolding threadAt nthThread
+actor p v zero t found =
+    let same : threadAt p 0 ≡ some v.0 = rw v.1 refl in
+    (refl, cc (sym found ∙ same))
+actor p v (suc i) t found =
+    let nil : nthThread [] i ≡ some t = rw v.1 at found in absurd (cc nil)
+
+pub watched : (p : ProcessState) (v : OutputAt p) (i : ℕ) (t : ThreadState) → threadAt p i ≡ some t →
+    p.status ≡ Running → Protected (threadCpu p t)
+watched p v i t found active = subst (λ a. Protected (threadCpu p a)) (sym (actor p v i t found).1) (v.2 active)
+
+put : (p q : ProcessState) (v : OutputAt p) (i : ℕ) (t u : ThreadState) → threadAt p i ≡ some t →
+    q.threads ≡ setThread p.threads i u → (q.status ≡ Running → Protected (threadCpu q u)) → OutputAt q
+unfolding setThread
+put p q v i t u found threads ok =
+    (u, threads ∙ rw (v.1, (actor p v i t found).0) refl, ok)
+
+
+pub advance_output : {p q : ProcessState} {e : KernelEvent} → (step : ProcStep p e q) →
+    ReturnStep step → Single p → OutputAt p → ReadBuffer p → OutputAt q
+unfolding ReturnStep WaitSafe applyCpu updateThread threadCpu fromCpu retThread
+    AArch64.Linux.Threads.tx AArch64.Unfold.all x sys_read sys_write sys_rt_sigprocmask BitVec.toNat BitVec.ofNat
+advance_output {p} {q} (p_exec i {t} {inst} active found wait fetch ordinary _) ret one v _ =
+    let code = only_actor p one i t found active in
+    let s = threadCpu p t in
+    let old = watched p v i t found active in
+    put p q v i t (fromCpu t (execInstPure inst s)) found refl (λ after.
+        (pure_output s inst one.intact code.0.0 fetch ordinary ret old.0 after,
+         pure_input s inst one.intact code.0.0 fetch ordinary ret old.1 after))
+advance_output {p} {q} (p_svc_plain i {t} {s'} active found wait fetch _ quiet response) _ one v _ =
+    let code = only_actor p one i t found active in
+    put p q v i t (fromCpu t s') found refl
+        (λ running.
+            (reply_output (threadCpu p t) s' one.intact code.0.0 fetch (watched p v i t found active).0 response running,
+             reply_input (threadCpu p t) s' one.intact code.0.0 fetch (watched p v i t found active).1 response
+                (λ _ nr. absurd (cc (sym (read_blocks t nr) ∙ quiet))) running))
+advance_output {p} {q} (p_stack_probe i {t} {s'} active found wait fetch probe response) _ one v _ =
+    let code = only_actor p one i t found active in
+    put p q v i t (fromCpu t s') found refl
+        (λ running.
+            (reply_output (threadCpu p t) s' one.intact code.0.0 fetch (watched p v i t found active).0 response running,
+             reply_input (threadCpu p t) s' one.intact code.0.0 fetch (watched p v i t found active).1 response
+                (λ _ nr. absurd (omega (ap toNat (sym nr ∙ (claimProbeArguments p t probe).0)))) running))
+advance_output {p} {q} (p_svc_call i {t} active found _ fetch _ _) _ one v _ =
+    put p q v i t _ found refl (λ _. watched p v i t found active)
+advance_output {p} {q} (p_svc_return i {t} {sent} {s'} active found wait response) _ one v buffer =
+    let code = only_actor p one i t found active in
+    let fetch = rw wait at code.1 in
+    put p q v i t (fromCpu (record t { wait = Ready }) s') found refl
+        (λ running.
+            (reply_output (threadCpu p t) s' one.intact code.0.0 fetch (watched p v i t found active).0 response running,
+             reply_input (threadCpu p t) s' one.intact code.0.0 fetch (watched p v i t found active).1 response
+                (buffer i t sent active found wait) running))
+advance_output {p} {q} (p_exit_thread i {t} active found _ _ _) _ one v _ =
+    put p q v i t (record t { wait = Dead }) found refl (λ _. watched p v i t found active)
+advance_output {p} {q} (p_sigprocmask i {t} new active found wait fetch nr size input output) _ one v _ =
+    let code = only_actor p one i t found active in
+    let dst = record (retThread t (0 # 64)) { blocked = new } in
+    let old = watched p v i t found active in
+    put p q v i t dst found refl (λ _.
+        ((λ zone. let number = (call_number (threadCpu p t) dst.pc one.intact code.0.0 fetch old.0 refl zone).0 in
+             absurd (omega (ap toNat (sym number ∙ nr)))),
+         (λ zone. let number = (read_at (threadCpu p t) dst.pc one.intact code.0.0 fetch old.1 refl zone).1 in
+             absurd (omega (ap toNat (sym number ∙ nr))))))
+advance_output {p} (p_clone i {t} active found _ fetch nr _ _) _ one _ _ =
+    absurd (((only_actor p one i t found active).0.1 fetch).0 nr)
+advance_output {p} (p_clone_refused i {t} _ active found _ fetch nr _ _) _ one _ _ =
+    absurd (((only_actor p one i t found active).0.1 fetch).0 nr)
+advance_output {p} (p_futex_wait i {t} active found _ fetch nr _ _ _ _ _) _ one _ _ =
+    absurd (((only_actor p one i t found active).0.1 fetch).2 nr)
+advance_output {p} (p_futex_again i {t} active found _ fetch nr _ _ _ _) _ one _ _ =
+    absurd (((only_actor p one i t found active).0.1 fetch).2 nr)
+advance_output {p} (p_futex_fault i {t} active found _ fetch nr _ _ _) _ one _ _ =
+    absurd (((only_actor p one i t found active).0.1 fetch).2 nr)
+advance_output {p} (p_futex_invalid i {t} active found _ fetch nr _ _) _ one _ _ =
+    absurd (((only_actor p one i t found active).0.1 fetch).2 nr)
+advance_output {p} (p_futex_wake i {t} _ active found _ fetch nr _ _ _) _ one _ _ =
+    absurd (((only_actor p one i t found active).0.1 fetch).2 nr)
+advance_output {p} (p_futex_timeout i {t} active found wait) _ one _ _ =
+    absurd (rw wait at (only_actor p one i t found active).1)
+advance_output {p} (p_futex_eintr i {t} active found wait) _ one _ _ =
+    absurd (rw wait at (only_actor p one i t found active).1)
+advance_output {p} {q} (p_brk0 _ _ _ _ _) _ _ v _ = (v.0, v.1, λ z. absurd (cc z))
+advance_output {p} {q} (p_halt_unmapped _ _ _ _ _) _ _ v _ = (v.0, v.1, λ z. absurd (cc z))
+advance_output {p} {q} (p_exit_group _ _ _ _ _ _) _ _ v _ = (v.0, v.1, λ z. absurd (cc z))
+advance_output {p} {q} (p_svc_unmodelled _ _ _ _ _ _) _ _ v _ = (v.0, v.1, λ z. absurd (cc z))
+advance_output {p} {q} (p_signal_kill _) _ _ v _ = (v.0, v.1, λ z. absurd (cc z))
+advance_output {p} {q} (p_signal_fatal _ _ _ _ _ _) _ _ v _ = (v.0, v.1, λ z. absurd (cc z))
+advance_output (p_signal_ignore _ _ _ _) _ _ v _ = v
+

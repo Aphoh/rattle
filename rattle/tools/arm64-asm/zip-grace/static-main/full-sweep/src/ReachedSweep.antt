@@ -1,0 +1,154 @@
+-- SPDX-License-Identifier: Apache-2.0
+from AArch64.Linux.Abi use k64, pageBytes
+from AArch64.Linux.Facts use layout, nat_at, perm_stack, read64_agree, room, sp_nat
+from AArch64.Linux.Load use Launch, cell, launchOk, pageDown, segCell, spAt, stackGap, start
+from AArch64.Linux.Process use LinuxState, pages
+from AArch64.Memory use Mem, Mem-allPerm, Mem-canWrite, Mem-perm, Mem-read64, Mem-readSized,
+    Option-r, Option-w, Option-x, Perm-rw, cellPerm
+from AArch64.Proofs.Mem use allPerm_of
+from AArch64.Proofs.Sym use AllKnown, AllRw, AllRo, val
+from Arm64Refinement.Processor use Abi, aarch64
+from FrozenFirstScavenge.AllSlots use slot_byte_addr, sweep_entry_cache_empty
+from GraceZipElf.Fresh use image, image_of, parsed, segment_of, stack_above_image
+from GraceZipElf.Raw use file, packed_at, raw_byte
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌
+from RattleBehavior.Budget use MappingBudget
+from RattleThreads.Machine use Host
+from X86.Base.Bits use Bits, toNat
+from X86.Init use addBits, addNat, subBits, subNat, ◌#◌, ◌+◌, ◌-◌
+use X86.Std.BitVec
+from X86User.Abi.Elf use File-get
+from native.Bool use all_below, eq_of_all_below, ltb
+from std.Bool use not, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from ZipGraceExit.LinkedLaunch use LaunchMmapEntry
+from ZipGraceFirstHeapMap use frame_size
+from ZipGraceHeapMapFrame use request_permissions, request_preserves_lower, request_registers
+from ZipGraceHeapMapRefusalScan use known_slots, slot, slot_ranges
+from ZipGraceHeapMapRefusalScan.Full use SweepFrame, full_plan
+from ZipGraceHeapMapRefusalScan.Initial use fresh_bss_byte
+from ZipGraceHeapMapRefusalScan.LaunchRetry use SweepEntry
+from ZipGraceMainFirstCall use main_frame
+from ZipGraceStart use launch_cpu
+
+empty_data_file :
+    all_below 56 (λ i. native.Bool.eqb (toNat (raw_byte (0x50000 + i))) 0) ≡ true
+unfolding raw_byte packed_at BitVec.toNat BitVec.ofNat
+empty_data_file = refl
+
+pub queue_and_sentinel_loaded : (l : Launch) → launchOk k64 image l ≡ true
+    → (a : Bits 64) → 0x460000 ≤ toNat a → toNat a < 0x460038
+    → (launch_cpu l).mem.cells a ≡ some (some (Perm-rw, tt), 0 # 8)
+unfolding AArch64.Unfold.all X86User.Proofs.Unfold.all start image image_of parsed segment_of cell segCell pageDown pages pageBytes
+queue_and_sentinel_loaded l ok a low high =
+    let pos = toNat a - 0x460000 in
+    let addr : toNat a + 0x4ffe8 - 0x45ffe8 ≡ 0x50000 + pos = omega low in
+    let loaded : (launch_cpu l).mem.cells a ≡
+        some (some (Perm-rw, tt), File-get file (toNat a + 0x4ffe8 - 0x45ffe8)) =
+        grind_qf (stack_above_image l ok, low, high) in
+    let bounded : ltb (0x50000 + pos) 335632 ≡ true = grind (low, high) in
+    let raw_at : File-get file (0x50000 + pos) ≡ raw_byte (0x50000 + pos) =
+        unfold File-get file in rw bounded refl in
+    let byte : toNat (raw_byte (0x50000 + pos)) ≡ 0 =
+        eq_of_all_below 56 (λ i. toNat (raw_byte (0x50000 + i))) (λ _. 0) empty_data_file pos (omega (low, high)) in
+    loaded ∙ ap (λ v. some (some (Perm-rw, tt), v))
+        (ap (File-get file) addr ∙ raw_at ∙ BitVec.ext _ _ byte)
+
+zero_rw : Mem (Unit {0})
+zero_rw = record {cells = λ _. some (some (Perm-rw, tt), 0 # 8)}
+
+empty_known : (q : LinuxState) → ((i : ℕ) → i < 85 → Mem-read64 q.mem (slot i) ≡ 0 # 64)
+    → (i n : ℕ) → i + n ≤ 85 → AllKnown q (known_slots i n)
+unfolding AllKnown known_slots Mem-readSized val
+empty_known q empty i zero fits = tt
+empty_known q empty i (suc n) fits = (empty i (omega fits), empty_known q empty (suc i) n (omega fits))
+
+rw_slot : (q : LinuxState) → (a : Bits 64)
+    → ((i : ℕ) → i < 8 → Mem-perm q.mem (a + i # 64) ≡ some Perm-rw)
+    → (Mem-canWrite q.mem a 8 ≡ true) × (Mem-allPerm q.mem Option-r a 8 ≡ true)
+unfolding Mem-canWrite Option-r Option-w Option-x Perm-rw
+rw_slot q a perm =
+    (allPerm_of q.mem (λ p. Option-w p && not (Option-x p)) a 8 (λ i small. rw (perm i small) refl),
+     allPerm_of q.mem Option-r a 8 (λ i small. rw (perm i small) refl))
+
+empty_rw : (q : LinuxState) → ((i j : ℕ) → i < 85 → j < 8 → Mem-perm q.mem (slot i + j # 64) ≡ some Perm-rw)
+    → (i n : ℕ) → i + n ≤ 85 → AllRw q.mem (slot_ranges i n)
+unfolding AllRw slot_ranges
+empty_rw q perm i zero fits = tt
+empty_rw q perm i (suc n) fits =
+    let rw_ = rw_slot q (slot i) (λ j within. perm i j (omega fits) within) in
+    (rw_.0, rw_.1, empty_rw q perm (suc i) n (omega fits))
+
+mod _ {abi : Abi} (h : Host (aarch64 abi)) (mapping : MappingBudget) (l : Launch) where
+  pub sweep_low_image : (trap q : LinuxState) → LaunchMmapEntry h mapping l trap → SweepEntry l trap q
+      → (a : Bits 64) → toNat a < 0x460038 → q.mem.cells a ≡ (launch_cpu l).mem.cells a
+  sweep_low_image trap q route ready a hi =
+      ready.statics a (omega hi) (inl (omega hi))
+      ∙ ap (λ s. s.mem.cells a) route.placed
+      ∙ request_preserves_lower route.entry route.stack a (omega hi)
+      ∙ route.context.lower a hi
+
+  pub sweep_entry_slot_perm : (ok : launchOk k64 image l ≡ true)
+      → (trap q : LinuxState) → LaunchMmapEntry h mapping l trap → SweepEntry l trap q
+      → (i j : ℕ) → i < 85 → j < 8 → Mem-perm q.mem (slot i + j # 64) ≡ some Perm-rw
+  unfolding Mem-perm cellPerm
+  sweep_entry_slot_perm ok trap q route ready i j inside small =
+      let a = slot i + j # 64 in
+      let at = slot_byte_addr i j inside small in
+      ready.permissions a ∙ ap (λ s. Mem-perm s.mem a) route.placed ∙ request_permissions route.entry a
+      ∙ route.context.permissions a
+      ∙ ap cellPerm (route.main_ready.kept_cells a (omega at) (omega (at, inside, small))
+        ∙ fresh_bss_byte l ok a (omega at) (omega (at, inside, small)))
+
+  pub sweep_frame_at_entry : (ok : launchOk k64 image l ≡ true)
+      → (trap q : LinuxState) → LaunchMmapEntry h mapping l trap → SweepEntry l trap q
+      → toNat (q.regs (28 # 5)) ≤ toNat q.sp - 240 → SweepFrame q
+  unfolding stackGap BitVec.ofNat BitVec.toNat BitVec.add BitVec.sub spAt start
+      full_plan ZipGraceHeapMapAny.Sizing.stack_plan AllRw AllRo AllKnown Mem-readSized val Mem-perm cellPerm zero_rw
+  sweep_frame_at_entry ok trap q route ready guard =
+      let entry = route.entry in let main = route.main_ready in
+      let r = room k64 image l ok in let b = layout r in let s = spAt k64 image l in
+      let sp_main = ap toNat main.sp ∙ sp_nat r in
+      let sp_entry : toNat entry.sp ≡ s - main_frame =
+          grind (ap toNat route.context.sp, sp_main, r.gap, stack_above_image l ok, BitVec.toNat_lt route.main.sp) in
+      let min = route.stack.room in
+      let sp_trap : toNat trap.sp ≡ s - (main_frame + frame_size) =
+          let step = ap toNat (ap (λ z. z.sp) route.placed ∙ (request_registers entry route.stack).0) in
+          grind (step, sp_entry, min, r.gap, BitVec.toNat_lt entry.sp) in
+      let sp_q = ap toNat ready.sp ∙ sp_trap in
+      let low_word : (base : ℕ) → 0x460000 ≤ base → base + 8 ≤ 0x460038 → (j : ℕ) → j < 8
+          → q.mem.cells (base # 64 + j # 64) ≡ some (some (Perm-rw, tt), 0 # 8) =
+          λ base lo hi j small.
+            let a = base # 64 + j # 64 in
+            let at = nat_at base j (omega (hi, small)) in
+            sweep_low_image trap q route ready a (omega (at, hi, small))
+            ∙ queue_and_sentinel_loaded l ok a (omega (at, lo)) (omega (at, hi, small)) in
+      let globals : (base : ℕ) → 0x460000 ≤ base → base + 8 ≤ 0x460038
+          → (Mem-canWrite q.mem (base # 64) 8 ≡ true) × (Mem-allPerm q.mem Option-r (base # 64) 8 ≡ true) =
+          λ base lo hi. rw_slot q (base # 64) (λ j small. ap cellPerm (low_word base lo hi j small)) in
+      let zero_word : (base : ℕ) → 0x460000 ≤ base → base + 8 ≤ 0x460038
+          → Mem-read64 q.mem (base # 64) ≡ 0 # 64 =
+          λ base lo hi. read64_agree q.mem zero_rw (base # 64) (low_word base lo hi)
+            ∙ (unfold AArch64.Unfold.all in refl) in
+      let g0 = globals 0x460030 omega omega in let g1 = globals 0x460010 omega omega in
+      let g2 = globals 0x460018 omega omega in let g3 = globals 0x460008 omega omega in
+      record {
+          aligned = grind (sp_q, sp_entry, route.stack.aligned, min);
+          room = omega (sp_q, r.gap, stack_above_image l ok);
+          guard = guard;
+          writable = λ i small.
+              let a = q.sp - 240 # 64 + i # 64 in
+              let at : toNat a ≡ s - (main_frame + frame_size + 240) + i =
+                  grind (sp_q, BitVec.toNat_lt q.sp, r.gap, r.roof, b.0, b.1, b.2, small) in
+              let lo : l.top - l.size ≤ toNat a = omega (at, r.gap) in
+              let hi : toNat a < l.top = omega (at, b.0, b.1, b.2, small) in
+              ready.permissions a ∙ ap (λ z. Mem-perm z.mem a) route.placed ∙ request_permissions entry a
+              ∙ route.context.permissions a ∙ main.old_stack_permissions a lo ∙ perm_stack r a lo hi;
+          rw = (g0.0, g0.1, (g1.0, g1.1, (g2.0, g2.1,
+             empty_rw q (sweep_entry_slot_perm ok trap q route ready) 0 85 omega)));
+          ro = (g3.1, tt);
+          known = (zero_word 0x460030 omega omega, (zero_word 0x460008 omega omega,
+              empty_known q (sweep_entry_cache_empty h mapping l ok trap q route ready) 0 85 omega));
+      }
