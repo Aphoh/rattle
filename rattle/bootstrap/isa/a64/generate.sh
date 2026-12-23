@@ -1,19 +1,41 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# generate.sh: writes build/a64, which has the small backend and its proof for AArch64. The files are
-# those of bootstrap/{code,backend,proof}. Only the mounts differ: they name isa/a64 and not isa/x64.
+# generate.sh: writes build/a64, which has the runtime, the small backend and their proofs for AArch64.
+# The files are the same as for x86-64, but the mounts name isa/a64 and not isa/x64, and the runtime
+# has Processor.antt from here. bootstrap/mounts/generate.sh has to run first.
 
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
+here=bootstrap/isa/a64 out=build/a64
+
+# An unchanged folder stays as it is, since another antt may be reading it.
+settle() {
+  if diff --recursive --brief --no-dereference "$out/$1.new" "$out/$1" &> /dev/null; then rm -rf "$out/$1.new"
+  else rm -rf "${out:?}/$1"; mv "$out/$1.new" "$out/$1"; fi
+}
+
 for part in code backend proof; do
-  new=build/a64/$part.new old=build/a64/$part
+  new=$out/$part.new
   rm -rf "$new"
   mkdir -p "$new"
   cp -Rp "bootstrap/$part/src" "$new/src"
   sed -E 's|"\.\./isa/x64/|"../../bootstrap/isa/x64/|; s|"\.\./\.\./|"../../../|
-    s|bootstrap/isa/x64/|bootstrap/isa/a64/|; s|bootstrap/(code\|backend\|proof)"|build/a64/\1"|' \
+    s|bootstrap/isa/x64/|bootstrap/isa/a64/|; s|bootstrap/(code\|backend\|proof)"|build/a64/\1"|
+    s|build/mounts/(runtime\|runtime_theory\|listing)"|build/a64/\1"|' \
     "bootstrap/$part/antt-project.json" > "$new/antt-project.json"
-  # An unchanged folder stays as it is, since another antt may be reading it.
-  if diff --recursive --brief "$new" "$old" &> /dev/null; then rm -rf "$new"; else rm -rf "$old"; mv "$new" "$old"; fi
+  settle $part
+done
+
+for part in runtime runtime_theory listing; do
+  new=$out/$part.new
+  rm -rf "$new"
+  cp -RP "build/mounts/$part" "$new"
+  sed -E 's|"\.\./(runtime\|runtime_theory\|listing)"|"@/\1"|; s|"\.\./([a-z])|"../../mounts/\1|; s|"@/|"../|' \
+    "build/mounts/$part/antt-project.json" > "$new/antt-project.json"
+  if [ $part = runtime ]; then
+    rm "$new/src/specs/Processor.antt"
+    ln -s ../../../../../$here/runtime/Processor.antt "$new/src/specs/Processor.antt"
+  fi
+  settle $part
 done
