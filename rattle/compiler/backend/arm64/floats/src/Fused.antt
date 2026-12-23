@@ -1,0 +1,450 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The AArch64 model's product and sum with one rounding is `RattleIeee`'s `mul_add`.
+
+from A64Floats.Comparisons use infinity_is_large, infinity_magnitude, is_nan-word, is_zero_word, magnitude, number_fits, number_magnitude
+from A64Floats.Differences use diff, diff_same
+from A64Floats.Formats use shape
+from A64Floats.Operands use Is, Reads, Reads-unpack, a_nan, a_number, a_zero, an_infinity, width_fits
+from A64Floats.Order use code, code_zero, nothing_is_zero
+from A64Floats.Products use Is-product, given, nonzero, other_way, sign_in, value_sign
+from A64Floats.Results use Is-infinity, Is-operand, Is-rounded, Word, is_default, quieted_is_nan, sign_is, word
+from A64Floats.Sums use addFiniteDyadic-rounds, left_sign, left_size, longer, right_sign, right_size, turned_sign, turned_size, two_zeros
+use AArch64.Float.{eqFpRoundMode, FpFormat-maxExp, FpFormat-unpackFinite, FpFormat-unpackFp, FpFormat-unpackRaw, FpFormat-packInf, FpFormat-packZero, RNE, RTN, UnpackedFp, addFiniteDyadic, defaultNaN, fpAbs, fpFinite, fpFma, fpInf, fpIsInf, fpIsNaN, fpIsSignalingNaN, fpIsZero, fpMul, fpZero, natShl}
+from AArch64.State use fpsrIOC
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleIeee.Arithmetic use mul, mul_add
+from RattleIeee.Bits use nan_bits, of_bits, to_bits, top
+from RattleIeee.Float use Float, Format, binary32, binary64, fin, inf, is_nan, is_sign_negative, low, nan, prec
+from RattleLists.Cases use by_test
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is, to_bits-of_bits
+from RattleX86Floats.Formats use infinity_bits, layout_of
+from RattleX86Floats.Proofs.Exact use add-finite, nearest-mul, nearest-mulAdd, one_pos, sum_sign, sum_size
+from RattleX86Floats.Proofs.Patterns use one-layout_of
+from RattleX86Floats.Proofs.Rounding use round_units_same
+from RattleX86Floats.Values use Denotes, IsRepresentable, finites, infinities, nearest_float, one, round_units
+use X86.Arith.Ieee as Model
+from X86.Arith.Ieee use finite, infinity
+from X86.Base.Bits use Bits, msb, ofNat, toNat
+from X86.Init use eqBits, eqBool, if◌then◌else◌, ◌!=◌, ◌+◌ as ◌⊕◌, ◌==◌
+from X86.State.Mxcsr use RoundMode
+from X86.Std.BitVec use toNat_lt
+from X86.Std.Int use Int, addInt
+from X86.Std.Nat use eqNat
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from native.Bits use two-pow-pos
+from native.Bool use eqb
+from native.Nat use mul-le-mul_left, mul-lt-mul_of_pos_right, mul-pos, pow-add
+from std.Bool use Bool, false, false≢true, true, true≢false, ◌&&◌, ◌||◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What the model asks of an operand
+
+abbrev infinite_in : UnpackedFp → Bool
+infinite_in (fpInf _) = true
+infinite_in _ = false
+
+abbrev zero_in : UnpackedFp → Bool
+zero_in (fpZero _) = true
+zero_in _ = false
+
+same_as : (f : Format) (x : Word f) (n : ℕ) → n < 2 * top f → (x == word f n) ≡ eqb (toNat x) n
+same_as binary32 x n fits = grind (toNat_lt x, toNat-ofNat_of_lt 32 n fits)
+same_as binary64 x n fits = grind (toNat_lt x, toNat-ofNat_of_lt 64 n fits)
+
+is_infinite_word : (f : Format) (a : Word f) → fpIsInf (shape f) a ≡ eqb (toNat a % top f) (infinity_bits f)
+unfolding fpIsInf FpFormat-maxExp natShl
+is_infinite_word binary32 a =
+    same_as binary32 (fpAbs (shape binary32) a) (infinity_bits binary32) omega
+    ∙ ap (λ n. eqb n (infinity_bits binary32)) (magnitude binary32 a)
+is_infinite_word binary64 a =
+    same_as binary64 (fpAbs (shape binary64) a) (infinity_bits binary64) omega
+    ∙ ap (λ n. eqb n (infinity_bits binary64)) (magnitude binary64 a)
+
+record Asked (f : Format) (a : Word f) (u : UnpackedFp) (x : Float) : Type 0 where
+  infinite : fpIsInf (shape f) a ≡ infinite_in u
+  zero : fpIsZero (shape f) a ≡ zero_in u
+  sign : msb a ≡ sign_in u
+  bits : toNat a ≡ to_bits f x
+
+representable : {f : Format} {s : Bool} {count : ℕ} {x : Float}
+    → Denotes f (finite s count) x
+    → IsRepresentable f count
+representable (finites _ _ _ _ _ fits) = fits
+
+asks : (f : Format) (a : Word f) {u : UnpackedFp} {x : Float}
+    → Reads f u x
+    → is_nan x ≡ false
+    → toNat a ≡ to_bits f x
+    → msb a ≡ is_sign_negative x
+    → Asked f a u x
+asks f a (a_nan _ _ _ _) never _ _ = absurd (true≢false never)
+asks f a (an_infinity s) _ bits sign =
+    let is = infinity_magnitude f (toNat a) s bits in
+    record {
+      infinite = rw (is_infinite_word f a, is) grind_qf;
+      zero = rw (is_zero_word f a, is) (grind_qf only (infinity_is_large f));
+      sign = sign;
+      bits = bits;
+    }
+asks f a (a_zero s x value) _ bits sign =
+    let is = number_magnitude f (toNat a) s 0 x value bits in
+    let none = nothing_is_zero f in
+    record {
+      infinite = rw (is_infinite_word f a, is, none) (grind_qf only (infinity_is_large f));
+      zero = rw (is_zero_word f a, is, none) refl;
+      sign = sign ∙ value_sign value;
+      bits = bits;
+    }
+asks f a (a_number s sig shift x some _ value) _ bits sign =
+    let count = sig * 2 ^ shift in
+    let is = number_magnitude f (toNat a) s count x value bits in
+    let fits = number_fits f s count x value in
+    let positive : 0 < code f count =
+      grind_qf only (code_zero f count (representable value), mul-pos some (two-pow-pos shift)) in
+    record {
+      infinite = rw (is_infinite_word f a, is) (grind_qf only fits);
+      zero = rw (is_zero_word f a, is) (grind_qf only positive);
+      sign = sign ∙ value_sign value;
+      bits = bits;
+    }
+
+-- ## An operand that is a NaN
+
+signaling_is_nan : (f : Format) (a : Word f) → fpIsSignalingNaN (shape f) a ≡ true → fpIsNaN (shape f) a ≡ true
+unfolding fpIsSignalingNaN
+signaling_is_nan f a is = grind_qf only is
+
+nan_spreads : (f : Format) (x y z : Float)
+    → is_nan x || is_nan y || is_nan z ≡ true
+    → is_nan (mul_add f x y z) ≡ true
+nan_spreads f (nan _ _ _) _ _ _ = refl
+nan_spreads f (inf s) y z is = grind_qf only is
+nan_spreads f (fin s m e) (nan _ _ _) _ _ = refl
+nan_spreads f (fin s m e) (inf t) z is = grind_qf only is
+nan_spreads f (fin s m e) (fin t n d) z is = grind_qf only is
+
+-- ## Three numbers
+
+finite_sum : (f : Format) (s t r : Bool) (u v w : ℕ) (x y z : Float)
+    → Denotes f (finite s u) x
+    → Denotes f (finite t v) y
+    → Denotes f (finite r w) z
+    → round_units f (sum_sign r (w * one f) (s != t) (u * v)) (sum_size r (w * one f) (s != t) (u * v)) (one f)
+      ≡ mul_add f x y z
+unfolding Model.mulAdd Model.mul Model.scale Model.exactly
+finite_sum f s t r u v w x y z first second third =
+    let unit = one f in
+    let p = s != t in
+    let size = sum_size p (u * v) r (w * unit) in
+    let from_model :
+        nearest_float f (Model.mulAdd (layout_of f) RoundMode.nearest (finite s u) (finite t v) (finite r w))
+        ≡ round_units f (sum_sign p (u * v) r (w * unit)) size unit =
+      rw (one-layout_of f, add-finite p (u * v) r (w * unit))
+        (round_units_same f _ (size * 1) (1 * unit) size unit (omega only (one_pos f)) (one_pos f) (omega only)) in
+    rw (turned_sign p r (u * v) (w * unit), turned_size p r (u * v) (w * unit))
+      (sym from_model ∙ nearest-mulAdd first second third)
+
+abbrev fields_in : UnpackedFp → Bool × ℕ × Int
+fields_in (fpFinite s sig e) = (s, sig, e)
+fields_in _ = (false, 0, Int.ofNat 0)
+
+abbrev is_number : UnpackedFp → Bool
+is_number (fpFinite _ _ _) = true
+is_number _ = false
+
+unpacked_fields : (f : Format) (a : Word f) (s : Bool) (sig : ℕ) (e : Int)
+    → FpFormat-unpackFp (shape f) a ≡ fpFinite s sig e
+    → FpFormat-unpackFinite (shape f) (toNat a) ≡ (s, sig, e)
+unfolding FpFormat-unpackFp
+unpacked_fields f a s sig e is =
+    let u = FpFormat-unpackRaw (shape f) (toNat a) in
+    let other_ : is_number (FpFormat-unpackFp (shape f) a) ≡ false → FpFormat-unpackFinite (shape f) (toNat a) ≡ (s, sig, e) =
+      λ none. absurd (false≢true (sym none ∙ ap is_number is)) in
+    by_test (u.1 == FpFormat-maxExp (shape f))
+      (λ special.
+        by_test (u.2 == 0) (λ none. other_ (rw (special, none) refl))
+          λ some. other_ (rw (special, some) refl))
+      λ normal.
+        by_test (u.1 == 0 && u.2 == 0) (λ none. other_ (rw (normal, none) refl))
+          λ number.
+            let kept : fields_in (FpFormat-unpackFp (shape f) a) ≡ FpFormat-unpackFinite (shape f) (toNat a) =
+              rw (normal, number) refl in
+            sym kept ∙ ap fields_in is
+
+-- ## The operation
+
+mod _ (f : Format) (c a b : Word f) where
+  abbrev x : Float
+  x = of_bits f (toNat a)
+
+  abbrev y : Float
+  y = of_bits f (toNat b)
+
+  abbrev z : Float
+  z = of_bits f (toNat c)
+
+  is_a_nan : (w : Word f) → fpIsNaN (shape f) w ≡ true → nan_bits f (toNat w) ≡ true
+  is_a_nan w is = nan_bits_is f (toNat w) ∙ sym (is_nan-word f w w) ∙ is
+
+  -- Whichever NaN the model gives.
+  with_nan : is_nan x || is_nan y || is_nan z ≡ true → nan_bits f (toNat (fpFma (shape f) RNE c a b).0) ≡ true
+  unfolding fpFma
+  with_nan some =
+      by_test (fpIsSignalingNaN (shape f) c)
+        (λ is. rw is (quieted_is_nan f c (is_a_nan c (signaling_is_nan f c is))))
+        λ quiet_c.
+          by_test (fpIsSignalingNaN (shape f) a)
+            (λ is. rw (quiet_c, is) (quieted_is_nan f a (is_a_nan a (signaling_is_nan f a is))))
+            λ quiet_a.
+              by_test (fpIsSignalingNaN (shape f) b)
+                (λ is. rw (quiet_c, quiet_a, is) (quieted_is_nan f b (is_a_nan b (signaling_is_nan f b is))))
+                λ quiet_b.
+                  by_test (fpIsNaN (shape f) c)
+                    (λ is.
+                      by_test ((fpIsInf (shape f) a && fpIsZero (shape f) b) || (fpIsZero (shape f) a && fpIsInf (shape f) b))
+                        (λ invalid_. rw (quiet_c, quiet_a, quiet_b, is, invalid_) (is_default f))
+                        λ valid. rw (quiet_c, quiet_a, quiet_b, is, valid) (is_a_nan c is))
+                    λ not_c.
+                      by_test (fpIsNaN (shape f) a)
+                        (λ is. rw (quiet_c, quiet_a, quiet_b, not_c, is) (is_a_nan a is))
+                        λ not_a.
+                          by_test (fpIsNaN (shape f) b)
+                            (λ is. rw (quiet_c, quiet_a, quiet_b, not_c, not_a, is) (is_a_nan b is))
+                            λ not_b.
+                              absurd (grind_qf only (some, is_nan-word f a a, is_nan-word f b b, is_nan-word f c c, not_a, not_b, not_c))
+
+  not_signaling : (w : Word f) → fpIsNaN (shape f) w ≡ false → fpIsSignalingNaN (shape f) w ≡ false
+  unfolding fpIsSignalingNaN
+  not_signaling w is = rw is refl
+
+-- ## Three numbers, by what they are
+
+mod _ (f : Format) (c : Word f) (s t r : Bool) (u v w : ℕ) (x y z : Float)
+    (first : Denotes f (finite s u) x) (second : Denotes f (finite t v) y)
+    (third : Denotes f (finite r w) z) where
+  -- One factor is zero, and so is the other term.
+  all_zero : u * v ≡ 0 → w ≡ 0
+      → Is f
+          (toNat (word f (FpFormat-packZero (shape f) (if r == (s != t) then r else RNE == RTN))))
+          (mul_add f x y z)
+  all_zero none none_ =
+      let gone : 0 ≡ w * one f = omega only (ap (◌* one f) none_) in
+      given f
+        (ap (λ k. round_units f (sum_sign r k (s != t) 0) (sum_size r k (s != t) 0) (one f)) gone
+          ∙ ap (λ k. round_units f (sum_sign r (w * one f) (s != t) k) (sum_size r (w * one f) (s != t) k) (one f)) (sym none)
+          ∙ finite_sum f s t r u v w x y z first second third)
+        (two_zeros f r (s != t) (one f) (one_pos f))
+
+  -- One factor is zero, and the other term is not.
+  only_term : u * v ≡ 0 → 0 < w → toNat c ≡ to_bits f z → Is f (toNat c) (mul_add f x y z)
+  only_term none some bits =
+      let scaled : 0 < w * one f = mul-pos some (one_pos f) in
+      given f
+        (round_units_same f r w 1 (w * one f) (one f) omega (one_pos f) (omega only)
+          ∙ (λ i. round_units f (sym (left_sign r (s != t) scaled) i) (sym (left_size r (s != t) scaled) i) (one f))
+          ∙ ap (λ k. round_units f (sum_sign r (w * one f) (s != t) k) (sum_size r (w * one f) (s != t) k) (one f)) (sym none)
+          ∙ finite_sum f s t r u v w x y z first second third)
+        (Is-operand f c r w z third bits)
+
+  -- The other term is zero, and the product is not.
+  only_product : 0 < u * v → w ≡ 0 → mul f x y ≡ mul_add f x y z
+  unfolding Model.mul
+  only_product some none =
+      let gone : 0 ≡ w * one f = omega only (ap (◌* one f) none) in
+      sym (nearest-mul first second)
+      ∙ from_model
+      ∙ (λ i. round_units f (sym (right_sign r (s != t) some) i) (sym (right_size r (s != t) some) i) (one f))
+      ∙ ap (λ k. round_units f (sum_sign r k (s != t) (u * v)) (sum_size r k (s != t) (u * v)) (one f)) gone
+      ∙ finite_sum f s t r u v w x y z first second third
+    where
+      from_model : nearest_float f (Model.mul (layout_of f) (finite s u) (finite t v)) ≡ round_units f (s != t) (u * v) (one f)
+      from_model = rw (one-layout_of f) refl
+
+grouped : (g l : ℕ) → g + (l + l) ≡ g + l + l
+grouped g l = omega
+
+two_of : (n : ℕ) → n + n ≡ 2 * n
+two_of n = omega
+
+fused_rounds : (f : Format) (r p : Bool) (k g m i n j : ℕ)
+    → 0 < k → 0 < m → 0 < n
+    → k < 2 ^ prec f → m < 2 ^ prec f → n < 2 ^ prec f
+    → (addFiniteDyadic (shape f) RNE r k (diff g (low f)) p (m * n) (diff i (low f) ⊕ diff j (low f))).0
+      ≡ to_bits f (
+          round_units f
+            (sum_sign r (k * 2 ^ g * one f) p (m * 2 ^ i * (n * 2 ^ j)))
+            (sum_size r (k * 2 ^ g * one f) p (m * 2 ^ i * (n * 2 ^ j)))
+            (one f))
+fused_rounds f r p k g m i n j k_some m_some n_some k_short m_short n_short =
+    let l = low f in
+    let sum : diff i l ⊕ diff j l ≡ diff (i + j) (l + l) = grind_qf in
+    let scaled : diff g l ≡ diff (g + l) (l + l) = diff_same g l (g + l) (l + l) (omega only) in
+    let powers : 2 ^ i * 2 ^ j * 2 ^ (l + l) ≡ one f * 2 ^ (i + j + l) =
+      omega only (ap (◌* 2 ^ (l + l)) (pow-add 2 i j), ap (2 ^ (i + j) *◌) (pow-add 2 l l),
+        ap (2 ^ l *◌) (pow-add 2 (i + j) l)) in
+    let small : m * n < 2 ^ (2 * prec f) =
+      omega only (mul-le-mul_left m n_short, mul-lt-mul_of_pos_right m_short (two-pow-pos (prec f)),
+        pow-add 2 (prec f) (prec f), ap (2 ^◌) (two_of (prec f))) in
+    let powers_ : 2 ^ g * 2 ^ (l + l) ≡ 2 ^ (g + l + l) =
+      sym (pow-add 2 g (l + l)) ∙ ap (2 ^◌) (grouped g l) in
+    rw (sum, scaled)
+      (addFiniteDyadic-rounds f r k (g + l) p (m * n) (i + j) (l + l) (k * 2 ^ g * one f) (m * 2 ^ i * (n * 2 ^ j)) (one f)
+        (one_pos f) k_some (mul-pos m_some n_some) (longer f k_short) small
+        (omega only (ap (k * one f *◌) powers_)) (omega only (ap (m * n *◌) powers)))
+
+-- The model's own text, once it knows that no operand is a NaN, and what each one is.
+abbrev of_numbers : (f : Format) (c a b : Word f) (uc ua ub : UnpackedFp) → Word f × Bits 32
+of_numbers f c a b uc ua ub =
+    if (infinite_in ua && zero_in ub) || (zero_in ua && infinite_in ub) then
+      (word f (defaultNaN (shape f)), fpsrIOC)
+    else
+      let p = sign_in ua != sign_in ub in
+      if infinite_in ua || infinite_in ub then
+        if infinite_in uc then
+          if sign_in uc == p then (word f (FpFormat-packInf (shape f) p), ofNat 32 0)
+          else (word f (defaultNaN (shape f)), fpsrIOC)
+        else (word f (FpFormat-packInf (shape f) p), ofNat 32 0)
+      else if infinite_in uc then (c, ofNat 32 0)
+      else if zero_in ua || zero_in ub then
+        if zero_in uc then
+          (word f (FpFormat-packZero (shape f) (if sign_in uc == p then sign_in uc else RNE == RTN)), ofNat 32 0)
+        else (c, ofNat 32 0)
+      else if zero_in uc then fpMul (shape f) RNE a b
+      else
+        let f1 = FpFormat-unpackFinite (shape f) (toNat a) in
+        let f2 = FpFormat-unpackFinite (shape f) (toNat b) in
+        let fA = FpFormat-unpackFinite (shape f) (toNat c) in
+        let r = addFiniteDyadic (shape f) RNE (sign_in uc) fA.1 fA.2 p (f1.1 * f2.1) (f1.2 ⊕ f2.2) in
+        (word f r.0, r.1)
+
+mod _ (f : Format) (c a b : Word f) {uc ua ub : UnpackedFp} {x y z : Float} where
+  reduced : Asked f a ua x → Asked f b ub y → Asked f c uc z
+      → (fpIsNaN (shape f) c ≡ false) × (fpIsNaN (shape f) a ≡ false) × (fpIsNaN (shape f) b ≡ false)
+      → fpFma (shape f) RNE c a b ≡ of_numbers f c a b uc ua ub
+  unfolding fpFma
+  reduced ask_a ask_b ask_c (not_c, not_a, not_b) =
+      rw (not_signaling f c c c c not_c, not_signaling f c c c a not_a, not_signaling f c c c b not_b, not_c, not_a, not_b,
+          ask_a.infinite, ask_a.zero, ask_a.sign, ask_b.infinite, ask_b.zero, ask_b.sign,
+          ask_c.infinite, ask_c.zero, ask_c.sign)
+        refl
+
+value_of : {f : Format} {u : UnpackedFp} {x : Float}
+    → Reads f u x
+    → is_nan x ≡ false
+    → (value : Model.FloatValue) × Denotes f value x
+value_of (a_nan _ _ _ _) never = absurd (true≢false never)
+value_of (an_infinity s) _ = (_ , infinities s)
+value_of (a_zero _ _ value) _ = (_ , value)
+value_of (a_number _ _ _ _ _ _ value) _ = (_ , value)
+
+-- The sum of two infinities is one of them, or a NaN.
+two_infinities : (f : Format) {none : Bits 32} (p r : Bool)
+    → Is f
+        (toNat (if◌then◌else◌ {A = Word f × Bits 32} (r == p) (word f (FpFormat-packInf (shape f) p), none) (word f (defaultNaN (shape f)), fpsrIOC)).0)
+        (nearest_float f (Model.add RoundMode.nearest (infinity p) (infinity r)))
+unfolding Model.add
+two_infinities f false false = Is-infinity f false
+two_infinities f false true = is_default f
+two_infinities f true false = is_default f
+two_infinities f true true = Is-infinity f true
+
+mod _ (f : Format) (c a b : Word f) where
+  by_kind : {uc ua ub : UnpackedFp} {x y z : Float}
+      → FpFormat-unpackFp (shape f) c ≡ uc
+      → FpFormat-unpackFp (shape f) a ≡ ua
+      → FpFormat-unpackFp (shape f) b ≡ ub
+      → Reads f ua x → Reads f ub y → Reads f uc z
+      → is_nan x ≡ false → is_nan y ≡ false → is_nan z ≡ false
+      → toNat c ≡ to_bits f z
+      → (of_bits f (toNat a) ≡ x) × (of_bits f (toNat b) ≡ y)
+      → Is f (toNat (of_numbers f c a b uc ua ub).0) (mul_add f x y z)
+  unfolding Model.mulAdd Model.mul Model.add Model.exactly eqFpRoundMode
+  by_kind _ _ _ (a_nan _ _ _ _) _ _ never _ _ _ _ = absurd (true≢false never)
+  by_kind _ _ _ _ (a_nan _ _ _ _) _ _ never _ _ _ = absurd (true≢false never)
+  by_kind _ _ _ _ _ (a_nan _ _ _ _) _ _ never _ _ = absurd (true≢false never)
+  -- An infinity and a zero.
+  by_kind _ _ _ (an_infinity s) (a_zero t _ v) third _ _ no_nan _ _ =
+      given f (nearest-mulAdd (infinities s) v (value_of third no_nan).1) (is_default f)
+  by_kind _ _ _ (a_zero s _ u) (an_infinity t) third _ _ no_nan _ _ =
+      given f (nearest-mulAdd u (infinities t) (value_of third no_nan).1) (is_default f)
+  -- An infinite product.
+  by_kind _ _ _ (an_infinity s) (an_infinity t) (an_infinity r) _ _ _ _ _ =
+      given f (nearest-mulAdd (infinities s) (infinities t) (infinities r)) (two_infinities f (s != t) r)
+  by_kind _ _ _ (an_infinity s) (an_infinity t) (a_zero _ _ w) _ _ _ _ _ =
+      given f (nearest-mulAdd (infinities s) (infinities t) w) (Is-infinity f (s != t))
+  by_kind _ _ _ (an_infinity s) (an_infinity t) (a_number _ _ _ _ _ _ w) _ _ _ _ _ =
+      given f (nearest-mulAdd (infinities s) (infinities t) w) (Is-infinity f (s != t))
+  by_kind _ _ _ (an_infinity s) (a_number t n j _ some _ v) (an_infinity r) _ _ _ _ _ =
+      given f (nearest-mulAdd (infinities s) v (infinities r))
+        (rw (nonzero n j some) (two_infinities f (s != t) r))
+  by_kind _ _ _ (an_infinity s) (a_number t n j _ some _ v) (a_zero _ _ w) _ _ _ _ _ =
+      given f (nearest-mulAdd (infinities s) v w) (rw (nonzero n j some) (Is-infinity f (s != t)))
+  by_kind _ _ _ (an_infinity s) (a_number t n j _ some _ v) (a_number _ _ _ _ _ _ w) _ _ _ _ _ =
+      given f (nearest-mulAdd (infinities s) v w) (rw (nonzero n j some) (Is-infinity f (s != t)))
+  by_kind _ _ _ (a_number s m i _ some _ u) (an_infinity t) (an_infinity r) _ _ _ _ _ =
+      given f (nearest-mulAdd u (infinities t) (infinities r))
+        (rw (nonzero m i some, other_way t s) (two_infinities f (s != t) r))
+  by_kind _ _ _ (a_number s m i _ some _ u) (an_infinity t) (a_zero _ _ w) _ _ _ _ _ =
+      given f (nearest-mulAdd u (infinities t) w)
+        (rw (nonzero m i some, other_way t s) (Is-infinity f (s != t)))
+  by_kind _ _ _ (a_number s m i _ some _ u) (an_infinity t) (a_number _ _ _ _ _ _ w) _ _ _ _ _ =
+      given f (nearest-mulAdd u (infinities t) w)
+        (rw (nonzero m i some, other_way t s) (Is-infinity f (s != t)))
+  -- An infinite term.
+  by_kind _ _ _ (a_zero _ _ u) (a_zero _ _ v) (an_infinity r) _ _ _ bits _ =
+      given f (nearest-mulAdd u v (infinities r)) bits
+  by_kind _ _ _ (a_zero _ _ u) (a_number _ _ _ _ _ _ v) (an_infinity r) _ _ _ bits _ =
+      given f (nearest-mulAdd u v (infinities r)) bits
+  by_kind _ _ _ (a_number _ _ _ _ _ _ u) (a_zero _ _ v) (an_infinity r) _ _ _ bits _ =
+      given f (nearest-mulAdd u v (infinities r)) bits
+  by_kind _ _ _ (a_number _ _ _ _ _ _ u) (a_number _ _ _ _ _ _ v) (an_infinity r) _ _ _ bits _ =
+      given f (nearest-mulAdd u v (infinities r)) bits
+  -- A product of zero.
+  by_kind _ _ _ (a_zero s x u) (a_zero t y v) (a_zero r z w) _ _ _ _ _ =
+      all_zero f c s t r 0 0 0 x y z u v w omega refl
+  by_kind _ _ _ (a_zero s x u) (a_number t n j y _ _ v) (a_zero r z w) _ _ _ _ _ =
+      all_zero f c s t r 0 (n * 2 ^ j) 0 x y z u v w omega refl
+  by_kind _ _ _ (a_number s m i x _ _ u) (a_zero t y v) (a_zero r z w) _ _ _ _ _ =
+      all_zero f c s t r (m * 2 ^ i) 0 0 x y z u v w omega refl
+  by_kind _ _ _ (a_zero s x u) (a_zero t y v) (a_number r k g z some _ w) _ _ _ bits _ =
+      only_term f c s t r 0 0 (k * 2 ^ g) x y z u v w omega (mul-pos some (two-pow-pos g)) bits
+  by_kind _ _ _ (a_zero s x u) (a_number t n j y _ _ v) (a_number r k g z some _ w) _ _ _ bits _ =
+      only_term f c s t r 0 (n * 2 ^ j) (k * 2 ^ g) x y z u v w omega (mul-pos some (two-pow-pos g)) bits
+  by_kind _ _ _ (a_number s m i x _ _ u) (a_zero t y v) (a_number r k g z some _ w) _ _ _ bits _ =
+      only_term f c s t r (m * 2 ^ i) 0 (k * 2 ^ g) x y z u v w omega (mul-pos some (two-pow-pos g)) bits
+  -- Two numbers.
+  by_kind _ _ _ (a_number s m i x m_some _ u) (a_number t n j y n_some _ v) (a_zero r z w) _ _ _ _ (same_x, same_y) =
+      given f
+        ((λ i. mul f (same_x i) (same_y i))
+          ∙ only_product f c s t r (m * 2 ^ i) (n * 2 ^ j) 0 x y z u v w
+              (mul-pos (mul-pos m_some (two-pow-pos i)) (mul-pos n_some (two-pow-pos j))) refl)
+        (Is-product f a b)
+  by_kind is_c is_a is_b (a_number s m i x m_some m_short u) (a_number t n j y n_some n_short v)
+      (a_number r k g z k_some k_short w) _ _ _ _ _ =
+      rw (unpacked_fields f a s m _ is_a, unpacked_fields f b t n _ is_b, unpacked_fields f c r k _ is_c)
+        (Is-rounded (finite_sum f s t r (m * 2 ^ i) (n * 2 ^ j) (k * 2 ^ g) x y z u v w)
+          (fused_rounds f r (s != t) k g m i n j k_some m_some n_some k_short m_short n_short))
+
+asked : (f : Format) (w : Word f)
+    → is_nan (of_bits f (toNat w)) ≡ false
+    → Asked f w (FpFormat-unpackFp (shape f) w) (of_bits f (toNat w))
+asked f w never =
+    asks f w (Reads-unpack f w) never (sym (to_bits-of_bits f (toNat w) (width_fits f w))) (sign_is f w)
+
+pub Is-fused : (f : Format) (c a b : Word f)
+    → Is f (toNat (fpFma (shape f) RNE c a b).0)
+        (mul_add f (of_bits f (toNat a)) (of_bits f (toNat b)) (of_bits f (toNat c)))
+Is-fused f c a b =
+    by_test (is_nan (of_bits f (toNat a)) || is_nan (of_bits f (toNat b)) || is_nan (of_bits f (toNat c)))
+      (λ some. rw (nan_spreads f (of_bits f (toNat a)) (of_bits f (toNat b)) (of_bits f (toNat c)) some) (with_nan f c a b some))
+      λ none.
+        let not_x : is_nan (of_bits f (toNat a)) ≡ false = grind_qf only none in
+        let not_y : is_nan (of_bits f (toNat b)) ≡ false = grind_qf only none in
+        let not_z : is_nan (of_bits f (toNat c)) ≡ false = grind_qf only none in
+        let is = reduced f c a b (asked f a not_x) (asked f b not_y) (asked f c not_z)
+          (is_nan-word f c c ∙ not_z, is_nan-word f a a ∙ not_x, is_nan-word f b b ∙ not_y) in
+        rw is
+          (by_kind f c a b refl refl refl (Reads-unpack f a) (Reads-unpack f b) (Reads-unpack f c) not_x not_y not_z
+            (sym (to_bits-of_bits f (toNat c) (width_fits f c))) (refl, refl))
