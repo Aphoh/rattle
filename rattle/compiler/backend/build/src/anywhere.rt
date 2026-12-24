@@ -1,0 +1,122 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A build for any processor. It runs the passes from MIR to MIR that every build has, and the baseline
+//! generator compiles what they leave.
+
+ghost { from Rattle.codegen.specs.Internal.Executable use IsBuiltFor };
+ghost { from Rattle.codegen.specs.Internal.Index use Every };
+ghost { from Rattle.codegen.specs.Internal.Pieces use IsPiece };
+ghost { from Rattle.codegen.specs.Program use code_of };
+ghost { from Rattle.inlined.specs.Built use IsBuiltOn };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from std.List use map };
+
+use crate::generate::{self, Optimizing};
+use crate::{Config, Generator, Program, Retry, optimize, passes};
+use codegen::{BuildError, Isa, Piece, Unit, executable_on, link_pieces};
+use lanes::context;
+use limits::CompilationConfig;
+use link::Rope;
+use pool::Pool;
+
+/// Builds the program for this processor, which takes no function without MIR. The code generators that
+/// `config` picks are for x86-64 only, so this uses just its passes.
+///
+/// As in [`crate::build`], a failure is tried again with less. The second result has those tries.
+pub fn build_for<level l>(
+    isa: Isa,
+    program: Program<'_>,
+    mut config: Config,
+    pool: &Pool,
+) -> Result<(Rope, Vec<Retry>), BuildError>
+where
+    l >= 1,
+    logic l
+    ensures {
+        IfOk result λ it.
+          IsBuiltOn isa program.limits program.runtime
+            (map code_of program.crates.now)
+            program.main it.0
+    }
+{
+    let mut retries = Vec::new();
+    loop {
+        match run_stages(isa, program, &mut config, pool) {
+            Ok(bytes) => return Ok((bytes, retries)),
+            Err(error) => {
+                let Some(without) = config.give_up(&error) else {
+                    return Err(error);
+                };
+                retries.push(Retry { without, error });
+            }
+        }
+    }
+}
+
+fn run_stages<level l>(
+    isa: Isa,
+    program: Program<'_>,
+    config: &mut Config,
+    pool: &Pool,
+) -> Result<Rope, BuildError>
+where
+    l >= 1,
+    logic l
+    ensures {
+        IfOk result
+          (IsBuiltOn isa program.limits program.runtime
+            (map code_of program.crates.now)
+            program.main)
+    }
+{
+    let units = passes::run(config.passes(), program, pool)?;
+    let kept = optimize::without_copies(units, config.optimizer_mut(), program, pool)?;
+    let bytes = generated(isa, kept.as_slice(), program, pool)?;
+    Ok(bytes)
+}
+
+fn generated<level l>(
+    isa: Isa,
+    crates: &[Unit],
+    program: Program<'_>,
+    pool: &Pool,
+) -> Result<Rope, BuildError>
+where
+    l >= 1,
+    logic l
+    ensures {
+        IfOk result
+          (IsBuiltFor isa program.limits program.runtime (map code_of crates.now) program.main)
+    }
+{
+    let Program {
+        main,
+        limits,
+        runtime,
+        ..
+    } = program;
+    let pieces = compiled(isa, crates, limits, pool)?;
+    let linked = link_pieces(isa, pieces, main, limits, runtime, pool)?;
+    let bytes = executable_on(isa, crates, main, limits, &linked)?;
+    Ok(bytes.clone())
+}
+
+fn compiled<level l>(
+    isa: Isa,
+    crates: &[Unit],
+    limits: CompilationConfig,
+    pool: &Pool,
+) -> Result<Vec<Piece>, BuildError>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result (Every IsPiece) }
+{
+    let parts = lanes::parts_of(crates);
+    let mut context = context::of_units(crates, limits, pool);
+    context.use_isa(isa);
+    let mut backends: Vec<Optimizing> = generate::take(Generator::Baseline, &mut Vec::new());
+    let pieces = lanes::whole_program(&parts, &[], &context, &mut backends, pool)?;
+    Ok(pieces)
+}

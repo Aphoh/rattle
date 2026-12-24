@@ -11,12 +11,23 @@ This folder has both statements for AArch64 Linux. No file here names a program,
 | `floats/` | The float arithmetic of the AArch64 model is that of `RattleIeee`. |
 | `chip/` | `follows_a64 : Follows a64_chip a64`. Each virtual instruction with a spelling does its work on the AArch64 model. |
 | `linux/` | The runtime's theorem for AArch64 Linux: the start, the system calls and the traps. |
-| [`linux/src/Executable.antt`](linux/src/Executable.antt) | The meaning of an AArch64 executable that has a claim |
+| [`linux/specs/Executable.antt`](linux/specs/Executable.antt) | The meaning of an AArch64 executable that has a claim |
+| [`compiled/`](compiled/specs/Lib.antt) | The end theorem of the compiler: what is proved of the MIR holds of the AArch64 executable |
 | [`../../../bootstrap/isa/a64/`](../../../bootstrap/isa/a64) | The small backend for AArch64, and its end theorem |
 
 ## Compile a program
 
-Set `ISA=a64`. The scripts are the same as for x86-64.
+Give the program `target = "aarch64-linux"` in its `rattle_binary`, or give `--target aarch64-linux` to `rattle verdict`. The proofs are the same for both processors, and no file of the program changes.
+
+- Only a verdict takes the option, because an unproved build links objects for x86-64.
+- The program can have no foreign code, and no `asm fn` that runs its machine code. An `asm fn` for AVX-512 runs its ordinary body.
+- With `-O3`, all the passes on MIR run. The baseline generator then compiles each function.
+
+`aarch64_too = True` in a `program_test` adds a verdict test for AArch64. It also adds tests that run the program, which run only when you name them.
+
+## Compile a program with the small backend
+
+The small backend needs no compiler that was built before. Set `ISA=a64`. The scripts are the same as for x86-64.
 
 - [`stage0.sh`](../../../reference/stage0/README.md) compiles a program from its source. No contract is proved.
 - [`recheck.sh`](../../../bootstrap/recheck/README.md) makes an executable that keeps the claim of a proved program.
@@ -50,7 +61,11 @@ Three crates of the compiler serve both processors, and the processor is a value
 | [linker](../link) | `link::link(isa, …)` |
 | [runtime](../runtime) | `runtime::object(isa, …)` |
 
-The code generators still ask for `Isa::X64`. So the compiler makes executables for x86-64 only.
+The [baseline generator](../codegen/baseline) also takes the processor as a value. So do the crates that build a program, through `build_for` in [`build`](../build/src/anywhere.rt). The quick and the optimizing generators make code for x86-64 only.
+
+### The build
+
+Each pass on MIR proves one statement that names no processor: [`Refines`](../passes/common/executable/specs/Refines.antt). It says that the new MIR does only what the old MIR allows. `build_for` ensures [`IsBuiltOn`](../passes/common/executable/specs/Built.antt), which holds for any processor. `compiled/` is the only place where this meets the facts about AArch64 Linux.
 
 ### The assembler
 
@@ -75,7 +90,7 @@ A routine reads the processor from the loaded image, through `WithIsa` in [`Asse
 
 ## Floats
 
-`floats/` proves that the float arithmetic of the AArch64 model is the arithmetic of `RattleIeee`. `chip/src/Floats.antt`, `Maths.antt` and `Truncation.antt` use this proof for the instructions.
+`floats/` proves that the float arithmetic of the AArch64 model is the arithmetic of `RattleIeee`. `chip/specs/Floats.antt`, `Maths.antt` and `Truncation.antt` use this proof for the instructions.
 
 | Virtual instruction | AArch64 words |
 |---|---|
@@ -92,13 +107,13 @@ A routine reads the processor from the loaded image, through `WithIsa` in [`Asse
 
 ## Add one more instruction
 
-1. If the AArch64 instruction is new, add its effect as a `Gives` fact and its result as a number to `chip/src/Computing.antt`.
+1. If the AArch64 instruction is new, add its effect as a `Gives` fact and its result as a number to `chip/specs/Computing.antt`.
 2. Add its words to the table in `Arm64.antt`.
-3. Prove that the words do the work, as `chip/src/Alu.antt` does for `Alu`.
-4. Add the case to `chip/src/Whole.antt`.
-5. Add a word from an assembler to `chip/src/WordTest.antt`.
+3. Prove that the words do the work, as `chip/specs/Alu.antt` does for `Alu`.
+4. Add the case to `chip/specs/Whole.antt`.
+5. Add a word from an assembler to `chip/specs/WordTest.antt`.
 
-AArch64 sets its carry after a subtraction when x86-64 clears it. `HasFlags` in `chip/src/Chip.antt` keeps the AArch64 rule, so `Add` inverts its carry with two more instructions.
+AArch64 sets its carry after a subtraction when x86-64 clears it. `HasFlags` in `chip/specs/Chip.antt` keeps the AArch64 rule, so `Add` inverts its carry with two more instructions.
 
 The spellings are simple and not yet short. For example, `ShiftImm` puts its count in `x16` first. `Popcnt` takes 24 words, because the AArch64 model has no `cnt`. A shorter spelling changes only its own proof.
 
@@ -141,4 +156,10 @@ Put `antt` on `PATH`. Then run this command from any folder:
 rattle/compiler/backend/arm64/check.sh
 ```
 
-The script checks the shared theorem and the end theorem for both processors. Bazel does not run these AArch64 files yet.
+The script checks the shared theorem, and the end theorem of the small backend for both processors.
+
+The folders here are also Bazel libraries. This command checks the end theorem of the compiler for AArch64 Linux:
+
+```sh
+bazel test //compiler/backend/arm64/...
+```

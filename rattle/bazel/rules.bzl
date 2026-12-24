@@ -236,6 +236,9 @@ def _binary_impl(ctx):
     if foreign_info(ctx).shims:
         fail("a crate below this program calls foreign code, so the program needs `cc_deps = []`")
 
+    if ctx.attr.target and not ctx.attr.proved:
+        fail("only a verdict can be for `%s`, so %s can't have `proved = False`" % (ctx.attr.target, ctx.label))
+
     crate, listed, checks = _compile(ctx), [], []
     if ctx.attr.proved:
         checks = ctx.attr.with_tests[ProofInfo].checks
@@ -243,7 +246,8 @@ def _binary_impl(ctx):
         # An IO harness with no test writes no list, so only the plain harness declares one. The two would be equal.
         if ctx.attr.axioms and not is_io_harness(ctx):
             listed.append(ctx.actions.declare_file(ctx.label.name + ".verdict.axioms"))
-        executable = _verdict(ctx, _level_options(ctx) + _runtime_options(ctx), _hints(ctx, crate), listed)
+        target = ["--target", ctx.attr.target] if ctx.attr.target else []
+        executable = _verdict(ctx, target + _level_options(ctx) + _runtime_options(ctx), _hints(ctx, crate), listed)
     elif ctx.attr.o3:
         executable = _build_whole(ctx, crate)
     else:
@@ -340,10 +344,14 @@ _RUNTIME_CONFIG = {
     "table_space": attr.string(doc = "Room for the tables that generic code builds."),
 }
 
+_TARGET = {
+    "target": attr.string(doc = "The machine that its verdict compiles for, by default x86-64 Linux. Its proofs are the same for each.", values = ["", "x86_64-linux", "aarch64-linux"]),
+}
+
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
 _binary = rule(
     implementation = _binary_impl,
-    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK,
+    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | _TARGET,
     executable = True,
 )
 _crate_test = rule(
@@ -468,6 +476,8 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     With `cc_deps` or `rust_deps`, libc starts it, and its verdict is conditional. `axioms` has the crates, functions or
     modules, as `app::ffi::*`, whose foreign contracts that may assume, and NAME.verdict.axioms lists each one.
     Any program's `axioms` may also have the logic's, like `Prim.Axiom.lem`, which that file lists too.
+
+    With `target = "aarch64-linux"`, its verdict is for AArch64 Linux. No crate in it may have an `asm fn` or foreign code.
     """
     _export_files(name)
     of_logic, foreign = [it for it in axioms if "." in it], [it for it in axioms if "." not in it]

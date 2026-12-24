@@ -114,7 +114,7 @@ def verdict_test(name, program, tags = [], **kwargs):
         fail("%s isn't proved" % program)
     _verdict_test(name = name, program = program, size = "small", tags = tags, **kwargs)
 
-def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, **kwargs):
+def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, aarch64_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, **kwargs):
     """Builds the program NAME. NAME_test runs it on these arguments, or else on a scratch directory, with
     these `ulimit` options and environment variables, and checks its status and output.
 
@@ -122,6 +122,8 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
     NAME.baseline is the same program from the baseline generator, and it has a test too.
     A program with `o3` or `baseline` has no such twin.
     With `optimize_too`, NAME.o3 and NAME.o3_crates are built at O3, as one program and crate by crate.
+    With `aarch64_too`, NAME.aarch64 and NAME.aarch64_o3 are for AArch64 Linux. NAME.aarch64_verdict_test and its twin get
+    their verdicts. The tests that run them need such a machine, or an emulator that the kernel starts, so they run only when named.
     A verdict, or a build at O3, fails if its first try does.
     With `loopback`, its tests need a network of their own, so they run only when named.
     So do those of a program that names a `processor`, which the machine may lack.
@@ -137,6 +139,11 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
         for suffix, is_whole in [(".o3", True), (".o3_crates", False)]:
             rattle_binary(name = name + suffix, **(kwargs | {"fallback": False, "o3": True, "whole_program": is_whole}))
             programs.append(name + suffix)
+    if aarch64_too:
+        for suffix, at_o3 in [(".aarch64", False), (".aarch64_o3", True)]:
+            rattle_binary(name = name + suffix, target = "aarch64-linux", **(kwargs | {"fallback": False, "o3": at_o3, "whole_program": at_o3}))
+            verdict_test(name = name + suffix + "_verdict_test", program = name + suffix)
+            programs.append(name + suffix)
     for program in programs:
         _run_test(
             name = program + "_test",
@@ -149,7 +156,7 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
             variables = variables,
             signal = signal,
             size = "small",
-            tags = ["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") else kwargs.get("tags", []) + ["runs_program"],
+            tags = ["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") or ".aarch64" in program else kwargs.get("tags", []) + ["runs_program"],
         )
     if interpret and not input:
         interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output)

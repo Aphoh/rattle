@@ -62,7 +62,9 @@ A chain of passes has these limits.
 |---|---|---|
 | `optimizing_composes` | `../common/theory/src/Proofs/Optimized.antt` | On any target and for any chain of passes (`AreDerived`), if the original is safe then so is the copy, and the original allows all that the copy does |
 | `optimizing_needs_no_more` | `../common/theory/src/Proofs/Optimized.antt` | The copy gets to no call of the platform that the original can't get to (`NeedsNoMore`). Each later pass has the same theorem |
-| `optimized_build` | `../common/executable/lemmas/Theorem.antt` | `AreOptimized` and the result's `IsBuiltFrom` give the original's |
+| `optimizing_refines` | `../common/executable/lemmas/Theorem.antt` | With `AreOptimized`, the copy `Refines` the original. Each other pass has the same theorem |
+| `built_too` | `../common/executable/lemmas/Refines.antt` | If a copy `Refines` the original, its `IsBuiltFrom` is the original's |
+| `executable_on_too` | `../common/executable/lemmas/Anywhere.antt` | The same for the executable of any platform |
 | `routines_are_tame` | `../common/routines/src/Tame.antt` | An `asm fn`'s code meets `IsTame`, which is what these theorems ask of foreign code |
 | `returns_seven` | `../../build/theory/tests/lemmas/Inlined.antt` | One verified, terminating program meets every premise but the backend's |
 
