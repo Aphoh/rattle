@@ -138,8 +138,10 @@ The model runs one instruction at a time. So the proof does not cover the weak m
 
 - AArch64 has no system call for some old x86-64 calls. The program gets `ENOSYS` for them.
 - `epoll_ctl`, `epoll_pwait` and `epoll_pwait2` also give `ENOSYS`, because the layout of their event differs.
-- The numbers of some `open` flags differ. The runtime sends the number that the program gave.
-- `brk #1` ends a program that panicked. `brk #0` ends a program that overflowed.
+- **`O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE` have other numbers.** The runtime sends the number that the program gave. So `openat` with `O_NOFOLLOW` follows links, with no error.
+- **`struct stat` has another layout.** So `fstat` and `newfstatat` give a wrong mode, owner and link count. `statx` is correct.
+- The library uses calls that AArch64 lacks for `create_dir`, `symlink` and `read_link`, and these fail. `pipe` and `dup2` also fail.
+- `udf #1` ends a program that panicked, with `SIGILL`. `brk #0` ends a program that overflowed, with `SIGTRAP`. The signals are those of x86-64.
 - The proof is for a kernel with pages of 4 KiB and for addresses below 2^47.
 
 ## Pages of 64 KiB
