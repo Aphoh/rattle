@@ -1,0 +1,723 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads and stores of 32 bytes: `ldp` and `stp` of two vector registers, from the address in x17.
+
+use AArch64.Eval.{
+  AddrMode-baseReg, applyWb, checkAddrSPAligned, checkRegSPAligned, evalAddrMode, execInstPure,
+  execLdpSimd, execStpSimd,
+}
+use AArch64.Memory.{
+  Mem, Mem-canRead, Mem-canWrite, Mem-read128, Mem-read64, Mem-read8, Mem-readSimdSized,
+  Mem-readSized, Mem-write128, Mem-write64, Mem-write8, Mem-writeSimdSized, vmMetaUnit,
+}
+use AArch64.Ops.{Q128, SimdMemSize-bytes, SimdMemSize-step}
+use AArch64.Proofs.Mem.{add_zero, read8_write8}
+use AArch64.State.{advancePC, readReg64, readVReg128, setMem, writeVReg128, writeVRegs}
+use AArch64.Syntax.{Instr, Offset, gpr, ldpSimd, stpSimd}
+use AArch64.Unfold
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_chip.specs.Access use Same, lowers, shows_same
+from Rattle.a64_chip.specs.Chip use index
+from Rattle.a64_chip.specs.Decoder use decodeLdpStpSimd-by, decode_by, signed
+from Rattle.a64_chip.specs.Line use Executes, HasInstr, advance, ends, goes, isn't_zero, same_index
+from Rattle.a64_chip.specs.Memory use may_read, may_write, memory, old, reads_word
+from Rattle.a64_chip.specs.Path use Turns, by_path, follows, line_path, stays, steps
+from Rattle.a64_chip.specs.Processor use HasImage, Registers, grants_write, lift, lower
+from Rattle.a64_chip.specs.Shapes use Shape, shape
+from Rattle.a64_chip.specs.Steps use Model, same_bytes, with
+from Rattle.a64_chip.specs.Synchronizing use AddressCode, has_address, stored_low
+from Rattle.a64_chip.specs.Vectors use
+    SameHalves, gives_same_halves, high_half, is_ones, is_other, is_own, low_half, ones_where_same,
+    put_vector, quarters, shows_wide
+use Rattle.assembler.specs.Arm64
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Instructions use Address, Bits64, EqualWide, LoadWide, StoreWide
+from Rattle.assembler.specs.Machine use effective, load, same_quarters, stored
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use range
+from RattleLemmas.Proofs.Tests use eq_of_eqb, eqb_self
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{eqBits, if◌then◌else◌, ◌#◌, ◌+++◌, ◌==◌}
+use X86.Std.BitVec
+from native.Bool use eqb, ltb
+from native.Nat use
+    add-zero, div-div-eq-div-mul, div-le_self, div-one, min-eq_left, mul_assoc, mul_comm, pow-suc,
+    pow-succ', suc-add, zero-add
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub LoadPair : (first second : ℕ) → Instr
+LoadPair first second = ldpSimd Q128 (index first) (index second) (Offset (gpr (index 17)) (0 # 64))
+
+abbrev pub StorePair : (first second : ℕ) → Instr
+StorePair first second =
+    stpSimd Q128 (index first) (index second) (Offset (gpr (index 17)) (0 # 64))
+
+pub is_load_wide : Shape (Arm64.pair_at_17 1 30 31) (LoadPair 30 31)
+unfolding AArch64.Unfold.all decode_by decodeLdpStpSimd-by signed
+is_load_wide = shape _ _ refl refl refl
+
+pub is_load_other : Shape (Arm64.pair_at_17 1 28 29) (LoadPair 28 29)
+unfolding AArch64.Unfold.all decode_by decodeLdpStpSimd-by signed
+is_load_other = shape _ _ refl refl refl
+
+pub is_store_wide : Shape (Arm64.pair_at_17 0 30 31) (StorePair 30 31)
+unfolding AArch64.Unfold.all decode_by decodeLdpStpSimd-by signed
+is_store_wide = shape _ _ refl refl refl
+
+-- ## Words of more bytes
+
+load_parts : (m k address : ℕ) (bytes : ℕ → ℕ)
+    → load (m + k) address bytes ≡ load m address bytes + 256 ^ m * load k (address + m) bytes
+unfolding load
+load_parts zero k address bytes = rw (zero-add k, add-zero address) omega
+load_parts (suc m) k address bytes =
+    let rest = load k (address + suc m) bytes in
+    let there : address + 1 + m ≡ address + suc m = omega in
+    let here : 256 ^ suc m * rest ≡ 256 * (256 ^ m * rest) =
+      rw (pow-suc 256 m, mul_comm (256 ^ m) 256, mul_assoc 256 (256 ^ m) rest) refl in
+    rw (suc-add m k, load_parts m k (address + 1) bytes, there, here) omega
+
+stored_parts : (m k address word : ℕ) (bytes : ℕ → ℕ) (n : ℕ)
+    → stored (m + k) address word bytes n
+      ≡ stored m address word (stored k (address + m) (word / 256 ^ m) bytes) n
+unfolding stored
+stored_parts zero k address word bytes n = rw (zero-add k, add-zero address, div-one word) refl
+stored_parts (suc m) k address word bytes n =
+    let there : address + 1 + m ≡ address + suc m = omega in
+    let high : word / 256 / 256 ^ m ≡ word / 256 ^ suc m =
+      div-div-eq-div-mul word 256 (256 ^ m) ∙ ap (λ it. word / it) (sym (pow-succ' 256 m)) in
+    rw (suc-add m k, stored_parts m k (address + 1) (word / 256) bytes n, there, high) refl
+
+-- A byte depends on what was there only.
+only_there : (count address word : ℕ) (x y : ℕ → ℕ) (n : ℕ)
+    → x n ≡ y n
+    → stored count address word x n ≡ stored count address word y n
+unfolding stored
+only_there zero address word x y n same = same
+only_there (suc count) address word x y n same =
+    ap (cond (eqb n address) (word % 256)) (only_there count (address + 1) (word / 256) x y n same)
+
+stays_outside : (count address word : ℕ) (bytes : ℕ → ℕ) (n : ℕ)
+    → ((k : ℕ) → k < count → eqb n (address + k) ≡ false)
+    → stored count address word bytes n ≡ bytes n
+unfolding stored
+stays_outside zero address word bytes n outside = refl
+stays_outside (suc count) address word bytes n outside =
+    let first : eqb n address ≡ false = grind only (outside 0 omega) in
+    rw first (
+      stays_outside count (address + 1) (word / 256) bytes n
+        λ k small. grind only (outside (suc k) omega))
+
+-- Two stores that don't meet may change places.
+swaps : (p q x y : ℕ) (bytes : ℕ → ℕ) (n : ℕ)
+    → p + 8 ≤ q
+    → stored 8 p x (stored 8 q y bytes) n ≡ stored 8 q y (stored 8 p x bytes) n
+swaps p q x y bytes n apart =
+    by_test (ltb n q)
+      (λ below.
+        let not_there : (k : ℕ) → k < 8 → eqb n (q + k) ≡ false = λ k small. grind only below in
+        only_there 8 p x (stored 8 q y bytes) bytes n (stays_outside 8 q y bytes n not_there)
+        ∙ sym (stays_outside 8 q y (stored 8 p x bytes) n not_there))
+      λ above.
+        let not_here : (k : ℕ) → k < 8 → eqb n (p + k) ≡ false =
+          λ k small. grind only (above, small, apart) in
+        stays_outside 8 p x (stored 8 q y bytes) n not_here
+        ∙ sym (only_there 8 q y (stored 8 p x bytes) bytes n (stays_outside 8 p x bytes n not_here))
+
+-- What a load of eight bytes gives, at any place that a register has.
+reads_eight :
+    (image : Image) (rights : Rights) (c : Cpu Registers) (fails : List Bool) (ea : Bits 64)
+    (start : ℕ)
+    → Bits.toNat ea ≡ start
+    → ((address : ℕ) → c.bytes address < 256)
+    → start + 8 ≤ 2 ^ 64
+    → Bits.toNat (Mem-read64 (memory image rights c fails) ea) ≡ load 8 start c.bytes
+unfolding Mem-readSized
+reads_eight image rights c fails ea start is_at are_bytes fits =
+    reads_word image rights c fails ea start is_at are_bytes Bits64 fits
+
+-- The bytes that a memory has.
+abbrev Holds : Mem (Unit {0}) → (ℕ → ℕ) → Type 0
+Holds m bytes = (n : ℕ) → n < 2 ^ 64 → Bits.toNat (Mem-read8 m (Bits.ofNat 64 n)) ≡ bytes n
+
+same_place : (ea : Bits 64) (start n k : ℕ)
+    → Bits.toNat ea ≡ start
+    → n < 2 ^ 64
+    → start + k < 2 ^ 64
+    → k < 16
+    → (Bits.ofNat 64 n == BitVec.add ea (k # 64)) ≡ eqb n (start + k)
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+same_place ea start n k is_at small low short = grind only (is_at, small, low, short)
+
+holds_byte : (m : Mem (Unit {0})) (bytes : ℕ → ℕ) (ea : Bits 64) (start k : ℕ) (v : Bits 8)
+    → Bits.toNat ea ≡ start
+    → start + k < 2 ^ 64
+    → k < 16
+    → Holds m bytes
+    → Holds
+        (Mem-write8 m (BitVec.add ea (k # 64)) v)
+        λ n. cond (eqb n (start + k)) (Bits.toNat v) (bytes n)
+holds_byte m bytes ea start k v is_at low short holds n small =
+    ap Bits.toNat (read8_write8 m (BitVec.add ea (k # 64)) (Bits.ofNat 64 n) v)
+    ∙ rw (same_place ea start n k is_at small low short) (either (eqb n (start + k)))
+  where
+    either : (b : Bool)
+        → Bits.toNat (if b then v else Mem-read8 m (Bits.ofNat 64 n))
+          ≡ cond b (Bits.toNat v) (bytes n)
+    either true = refl
+    either false = holds n small
+
+is_slice : (word : Bits 64) (at : ℕ)
+    → at ≤ 64
+    → Bits.toNat (Bits.slice word at 8) ≡ Bits.toNat word / 2 ^ at % 256
+unfolding Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+is_slice word at low =
+    rw (min-eq_left low) (omega (div-le_self (Bits.toNat word) (2 ^ at), BitVec.toNat_lt word))
+
+writes_in_order : (start n w : ℕ) (bytes : ℕ → ℕ) {v0 v1 v2 v3 v4 v5 v6 v7 : ℕ}
+    → v0 ≡ w / 2 ^ 0 % 256
+    → v1 ≡ w / 2 ^ 8 % 256
+    → v2 ≡ w / 2 ^ 16 % 256
+    → v3 ≡ w / 2 ^ 24 % 256
+    → v4 ≡ w / 2 ^ 32 % 256
+    → v5 ≡ w / 2 ^ 40 % 256
+    → v6 ≡ w / 2 ^ 48 % 256
+    → v7 ≡ w / 2 ^ 56 % 256
+    → cond (eqb n (start + 7)) v7 (
+        cond (eqb n (start + 6)) v6 (
+          cond (eqb n (start + 5)) v5 (
+            cond (eqb n (start + 4)) v4 (
+              cond (eqb n (start + 3)) v3 (
+                cond
+                  (eqb n (start + 2))
+                  v2
+                  (cond (eqb n (start + 1)) v1 (cond (eqb n (start + 0)) v0 (bytes n))))))))
+      ≡ stored 8 start w bytes n
+unfolding stored
+writes_in_order start n w bytes is0 is1 is2 is3 is4 is5 is6 is7 = grind_qf
+
+holds_eight : (m : Mem (Unit {0})) (bytes : ℕ → ℕ) (ea : Bits 64) (start : ℕ) (word : Bits 64)
+    → Bits.toNat ea ≡ start
+    → start + 8 ≤ 2 ^ 64
+    → Holds m bytes
+    → Holds (Mem-write64 m ea word) (stored 8 start (Bits.toNat word) bytes)
+unfolding Mem-write64
+holds_eight m bytes ea start word is_at fits holds n small =
+    let w = Bits.toNat word in
+    let at =
+      λ (k : ℕ) (m : Mem (Unit {0})) (bytes : ℕ → ℕ) (low : start + k < 2 ^ 64) (short : k < 16)
+          (holds : Holds m bytes).
+        holds_byte m bytes ea start k (Bits.slice word (8 * k) 8) is_at low short holds in
+    at 7 _ _ omega omega
+      (at 6 _ _ omega omega (
+        at 5 _ _ omega omega (
+          at 4 _ _ omega omega (
+            at 3 _ _ omega omega
+              (at 2 _ _ omega omega (at 1 _ _ omega omega (at 0 _ _ omega omega holds)))))))
+      n small
+    ∙ writes_in_order start n w bytes (slice_of 0 omega) (slice_of 1 omega) (slice_of 2 omega)
+        (slice_of 3 omega) (slice_of 4 omega) (slice_of 5 omega) (slice_of 6 omega)
+        (slice_of 7 omega)
+  where
+    slice_of : (k : ℕ)
+        → k < 8
+        → Bits.toNat (Bits.slice word (8 * k) 8) ≡ Bits.toNat word / 2 ^ (8 * k) % 256
+    slice_of k few = is_slice word (8 * k) omega
+
+-- A vector register, at eight bytes and the eight after them.
+abbrev low_word : Bits 128 → ℕ
+low_word v = Bits.toNat v % 2 ^ 64
+
+abbrev high_word : Bits 128 → ℕ
+high_word v = Bits.toNat v / 2 ^ 64
+
+adds_place : (ea : Bits 64) (start k : ℕ)
+    → Bits.toNat ea ≡ start
+    → start + k < 2 ^ 64
+    → k < 32
+    → Bits.toNat (BitVec.add ea (k # 64)) ≡ start + k
+unfolding BitVec.toNat BitVec.ofNat BitVec.add
+adds_place ea start k is_at low small = omega only (is_at, low, small)
+
+slices : (v : Bits 128)
+    → (Bits.toNat (Bits.slice v 0 64) ≡ low_word v)
+      × (Bits.toNat (Bits.slice v 64 64) ≡ high_word v)
+unfolding Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+slices v = (omega (BitVec.toNat_lt v), omega (BitVec.toNat_lt v))
+
+holds_sixteen : (m : Mem (Unit {0})) (bytes : ℕ → ℕ) (ea : Bits 64) (start : ℕ) (v : Bits 128)
+    → Bits.toNat ea ≡ start
+    → start + 16 ≤ 2 ^ 64
+    → Holds m bytes
+    → Holds
+        (Mem-write128 m ea v)
+        (stored 8 (start + 8) (high_word v) (stored 8 start (low_word v) bytes))
+unfolding Mem-write128
+holds_sixteen m bytes ea start v is_at fits holds n small =
+    holds_eight (Mem-write64 m ea (Bits.slice v 0 64))
+      (stored 8 start (Bits.toNat (Bits.slice v 0 64)) bytes) (BitVec.add ea (8 # 64)) (start + 8)
+      (Bits.slice v 64 64) (adds_place ea start 8 is_at omega omega) omega
+      (holds_eight m bytes ea start (Bits.slice v 0 64) is_at omega holds) n small
+    ∙ rw ((slices v).0, (slices v).1) refl
+
+-- The word that two vector registers have.
+abbrev pub wide_of : (x y : Bits 128) → ℕ
+wide_of x y = Bits.toNat x + 2 ^ 128 * Bits.toNat y
+
+-- The four words in the order of the model, and in the order of `stored`.
+in_order : (start : ℕ) (x y : Bits 128) (bytes : ℕ → ℕ) (n : ℕ)
+    → stored 8
+        (start + 16 + 8)
+        (high_word y)
+        (stored 8
+          (start + 16)
+          (low_word y)
+          (stored 8 (start + 8) (high_word x) (stored 8 start (low_word x) bytes)))
+        n
+      ≡ stored 32 start (wide_of x y) bytes n
+in_order start x y bytes n =
+    let w = wide_of x y in
+    let p1 = start + 8 in
+    let p2 = start + 16 in
+    let p3 = start + 16 + 8 in
+    let a = low_word x in
+    let b = high_word x in
+    let c = low_word y in
+    let d = high_word y in
+    let at = λ (p v : ℕ) (rest : ℕ → ℕ). stored 8 p v rest in
+    let bound_x = BitVec.toNat_lt x in
+    let bound_y = BitVec.toNat_lt y in
+    let step1 : at p3 d (at p2 c (at p1 b (at start a bytes))) n
+        ≡ at p2 c (at p3 d (at p1 b (at start a bytes))) n =
+      sym (swaps p2 p3 c d (at p1 b (at start a bytes)) n omega) in
+    let step2 : at p2 c (at p3 d (at p1 b (at start a bytes))) n
+        ≡ at p2 c (at p1 b (at p3 d (at start a bytes))) n =
+      only_there 8 p2 c _ _ n (sym (swaps p1 p3 b d (at start a bytes) n omega)) in
+    let step3 : at p2 c (at p1 b (at p3 d (at start a bytes))) n
+        ≡ at p1 b (at p2 c (at p3 d (at start a bytes))) n =
+      sym (swaps p1 p2 b c (at p3 d (at start a bytes)) n omega) in
+    let step4 : at p1 b (at p2 c (at p3 d (at start a bytes))) n
+        ≡ at p1 b (at p2 c (at start a (at p3 d bytes))) n =
+      only_there 8 p1 b _ _ n (only_there 8 p2 c _ _ n (sym (swaps start p3 a d bytes n omega))) in
+    let step5 : at p1 b (at p2 c (at start a (at p3 d bytes))) n
+        ≡ at p1 b (at start a (at p2 c (at p3 d bytes))) n =
+      only_there 8 p1 b _ _ n (sym (swaps start p2 a c (at p3 d bytes) n omega)) in
+    let step6 : at p1 b (at start a (at p2 c (at p3 d bytes))) n
+        ≡ at start a (at p1 b (at p2 c (at p3 d bytes))) n =
+      sym (swaps start p1 a b (at p2 c (at p3 d bytes)) n omega) in
+    let parts : stored 32 start w bytes n
+        ≡ at start w
+            (at p1 (w / 256 ^ 8) (
+              at (start + 8 + 8) (w / 256 ^ 8 / 256 ^ 8)
+                (at (start + 8 + 8 + 8) (w / 256 ^ 8 / 256 ^ 8 / 256 ^ 8) bytes)))
+            n =
+      stored_parts 8 24 start w bytes n
+      ∙ only_there 8 start w _ _ n (
+          stored_parts 8 16 p1 (w / 256 ^ 8) bytes n
+          ∙ only_there 8 p1 (w / 256 ^ 8) _ _ n
+              (stored_parts 8 8 (start + 8 + 8) (w / 256 ^ 8 / 256 ^ 8) bytes n)) in
+    let place2 : start + 8 + 8 ≡ p2 = omega in
+    let last : at start w
+          (at p1 (w / 256 ^ 8)
+            (at p2 (w / 256 ^ 8 / 256 ^ 8) (at p3 (w / 256 ^ 8 / 256 ^ 8 / 256 ^ 8) bytes)))
+          n
+        ≡ at start a (at p1 b (at p2 c (at p3 d bytes))) n =
+      stored_low 8 start w a _ (omega (bound_x, bound_y)) n
+      ∙ only_there 8 start a _ _ n (
+          stored_low 8 p1 (w / 256 ^ 8) b _ (omega (bound_x, bound_y)) n
+          ∙ only_there 8 p1 b _ _ n (
+              stored_low 8 p2 (w / 256 ^ 8 / 256 ^ 8) c _ (omega (bound_x, bound_y)) n
+              ∙ only_there 8 p2 c _ _ n (
+                  stored_low 8 p3 (w / 256 ^ 8 / 256 ^ 8 / 256 ^ 8) d _ (omega (bound_x, bound_y))
+                    n))) in
+    step1 ∙ step2 ∙ step3 ∙ step4 ∙ step5 ∙ step6 ∙ sym (parts ∙ rw place2 last)
+
+reads_sixteen :
+    (image : Image) (rights : Rights) (c : Cpu Registers) (fails : List Bool) (ea : Bits 64)
+    (start : ℕ)
+    → Bits.toNat ea ≡ start
+    → ((address : ℕ) → c.bytes address < 256)
+    → start + 16 ≤ 2 ^ 64
+    → Bits.toNat (Mem-read128 (memory image rights c fails) ea)
+      ≡ load 8 start c.bytes + 2 ^ 64 * load 8 (start + 8) c.bytes
+unfolding Mem-read128 BitVec.append BitVec.toNat BitVec.ofNat
+reads_sixteen image rights c fails ea start is_at are_bytes fits =
+    let first = reads_eight image rights c fails ea start is_at are_bytes omega in
+    let second =
+      reads_eight image rights c fails (BitVec.add ea (8 # 64)) (start + 8)
+        (adds_place ea start 8 is_at omega omega) are_bytes omega in
+    omega (first, second, BitVec.toNat_lt (Mem-read64 (memory image rights c fails) ea),
+      BitVec.toNat_lt (Mem-read64 (memory image rights c fails) (BitVec.add ea (8 # 64))))
+
+from_nat_128 : (x : Bits 128) (n : ℕ) → Bits.toNat x ≡ n → x ≡ Bits.ofNat 128 n
+unfolding BitVec.toNat BitVec.ofNat
+from_nat_128 x n same = BitVec.ext _ _ (omega (same, BitVec.toNat_lt x))
+
+-- What the processor has after a store, which is granted wherever it changes a byte.
+left_bytes :
+    (image : Image) (rights : Rights) (c : Cpu Registers) (m : Mem (Unit {0})) (start word : ℕ)
+    → start + 32 ≤ 2 ^ 64
+    → ((k : ℕ) → k < 32 → grants_write rights (start + k) ≡ true)
+    → Holds m (stored 32 start word c.bytes)
+    → (n : ℕ)
+    → cond
+        (grants_write rights n && ltb n (2 ^ 64))
+        (Bits.toNat (Mem-read8 m (Bits.ofNat 64 n)))
+        (c.bytes n)
+      ≡ stored 32 start word c.bytes n
+left_bytes image rights c m start word low granted holds n =
+    by_test (ltb n (2 ^ 64))
+      (λ small.
+        by_test (grants_write rights n)
+          (λ writable. rw (writable, small) (holds n (grind only small)))
+          λ kept.
+            rw kept (sym (stays_outside 32 start word c.bytes n λ k short. not_there k short kept)))
+      λ large.
+        let none : (grants_write rights n && false) ≡ false = grind_qf in
+        rw (large, none)
+          (sym (stays_outside 32 start word c.bytes n λ k short. grind only (large, low, short)))
+  where
+    not_there : (k : ℕ) → k < 32 → grants_write rights n ≡ false → eqb n (start + k) ≡ false
+    not_there k short kept =
+        by_test (eqb n (start + k))
+          (λ same. absurd (true≢false (
+              sym (granted k short)
+              ∙ ap (grants_write rights) (sym (eq_of_eqb n (start + k) same))
+              ∙ kept)))
+          λ differs. differs
+
+-- ## One access
+
+-- After a load of two vector registers.
+abbrev pub put_pair : (first second : ℕ) (x y : Bits 128) → Registers → Registers
+put_pair first second x y r = record r {
+  vregs = λ i. if i == index second then y else (if i == index first then x else r.vregs i);
+  pc = advance r.pc;
+}
+
+pair_kept : (first second n : ℕ) (x y : Bits 128) (r : Registers)
+    → first < 32
+    → second < 32
+    → n < 32
+    → eqb n first ≡ false
+    → eqb n second ≡ false
+    → (put_pair first second x y r).vregs (index n) ≡ r.vregs (index n)
+pair_kept first second n x y r low also_low small not_first not_second =
+    rw (same_index n first small low, same_index n second small also_low, not_first, not_second)
+      refl
+
+pair_first : (first second : ℕ) (x y : Bits 128) (r : Registers)
+    → first < 32
+    → second < 32
+    → eqb first second ≡ false
+    → (put_pair first second x y r).vregs (index first) ≡ x
+pair_first first second x y r low also_low differ =
+    rw
+      (same_index first second low also_low, same_index first first low low, differ, eqb_self first)
+      refl
+
+pair_second : (first second : ℕ) (x y : Bits 128) (r : Registers)
+    → second < 32
+    → (put_pair first second x y r).vregs (index second) ≡ y
+pair_second first second x y r low = rw (same_index second second low low, eqb_self second) refl
+
+mod _ (r : Registers) (s : Model) where
+  abbrev there : Bits 64
+  there = r.regs (index 17)
+
+  load_step : (first second : ℕ) (x y : Bits 128)
+      → Mem-canRead s.mem there 16 ≡ true
+      → Mem-canRead s.mem (BitVec.add there (16 # 64)) 16 ≡ true
+      → Mem-read128 s.mem there ≡ x
+      → Mem-read128 s.mem (BitVec.add there (16 # 64)) ≡ y
+      → execInstPure (LoadPair first second) (with r s) ≡ with (put_pair first second x y r) s
+  unfolding execInstPure execLdpSimd applyWb advancePC evalAddrMode checkAddrSPAligned
+      checkRegSPAligned AddrMode-baseReg readReg64 writeVReg128 writeVRegs SimdMemSize-bytes
+      SimdMemSize-step Mem-readSimdSized
+  load_step first second x y can can_second is_x is_y =
+      rw (isn't_zero 17 omega, add_zero there, can, can_second, is_x, is_y) refl
+
+  store_step : (first second : ℕ)
+      → Mem-canWrite s.mem there 16 ≡ true
+      → Mem-canWrite s.mem (BitVec.add there (16 # 64)) 16 ≡ true
+      → execInstPure (StorePair first second) (with r s)
+        ≡ with
+            (record r { pc = advance r.pc })
+            (setMem s (
+              Mem-write128
+                (Mem-write128 s.mem there (r.vregs (index first)))
+                (BitVec.add there (16 # 64))
+                (r.vregs (index second))))
+  unfolding execInstPure execStpSimd applyWb advancePC evalAddrMode checkAddrSPAligned
+      checkRegSPAligned AddrMode-baseReg readReg64 readVReg128 setMem SimdMemSize-bytes
+      SimdMemSize-step Mem-writeSimdSized
+  store_step first second can can_second =
+      rw (isn't_zero 17 omega, add_zero there, can, can_second) refl
+
+mod _ (image : Image) (readable writable : (address : ℕ) → Bool) (c : Cpu Registers)
+    (are_bytes : (address : ℕ) → c.bytes address < 256) (start : ℕ)
+    (is_at : Bits.toNat (c.registers.regs (index 17)) ≡ start) where
+  abbrev rights : Rights
+  rights = plain readable writable
+
+  abbrev pub first_word : Bits 128
+  first_word = Bits.ofNat 128 (load 16 start c.bytes)
+
+  abbrev pub second_word : Bits 128
+  second_word = Bits.ofNat 128 (load 16 (start + 16) c.bytes)
+
+  pub loads_pair : (first second : ℕ)
+      → AllPass readable (range start 32)
+      → Turns image readable writable (LoadPair first second) c (record {
+        registers = put_pair first second first_word second_word c.registers;
+        bytes = c.bytes;
+      })
+  unfolding lift
+  loads_pair first second passes = (refl,
+      λ has fails.
+        let low : start + 32 ≤ 2 ^ 64 = omega only passes.is_low in
+        let s = lift image rights c fails in
+        let ea = c.registers.regs (index 17) in
+        let next = BitVec.add ea (16 # 64) in
+        let is_next = adds_place ea start 16 is_at omega omega in
+        let same =
+          load_step c.registers s first second first_word second_word
+            (may_read image rights c fails ea start is_at 16 omega omega
+              λ k inside. rw (passes.each (start + k) omega (omega only inside)) grind_qf)
+            (may_read image rights c fails next (start + 16) is_next 16 omega omega
+              λ k inside. rw (passes.each (start + 16 + k) omega (omega only inside)) grind_qf)
+            (from_nat_128 _ _ (
+              reads_sixteen image rights c fails ea start is_at are_bytes omega
+              ∙ sym (load_parts 8 8 start c.bytes)))
+            (from_nat_128 _ _ (
+              reads_sixteen image rights c fails next (start + 16) is_next are_bytes omega
+              ∙ sym (load_parts 8 8 (start + 16) c.bytes))) in
+        (ap (λ (s : Model). s.status) same,
+          ap (lower image rights c) same ∙ same_bytes image rights c _ fails are_bytes))
+
+  pub stores_pair : (first second : ℕ)
+      → AllPass writable (range start 32)
+      → Turns image readable writable (StorePair first second) c (record {
+        registers = record c.registers { pc = advance c.registers.pc };
+        bytes =
+            stored 32 start
+              (wide_of (c.registers.vregs (index first)) (c.registers.vregs (index second)))
+              c.bytes;
+      })
+  unfolding lift lower setMem
+  stores_pair first second passes = (refl,
+      λ has fails.
+        let low : start + 32 ≤ 2 ^ 64 = omega only passes.is_low in
+        let s = lift image rights c fails in
+        let ea = c.registers.regs (index 17) in
+        let next = BitVec.add ea (16 # 64) in
+        let is_next = adds_place ea start 16 is_at omega omega in
+        let x = c.registers.vregs (index first) in
+        let y = c.registers.vregs (index second) in
+        let m = Mem-write128 (Mem-write128 s.mem ea x) next y in
+        let left = setMem s m in
+        let after = record c.registers { pc = advance c.registers.pc } in
+        let same =
+          store_step c.registers s first second
+            (may_write image rights c fails ea start is_at 16 omega omega has
+              λ k inside. passes.each (start + k) omega (omega only inside))
+            (may_write image rights c fails next (start + 16) is_next 16 omega omega has
+              λ k inside. passes.each (start + 16 + k) omega (omega only inside)) in
+        (ap (λ (s : Model). s.status) same,
+          ap (lower image rights c) same
+            ∙ lowers image rights c left after _ (
+                left_bytes image rights c m start (wide_of x y) low
+                  (λ k inside. passes.each (start + k) omega (omega only inside))
+                  λ n small.
+                    holds_sixteen (Mem-write128 s.mem ea x) _ next (start + 16) y is_next omega
+                      (holds_sixteen s.mem c.bytes ea start x is_at omega
+                        λ n small. old image rights c fails ea start is_at are_bytes n small)
+                      n small
+                    ∙ in_order start x y c.bytes n)))
+
+-- ## The instructions of `Machine.antt`
+
+is_128 : (n : ℕ) → n < 2 ^ 128 → Bits.toNat (Bits.ofNat 128 n) ≡ n
+unfolding BitVec.toNat BitVec.ofNat
+is_128 n small = omega small
+
+load_16_fits : (start : ℕ) (bytes : ℕ → ℕ) → load 16 start bytes < 2 ^ 128
+unfolding load
+load_16_fits start bytes = omega
+
+pair_is : (start : ℕ) (bytes : ℕ → ℕ)
+    → Bits.toNat (Bits.ofNat 128 (load 16 start bytes))
+        + 2 ^ 128 * Bits.toNat (Bits.ofNat 128 (load 16 (start + 16) bytes))
+      ≡ load 32 start bytes
+pair_is start bytes =
+    rw (is_128 _ (load_16_fits start bytes), is_128 _ (load_16_fits (start + 16) bytes))
+      (sym (load_parts 16 16 start bytes))
+
+equal_is : (x y u v : Bits 128)
+    → Bits.toNat (ones_where_same x u) + 2 ^ 128 * Bits.toNat (ones_where_same y v)
+      ≡ same_quarters (wide_of x y) (wide_of u v)
+equal_is x y u v =
+    let (a0, a1, a2, a3) = quarters x y in
+    let (b0, b1, b2, b3) = quarters u v in
+    rw (a0, a1, a2, a3, b0, b1, b2, b3, is_ones x u, is_ones y v) omega
+
+-- The address in x17, and then one instruction.
+pub record AtPlace (image : Image) (a : Address) (from : ℕ) (i : Instr) : Type 0 where
+  pub address : AddressCode image a from
+  pub access : HasInstr image (from + 4 + 4 + 4 + 4 + 4) i
+
+mod _ {image : Image} {from to : ℕ} (aligned : from % 4 ≡ 0) (low : to < 2 ^ 47) (a : Address) where
+  pub executes_load_wide :
+      AtPlace image a from (LoadPair 30 31)
+      → to ≡ from + 4 + 4 + 4 + 4 + 4 + 4
+      → Executes image (LoadWide a) from to
+  executes_load_wide code at_end =
+      by_path (LoadWide a) aligned (omega at_end) low
+        λ readable writable q s shows are_bytes _ allows.
+          let at = has_address code.address shows in
+          let c : Cpu Registers = record { registers = at.ready; bytes = s.bytes } in
+          let start = effective a s in
+          let x = Bits.ofNat 128 (load 16 start s.bytes) in
+          let y = Bits.ofNat 128 (load 16 (start + 16) s.bytes) in
+          let last = put_pair 30 31 x y at.ready in
+          (record { registers = last; bytes = s.bytes },
+            follows image readable writable
+              (line_path image readable writable s.bytes are_bytes at.line)
+              (rw at_end (
+                steps _ code.access
+                  (loads_pair image readable writable c are_bytes start at.is_there 30 31 allows)
+                  refl stays)),
+            λ is_at. record {
+              result = 0;
+              may_give = tt;
+              shows =
+                  shows_wide shows
+                    (record {
+                      own =
+                          rw (pair_first 30 31 x y at.ready omega omega refl,
+                              pair_second 30 31 x y at.ready omega)
+                            (pair_is start s.bytes);
+                      regs = at.same;
+                      vregs = λ n small.
+                          pair_kept 30 31 n x y at.ready omega omega (omega only small)
+                            (grind only small) (grind only small)
+                          ∙ ap (λ (v : Bits 5 → Bits 128). v (index n)) at.vregs;
+                      pstate = at.pstate;
+                    })
+                    is_at;
+              bytes = refl;
+            })
+
+  pub executes_store_wide :
+      AtPlace image a from (StorePair 30 31)
+      → to ≡ from + 4 + 4 + 4 + 4 + 4 + 4
+      → Executes image (StoreWide a) from to
+  executes_store_wide code at_end =
+      by_path (StoreWide a) aligned (omega at_end) low
+        λ readable writable q s shows are_bytes _ allows.
+          let at = has_address code.address shows in
+          let c : Cpu Registers = record { registers = at.ready; bytes = s.bytes } in
+          let start = effective a s in
+          let last = record at.ready { pc = advance at.ready.pc } in
+          let word = wide_of (at.ready.vregs (index 30)) (at.ready.vregs (index 31)) in
+          let is_word : word ≡ s.wide =
+            ap (λ (v : Bits 5 → Bits 128). wide_of (v (index 30)) (v (index 31))) at.vregs
+            ∙ shows.wide in
+          (record { registers = last; bytes = stored 32 start word s.bytes },
+            follows image readable writable
+              (line_path image readable writable s.bytes are_bytes at.line)
+              (rw at_end (
+                steps _ code.access
+                  (stores_pair image readable writable c are_bytes start at.is_there 30 31 allows)
+                  refl stays)),
+            λ is_at. record {
+              result = 0;
+              may_give = tt;
+              shows =
+                  let same : Same q last = record {
+                    regs = at.same;
+                    vregs = at.vregs;
+                    pstate = at.pstate;
+                  } in
+                  let all = shows_same shows same is_at in
+                  record {
+                    is_at = all.is_at;
+                    register = all.register;
+                    xmm = all.xmm;
+                    wide = all.wide;
+                    flags = all.flags;
+                  };
+              bytes = rw is_word refl;
+            })
+
+  pub record IsEqual : Type 0 where
+    pub loads : AtPlace image a from (LoadPair 28 29)
+    pub first : HasInstr image (from + 4 + 4 + 4 + 4 + 4 + 4) (SameHalves 30 30 28)
+    pub second : HasInstr image (from + 4 + 4 + 4 + 4 + 4 + 4 + 4) (SameHalves 31 31 29)
+    pub ends : to ≡ from + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4
+
+  pub executes_equal_wide : IsEqual → Executes image (EqualWide a) from to
+  executes_equal_wide code =
+      by_path (EqualWide a) aligned (omega code.ends) low
+        λ readable writable q s shows are_bytes _ allows.
+          let at = has_address code.loads.address shows in
+          let c : Cpu Registers = record { registers = at.ready; bytes = s.bytes } in
+          let start = effective a s in
+          let x = Bits.ofNat 128 (load 16 start s.bytes) in
+          let y = Bits.ofNat 128 (load 16 (start + 16) s.bytes) in
+          let q1 = put_pair 28 29 x y at.ready in
+          let q2 = put_vector 30 (ones_where_same (q1.vregs (index 30)) (q1.vregs (index 28))) q1 in
+          let last =
+            put_vector 31 (ones_where_same (q2.vregs (index 31)) (q2.vregs (index 29))) q2 in
+          let above : (n : ℕ) → n < 28 → last.vregs (index n) ≡ q.vregs (index n) = λ n small.
+            is_other 31 n _ q2 omega (omega only small) (grind only small)
+            ∙ is_other 30 n _ q1 omega (omega only small) (grind only small)
+            ∙ pair_kept 28 29 n x y at.ready omega omega (omega only small) (grind only small)
+                (grind only small)
+            ∙ ap (λ (v : Bits 5 → Bits 128). v (index n)) at.vregs in
+          let old = λ (n : ℕ). ap (λ (v : Bits 5 → Bits 128). v (index n)) at.vregs in
+          let q30 : q1.vregs (index 30) ≡ q.vregs (index 30) =
+            pair_kept 28 29 30 x y at.ready omega omega omega refl refl ∙ old 30 in
+          let q31 : q2.vregs (index 31) ≡ q.vregs (index 31) =
+            is_other 30 31 _ q1 omega omega refl
+            ∙ pair_kept 28 29 31 x y at.ready omega omega omega refl refl
+            ∙ old 31 in
+          let q28 : q1.vregs (index 28) ≡ x = pair_first 28 29 x y at.ready omega omega refl in
+          let q29 : q2.vregs (index 29) ≡ y =
+            is_other 30 29 _ q1 omega omega refl ∙ pair_second 28 29 x y at.ready omega in
+          let is_low : last.vregs (index 30) ≡ ones_where_same (q.vregs (index 30)) x =
+            is_other 31 30 _ q2 omega omega refl ∙ is_own 30 _ q1 omega ∙ rw (q30, q28) refl in
+          let is_high : last.vregs (index 31) ≡ ones_where_same (q.vregs (index 31)) y =
+            is_own 31 _ q2 omega ∙ rw (q31, q29) refl in
+          let is_all : low_half last + 2 ^ 128 * high_half last
+              ≡ same_quarters s.wide (load 32 start s.bytes) =
+            ap (λ (v : Bits 128). Bits.toNat v + 2 ^ 128 * high_half last) is_low
+            ∙ ap
+                (λ (v : Bits 128).
+                  Bits.toNat (ones_where_same (q.vregs (index 30)) x) + 2 ^ 128 * Bits.toNat v)
+                is_high
+            ∙ equal_is (q.vregs (index 30)) (q.vregs (index 31)) x y
+            ∙ ap (λ wide. same_quarters wide (wide_of x y)) shows.wide
+            ∙ ap (same_quarters s.wide) (pair_is start s.bytes) in
+          (record { registers = last; bytes = s.bytes },
+            follows image readable writable
+              (line_path image readable writable s.bytes are_bytes at.line)
+              (steps _ code.loads.access
+                (loads_pair image readable writable c are_bytes start at.is_there 28 29 allows) refl
+                (line_path image readable writable s.bytes are_bytes (
+                  rw code.ends (
+                    goes _ code.first (gives_same_halves 30 30 28 q1) refl
+                      (goes _ code.second (gives_same_halves 31 31 29 q2) refl ends))))),
+            λ is_at. record {
+              result = 0;
+              may_give = tt;
+              shows =
+                  shows_wide shows
+                    (record { own = is_all; regs = at.same; vregs = above; pstate = at.pstate })
+                    is_at;
+              bytes = refl;
+            })

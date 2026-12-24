@@ -32,7 +32,7 @@ mkdir -p "${WORK:=$(mktemp -d)}/src" && cd "$WORK"
 sed "s|: \"\\([.m]\\)|: \"$here/../\\1|; s|\"RattleReference\"|\"Build\"|
   s|\"mounts\": {|& \"RattleReference\": \"$here/..\", \"RattleStage0\": \"$own\",\
  \"RattleMini\": \"$backend/backend\", \"RattleMiniCode\": \"$backend/code\", \"RattleMiniProof\": \"$backend/proof\",\
- $([ $ISA = x64 ] || echo "\"A64Linux\": \"$here/../../compiler/backend/arm64/linux\",")\
+ $([ $ISA = x64 ] || echo "\"Rattle.a64_linux\": \"$here/../../build/mounts/a64_linux\",")\
  $(for it in link linux object; do printf '"Rattle.%s": "%s",' $it "$here/../../build/mounts/$it"; done)|" "$here/../antt-project.json" > antt-project.json
 touch src/Lib.antt
 export imports=$here/imports

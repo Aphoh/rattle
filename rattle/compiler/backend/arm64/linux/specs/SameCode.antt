@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Of an image, only its code matters to the processor and to the kernel.
+
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{vmMetaUnit}
+use AArch64.Semantics.{fetchMem}
+use AArch64.State.{Running}
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.a64_chip.specs.Chip use a64_chip
+from Rattle.a64_chip.specs.Processor use
+    Fits, HasImage, MayRun, Registers, Step, brk_0, brk_1, fetched, grants_read, grants_write,
+    has_byte, has_bytes, is_code, is_request_at, lift, lower, perm, svc_0
+from Rattle.a64_chip.specs.Steps use Model
+from Rattle.a64_linux.specs.Kernel use service_at, service_of_call
+from Rattle.assembler.specs.Running use Abi, processor_of
+use Rattle.linux.specs.Lemmas.Services
+from Rattle.linux.specs.Lemmas.Services use has_settings
+from RattleBehavior.Behavior use overflowed, panicked
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleThreads.Kernel use Service, ends_process, sets_up
+from RattleThreads.Machine use code_bytes
+from RattleThreads.Start use HasSameCode
+use X86.Base.Bits
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (old new : Image) (same : code_bytes new ≡ code_bytes old) where
+  same_byte : (address byte : ℕ) → has_byte new address byte ≡ has_byte old address byte
+  same_byte address byte =
+      as_code new
+      ∙ ap (λ found. elim found [ some n ↦ eqb n byte | none ↦ false ]) (λ i. same i address)
+      ∙ sym (as_code old)
+    where
+      as_code : (image : Image)
+          → has_byte image address byte
+            ≡ elim (code_bytes image address) [ some n ↦ eqb n byte | none ↦ false ]
+      as_code image = by_test (in_range image.code address) (λ is. rw is refl) λ is. rw is refl
+
+  same_bytes :
+      (address : ℕ) (bytes : List ℕ) → has_bytes new address bytes ≡ has_bytes old address bytes
+  same_bytes _ [] = refl
+  same_bytes address (first ∷ rest) =
+      λ i. same_byte address first i && same_bytes (address + 1) rest i
+
+  same_request : (address : ℕ) → is_request_at new address ≡ is_request_at old address
+  same_request address =
+      λ i. same_bytes address svc_0 i || (same_bytes address brk_1 i || same_bytes address brk_0 i)
+
+  same_place : (address : ℕ) → is_code new address ≡ is_code old address
+  same_place address = as_code new ∙ ap is_some (λ i. same i address) ∙ sym (as_code old)
+    where
+      as_code : (image : Image) → is_code image address ≡ is_some (code_bytes image address)
+      as_code image =
+          by_test (in_range image.code address) (λ is. rw is grind_qf) λ is. rw is grind_qf
+
+  still_has :
+      (rights : Rights) (cpu : Cpu Registers) → HasImage old rights cpu → HasImage new rights cpu
+  still_has rights cpu has address n found inside =
+      let is_there : code_bytes old address ≡ some n =
+        sym (λ i. same i address) ∙ rw inside found in
+      by_test (in_range old.code address) (λ is. has address n (rw is at is_there) is)
+        λ isn't. absurd (cc only (rw isn't at is_there))
+
+  same_perm : (rights : Rights) → perm new rights ≡ perm old rights
+  unfolding perm
+  same_perm rights = λ i n.
+      let x = same_place n i in
+      let w = grants_write rights n in
+      let r = w || x || grants_read rights n in
+      cond r (some (record { r = r; w = w; x = x }, tt)) none
+
+  mod _ (rights : Rights) (cpu : Cpu Registers) where
+    same_lift : (fails : List Bool) → lift new rights cpu fails ≡ lift old rights cpu fails
+    unfolding lift
+    same_lift fails = rw (same_perm rights) refl
+
+    same_fetched : fetched new rights cpu ≡ fetched old rights cpu
+    unfolding fetched
+    same_fetched =
+        ap (λ (s : Model). fetchMem {OsExt = Unit {0}} s.mem cpu.registers.pc) (same_lift [])
+
+    could_run : MayRun new rights cpu → MayRun old rights cpu
+    could_run may_run = (sym (same_request (Bits.toNat cpu.registers.pc)) ∙ may_run.0,
+        λ has.
+          let (i, found, plain, runs, fits) = may_run.1 (still_has rights cpu has) in
+          (i, sym same_fetched ∙ found, plain,
+            λ fails.
+              subst (λ s. (execInstPure i s).status ≡ Running) (same_lift fails) (runs fails),
+            subst (Fits rights i) (same_lift []) fits))
+
+    still_steps : (after : Cpu Registers) → Step old rights cpu after → Step new rights cpu after
+    unfolding lower
+    still_steps after (has, i, found, plain, fails, runs, same) = (still_has rights cpu has, i,
+        same_fetched ∙ found, plain, fails,
+        subst (λ s. (execInstPure i s).status ≡ Running) (sym (same_lift fails)) runs,
+        same ∙ ap (λ s. lower old rights cpu (execInstPure i s)) (sym (same_lift fails)))
+
+  pub has_same_code : (abi : Abi a64_chip) → HasSameCode (processor_of a64_chip abi) old new
+  has_same_code _ = record { bytes = same; may_run = could_run; step = still_steps }
+
+  same_first : (start : ℕ) (bytes : List ℕ)
+      → Services.has_code new start bytes ≡ Services.has_code old start bytes
+  same_first _ [] = refl
+  same_first start (first ∷ rest) = λ i. same_byte start first i && same_first (start + 1) rest i
+
+  same_settings : (service : Service) → has_settings new service ≡ has_settings old service
+  same_settings (sets_up settings) = same_first settings.start [ 1, 0, 0, 0, 0, 0, 0, 0 ]
+  same_settings _ = refl
+
+  pub same_services : service_at new ≡ service_at old
+  unfolding service_at
+  same_services = λ i registers.
+      let pc = Bits.toNat registers.pc in
+      cond (same_bytes pc svc_0 i)
+        (bind (service_of_call registers) λ service. only_if (same_settings service i) service)
+        (cond (same_bytes pc brk_1 i) (some (ends_process panicked))
+          (only_if (same_bytes pc brk_0 i) (ends_process overflowed)))

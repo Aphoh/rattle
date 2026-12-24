@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # check.sh: checks the proof that both processors share, and the theorem about executables for AArch64.
-# It needs `antt` on PATH, Bash 4 and GNU tools. It uses build/, as Bazel does not know these files yet.
+# It needs `antt` on PATH, Bash 4 and GNU tools. It uses build/ and not Bazel, as the proof of the small backend does.
 
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -32,7 +32,7 @@ check build/mounts/runtime_theory src/specs/Lemmas/Theorem.antt
 bootstrap/isa/a64/generate.sh
 # One log per check, in parallel: the float arithmetic, the chip, its Linux, and the end theorem of the small backend for each processor.
 pids=()
-for at in compiler/backend/arm64/floats:src compiler/backend/arm64/chip:src compiler/backend/arm64/linux:src/Executable.antt \
+for at in compiler/backend/arm64/floats:src build/mounts/a64_chip:src build/mounts/a64_linux:src \
   build/a64/proof:src/Meets.antt bootstrap/proof:src/Meets.antt; do
   check "${at%%:*}" "${at#*:}" &
   pids+=($!)

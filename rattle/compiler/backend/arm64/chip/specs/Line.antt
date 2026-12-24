@@ -1,0 +1,260 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code in a straight line that changes registers only, for any program at any address. An
+-- instruction of `Machine.antt` that is spelled so needs just the registers that the line leaves.
+
+use AArch64.Decode.{decode}
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{vmMetaUnit}
+use AArch64.State.{Running}
+use AArch64.Syntax.{Instr}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_chip.specs.Chip use Answers, a64_chip, index
+from Rattle.a64_chip.specs.Processor use MayRun, Registers, Step, is_request, lift
+from Rattle.a64_chip.specs.Steps use HasWord, Model, changes_registers, fetches, isn't_request, with
+from Rattle.assembler.specs.Encoding use number
+from Rattle.assembler.specs.Follows use Allows, IsDone, Moves, Shows, runs_on, settled
+from Rattle.assembler.specs.Instructions use Instruction, Register
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, MayGive, access_of, destination, execute, set_flags, set_register
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Proofs.Tests use eq_of_eqb, eqb_self
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{eqBits, if◌then◌else◌, ◌#◌, ◌==◌}
+use X86.Std.BitVec
+from native.Bool use eqb
+from std.Bool use Bool, cond, false
+from std.List use List
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- ## Registers
+
+pub number-lt : (r : Register) → number r < 16
+number-lt r = grind_qf
+
+pub isn't_zero : (target : ℕ) → target < 31 → (index target == 31 # 5) ≡ false
+unfolding BitVec.toNat BitVec.ofNat
+isn't_zero target small = grind only small
+
+pub same_index : (a b : ℕ) → a < 32 → b < 32 → (index a == index b) ≡ eqb a b
+unfolding BitVec.toNat BitVec.ofNat
+same_index a b left right = grind only (left, right)
+
+abbrev pub advance : Bits 64 → Bits 64
+advance pc = BitVec.add pc (4 # 64)
+
+-- After an instruction that gives one register this word.
+abbrev pub put : (target : ℕ) → Bits 64 → Registers → Registers
+put target word r = record r {
+  regs = λ i. if i == index target then word else r.regs i;
+  pc = advance r.pc;
+}
+
+pub read_put : (target n : ℕ) (word : Bits 64) (r : Registers)
+    → target < 32
+    → n < 32
+    → (put target word r).regs (index n) ≡ cond (eqb n target) word (r.regs (index n))
+read_put target n word r left right = rw (same_index n target right left) refl
+
+pub read_own : (target : ℕ) (word : Bits 64) (r : Registers)
+    → target < 32
+    → (put target word r).regs (index target) ≡ word
+read_own target word r small = read_put target target word r small small ∙ rw (eqb_self target) refl
+
+pub read_other : (target n : ℕ) (word : Bits 64) (r : Registers)
+    → target < 32
+    → n < 32
+    → eqb n target ≡ false
+    → (put target word r).regs (index n) ≡ r.regs (index n)
+read_other target n word r left right differs =
+    read_put target n word r left right ∙ rw differs refl
+
+-- ## Lines of code
+
+-- This word of code is this instruction.
+pub record HasInstr (image : Image) (pc : ℕ) (i : Instr) : Type 0 where
+  pub word : ℕ
+  pub is_small : word < 2 ^ 32
+  pub has_word : HasWord image pc word
+  pub decodes : decode (Bits.ofNat 32 word) ≡ some i
+
+-- The instruction takes the model from these registers to those, whatever else the model has.
+abbrev pub Gives : Instr → (before after : Registers) → Type 0
+Gives i before after =
+    (is_request i ≡ false)
+    × ((s : Model) → s.status ≡ Running → execInstPure i (with before s) ≡ with after s)
+
+pub data Line (image : Image) : (from to : ℕ) (before after : Registers) → Type 0 where
+  ends : {at : ℕ} {r : Registers} → Line image at at r r
+  goes : {from to : ℕ} {r next last : Registers} (i : Instr)
+      → HasInstr image from i
+      → Gives i r next
+      → next.pc ≡ advance r.pc
+      → Line image (from + 4) to next last
+      → Line image from to r last
+
+pub joins : {image : Image} {from middle to : ℕ} {r next last : Registers}
+    → Line image from middle r next
+    → Line image middle to next last
+    → Line image from to r last
+joins ends rest = rest
+joins (goes i has gives moves line) rest = goes i has gives moves (joins line rest)
+
+grows : {image : Image} {from to : ℕ} {r last : Registers} → Line image from to r last → from ≤ to
+grows ends = omega
+grows (goes _ _ _ _ line) = omega (grows line)
+
+pub advances : (pc : Bits 64) (from : ℕ)
+    → Bits.toNat pc ≡ from
+    → from + 4 < 2 ^ 47
+    → Bits.toNat (advance pc) ≡ from + 4
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+advances pc from is_at low = omega only (is_at, low)
+
+mod _ {image : Image} (readable writable : (address : ℕ) → Bool) (bytes : ℕ → ℕ)
+    (are_bytes : (address : ℕ) → bytes address < 256) where
+  abbrev cpu : Registers → Cpu Registers
+  cpu registers = record { registers = registers; bytes = bytes }
+
+  is_running : (r : Registers) (fails : List Bool)
+      → (lift image (plain readable writable) (cpu r) fails).status ≡ Running
+  unfolding lift
+  is_running r fails = refl
+
+  one : (i : Instr) (from : ℕ) (r next : Registers)
+      → Bits.toNat r.pc ≡ from
+      → from % 4 ≡ 0
+      → from + 4 < 2 ^ 47
+      → HasInstr image from i
+      → Gives i r next
+      → MayRun image (plain readable writable) (cpu r)
+        × ((after : Cpu Registers)
+            → Step image (plain readable writable) (cpu r) after
+            → after ≡ cpu next)
+  unfolding lift
+  one i from r next is_at aligned low has gives =
+      changes_registers next are_bytes
+        (isn't_request image is_at has.has_word has.is_small has.decodes gives.0)
+        (λ true_to.
+          fetches image _ (cpu r) is_at (omega only low) has.has_word true_to aligned has.is_small
+            has.decodes)
+        gives.0
+        λ _ fails. gives.1 (lift image (plain readable writable) (cpu r) fails) (is_running r fails)
+
+  pub runs_line : {Then : Cpu Registers → Type 0} {from to : ℕ} {r last : Registers}
+      → Line image from to r last
+      → Bits.toNat r.pc ≡ from
+      → from % 4 ≡ 0
+      → to < 2 ^ 47
+      → (Bits.toNat last.pc ≡ to → Moves a64_chip image (plain readable writable) Then (cpu last))
+      → Moves a64_chip image (plain readable writable) Then (cpu r)
+  runs_line ends is_at _ _ rest = rest is_at
+  runs_line {Then} {from} {to} {r} (goes {next = next} i has gives moves line) is_at aligned low
+        rest =
+      let fits : from + 4 < 2 ^ 47 = omega only (grows line, low) in
+      let step = one i from r next is_at aligned fits has gives in
+      runs_on step.0 λ after went.
+        subst⁻¹ (Moves a64_chip image (plain readable writable) Then) (step.1 after went) (
+          runs_line line (ap Bits.toNat moves ∙ advances r.pc from is_at fits) (omega only aligned)
+            low rest)
+
+  -- The first step of a line apart from the rest, as `Follows.executes` has it.
+  pub starts : {Then : Cpu Registers → Type 0} {from to : ℕ} {r last : Registers}
+      → Line image from to r last
+      → Bits.toNat r.pc ≡ from
+      → from % 4 ≡ 0
+      → from < to
+      → to < 2 ^ 47
+      → (Bits.toNat last.pc ≡ to → Moves a64_chip image (plain readable writable) Then (cpu last))
+      → MayRun image (plain readable writable) (cpu r)
+        × ((after : Cpu Registers)
+            → Step image (plain readable writable) (cpu r) after
+            → Moves a64_chip image (plain readable writable) Then after)
+  starts ends _ _ room _ _ = absurd (omega room)
+  starts {Then} {from} {to} {r} (goes {next = next} i has gives moves line) is_at aligned room low
+        rest =
+      let fits : from + 4 < 2 ^ 47 = omega only (grows line, low) in
+      let step = one i from r next is_at aligned fits has gives in
+      (step.0,
+        λ after went.
+          subst⁻¹ (Moves a64_chip image (plain readable writable) Then) (step.1 after went) (
+            runs_line line (ap Bits.toNat moves ∙ advances r.pc from is_at fits)
+              (omega only aligned) low rest))
+
+-- ## An instruction of `Machine.antt`
+
+-- `Follows.executes` for the code between two addresses.
+abbrev pub Executes : Image → Instruction → (from to : ℕ) → Type 0
+Executes image i from to =
+    (readable writable : (address : ℕ) → Bool) (r : Registers) (s : Core)
+    → Shows a64_chip r from s
+    → ((address : ℕ) → s.bytes address < 256)
+    → CanExecute i to s
+    → Allows (plain readable writable) (access_of i s)
+    → MayRun image (plain readable writable) (record { registers = r; bytes = s.bytes })
+      × ((after : Cpu Registers)
+          → Step image (plain readable writable) (record { registers = r; bytes = s.bytes }) after
+          → Moves a64_chip image (plain readable writable) (IsDone a64_chip i to s) after)
+
+-- What an instruction has to leave, when it neither jumps nor writes memory.
+pub record Leaves (i : Instruction) (to : ℕ) (s : Core) (last : Registers) : Type 0 where
+  pub result : ℕ
+  pub may_give : MayGive i s result
+  pub shows :
+      Bits.toNat last.pc ≡ to → Shows a64_chip last (destination i to s) (execute i to result s)
+  pub same_bytes : s.bytes ≡ (execute i to result s).bytes
+
+-- A line of at least one instruction does as `Machine.antt` says, if it leaves the right registers.
+pub executes_line : {image : Image} {from to : ℕ} (i : Instruction)
+    → from % 4 ≡ 0
+    → from < to
+    → to < 2 ^ 47
+    → ((r : Registers) (s : Core)
+        → Shows a64_chip r from s
+        → CanExecute i to s
+        → (last : Registers) × Line image from to r last × Leaves i to s last)
+    → Executes image i from to
+executes_line {image} {from} {to} i aligned room low leaves readable writable r s shows are_bytes
+      can _ =
+    let (last, line, left) = leaves r s shows can in
+    starts readable writable s.bytes are_bytes line shows.is_at aligned room low λ is_at.
+      settled (record {
+        result = left.result;
+        may_give = left.may_give;
+        shows = left.shows is_at;
+        bytes = left.same_bytes;
+      })
+
+-- ## Lines that give one register a word
+
+-- The line may also change the scratch registers x16 and x17.
+pub record Sets (target word : ℕ) (r last : Registers) : Type 0 where
+  pub own : Bits.toNat (last.regs (index target)) ≡ word
+  pub others : (n : ℕ) → n < 16 → eqb n target ≡ false → last.regs (index n) ≡ r.regs (index n)
+  pub vregs : last.vregs ≡ r.vregs
+
+pub shows_set :
+    (target : Register) (word : ℕ) (flags : Flags) {from to : ℕ} {r last : Registers} {s : Core}
+    → Shows a64_chip r from s
+    → Sets (number target) word r last
+    → Answers last.pstate flags
+    → Bits.toNat last.pc ≡ to
+    → Shows a64_chip last to (set_flags flags (set_register target word s))
+shows_set target word flags {r = r} {last = last} {s = s} shows sets answers is_at = record {
+  is_at = is_at;
+  register = fun_ext λ other.
+      by_test (eqb (number other) (number target))
+        (λ same.
+          let is_it : number other ≡ number target =
+            eq_of_eqb (number other) (number target) same in
+          rw (is_it, eqb_self (number target)) sets.own)
+        λ differs. rw differs (
+          ap Bits.toNat (sets.others (number other) (number-lt other) differs)
+          ∙ ap (λ register. register other) shows.register);
+  xmm = rw sets.vregs shows.xmm;
+  wide = rw sets.vregs shows.wide;
+  flags = answers;
+}

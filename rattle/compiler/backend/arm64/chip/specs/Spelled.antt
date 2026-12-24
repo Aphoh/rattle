@@ -1,0 +1,309 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the rows of an instruction to what its proof asks of the code.
+
+use AArch64.Syntax.{ADDS, AddrMode, Instr, SUBS, UXTX, gpr, xzr}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.a64_chip.specs.Access use Addressed, LoadFrom, StoreTo, far, near
+from Rattle.a64_chip.specs.Alu use AluCode, IsAlu, IsProved, add, and, cmp, or, sub
+from Rattle.a64_chip.specs.Arithmetic use Adding, Bitwise
+from Rattle.a64_chip.specs.Chip use index
+from Rattle.a64_chip.specs.Computing use Two
+from Rattle.a64_chip.specs.Line use HasInstr, number-lt
+from Rattle.a64_chip.specs.Registers use IsSpelled, Single, WithWord, shifts
+from Rattle.a64_chip.specs.Rows use HasRows, first_rows, last_rows, room, room_joins
+from Rattle.a64_chip.specs.Shapes use
+    Shape, has_instr, is_add, is_adds, is_ands, is_cmp, is_cmp_zero, is_cset, is_eor, is_load_index,
+    is_load_near, is_mov, is_movk_1, is_movk_2, is_movk_3, is_movz_0, is_mul, is_orr, is_sar,
+    is_shl, is_shr, is_store_index, is_store_near, is_subs, is_umulh, is_zero_cmp
+from Rattle.a64_chip.specs.Source use Sourced, constant, in_memory, in_register
+from Rattle.a64_chip.specs.Wide use IsWord
+use Rattle.assembler.specs.Arm64
+from Rattle.assembler.specs.Arm64 use Row, is_near, rows, source_register, sourced
+from Rattle.assembler.specs.Encoding use InRange, IsI32, SourceInRange, number
+from Rattle.assembler.specs.Instructions use
+    AboveOrEqual, Adc, Add, Address, Alu, AluOp, And, Bits16, Bits32, Bits64, Bits8, Cmp, Condition,
+    Cqo, Imm, Imul, Instruction, Lea, LeaWide, Mem, Mov, MovAbs, Mul, Or, Reg, Register, Sar, Sbb,
+    Shift, ShiftImm, ShiftOp, Shl, Shr, Source, Sub, Width, Xor
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Machine use byte_count, immediate_word
+from RattleFunction.Processor use Image
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+use X86.Base.Bits
+from native.Bool use eqb, ltb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+small : (x : Register) → number x < 31
+small x = omega (number-lt x)
+
+pub immediate_fits : (n : ℤ) → IsI32 n → immediate_word n < 2 ^ 64
+immediate_fits n fits = grind_qf (n, fits)
+
+-- The instructions whose code does not depend on more than their own fields.
+pub data Easy : Instruction → Type 0 where
+  mov : (r x : Register) → Easy (Mov r (Reg x))
+  mov_imm : (r : Register) (n : ℤ) → Easy (Mov r (Imm n))
+  mov_abs : (r : Register) (n : ℕ) → Easy (MovAbs r n)
+  lea : (r : Register) (a : Address) → Easy (Lea r a)
+  lea_wide : (r : Register) (n : ℕ) → Easy (LeaWide r n)
+  mul : (r : Register) → Easy (Mul r)
+  cqo : Easy Cqo
+  shift : (op : ShiftOp) (r : Register) → Easy (Shift op r)
+  shift_imm : (op : ShiftOp) (r : Register) (count : ℕ) → Easy (ShiftImm op r count)
+
+mod _ {image : Image} where
+  pub constant_is : (target n : ℕ) {from : ℕ}
+      → target < 31
+      → HasRows image from (Arm64.constant target n)
+      → IsWord image target n from
+  constant_is target n low has = record {
+    first = has_instr has.0 (is_movz_0 target n low);
+    second = has_instr has.1.0 (is_movk_1 target n low);
+    third = has_instr has.1.1.0 (is_movk_2 target n low);
+    last = has_instr has.1.1.1.0 (is_movk_3 target n low);
+  }
+
+  -- ## Addresses
+
+  pub record Reached (a : Address) (from to : ℕ) (Access : ℕ → AddrMode → Type 0) : Type 0 where
+    pub middle : ℕ
+    pub mode : AddrMode
+    pub addressed : Addressed image a from middle mode
+    pub access : Access middle mode
+    pub ends : to ≡ middle + 4
+
+  reaches :
+      (w : Width) (a : Address) {from : ℕ} (loads register : ℕ) (Access : ℕ → AddrMode → Type 0)
+      → IsI32 a.offset
+      → ((at count : ℕ)
+          → count < 2 ^ 12
+          → HasRows image at (Arm64.at_near loads w register (number a.base) count ∷ [])
+          → Access at (
+              AddrMode.Offset (gpr (index (number a.base))) (Bits.ofNat 64 (count * byte_count w))))
+      → ((at : ℕ)
+          → HasRows image at (Arm64.at_index loads w register (number a.base) 16 ∷ [])
+          → Access at (AddrMode.RegOffset (gpr (index (number a.base))) (gpr (index 16)) UXTX 0))
+      → HasRows image from (Arm64.accesses loads w a register)
+      → Reached a from (from + room (Arm64.accesses loads w a register)) Access
+  reaches w a {from} loads register Access fits by_count by_index =
+      by_test (is_near w offset)
+        (λ is has.
+          let has_near = subst (HasRows image from) (ap (λ it. cond it one all) is) has in
+          let whole : offset / byte_count w * byte_count w ≡ offset = counts w offset is in
+          record {
+            middle = from;
+            mode =
+                AddrMode.Offset (gpr (index (number a.base)))
+                  (Bits.ofNat 64 (offset / byte_count w * byte_count w));
+            addressed = near (offset / byte_count w * byte_count w) (sym whole);
+            access = by_count from (offset / byte_count w) (grind_qf only is) has_near;
+            ends = rw is refl;
+          })
+        λ isn't has.
+          let has_far : HasRows image from all =
+            subst (HasRows image from) (ap (λ it. cond it one all) isn't) has in
+          record {
+            middle = from + 4 + 4 + 4 + 4;
+            mode = AddrMode.RegOffset (gpr (index (number a.base))) (gpr (index 16)) UXTX 0;
+            addressed = far (immediate_fits a.offset fits) (
+                constant_is 16 offset omega (
+                  first_rows image (Arm64.constant 16 offset)
+                    (Arm64.at_index loads w register (number a.base) 16 ∷ []) has_far));
+            access = by_index (from + 4 + 4 + 4 + 4) has_far.1.1.1.1;
+            ends = rw isn't omega;
+          }
+    where
+      offset : ℕ
+      offset = immediate_word a.offset
+
+      one : List Row
+      one = Arm64.at_near loads w register (number a.base) (offset / byte_count w) ∷ []
+
+      all : List Row
+      all = Arm64.constant 16 offset ++ (Arm64.at_index loads w register (number a.base) 16 ∷ [])
+
+      counts : (w : Width) (n : ℕ) → is_near w n ≡ true → n / byte_count w * byte_count w ≡ n
+      counts Bits8 n is = grind_qf is
+      counts Bits16 n is = grind_qf is
+      counts Bits32 n is = grind_qf is
+      counts Bits64 n is = grind_qf is
+
+  pub load_is : (w : Width) (a : Address) (target : ℕ) {from : ℕ}
+      → target < 31
+      → IsI32 a.offset
+      → HasRows image from (Arm64.loads_word w a target)
+      → Reached a from
+          (from + room (Arm64.loads_word w a target))
+          λ at mode. HasInstr image at (LoadFrom w target mode)
+  load_is w a target low fits =
+      reaches w a 1 target (λ at mode. HasInstr image at (LoadFrom w target mode)) fits
+        (λ at count few has.
+          has_instr has.0 (is_load_near w target (number a.base) count low (small a.base) few))
+        λ at has.
+          has_instr has.0 (is_load_index w target (number a.base) 16 low (small a.base) omega)
+
+  pub store_is : (w : Width) (a : Address) (register : ℕ) {from : ℕ}
+      → register < 31
+      → IsI32 a.offset
+      → HasRows image from (Arm64.stores_word w a register)
+      → Reached a from
+          (from + room (Arm64.stores_word w a register))
+          λ at mode. HasInstr image at (StoreTo w register mode)
+  store_is w a register low fits =
+      reaches w a 0 register (λ at mode. HasInstr image at (StoreTo w register mode)) fits
+        (λ at count few has.
+          has_instr has.0 (is_store_near w register (number a.base) count low (small a.base) few))
+        λ at has.
+          has_instr has.0 (is_store_index w register (number a.base) 16 low (small a.base) omega)
+
+  -- ## Operands
+
+  pub source_is : (source : Source) {from : ℕ}
+      → SourceInRange source
+      → HasRows image from (sourced source)
+      → Sourced image from source (from + room (sourced source)) (source_register source)
+  source_is (Reg x) {from} _ _ =
+      subst (λ at. Sourced image from (Reg x) at (number x)) omega (in_register x)
+  source_is (Imm n) {from} fits has =
+      subst (λ at. Sourced image from (Imm n) at 16) omega
+        (constant n (immediate_fits n fits) (constant_is 16 (immediate_word n) omega has))
+  source_is (Mem a) {from} fits has =
+      let code = load_is Bits64 a 17 omega fits has in
+      subst (λ at. Sourced image from (Mem a) at 17) (sym code.ends)
+        (in_memory a code.addressed code.access)
+
+  -- ## Whole instructions
+
+  pub single_is : (i : Instr) {row : Row} {from : ℕ}
+      → HasRows image from (row ∷ [])
+      → Shape row i
+      → Single image i from (from + 4)
+  single_is i has is = record { only_one = has_instr has.0 is; ends = refl }
+
+  pub with_word_is : (n : ℕ) {i : Instr} {row : Row} {from : ℕ}
+      → HasRows image from (Arm64.constant 16 n ++ (row ∷ []))
+      → Shape row i
+      → WithWord image n i from (from + room (Arm64.constant 16 n ++ (row ∷ [])))
+  with_word_is n {row = row} has is = record {
+    word = constant_is 16 n omega (first_rows image (Arm64.constant 16 n) (row ∷ []) has);
+    next = has_instr has.1.1.1.1.0 is;
+    ends = omega;
+  }
+
+  shift_is : (op : ShiftOp) (t l r : ℕ)
+      → t < 31
+      → l < 31
+      → r < 31
+      → Shape (Arm64.shift op t l r) (Two (shifts op) t l r)
+  shift_is Shl = is_shl
+  shift_is Shr = is_shr
+  shift_is Sar = is_sar
+
+  -- What `Registers.antt` proves.
+  pub spelled : {i : Instruction} {from : ℕ}
+      → Easy i
+      → InRange i
+      → HasRows image from (rows i)
+      → IsSpelled image i from (from + room (rows i))
+  unfolding rows
+  spelled (mov r x) _ has = single_is _ has (is_mov (number r) (number x) (small r) (small x))
+  spelled (mov_imm r n) fits has =
+      (constant_is (number r) (immediate_word n) (small r) has, omega, immediate_fits n fits)
+  spelled (mov_abs r n) fits has = (constant_is (number r) n (small r) has, omega, fits)
+  spelled (lea r a) fits has =
+      (with_word_is (immediate_word a.offset) has
+          (is_add (number r) (number a.base) 16 (small r) (small a.base) omega),
+        immediate_fits a.offset fits)
+  spelled (lea_wide r n) _ has =
+      with_word_is (sign_extend 32 n) has
+        (is_add (number r) (number r) 16 (small r) (small r) omega)
+  spelled (mul r) _ has =
+      (record {
+        high = has_instr has.0 (is_umulh 16 0 (number r) omega omega (small r));
+        low = has_instr has.1.0 (is_mul 0 0 (number r) omega omega (small r));
+        moved = has_instr has.1.1.0 (is_mov 2 16 omega omega);
+      },
+        omega)
+  spelled cqo _ has = with_word_is 63 has (is_sar 2 0 16 omega omega omega)
+  spelled (shift op r) _ has =
+      single_is _ has (shift_is op (number r) (number r) 1 (small r) (small r) omega)
+  spelled (shift_imm op r count) _ has =
+      with_word_is (count % 64) has (shift_is op (number r) (number r) 16 (small r) (small r) omega)
+
+  computes_is : (op : AluOp) (r : Register) (right : ℕ) {at : ℕ}
+      → IsProved op
+      → right < 31
+      → HasRows image at (Arm64.operates op (number r) right)
+      → IsAlu image op (number r) right at (at + room (Arm64.operates op (number r) right))
+  computes_is Cmp r right cmp low has =
+      (has_instr has.0 (is_cmp (number r) right (small r) low), refl)
+  computes_is Sub r right sub low has =
+      (has_instr has.0 (is_subs (number r) (number r) right (small r) (small r) low), refl)
+  computes_is And r right and low has =
+      (has_instr has.0 (is_ands (number r) (number r) right (small r) (small r) low), refl)
+  computes_is Or r right or low has =
+      (has_instr has.0 (is_orr (number r) (number r) right (small r) (small r) low),
+        has_instr has.1.0 (is_cmp_zero (number r) (small r)), omega)
+  computes_is Add r right add low has =
+      (has_instr has.0 (is_adds (number r) (number r) right (small r) (small r) low),
+        has_instr has.1.0 (is_cset AboveOrEqual 16 omega),
+        has_instr has.1.1.0 (is_zero_cmp 16 omega), omega)
+  computes_is Adc _ _ proved _ _ = elim proved [ ]
+  computes_is Sbb _ _ proved _ _ = elim proved [ ]
+  computes_is Xor _ _ proved _ _ = elim proved [ ]
+
+  pub source_low : (source : Source) → source_register source < 31
+  source_low (Reg x) = small x
+  source_low (Imm _) = omega
+  source_low (Mem _) = omega
+
+  -- An operand, and then the rest.
+  pub after_source : (source : Source) (own : List Row) {from : ℕ}
+      → SourceInRange source
+      → HasRows image from (sourced source ++ own)
+      → Sourced image from source (from + room (sourced source)) (source_register source)
+        × HasRows image (from + room (sourced source)) own
+        × (from + room (sourced source ++ own) ≡ from + room (sourced source) + room own)
+  after_source source own fits has =
+      (source_is source fits (first_rows image (sourced source) own has),
+        last_rows image (sourced source) own has, omega (room_joins image (sourced source) own))
+
+  pub alu_is : (op : AluOp) (r : Register) (source : Source) {from : ℕ}
+      → IsProved op
+      → SourceInRange source
+      → HasRows image from (sourced source ++ Arm64.operates op (number r) (source_register source))
+      → AluCode image op
+          (number r)
+          source from
+          (from + room (sourced source ++ Arm64.operates op (number r) (source_register source)))
+  alu_is op r source {from} proved fits has =
+      let own = Arm64.operates op (number r) (source_register source) in
+      let (is_source, is_own, same) = after_source source own fits has in
+      record {
+        middle = from + room (sourced source);
+        register = source_register source;
+        sourced = is_source;
+        computes =
+            subst
+              (IsAlu image op (number r) (source_register source) (from + room (sourced source)))
+              (sym same)
+              (computes_is op r (source_register source) proved (source_low source) is_own);
+      }
+
+  pub plain_rows : (op : AluOp) (r : Register) (source : Source)
+      → IsProved op
+      → rows (Alu op r source)
+        ≡ sourced source ++ Arm64.operates op (number r) (source_register source)
+  unfolding rows
+  plain_rows Cmp r source cmp = refl
+  plain_rows Add r source add = refl
+  plain_rows Sub r source sub = refl
+  plain_rows And r source and = refl
+  plain_rows Or r source or = refl
+  plain_rows Adc _ _ proved = elim proved [ ]
+  plain_rows Sbb _ _ proved = elim proved [ ]
+  plain_rows Xor _ _ proved = elim proved [ ]

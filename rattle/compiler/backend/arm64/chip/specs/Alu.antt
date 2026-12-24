@@ -1,0 +1,356 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arithmetic of `Machine.antt` that sets the flags, and `Cmov`, which reads them. The other operand
+-- comes from `Source.antt`.
+
+use AArch64.Eval.{logicalRaw}
+use AArch64.Ops.{AddWithCarry64, PState}
+use AArch64.Syntax.{ADDS, ANDS, ORR, SUBS, gpr, xzr}
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.a64_chip.specs.Arithmetic use
+    Adding, Bitwise, CarrySet, Choose, compares, flagged, gives_adds, gives_and, gives_carry,
+    gives_choice, gives_compare, gives_compare_to_zero, gives_or, gives_subs, gives_zero_compare
+from Rattle.a64_chip.specs.Chip use Answers, a64_chip, holds, index
+from Rattle.a64_chip.specs.Flags use
+    answers_borrow, answers_carried, answers_compared, answers_zero, carries, is_added, is_carry,
+    is_subtracted, is_zero, minus
+from Rattle.a64_chip.specs.Line use
+    Executes, HasInstr, Sets, ends, goes, number-lt, put, read_other, read_own, shows_set
+from Rattle.a64_chip.specs.Path use Path, by_path, line_path
+from Rattle.a64_chip.specs.Processor use Registers
+from Rattle.a64_chip.specs.Source use Ready, Sourced, after, reads, ready, small
+from Rattle.assembler.specs.Encoding use number
+from Rattle.assembler.specs.Follows use Allows, Shows
+from Rattle.assembler.specs.Instructions use
+    Add, Alu, AluOp, And, Cmov, Cmp, Condition, Instruction, Or, Register, Source, Sub
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, MayGive, access_of, carried, destination, exchanged, execute, negate,
+    set_flags, set_register, source_word, test, wrap
+from RattleFunction.Processor use Image, plain
+from RattleLemmas.Proofs.Bits.Masks use bit_and-lt-two-pow
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{eqBits, ◌#◌, ◌==◌}
+use X86.Std.BitVec
+from native.Bits use bit_or-lt-two-pow
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+-- ## How they are spelled
+
+-- With the other operand in `right`. AArch64's carry after an addition is x86-64's, and the rest of
+-- the proof wants the opposite, so an addition turns it around through x16.
+abbrev pub IsAlu : Image → AluOp → (target right from to : ℕ) → Type 0
+IsAlu image Cmp target right from to =
+    HasInstr image from (Adding SUBS xzr (gpr (index target)) (gpr (index right))) × (to ≡ from + 4)
+IsAlu image Sub target right from to =
+    HasInstr image from (Adding SUBS (gpr (index target)) (gpr (index target)) (gpr (index right)))
+    × (to ≡ from + 4)
+IsAlu image Add target right from to =
+    HasInstr image from (Adding ADDS (gpr (index target)) (gpr (index target)) (gpr (index right)))
+    × HasInstr image (from + 4) (CarrySet 16)
+    × HasInstr image (from + 4 + 4) (Adding SUBS xzr xzr (gpr (index 16)))
+    × (to ≡ from + 4 + 4 + 4)
+IsAlu image And target right from to =
+    HasInstr image from (Bitwise ANDS target target right) × (to ≡ from + 4)
+IsAlu image Or target right from to =
+    HasInstr image from (Bitwise ORR target target right)
+    × HasInstr image (from + 4) (Adding SUBS xzr (gpr (index target)) xzr)
+    × (to ≡ from + 4 + 4)
+IsAlu _ _ _ _ _ _ = ⊥
+
+pub record AluCode (image : Image) (op : AluOp) (target : ℕ) (source : Source) (from to : ℕ)
+    : Type 0 where
+  pub middle : ℕ
+  pub register : ℕ
+  pub sourced : Sourced image from source middle register
+  pub computes : IsAlu image op target register middle to
+
+is_and : (x y : Bits 64) → Bits.toNat (logicalRaw ANDS x y) ≡ bit_and (Bits.toNat x) (Bits.toNat y)
+unfolding logicalRaw BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+is_and x y =
+    omega
+      (bit_and-lt-two-pow 64 (Bits.toNat x) (Bits.toNat y) (BitVec.toNat_lt x) (BitVec.toNat_lt y))
+
+is_or : (x y : Bits 64) → Bits.toNat (logicalRaw ORR x y) ≡ bit_or (Bits.toNat x) (Bits.toNat y)
+unfolding logicalRaw BitVec.◌|||◌ BitVec.toNat BitVec.ofNat
+is_or x y =
+    omega
+      (bit_or-lt-two-pow 64 (Bits.toNat x) (Bits.toNat y) (BitVec.toNat_lt x) (BitVec.toNat_lt y))
+
+pub is_word_zero : (x : Bits 64) → (x == 0 # 64) ≡ eqb (Bits.toNat x) 0
+unfolding BitVec.toNat BitVec.ofNat
+is_word_zero x = grind
+
+is_nothing : (x : Bits 64) → (minus x (0 # 64)).1.z ≡ eqb (Bits.toNat x) 0
+unfolding BitVec.toNat BitVec.ofNat
+is_nothing x = is_zero x (0 # 64)
+
+pub is_nonzero : (x : Bits 64) → (minus (0 # 64) x).1.c ≡ leb (Bits.toNat x) 0
+unfolding BitVec.toNat BitVec.ofNat
+is_nonzero x = is_carry (0 # 64) x
+
+pub is_opposite : (carry : Bool)
+    → leb (Bits.toNat (cond (not carry) (0 # 64) (BitVec.add (0 # 64) (1 # 64)))) 0 ≡ not carry
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+is_opposite false = refl
+is_opposite true = refl
+
+is_chosen : (test : Bool) (x y : Bits 64)
+    → Bits.toNat (cond test x y) ≡ cond test (Bits.toNat x) (Bits.toNat y)
+is_chosen false x y = refl
+is_chosen true x y = refl
+
+pub read_own_word : (r : Register) (word : Bits 64) (q : Registers)
+    → Bits.toNat ((put (number r) word q).regs (index (number r))) ≡ Bits.toNat word
+read_own_word r word q = ap Bits.toNat (read_own (number r) word q (omega (number-lt r)))
+
+-- The register that gets the result, once the other operand is ready.
+pub owns :
+    {image : Image} {from : ℕ} {readable writable : (address : ℕ) → Bool} {middle right word : ℕ}
+    {r : Registers} {s : Core} (k : Register)
+    (now : Ready image readable writable from middle right word r s) (result : Bits 64)
+    (pstate : PState)
+    → Sets (number k) (Bits.toNat result) r (flagged pstate (put (number k) result now.now))
+owns k now result pstate = record {
+  own = ap Bits.toNat (read_own (number k) result now.now (omega (number-lt k)));
+  others = λ n low differs.
+      read_other (number k) n result now.now (omega (number-lt k)) (omega only low) differs
+      ∙ now.same.regs n low;
+  vregs = now.same.vregs;
+}
+
+mod _ {image : Image} {from to : ℕ} (aligned : from % 4 ≡ 0) (room : from < to)
+    (low : to < 2 ^ 47) where
+  -- An instruction that gives one register a word, and the flags.
+  pub gives : (i : Instruction) (target : Register) (word : Core → ℕ) (flags : Core → Flags)
+      → ((readable writable : (address : ℕ) → Bool) (r : Registers) (s : Core)
+          → Shows a64_chip r from s
+          → ((address : ℕ) → s.bytes address < 256)
+          → CanExecute i to s
+          → Allows (plain readable writable) (access_of i s)
+          → (last : Registers) × Path image readable writable from to
+              (record { registers = r; bytes = s.bytes })
+              (record { registers = last; bytes = s.bytes })
+            × Sets (number target) (word s) r last
+            × Answers last.pstate (flags s))
+      → ((s : Core) → execute i to 0 s ≡ set_flags (flags s) (set_register target (word s) s))
+      → ((s : Core) → MayGive i s 0 × (destination i to s ≡ to))
+      → Executes image i from to
+  gives i target word flags gets same plainly =
+      by_path i aligned room low λ readable writable r s shows are_bytes can allows.
+        let (last, path, sets, answers) = gets readable writable r s shows are_bytes can allows in
+        (record { registers = last; bytes = s.bytes }, path,
+          λ is_at. record {
+            result = 0;
+            may_give = (plainly s).0;
+            shows =
+                rw (same s, (plainly s).1)
+                  (shows_set target (word s) (flags s) shows sets answers is_at);
+            bytes = rw (same s) refl;
+          })
+
+  pub executes_cmp : (r : Register) (source : Source)
+      → AluCode image Cmp (number r) source from to
+      → Executes image (Alu Cmp r source) from to
+  executes_cmp r source code =
+      by_path (Alu Cmp r source) aligned room low λ _ _ q s shows are_bytes _ allows.
+        let now = ready code.sourced q s shows are_bytes allows in
+        let x = now.now.regs (index (number r)) in
+        let y = now.now.regs (index code.register) in
+        let last = compares (minus x y).1 now.now in
+        (record { registers = last; bytes = s.bytes },
+          after now are_bytes (
+            rw code.computes.1 (
+              goes _ code.computes.0
+                (gives_compare now.now (number r) code.register (small r) now.is_low) refl ends)),
+          λ is_at. record {
+            result = 0;
+            may_give = tt;
+            shows = record {
+              is_at = is_at;
+              register = fun_ext now.shown;
+              xmm = rw now.same.vregs shows.xmm;
+              wide = rw now.same.vregs shows.wide;
+              flags = rw (← now.shown r, ← now.has_word) (answers_compared x y);
+            };
+            bytes = refl;
+          })
+
+  pub executes_sub : (r : Register) (source : Source)
+      → AluCode image Sub (number r) source from to
+      → Executes image (Alu Sub r source) from to
+  executes_sub r source code =
+      gives (Alu Sub r source) r (λ s. wrap (s.register r + negate (source_word source s + 0)))
+        (λ s. carried (ltb (s.register r) (source_word source s + 0)))
+        (λ readable writable q s shows are_bytes _ allows.
+          let now = ready code.sourced q s shows are_bytes allows in
+          let x = now.now.regs (index (number r)) in
+          let y = now.now.regs (index code.register) in
+          (flagged (minus x y).1 (put (number r) (minus x y).0 now.now),
+            after now are_bytes (
+              rw code.computes.1 (
+                goes _ code.computes.0
+                  (gives_subs now.now (number r) (number r) code.register (small r) (small r)
+                    now.is_low)
+                  refl ends)),
+            rw (← now.shown r, ← now.has_word, ← is_subtracted x y)
+              (owns r now (minus x y).0 (minus x y).1),
+            rw (← now.shown r, ← now.has_word) (answers_borrow x y)))
+        (λ s. refl) λ s. (tt, refl)
+
+  pub executes_and : (r : Register) (source : Source)
+      → AluCode image And (number r) source from to
+      → Executes image (Alu And r source) from to
+  executes_and r source code =
+      gives (Alu And r source) r (λ s. bit_and (s.register r) (source_word source s))
+        (λ s. exchanged (eqb (bit_and (s.register r) (source_word source s)) 0))
+        (λ readable writable q s shows are_bytes _ allows.
+          let now = ready code.sourced q s shows are_bytes allows in
+          let x = now.now.regs (index (number r)) in
+          let y = now.now.regs (index code.register) in
+          let both = logicalRaw ANDS x y in
+          let pstate : PState = record {
+            n = Bits.msb both;
+            z = both == 0 # 64;
+            c = false;
+            v = false;
+          } in
+          (flagged pstate (put (number r) both now.now),
+            after now are_bytes (
+              rw code.computes.1 (
+                goes _ code.computes.0
+                  (gives_and now.now (number r) (number r) code.register (small r) (small r)
+                    now.is_low)
+                  refl ends)),
+            rw (← now.shown r, ← now.has_word, ← is_and x y) (owns r now both pstate),
+            rw (← now.shown r, ← now.has_word, ← is_and x y)
+              (answers_zero pstate _ (is_word_zero both))))
+        (λ s. refl) λ s. (tt, refl)
+
+  pub executes_or : (r : Register) (source : Source)
+      → AluCode image Or (number r) source from to
+      → Executes image (Alu Or r source) from to
+  executes_or r source code =
+      gives (Alu Or r source) r (λ s. bit_or (s.register r) (source_word source s))
+        (λ s. exchanged (eqb (bit_or (s.register r) (source_word source s)) 0))
+        (λ readable writable q s shows are_bytes _ allows.
+          let now = ready code.sourced q s shows are_bytes allows in
+          let x = now.now.regs (index (number r)) in
+          let y = now.now.regs (index code.register) in
+          let either = logicalRaw ORR x y in
+          let own = owns r now either q.pstate in
+          let then_ = put (number r) either now.now in
+          let is_own : then_.regs (index (number r)) ≡ either =
+            read_own (number r) either now.now (omega (number-lt r)) in
+          (compares (minus (then_.regs (index (number r))) (0 # 64)).1 then_,
+            after now are_bytes (
+              rw code.computes.2 (
+                goes _ code.computes.0
+                  (gives_or now.now (number r) (number r) code.register (small r) (small r)
+                    now.is_low)
+                  refl
+                  (goes _ code.computes.1 (gives_compare_to_zero then_ (number r) (small r)) refl
+                    ends))),
+            rw (← now.shown r, ← now.has_word, ← is_or x y)
+              (record { own = own.own; others = own.others; vregs = own.vregs }),
+            rw (← now.shown r, ← now.has_word, ← is_or x y)
+              (answers_zero _ _ (
+                is_nothing (then_.regs (index (number r)))
+                ∙ ap (λ (w : Bits 64). eqb (Bits.toNat w) 0) is_own))))
+        (λ s. refl) λ s. (tt, refl)
+
+  pub executes_add : (r : Register) (source : Source)
+      → AluCode image Add (number r) source from to
+      → Executes image (Alu Add r source) from to
+  executes_add r source code =
+      gives (Alu Add r source) r (λ s. wrap (s.register r + source_word source s + 0))
+        (λ s. carried (leb (2 ^ 64) (s.register r + source_word source s + 0)))
+        (λ readable writable q s shows are_bytes _ allows.
+          let now = ready code.sourced q s shows are_bytes allows in
+          let x = now.now.regs (index (number r)) in
+          let y = now.now.regs (index code.register) in
+          let total = AddWithCarry64 x y false in
+          let one = flagged total.1 (put (number r) total.0 now.now) in
+          let turned = cond (not total.1.c) (0 # 64) (BitVec.add (0 # 64) (1 # 64)) in
+          let two = put 16 turned one in
+          let is_turned : two.regs (index 16) ≡ turned = read_own 16 turned one omega in
+          let own = owns r now total.0 total.1 in
+          (compares (minus (0 # 64) (two.regs (index 16))).1 two,
+            after now are_bytes (
+              rw code.computes.3 (
+                goes _ code.computes.0
+                  (gives_adds now.now (number r) (number r) code.register (small r) (small r)
+                    now.is_low)
+                  refl
+                  (goes _ code.computes.1 (gives_carry one 16 omega) refl
+                    (goes _ code.computes.2 (gives_zero_compare two 16 omega) refl ends)))),
+            rw (← now.shown r, ← now.has_word, ← is_added x y)
+              (record {
+                own =
+                    ap Bits.toNat (
+                      read_other 16 (number r) turned one omega (omega (number-lt r))
+                        (grind (number-lt r)))
+                    ∙ own.own;
+                others = λ n small_n differs.
+                    read_other 16 n turned one omega (omega only small_n) (grind only small_n)
+                    ∙ own.others n small_n differs;
+                vregs = own.vregs;
+              }),
+            rw (← now.shown r, ← now.has_word)
+              (answers_carried _ _ (
+                is_nonzero (two.regs (index 16))
+                ∙ ap (λ (w : Bits 64). leb (Bits.toNat w) 0) is_turned
+                ∙ is_opposite total.1.c
+                ∙ ap not (carries x y)))))
+        (λ s. refl) λ s. (tt, refl)
+
+  pub executes_cmov : (c : Condition) (r x : Register)
+      → HasInstr image from (Choose c (number r) (number x) (number r)) × (to ≡ from + 4)
+      → Executes image (Cmov c r x) from to
+  executes_cmov c r x code =
+      gives (Cmov c r x) r (λ s. cond (test c s.flags) (s.register x) (s.register r)) (λ s. s.flags)
+        (λ readable writable q s shows are_bytes known _.
+          let chosen =
+            cond (holds c q.pstate) (q.regs (index (number x))) (q.regs (index (number r))) in
+          let same : Bits.toNat chosen ≡ cond (test c s.flags) (s.register x) (s.register r) =
+            rw
+              (is_chosen (holds c q.pstate) (q.regs (index (number x))) (q.regs (index (number r))),
+                shows.flags c known, reads shows x, reads shows r)
+              refl in
+          (put (number r) chosen q,
+            line_path image readable writable s.bytes are_bytes (
+              rw code.1 (
+                goes _ code.0
+                  (gives_choice q (number r) (number x) (number r) (small r) (small x) (small r) c)
+                  refl ends)),
+            rw (← same) (record {
+              own = read_own_word r chosen q;
+              others = λ n low differs.
+                  read_other (number r) n chosen q (omega (number-lt r)) (omega only low) differs;
+              vregs = refl;
+            }),
+            shows.flags))
+        (λ s. refl) λ s. (tt, refl)
+
+-- The operations that this file proves.
+pub data IsProved : AluOp → Type 0 where
+  cmp : IsProved Cmp
+  add : IsProved Add
+  sub : IsProved Sub
+  and : IsProved And
+  or : IsProved Or
+
+pub executes_alu : {image : Image} {from to : ℕ} {op : AluOp}
+    → from % 4 ≡ 0
+    → from < to
+    → to < 2 ^ 47
+    → IsProved op
+    → (r : Register) (source : Source) → AluCode image op (number r) source from to
+    → Executes image (Alu op r source) from to
+executes_alu aligned room low cmp = executes_cmp aligned room low
+executes_alu aligned room low add = executes_add aligned room low
+executes_alu aligned room low sub = executes_sub aligned room low
+executes_alu aligned room low and = executes_and aligned room low
+executes_alu aligned room low or = executes_or aligned room low
