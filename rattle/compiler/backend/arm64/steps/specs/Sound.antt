@@ -1,0 +1,491 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model does what `Machine.antt` says, one instruction at a time.
+
+use AArch64.Eval.{
+  AddSubOp-isSub, AddSubOp-setFlags, LogicalOp-setFlags, dataProc3Result, evalAddSub, evalAddSubAt,
+  evalLogical, execAddSubCarry, execAddSubImm, execAddSubShift, execBitfield, execCondSelect,
+  execDataProc1, execDataProc2, execDataProc3, execExtr, execInstPure, execLogicalShift,
+  execMoveWide, finishFlags, flagsIf, narrow, optionGetD, setPStateOpt,
+}
+use AArch64.Memory.{vmMetaUnit}
+use AArch64.Ops.{PState, PState-zero}
+use AArch64.State.{
+  CpuState, Running, advancePC, readReg, readReg32, readReg64, setPState, writeReg, writeReg64,
+  writeRegs, writeSp,
+}
+use AArch64.Syntax.{Reg-fromSPBits, Reg-fromZRBits}
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.a64.specs.Rows use Fits
+from Rattle.a64.types use
+    CarryOp, FieldOp, Inst, LogicOp, OneOp, PartOp, SelectOp, SumOp, Test, TwoOp
+from Rattle.a64_chip.specs.Chip use index
+from Rattle.a64_chip.specs.Line use Gives, advance, isn't_zero, same_index
+from Rattle.a64_chip.specs.Processor use Registers
+from Rattle.a64_chip.specs.Steps use Model, with
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Proofs.Tests use eq_of_eqb, eqb_self
+from Rattle.a64_steps.specs.Machine use A64, flagged, gives, high_half, joined, product, run
+from Rattle.a64_steps.specs.Shapes use instr_of, or_sp, z
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{eqBits, ◌#◌, ◌==◌}
+use X86.Std.BitVec
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The model's registers, by number
+
+pub record Stands (s : A64) (r : Registers) : Type 0 where
+  pub zero : s.r 31 ≡ 0 # 64
+  pub regs : (n : ℕ) → n < 31 → r.regs (index n) ≡ s.r n
+  pub vregs : (n : ℕ) → n < 32 → r.vregs (index n) ≡ s.v n
+  pub pstate : r.pstate ≡ s.p
+
+pub blank : Model
+blank = record {
+  regs = λ _. 0 # 64;
+  vregs = λ _. 0 # 128;
+  sp = 0 # 64;
+  pc = 0 # 64;
+  pstate = record { n = false; z = false; c = false; v = false };
+  mem = record { cells = λ _. none };
+  tpidrEl0 = 0 # 64;
+  fpsr = 0 # 32;
+  dit = false;
+  exclFails = [];
+  status = Running;
+  os = tt;
+}
+
+abbrev pub registers_of : Model → Registers
+registers_of s = record {
+  regs = s.regs;
+  vregs = s.vregs;
+  sp = s.sp;
+  pc = s.pc;
+  pstate = s.pstate;
+  tpidr = s.tpidrEl0;
+  fpsr = s.fpsr;
+  dit = s.dit;
+}
+
+abbrev pub after : Inst → Registers → Registers
+after it r = registers_of (execInstPure (instr_of it) (with r blank))
+
+mod _ {s : A64} {r : Registers} (stands : Stands s r) where
+  pub reads : (n : ℕ) → n < 32 → readReg64 (with r blank) (z n) ≡ s.r n
+  unfolding readReg64 BitVec.toNat BitVec.ofNat Reg-fromZRBits
+  reads n small = by_test (eqb n 31)
+      (λ same.
+        let is_it = eq_of_eqb n 31 same in
+        rw is_it (sym stands.zero))
+      λ other.
+        let low : n < 31 = grind only (small, other) in
+        rw (isn't_zero n low, isn't_zero n low) (stands.regs n low)
+
+  -- What stands after a register got this word.
+  pub leaves : (t : ℕ) (x y : Bits 64) (p : PState) (last : Registers)
+      → t < 32
+      → last.regs ≡ writeRegs r.regs (z t) x
+      → last.vregs ≡ r.vregs
+      → x ≡ y
+      → last.pstate ≡ p
+      → Stands (record (gives t y s) { p = p }) last
+  unfolding writeRegs BitVec.toNat BitVec.ofNat Reg-fromZRBits
+  leaves t x y p last small regs vregs same same_flags = record {
+    zero = by_test (eqb 31 t)
+        (λ is_it. rw (is_it, sym (eq_of_eqb 31 t is_it)) refl)
+        λ other. rw other stands.zero;
+    regs = λ n low. by_test (eqb t 31)
+        (λ is_it.
+          let is_zero = eq_of_eqb t 31 is_it in
+          let differs : eqb n 31 ≡ false = grind only low in
+          rw (regs, is_zero, differs) (stands.regs n low))
+        λ other.
+          let is_low : t < 31 = grind only (small, other) in
+          rw (regs, isn't_zero t is_low, isn't_zero t is_low, same_index n t (omega low) small, other,
+              same, stands.regs n low)
+            refl;
+    vregs = λ n low. rw vregs (stands.vregs n low);
+    pstate = same_flags;
+  }
+
+-- ## The instructions that use registers alone
+
+abbrev pub is_quiet : Inst → Bool
+is_quiet (Inst.Load _ _ _ _) = false
+is_quiet (Inst.Store _ _ _ _) = false
+is_quiet (Inst.Jump _) = false
+is_quiet (Inst.JumpIf _ _) = false
+is_quiet (Inst.JumpTo _) = false
+is_quiet Inst.Trap = false
+is_quiet _ = true
+
+-- Below 31, both names are of the same register.
+or_sp_is : (n : ℕ) → n < 31 → or_sp n ≡ z n
+unfolding Reg-fromSPBits Reg-fromZRBits
+or_sp_is n small = rw (isn't_zero n small) refl
+
+leaves_below : {s : A64} {r : Registers} (stands : Stands s r) (t : ℕ) (x y : Bits 64) (p : PState)
+    (last : Registers)
+    → t < 31
+    → last.regs ≡ writeRegs r.regs (or_sp t) x
+    → last.vregs ≡ r.vregs
+    → x ≡ y
+    → last.pstate ≡ p
+    → Stands (record (gives t y s) { p = p }) last
+leaves_below stands t x y p last small regs =
+    leaves stands t x y p last (omega only small) (rw (sym (or_sp_is t small)) regs)
+
+pub turns : (it : Inst) → is_quiet it ≡ true → (r : Registers) → Gives (instr_of it) r (after it r)
+unfolding after execInstPure execAddSubShift execAddSubImm execAddSubCarry execLogicalShift execMoveWide
+    execBitfield execExtr execCondSelect execDataProc1 execDataProc2 execDataProc3 dataProc3Result
+    finishFlags evalAddSub evalAddSubAt evalLogical setPStateOpt setPState flagsIf AddSubOp-isSub
+    AddSubOp-setFlags LogicalOp-setFlags optionGetD advancePC writeReg writeReg64 readReg readReg32
+    narrow product high_half joined readReg64
+turns (Inst.SumConstant false SumOp.Add t l value) _ r' = (refl, λ s _. refl)
+turns (Inst.SumConstant false SumOp.Adds t l value) _ r' = (refl, λ s _. refl)
+turns (Inst.SumConstant false SumOp.Sub t l value) _ r' = (refl, λ s _. refl)
+turns (Inst.SumConstant false SumOp.Subs t l value) _ r' = (refl, λ s _. refl)
+turns (Inst.SumConstant true SumOp.Add t l value) _ r' = (refl, λ s _. refl)
+turns (Inst.SumConstant true SumOp.Adds t l value) _ r' = (refl, λ s _. refl)
+turns (Inst.SumConstant true SumOp.Sub t l value) _ r' = (refl, λ s _. refl)
+turns (Inst.SumConstant true SumOp.Subs t l value) _ r' = (refl, λ s _. refl)
+turns (Inst.Sum false SumOp.Add t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Sum false SumOp.Adds t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Sum false SumOp.Sub t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Sum false SumOp.Subs t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Sum true SumOp.Add t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Sum true SumOp.Adds t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Sum true SumOp.Sub t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Sum true SumOp.Subs t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Carry false CarryOp.Adcs t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Carry false CarryOp.Sbcs t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Carry true CarryOp.Adcs t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Carry true CarryOp.Sbcs t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic false LogicOp.And t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic false LogicOp.Bic t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic false LogicOp.Orr t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic false LogicOp.Orn t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic false LogicOp.Eor t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic false LogicOp.Ands t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic true LogicOp.And t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic true LogicOp.Bic t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic true LogicOp.Orr t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic true LogicOp.Orn t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic true LogicOp.Eor t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Logic true LogicOp.Ands t l r by) _ r' = (refl, λ s _. refl)
+turns (Inst.Field false FieldOp.Signed t from first last) _ r' = (refl, λ s _. refl)
+turns (Inst.Field false FieldOp.Keeps t from first last) _ r' = (refl, λ s _. refl)
+turns (Inst.Field false FieldOp.Unsigned t from first last) _ r' = (refl, λ s _. refl)
+turns (Inst.Field true FieldOp.Signed t from first last) _ r' = (refl, λ s _. refl)
+turns (Inst.Field true FieldOp.Keeps t from first last) _ r' = (refl, λ s _. refl)
+turns (Inst.Field true FieldOp.Unsigned t from first last) _ r' = (refl, λ s _. refl)
+turns (Inst.Two false TwoOp.Udiv t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two false TwoOp.Sdiv t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two false TwoOp.Lsl t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two false TwoOp.Lsr t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two false TwoOp.Asr t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two false TwoOp.Ror t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two true TwoOp.Udiv t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two true TwoOp.Sdiv t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two true TwoOp.Lsl t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two true TwoOp.Lsr t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two true TwoOp.Asr t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Two true TwoOp.Ror t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.One false OneOp.Rbit t from) _ r' = (refl, λ s _. refl)
+turns (Inst.One false OneOp.Rev t from) _ r' = (refl, λ s _. refl)
+turns (Inst.One false OneOp.Clz t from) _ r' = (refl, λ s _. refl)
+turns (Inst.One true OneOp.Rbit t from) _ r' = (refl, λ s _. refl)
+turns (Inst.One true OneOp.Rev t from) _ r' = (refl, λ s _. refl)
+turns (Inst.One true OneOp.Clz t from) _ r' = (refl, λ s _. refl)
+turns (Inst.Joined false t high low from) _ r' = (refl, λ s _. refl)
+turns (Inst.Joined true t high low from) _ r' = (refl, λ s _. refl)
+turns (Inst.Part PartOp.Negated t at part) _ r' = (refl, λ s _. refl)
+turns (Inst.Part PartOp.Zeroed t at part) _ r' = (refl, λ s _. refl)
+turns (Inst.Part PartOp.Kept t at part) _ r' = (refl, λ s _. refl)
+turns (Inst.Product false false t l r sum) _ r' = (refl, λ s _. refl)
+turns (Inst.Product false true t l r sum) _ r' = (refl, λ s _. refl)
+turns (Inst.Product true false t l r sum) _ r' = (refl, λ s _. refl)
+turns (Inst.Product true true t l r sum) _ r' = (refl, λ s _. refl)
+turns (Inst.HighHalf false t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.HighHalf true t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Select false SelectOp.Same test t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Select false SelectOp.Next test t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Select false SelectOp.Negated test t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Select true SelectOp.Same test t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Select true SelectOp.Next test t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Select true SelectOp.Negated test t l r) _ r' = (refl, λ s _. refl)
+turns (Inst.Address t by) _ r' = (refl, λ s _. refl)
+turns _ quiet _ = absurd (grind_qf only quiet)
+
+pub stands_after : (it : Inst) → Fits it → is_quiet it ≡ true → {s : A64} {r : Registers}
+    → Stands s r → Stands (run it r.pc s) (after it r)
+unfolding after execInstPure execAddSubShift execAddSubImm execAddSubCarry execLogicalShift execMoveWide
+    execBitfield execExtr execCondSelect execDataProc1 execDataProc2 execDataProc3 dataProc3Result
+    finishFlags evalAddSub evalAddSubAt evalLogical setPStateOpt setPState flagsIf AddSubOp-isSub
+    AddSubOp-setFlags LogicalOp-setFlags optionGetD advancePC writeReg writeReg64 readReg readReg32
+    narrow product high_half joined
+stands_after (Inst.Sum false SumOp.Add t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Sum false SumOp.Add t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Sum false SumOp.Adds t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Sum false SumOp.Adds t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (rw (reads stands l m, reads stands r n) refl)
+stands_after (Inst.Sum false SumOp.Sub t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Sum false SumOp.Sub t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Sum false SumOp.Subs t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Sum false SumOp.Subs t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (rw (reads stands l m, reads stands r n) refl)
+stands_after (Inst.Sum true SumOp.Add t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Sum true SumOp.Add t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Sum true SumOp.Adds t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Sum true SumOp.Adds t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (rw (reads stands l m, reads stands r n) refl)
+stands_after (Inst.Sum true SumOp.Sub t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Sum true SumOp.Sub t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Sum true SumOp.Subs t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Sum true SumOp.Subs t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (rw (reads stands l m, reads stands r n) refl)
+stands_after (Inst.Carry false CarryOp.Adcs t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Carry false CarryOp.Adcs t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (rw (reads stands l m, reads stands r n, stands.pstate) refl)
+stands_after (Inst.Carry false CarryOp.Sbcs t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Carry false CarryOp.Sbcs t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (rw (reads stands l m, reads stands r n, stands.pstate) refl)
+stands_after (Inst.Carry true CarryOp.Adcs t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Carry true CarryOp.Adcs t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (rw (reads stands l m, reads stands r n, stands.pstate) refl)
+stands_after (Inst.Carry true CarryOp.Sbcs t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Carry true CarryOp.Sbcs t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (rw (reads stands l m, reads stands r n, stands.pstate) refl)
+stands_after (Inst.Logic false LogicOp.And t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic false LogicOp.And t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic false LogicOp.Bic t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic false LogicOp.Bic t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic false LogicOp.Orr t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic false LogicOp.Orr t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic false LogicOp.Orn t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic false LogicOp.Orn t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic false LogicOp.Eor t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic false LogicOp.Eor t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic false LogicOp.Ands t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic false LogicOp.Ands t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (rw (reads stands l m, reads stands r n) refl)
+stands_after (Inst.Logic true LogicOp.And t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic true LogicOp.And t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic true LogicOp.Bic t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic true LogicOp.Bic t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic true LogicOp.Orr t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic true LogicOp.Orr t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic true LogicOp.Orn t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic true LogicOp.Orn t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic true LogicOp.Eor t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic true LogicOp.Eor t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Logic true LogicOp.Ands t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Logic true LogicOp.Ands t l r by) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (rw (reads stands l m, reads stands r n) refl)
+stands_after (Inst.Field false FieldOp.Signed t from first last) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Field false FieldOp.Signed t from first last) r') k refl refl (rw (reads stands t k, reads stands from m) refl) (stands.pstate)
+stands_after (Inst.Field false FieldOp.Keeps t from first last) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Field false FieldOp.Keeps t from first last) r') k refl refl (rw (reads stands t k, reads stands from m) refl) (stands.pstate)
+stands_after (Inst.Field false FieldOp.Unsigned t from first last) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Field false FieldOp.Unsigned t from first last) r') k refl refl (rw (reads stands t k, reads stands from m) refl) (stands.pstate)
+stands_after (Inst.Field true FieldOp.Signed t from first last) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Field true FieldOp.Signed t from first last) r') k refl refl (rw (reads stands t k, reads stands from m) refl) (stands.pstate)
+stands_after (Inst.Field true FieldOp.Keeps t from first last) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Field true FieldOp.Keeps t from first last) r') k refl refl (rw (reads stands t k, reads stands from m) refl) (stands.pstate)
+stands_after (Inst.Field true FieldOp.Unsigned t from first last) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Field true FieldOp.Unsigned t from first last) r') k refl refl (rw (reads stands t k, reads stands from m) refl) (stands.pstate)
+stands_after (Inst.Two false TwoOp.Udiv t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two false TwoOp.Udiv t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two false TwoOp.Sdiv t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two false TwoOp.Sdiv t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two false TwoOp.Lsl t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two false TwoOp.Lsl t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two false TwoOp.Lsr t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two false TwoOp.Lsr t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two false TwoOp.Asr t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two false TwoOp.Asr t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two false TwoOp.Ror t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two false TwoOp.Ror t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two true TwoOp.Udiv t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two true TwoOp.Udiv t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two true TwoOp.Sdiv t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two true TwoOp.Sdiv t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two true TwoOp.Lsl t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two true TwoOp.Lsl t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two true TwoOp.Lsr t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two true TwoOp.Lsr t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two true TwoOp.Asr t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two true TwoOp.Asr t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Two true TwoOp.Ror t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two true TwoOp.Ror t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.One false OneOp.Rbit t from) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.One false OneOp.Rbit t from) r') k refl refl (rw (reads stands from m) refl) (stands.pstate)
+stands_after (Inst.One false OneOp.Rev t from) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.One false OneOp.Rev t from) r') k refl refl (rw (reads stands from m) refl) (stands.pstate)
+stands_after (Inst.One false OneOp.Clz t from) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.One false OneOp.Clz t from) r') k refl refl (rw (reads stands from m) refl) (stands.pstate)
+stands_after (Inst.One true OneOp.Rbit t from) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.One true OneOp.Rbit t from) r') k refl refl (rw (reads stands from m) refl) (stands.pstate)
+stands_after (Inst.One true OneOp.Rev t from) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.One true OneOp.Rev t from) r') k refl refl (rw (reads stands from m) refl) (stands.pstate)
+stands_after (Inst.One true OneOp.Clz t from) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.One true OneOp.Clz t from) r') k refl refl (rw (reads stands from m) refl) (stands.pstate)
+stands_after (Inst.Joined false t high low from) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Joined false t high low from) r') k refl refl (rw (reads stands high m, reads stands low n) refl) (stands.pstate)
+stands_after (Inst.Joined true t high low from) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Joined true t high low from) r') k refl refl (rw (reads stands high m, reads stands low n) refl) (stands.pstate)
+stands_after (Inst.Part PartOp.Negated t at part) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Part PartOp.Negated t at part) r') k refl refl (rw (reads stands t k) refl) (stands.pstate)
+stands_after (Inst.Part PartOp.Zeroed t at part) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Part PartOp.Zeroed t at part) r') k refl refl (rw (reads stands t k) refl) (stands.pstate)
+stands_after (Inst.Part PartOp.Kept t at part) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Part PartOp.Kept t at part) r') k refl refl (rw (reads stands t k) refl) (stands.pstate)
+stands_after (Inst.Product false false t l r sum) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Product false false t l r sum) r') k refl refl (rw (reads stands l m, reads stands r n, reads stands sum o) refl) (stands.pstate)
+stands_after (Inst.Product false true t l r sum) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Product false true t l r sum) r') k refl refl (rw (reads stands l m, reads stands r n, reads stands sum o) refl) (stands.pstate)
+stands_after (Inst.Product true false t l r sum) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Product true false t l r sum) r') k refl refl (rw (reads stands l m, reads stands r n, reads stands sum o) refl) (stands.pstate)
+stands_after (Inst.Product true true t l r sum) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Product true true t l r sum) r') k refl refl (rw (reads stands l m, reads stands r n, reads stands sum o) refl) (stands.pstate)
+stands_after (Inst.HighHalf false t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.HighHalf false t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.HighHalf true t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.HighHalf true t l r) r') k refl refl (rw (reads stands l m, reads stands r n) refl) (stands.pstate)
+stands_after (Inst.Select false SelectOp.Same test t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Select false SelectOp.Same test t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (stands.pstate)
+stands_after (Inst.Select false SelectOp.Next test t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Select false SelectOp.Next test t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (stands.pstate)
+stands_after (Inst.Select false SelectOp.Negated test t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Select false SelectOp.Negated test t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (stands.pstate)
+stands_after (Inst.Select true SelectOp.Same test t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Select true SelectOp.Same test t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (stands.pstate)
+stands_after (Inst.Select true SelectOp.Next test t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Select true SelectOp.Next test t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (stands.pstate)
+stands_after (Inst.Select true SelectOp.Negated test t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Select true SelectOp.Negated test t l r) r') k refl refl (rw (reads stands l m, reads stands r n, stands.pstate) refl) (stands.pstate)
+stands_after (Inst.Address t by) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Address t by) r') k refl refl (refl) (stands.pstate)
+stands_after (Inst.SumConstant false SumOp.Add t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves_below stands t _ _ _ (after (Inst.SumConstant false SumOp.Add t l value) r') k refl refl
+      (rw (or_sp_is l m, reads stands l (omega only m)) refl) (stands.pstate)
+stands_after (Inst.SumConstant false SumOp.Adds t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.SumConstant false SumOp.Adds t l value) r') k refl refl
+      (rw (or_sp_is l m, reads stands l (omega only m)) refl) (rw (or_sp_is l m, reads stands l (omega only m)) refl)
+stands_after (Inst.SumConstant false SumOp.Sub t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves_below stands t _ _ _ (after (Inst.SumConstant false SumOp.Sub t l value) r') k refl refl
+      (rw (or_sp_is l m, reads stands l (omega only m)) refl) (stands.pstate)
+stands_after (Inst.SumConstant false SumOp.Subs t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.SumConstant false SumOp.Subs t l value) r') k refl refl
+      (rw (or_sp_is l m, reads stands l (omega only m)) refl) (rw (or_sp_is l m, reads stands l (omega only m)) refl)
+stands_after (Inst.SumConstant true SumOp.Add t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves_below stands t _ _ _ (after (Inst.SumConstant true SumOp.Add t l value) r') k refl refl
+      (rw (or_sp_is l m, reads stands l (omega only m)) refl) (stands.pstate)
+stands_after (Inst.SumConstant true SumOp.Adds t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.SumConstant true SumOp.Adds t l value) r') k refl refl
+      (rw (or_sp_is l m, reads stands l (omega only m)) refl) (rw (or_sp_is l m, reads stands l (omega only m)) refl)
+stands_after (Inst.SumConstant true SumOp.Sub t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves_below stands t _ _ _ (after (Inst.SumConstant true SumOp.Sub t l value) r') k refl refl
+      (rw (or_sp_is l m, reads stands l (omega only m)) refl) (stands.pstate)
+stands_after (Inst.SumConstant true SumOp.Subs t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.SumConstant true SumOp.Subs t l value) r') k refl refl
+      (rw (or_sp_is l m, reads stands l (omega only m)) refl) (rw (or_sp_is l m, reads stands l (omega only m)) refl)
+stands_after _ _ quiet _ = absurd (grind_qf only quiet)
+
+pub moves : (it : Inst) → is_quiet it ≡ true → (r : Registers) → (after it r).pc ≡ advance r.pc
+unfolding after execInstPure execAddSubShift execAddSubImm execAddSubCarry execLogicalShift execMoveWide
+    execBitfield execExtr execCondSelect execDataProc1 execDataProc2 execDataProc3 dataProc3Result
+    finishFlags evalAddSub evalAddSubAt evalLogical setPStateOpt setPState flagsIf AddSubOp-isSub
+    AddSubOp-setFlags LogicalOp-setFlags optionGetD advancePC writeReg writeReg64 readReg readReg32
+    narrow product high_half joined
+moves (Inst.SumConstant false SumOp.Add t l value) _ r' = refl
+moves (Inst.SumConstant false SumOp.Adds t l value) _ r' = refl
+moves (Inst.SumConstant false SumOp.Sub t l value) _ r' = refl
+moves (Inst.SumConstant false SumOp.Subs t l value) _ r' = refl
+moves (Inst.SumConstant true SumOp.Add t l value) _ r' = refl
+moves (Inst.SumConstant true SumOp.Adds t l value) _ r' = refl
+moves (Inst.SumConstant true SumOp.Sub t l value) _ r' = refl
+moves (Inst.SumConstant true SumOp.Subs t l value) _ r' = refl
+moves (Inst.Sum false SumOp.Add t l r by) _ r' = refl
+moves (Inst.Sum false SumOp.Adds t l r by) _ r' = refl
+moves (Inst.Sum false SumOp.Sub t l r by) _ r' = refl
+moves (Inst.Sum false SumOp.Subs t l r by) _ r' = refl
+moves (Inst.Sum true SumOp.Add t l r by) _ r' = refl
+moves (Inst.Sum true SumOp.Adds t l r by) _ r' = refl
+moves (Inst.Sum true SumOp.Sub t l r by) _ r' = refl
+moves (Inst.Sum true SumOp.Subs t l r by) _ r' = refl
+moves (Inst.Carry false CarryOp.Adcs t l r) _ r' = refl
+moves (Inst.Carry false CarryOp.Sbcs t l r) _ r' = refl
+moves (Inst.Carry true CarryOp.Adcs t l r) _ r' = refl
+moves (Inst.Carry true CarryOp.Sbcs t l r) _ r' = refl
+moves (Inst.Logic false LogicOp.And t l r by) _ r' = refl
+moves (Inst.Logic false LogicOp.Bic t l r by) _ r' = refl
+moves (Inst.Logic false LogicOp.Orr t l r by) _ r' = refl
+moves (Inst.Logic false LogicOp.Orn t l r by) _ r' = refl
+moves (Inst.Logic false LogicOp.Eor t l r by) _ r' = refl
+moves (Inst.Logic false LogicOp.Ands t l r by) _ r' = refl
+moves (Inst.Logic true LogicOp.And t l r by) _ r' = refl
+moves (Inst.Logic true LogicOp.Bic t l r by) _ r' = refl
+moves (Inst.Logic true LogicOp.Orr t l r by) _ r' = refl
+moves (Inst.Logic true LogicOp.Orn t l r by) _ r' = refl
+moves (Inst.Logic true LogicOp.Eor t l r by) _ r' = refl
+moves (Inst.Logic true LogicOp.Ands t l r by) _ r' = refl
+moves (Inst.Field false FieldOp.Signed t from first last) _ r' = refl
+moves (Inst.Field false FieldOp.Keeps t from first last) _ r' = refl
+moves (Inst.Field false FieldOp.Unsigned t from first last) _ r' = refl
+moves (Inst.Field true FieldOp.Signed t from first last) _ r' = refl
+moves (Inst.Field true FieldOp.Keeps t from first last) _ r' = refl
+moves (Inst.Field true FieldOp.Unsigned t from first last) _ r' = refl
+moves (Inst.Two false TwoOp.Udiv t l r) _ r' = refl
+moves (Inst.Two false TwoOp.Sdiv t l r) _ r' = refl
+moves (Inst.Two false TwoOp.Lsl t l r) _ r' = refl
+moves (Inst.Two false TwoOp.Lsr t l r) _ r' = refl
+moves (Inst.Two false TwoOp.Asr t l r) _ r' = refl
+moves (Inst.Two false TwoOp.Ror t l r) _ r' = refl
+moves (Inst.Two true TwoOp.Udiv t l r) _ r' = refl
+moves (Inst.Two true TwoOp.Sdiv t l r) _ r' = refl
+moves (Inst.Two true TwoOp.Lsl t l r) _ r' = refl
+moves (Inst.Two true TwoOp.Lsr t l r) _ r' = refl
+moves (Inst.Two true TwoOp.Asr t l r) _ r' = refl
+moves (Inst.Two true TwoOp.Ror t l r) _ r' = refl
+moves (Inst.One false OneOp.Rbit t from) _ r' = refl
+moves (Inst.One false OneOp.Rev t from) _ r' = refl
+moves (Inst.One false OneOp.Clz t from) _ r' = refl
+moves (Inst.One true OneOp.Rbit t from) _ r' = refl
+moves (Inst.One true OneOp.Rev t from) _ r' = refl
+moves (Inst.One true OneOp.Clz t from) _ r' = refl
+moves (Inst.Joined false t high low from) _ r' = refl
+moves (Inst.Joined true t high low from) _ r' = refl
+moves (Inst.Part PartOp.Negated t at part) _ r' = refl
+moves (Inst.Part PartOp.Zeroed t at part) _ r' = refl
+moves (Inst.Part PartOp.Kept t at part) _ r' = refl
+moves (Inst.Product false false t l r sum) _ r' = refl
+moves (Inst.Product false true t l r sum) _ r' = refl
+moves (Inst.Product true false t l r sum) _ r' = refl
+moves (Inst.Product true true t l r sum) _ r' = refl
+moves (Inst.HighHalf false t l r) _ r' = refl
+moves (Inst.HighHalf true t l r) _ r' = refl
+moves (Inst.Select false SelectOp.Same test t l r) _ r' = refl
+moves (Inst.Select false SelectOp.Next test t l r) _ r' = refl
+moves (Inst.Select false SelectOp.Negated test t l r) _ r' = refl
+moves (Inst.Select true SelectOp.Same test t l r) _ r' = refl
+moves (Inst.Select true SelectOp.Next test t l r) _ r' = refl
+moves (Inst.Select true SelectOp.Negated test t l r) _ r' = refl
+moves (Inst.Address t by) _ r' = refl
+moves _ quiet _ = absurd (grind_qf only quiet)
+
+flags_only : (p : Option PState) (s : A64) → (flagged p s).mem ≡ s.mem
+flags_only none s = refl
+flags_only (some p) s = refl
+
+pub same_mem : (it : Inst) (pc : Bits 64) (s : A64) → is_quiet it ≡ true → (run it pc s).mem ≡ s.mem
+same_mem (Inst.Sum _ _ _ _ _ _) _ _ _ = flags_only _ _
+same_mem (Inst.SumConstant _ _ _ _ _) _ _ _ = flags_only _ _
+same_mem (Inst.Carry _ _ _ _ _) _ _ _ = flags_only _ _
+same_mem (Inst.Logic _ _ _ _ _ _) _ _ _ = flags_only _ _
+same_mem (Inst.Field _ _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.Joined _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.Part _ _ _ _) _ _ _ = refl
+same_mem (Inst.Product _ _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.HighHalf _ _ _ _) _ _ _ = refl
+same_mem (Inst.Two _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.One _ _ _ _) _ _ _ = refl
+same_mem (Inst.Select _ _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.Address _ _) _ _ _ = refl
+same_mem _ _ _ quiet = absurd (grind_qf only quiet)

@@ -1,0 +1,135 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each instruction does, on registers that are plain numbers. `Sound.antt` proves that the
+-- model agrees.
+
+use AArch64.Eval.{
+  condSelectResult, dataProc1Result, dataProc2Result, evalAddSub, evalLogical, moveWideResult,
+  narrow, shiftVal,
+}
+use AArch64.Ops.{ConditionHolds, PState, W32, W64, evalBitfield}
+use AArch64.Syntax.{LSL}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.a64.types use Inst
+from Rattle.a64_steps.specs.Shapes use
+    carry_of, code_of, field_of, logic_of, one_of, part_of, select_of, sized, sum_of, two_of, wide_as
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Machine use byte_count, load, stored
+from Rattle.machine.types use Width
+from RattleLanguage.Bytes use range
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{◌#◌, ◌+++◌, ◌<<<◌, ◌>>>◌}
+use X86.Std.BitVec
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+
+-- Register 31 is always zero.
+pub record A64 : Type 0 where
+  pub r : ℕ → Bits 64
+  pub v : ℕ → Bits 128
+  pub p : PState
+  pub mem : ℕ → ℕ
+
+abbrev pub rd : (wide : Bool) → ℕ → A64 → Bits 64
+rd wide n s = narrow (sized wide) (s.r n)
+
+abbrev pub gives : (target : ℕ) → Bits 64 → A64 → A64
+gives target x s =
+    record s { r = λ n. cond (eqb n target) (cond (eqb target 31) (0 # 64) x) (s.r n) }
+
+abbrev pub writes : (wide : Bool) (target : ℕ) → Bits 64 → A64 → A64
+writes wide target x = gives target (narrow (sized wide) x)
+
+abbrev pub flagged : Option PState → A64 → A64
+flagged none s = s
+flagged (some p) s = record s { p = p }
+
+abbrev pub finishes : (wide : Bool) (target : ℕ) → Bits 64 × Option PState → A64 → A64
+finishes wide target it s = flagged it.1 (writes wide target it.0 s)
+
+abbrev pub bytes_of : Width → ℕ
+bytes_of w = byte_count (wide_as w)
+
+abbrev pub place : Width → (base count : ℕ) → A64 → ℕ
+place w base count s = (Bits.toNat (s.r base) + bytes_of w * count) % 2 ^ 64
+
+unfoldable pub product : (wide subtracts : Bool) → (sum left right : Bits 64) → Bits 64
+product true false sum left right = BitVec.add sum (BitVec.mul left right)
+product true true sum left right = BitVec.sub sum (BitVec.mul left right)
+product false false sum left right = Bits.zext 64 (
+    BitVec.add (Bits.zext 32 sum) (BitVec.mul (Bits.zext 32 left) (Bits.zext 32 right)))
+product false true sum left right = Bits.zext 64 (
+    BitVec.sub (Bits.zext 32 sum) (BitVec.mul (Bits.zext 32 left) (Bits.zext 32 right)))
+
+unfoldable pub high_half : (signed : Bool) → (left right : Bits 64) → Bits 64
+high_half true left right =
+    Bits.zext 64 (BitVec.mul (Bits.sext 128 left) (Bits.sext 128 right) >>> 64)
+high_half false left right =
+    Bits.zext 64 (BitVec.mul (Bits.zext 128 left) (Bits.zext 128 right) >>> 64)
+
+unfoldable pub joined : (wide : Bool) → (high low : Bits 64) → (from : ℕ) → Bits 64
+joined true high low from = Bits.zext 64 ((high +++ low) >>> (from % 64))
+joined false high low from =
+    Bits.zext 64 (Bits.zext 32 ((Bits.zext 32 high +++ Bits.zext 32 low) >>> (from % 32)))
+
+-- The effect of an instruction that goes on to the next. `Address` needs the address of its own.
+abbrev pub run : Inst → (pc : Bits 64) → A64 → A64
+run (Inst.Sum wide op t l r by) _ s =
+    finishes wide t
+      (evalAddSub (sized wide) (sum_of op) (rd wide l s) (shiftVal (sized wide) (rd wide r s) LSL by)
+        none)
+      s
+run (Inst.SumConstant wide op t l value) _ s =
+    finishes wide t
+      (evalAddSub (sized wide) (sum_of op) (rd wide l s) (Bits.zext 64 (Bits.ofNat 12 value)) none)
+      s
+run (Inst.Carry wide op t l r) _ s =
+    finishes wide t
+      (evalAddSub (sized wide) (carry_of op) (rd wide l s) (rd wide r s) (some s.p.c))
+      s
+run (Inst.Logic wide op t l r by) _ s =
+    finishes wide t
+      (evalLogical (sized wide) (logic_of op) (rd wide l s)
+        (shiftVal (sized wide) (rd wide r s) LSL by) s.p)
+      s
+run (Inst.Field wide op t from first last) _ s =
+    writes wide t
+      (evalBitfield (sized wide) (field_of op) (rd wide t s) (rd wide from s) first last) s
+run (Inst.Joined wide t high low from) _ s = writes wide t (joined wide (s.r high) (s.r low) from) s
+run (Inst.Part op t at part) _ s =
+    writes true t
+      (moveWideResult {OsExt = Unit {0}} {VmExt = Unit {0}} (part_of op) (s.r t) (Bits.zext 64 (Bits.ofNat 16 part) <<< (at * 16)) (at * 16))
+      s
+run (Inst.Product wide subtracts t l r sum) _ s =
+    writes wide t (product wide subtracts (s.r sum) (s.r l) (s.r r)) s
+run (Inst.HighHalf signed t l r) _ s = writes true t (high_half signed (s.r l) (s.r r)) s
+run (Inst.Two wide op t l r) _ s =
+    writes wide t (dataProc2Result {OsExt = Unit {0}} {VmExt = Unit {0}} (sized wide) (two_of op) (rd wide l s) (rd wide r s)) s
+run (Inst.One wide op t from) _ s =
+    writes wide t (dataProc1Result {OsExt = Unit {0}} {VmExt = Unit {0}} (sized wide) (one_of op) (rd wide from s)) s
+run (Inst.Select wide op test t l r) _ s =
+    writes wide t
+      (cond (ConditionHolds (code_of test) s.p) (rd wide l s)
+        (condSelectResult {OsExt = Unit {0}} {VmExt = Unit {0}} (select_of op) (rd wide r s)))
+      s
+run (Inst.Load w t base count) _ s =
+    gives t (Bits.ofNat 64 (load (bytes_of w) (place w base count s) s.mem)) s
+run (Inst.Store w from base count) _ s =
+    record s { mem = stored (bytes_of w) (place w base count s) (Bits.toNat (s.r from)) s.mem }
+run (Inst.Address t by) pc s =
+    gives t (BitVec.add pc (Bits.sext 64 (Bits.ofNat 19 by +++ 0 # 2))) s
+run _ _ s = s
+
+-- What the instruction needs so that it goes on to the next one.
+abbrev pub Goes : (readable writable : ℕ → Bool) → Inst → A64 → Type 0
+Goes readable _ (Inst.Load w _ base count) s =
+    AllPass readable (range (place w base count s) (bytes_of w))
+Goes _ writable (Inst.Store w _ base count) s =
+    AllPass writable (range (place w base count s) (bytes_of w))
+Goes _ _ (Inst.Jump _) _ = ⊥
+Goes _ _ (Inst.JumpIf _ _) _ = ⊥
+Goes _ _ (Inst.JumpTo _) _ = ⊥
+Goes _ _ Inst.Trap _ = ⊥
+Goes _ _ _ _ = Unit
