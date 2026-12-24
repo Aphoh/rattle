@@ -17,6 +17,7 @@ ghost { use Rattle.link.specs.Internal.Elf as spec };
 ghost { from Rattle.link.specs.Internal.Sections use padded_total };
 ghost { from Rattle.link.specs.Loading use FitsIn, IsStaticPie, WhenLoaded };
 ghost { from Rattle.link.specs.Memory use pointer_entry };
+ghost { from Rattle.link.specs.Processor use IsFor, as_read, machine };
 ghost { from Rattle.link.specs.TheConstants use section-PAGE_BYTES as PAGE_BYTES };
 
 mod build_id;
@@ -29,6 +30,7 @@ use crate::contents::PADDING;
 use crate::section::{self, PAGE_BYTES, POINTER_ENTRY_BYTES, Section, Sizes};
 pub use format::SYMBOL_BYTES;
 use format::*;
+use object::Isa;
 use pool::Pool;
 use sections::{SECTION_COUNT, SHSTRTAB_INDEX, SectionTable};
 pub use symbols::SymbolTable;
@@ -69,34 +71,43 @@ pub fn join_sections(
     }
     ensures { result ≡ spec.body_of sizes.now pointers rodata text variables }
 {
-    let mut body = pad(pointers, sizes.size(Section::Pointers));
-    body.append(pad(rodata, sizes.size(Section::Rodata)));
-    body.append(pad(text, sizes.size(Section::Text)));
-    body.append(pad(variables, sizes.size(Section::Data)));
+    let gaps = sizes.gaps();
+    let mut body = pad(pointers, sizes.size(Section::Pointers), 0);
+    body.append(pad(rodata, sizes.size(Section::Rodata), gaps.text()));
+    body.append(pad(text, sizes.size(Section::Text), gaps.variables()));
+    body.append(pad(variables, sizes.size(Section::Data), 0));
     body
 }
 
-fn pad(mut bytes: Rope, size: u64) -> Rope
-    requires { (length bytes ≡ size) × (size ≤ MAX_IMAGE_BYTES) }
-    ensures bytes { result ≡ spec.padded bytes size }
-    ensures size { length result ≤ size + PAGE_BYTES }
+fn pad(mut bytes: Rope, size: u64, gap: u64) -> Rope
+    requires { (length bytes ≡ size) × (size ≤ MAX_IMAGE_BYTES) × (gap ≤ 65536) }
+    ensures bytes { result ≡ spec.padded bytes size gap }
+    ensures size { length result ≤ size + PAGE_BYTES + gap }
 {
-    bytes.push(vec![PADDING; (section::in_pages(size) - size) as usize]);
+    bytes.push(vec![PADDING; (section::in_pages(size) + gap - size) as usize]);
     bytes
 }
 
 #[partial]
-pub fn write(sizes: &Sizes, entry: u64, body: Rope, symbols: SymbolTable, pool: &Pool) -> Rope
+pub fn write(
+    isa: Isa,
+    sizes: &Sizes,
+    entry: u64,
+    body: Rope,
+    symbols: SymbolTable,
+    pool: &Pool,
+) -> Rope
     requires { spec.CanWrite sizes.now entry body }
-    ensures format { IsStaticPie result }
-    ensures size { FitsIn (padded_total sizes.now) result }
-    ensures loads { WhenLoaded result (spec.MapsBody sizes.now entry body) }
+    ensures names { IsFor isa result }
+    ensures format { IsStaticPie (as_read isa result) }
+    ensures size { FitsIn (padded_total sizes.now) (as_read isa result) }
+    ensures loads { WhenLoaded (as_read isa result) (spec.MapsBody sizes.now entry body) }
 {
     let build_id = build_id::compute(sizes, entry, &body, &symbols, pool);
     let sections = SectionTable::new(sizes, &symbols);
 
     let mut file = Rope::new();
-    file.push(first_page(sizes, entry, sections.offset(), build_id));
+    file.push(first_page(isa, sizes, entry, sections.offset(), build_id));
     file.append(body);
 
     file.append(symbols.entries);
@@ -111,15 +122,16 @@ pub fn write_pointer_entry(out: &mut Vec<u8>, place: u64, target: u64)
     put_u64s(out, &[place, R_X86_64_RELATIVE, target]);
 }
 
-fn first_page(sizes: &Sizes, entry: u64, section_table: u64, build_id: u64) -> Vec<u8>
+fn first_page(isa: Isa, sizes: &Sizes, entry: u64, section_table: u64, build_id: u64) -> Vec<u8>
     ensures len { length result ≡ 4096 }
     ensures headers {
-        HasAt result 0 (spec.headers (spec.bounds_of sizes.now) entry section_table)
+        HasAt result 0 (
+          spec.headers_for (spec.bounds_of sizes.now) isa entry (spec.all_sections section_table))
     }
 {
     let mut page = Vec::with_capacity(PAGE_BYTES as usize);
 
-    write_header(&mut page, entry, section_table);
+    write_header(isa, &mut page, entry, section_table);
     for segment in &segments(sizes) {
         segment.write(&mut page);
     }
@@ -130,11 +142,20 @@ fn first_page(sizes: &Sizes, entry: u64, section_table: u64, build_id: u64) -> V
     page
 }
 
-fn write_header(out: &mut Vec<u8>, entry: u64, section_table: u64)
-    ensures { out.new ≡ out.old ++ spec.encode_header entry section_table }
+fn machine(isa: Isa) -> u16
+    ensures { result ≡ machine isa }
+{
+    match isa {
+        Isa::X64 => EM_X86_64,
+        Isa::A64 => EM_AARCH64,
+    }
+}
+
+fn write_header(isa: Isa, out: &mut Vec<u8>, entry: u64, section_table: u64)
+    ensures { out.new ≡ out.old ++ spec.encode_header isa entry section_table }
 {
     out.extend_from_slice(&IDENTIFICATION);
-    put_u16s(out, &[ET_DYN, EM_X86_64]);
+    put_u16s(out, &[ET_DYN, machine(isa)]);
     put_u32s(out, &[EV_CURRENT]);
     put_u64s(out, &[entry, SEGMENTS_OFFSET, section_table]);
     put_u32s(out, &[0]); // No flags.
@@ -146,7 +167,7 @@ fn write_header(out: &mut Vec<u8>, entry: u64, section_table: u64)
 fn segments(sizes: &Sizes) -> [Segment; SEGMENT_COUNT as usize]
     ensures { result ≡ spec.segments (spec.bounds_of sizes.now) }
 {
-    let page = PAGE_BYTES;
+    let page = sizes.gaps().page();
     let text = sizes.start(Section::Text);
     let variables = sizes.start(Section::Data);
     let zeros = sizes.start(Section::Bss);
