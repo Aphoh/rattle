@@ -29,7 +29,7 @@ The claim, the program proof and the MIR are the same for both processors. The M
 
 [`Arm64.antt`](../x86/assembler/specs/Arm64.antt) has one table, from each virtual instruction to its AArch64 words. The chip proof covers every instruction.
 
-[`encode_a64.rt`](../x86/assembler/src/encode_a64.rt) writes these words, and it has a proof too. The compiler does not call it yet.
+[`encode_a64.rt`](../x86/assembler/src/encode_a64.rt) writes these words, and it has a proof too. The compiler's assembler calls it, as [The assembler](#the-assembler) says.
 
 The small backend does not compile every operation of the MIR. It has the same limits on both processors:
 
@@ -40,9 +40,15 @@ The small backend does not compile every operation of the MIR. It has the same l
 
 A function that needs such an operation overflows when the program calls it, and the theorem permits this. `assemble.sh` lists these functions in the file `stubs`.
 
-## The encoder in Rattle
+## The assembler
 
-`encode_a64.rt` in the [assembler crate](../x86/assembler/src/encode_a64.rt) writes the words of `Arm64.antt` for each instruction. Its contract says that the bytes are equal to that table. The compiler does not call it yet.
+The [assembler crate](../x86/assembler) serves both processors. The processor is a value: `Assembler::new(Isa::A64)` makes an assembler for AArch64. Its contracts are the same for both. They say that the finished code meets a fragment on the processor of the assembler.
+
+- `encode_a64.rt` writes the words of `Arm64.antt` for each instruction. Its contract says that the bytes are equal to that table.
+- `AddsAtMost` counts units of eight bytes. So the size limits in the contracts of its callers hold for both processors.
+- `jump_bytes` gives the size of a jump, which a jump table needs.
+
+The callers still ask for `Isa::X64`, so the compiler makes executables for x86-64 only. The linker, the runtime and the code generator must take the processor as a value first.
 
 ## Floats
 
