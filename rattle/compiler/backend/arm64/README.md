@@ -140,6 +140,7 @@ A program names the system calls of x86-64 Linux, on both processors. The runtim
 
 - **Numbers.** Each call has another number.
 - **Older calls.** AArch64 has no `mkdir`, `open`, `rename`, `unlink`, `symlink`, `readlink`, `chmod`, `chown`, `pipe`, `dup2` and similar calls. The runtime makes the newer call, for example `mkdirat` with the working directory.
+- **Calls that describe a file.** The runtime makes `newfstatat` for `stat` and `lstat`.
 - **Flags of an open file.** `O_DIRECT`, `O_LARGEFILE`, `O_DIRECTORY` and `O_NOFOLLOW` have other bits. The runtime swaps the bits for `open`, `openat`, `pipe2` and `mq_open`.
 
 The model of the kernel, `linux/specs/Kernel.antt`, reads each call back as the call of x86-64. `linux/specs/Meaning.antt` proves that this gives the call that the program made.
@@ -148,7 +149,6 @@ The model of the kernel, `linux/specs/Kernel.antt`, reads each call back as the 
 
 These calls give `ENOSYS`:
 
-- `stat`, `lstat`, `fstat` and `newfstatat`, because `struct stat` has another layout. `statx` is correct.
 - `epoll_ctl`, `epoll_wait`, `epoll_pwait` and `epoll_pwait2`, because `struct epoll_event` has another layout.
 - `openat2`, because its flags are in a struct.
 - `poll`, `select`, `time`, `utime`, `utimes`, `futimesat`, `getdents` and `epoll_create`, because AArch64 has no call with the same arguments.
@@ -157,7 +157,10 @@ These calls give another answer:
 
 - `dup2` gives `EINVAL` if both descriptors are the same.
 - `fcntl_getfl` gives the four flags above with the bits of AArch64.
+- `stat`, `lstat`, `fstat` and `newfstatat` give the `struct stat` of AArch64, which has 128 bytes and another order. This is the rule of the `libc` crate of Rust.
 - `semctl_stat` gives the `struct semid_ds` of AArch64.
+
+A program that uses `std` does not see the layout of `struct stat`. `std` calls `statx`, as Rust does, and that struct is the same on both processors. So `std` needs Linux 4.11 or newer, also on x86-64.
 
 The proof is for a kernel with pages of 4 KiB and for addresses below 2^47.
 

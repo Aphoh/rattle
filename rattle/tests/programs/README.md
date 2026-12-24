@@ -107,7 +107,7 @@ The type checker has known holes. So with `proved = False`, safe code can crash.
 - **`cat`'s input is what `read` returned.** On a socket of records, that may not be all that was sent.
 - **`replace` may write any number of times, and `cat` may go on after a failed call,** by their claims. Neither does.
 - **`replace/durable` may panic,** if Linux refuses it the clock. It takes an existing `new` for another run's, so one that a crash or an error leaves has to be removed by hand.
-- **`cp`'s claim is about its calls.** It goes by what `fstat` says of the two files. `cp/named` doesn't ask, so it empties a file that both paths name.
+- **`cp`'s claim is about its calls.** It goes by what `statx` says of the two files. `cp/named` doesn't ask, so it empties a file that both paths name.
 - **A freed block, and the block after a `Vec`'s, are still memory in MIR.** Only the contracts rule out a use after free or a heap buffer overflow.
 - **Constants are computed for a 64-bit target.** A theorem is about the MIR that holds those values. Computing one owes no goals, so it may break a `const fn`'s `requires`.
 - **A variant shows where a proof gets stuck,** not that there is none.

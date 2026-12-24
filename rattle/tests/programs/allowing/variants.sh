@@ -91,7 +91,7 @@ check_allowing() {
     edit $library/src/main.rt 'std::fs::read(path).ok()' 'std::fs::remove_file(path).and(std::fs::read(path)).ok()'
     fails $library 'a reader that removes its file' remove_file-effects
 
-    edit $library/specs/Allows.antt '"fstat", ' ''
+    edit $library/specs/Allows.antt '"statx", ' ''
     fails $library 'a call that is left out' read-effects
 
     edit $library/specs/Allows.antt '"write"' '"wirte"'
