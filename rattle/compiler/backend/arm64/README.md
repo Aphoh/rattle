@@ -134,15 +134,32 @@ The processor must have the Large System Extensions (LSE) of ARMv8.1. The spelli
 
 The model runs one instruction at a time. So the proof does not cover the weak memory of AArch64 for a program with threads.
 
-## Differences from x86-64 Linux
+## System calls
 
-- AArch64 has no system call for some old x86-64 calls. The program gets `ENOSYS` for them.
-- `epoll_ctl`, `epoll_pwait` and `epoll_pwait2` also give `ENOSYS`, because the layout of their event differs.
-- **`O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE` have other numbers.** The runtime sends the number that the program gave. So `openat` with `O_NOFOLLOW` follows links, with no error.
-- **`struct stat` has another layout.** So `fstat` and `newfstatat` give a wrong mode, owner and link count. `statx` is correct.
-- The library uses calls that AArch64 lacks for `create_dir`, `symlink` and `read_link`, and these fail. `pipe` and `dup2` also fail.
-- `udf #1` ends a program that panicked, with `SIGILL`. `brk #0` ends a program that overflowed, with `SIGTRAP`. The signals are those of x86-64.
-- The proof is for a kernel with pages of 4 KiB and for addresses below 2^47.
+A program names the system calls of x86-64 Linux, on both processors. The runtime turns each into the call of AArch64 Linux with the same effect. The table is in `runtime/specs/Processor.antt`:
+
+- **Numbers.** Each call has another number.
+- **Older calls.** AArch64 has no `mkdir`, `open`, `rename`, `unlink`, `symlink`, `readlink`, `chmod`, `chown`, `pipe`, `dup2` and similar calls. The runtime makes the newer call, for example `mkdirat` with the working directory.
+- **Flags of an open file.** `O_DIRECT`, `O_LARGEFILE`, `O_DIRECTORY` and `O_NOFOLLOW` have other bits. The runtime swaps the bits for `open`, `openat`, `pipe2` and `mq_open`.
+
+The model of the kernel, `linux/specs/Kernel.antt`, reads each call back as the call of x86-64. `linux/specs/Meaning.antt` proves that this gives the call that the program made.
+
+### Differences from x86-64 Linux
+
+These calls give `ENOSYS`:
+
+- `stat`, `lstat`, `fstat` and `newfstatat`, because `struct stat` has another layout. `statx` is correct.
+- `epoll_ctl`, `epoll_wait`, `epoll_pwait` and `epoll_pwait2`, because `struct epoll_event` has another layout.
+- `openat2`, because its flags are in a struct.
+- `poll`, `select`, `time`, `utime`, `utimes`, `futimesat`, `getdents` and `epoll_create`, because AArch64 has no call with the same arguments.
+
+These calls give another answer:
+
+- `dup2` gives `EINVAL` if both descriptors are the same.
+- `fcntl_getfl` gives the four flags above with the bits of AArch64.
+- `semctl_stat` gives the `struct semid_ds` of AArch64.
+
+The proof is for a kernel with pages of 4 KiB and for addresses below 2^47.
 
 ## Pages of 64 KiB
 

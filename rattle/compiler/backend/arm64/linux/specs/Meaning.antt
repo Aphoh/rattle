@@ -1,0 +1,416 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel of `Kernel.antt` reads each call back as the one of x86-64 that the runtime means.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.a64_linux.specs.Kernel use argument, arranged_call, read_back, service_if, service_with
+from Rattle.assembler.specs.Loaded use a64
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use of_member
+from Rattle.linux.specs.Lemmas.Operands use for_rows, is_clear, service_for, was_asked
+use Rattle.linux.specs.Lemmas.Services
+from Rattle.runtime.specs.Processor use
+    arranged, arrangement, arrangements, call_number, on_a64, on_processor, renumber, renumbered,
+    swapped
+from Rattle.runtime.types use
+    AddsFirst, AddsSecond, AddsThird, AsIs, BehindDirectory, BothBehindDirectory, LinksInDirectory,
+    Opens, Owns, Removes, SwapsSecond, SwapsThird, processor-Arrangement as Arrangement
+from Rattle.runtime_theory.specs.Lemmas.Linux.Asked a64 use
+    is_service, is_setting_up, same_word_at, service_numbered
+from Rattle.runtime_theory.specs.Linux a64 use
+    Means, as_called, to_advise, to_claim_stack, to_clone, to_discard, to_end_thread, to_exit,
+    to_map, to_map_stack, to_read_limit, to_read_memory, to_remap, to_transfer, to_unmap,
+    to_use_list, to_wait, to_wake, to_yield
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use all, any, bind, find
+from RattleLemmas.Proofs.Tests use eq_of_eqb, eqb_self
+from RattleLinux.Proofs use Indirect, Row, by_attribute, by_header, by_list, indirect_row, rows
+from RattleLinux.Vectored use at_cursor
+from RattleThreads.Kernel use Service, sets_up
+use X86.State.Regs
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The numbers of the calls
+
+-- The x86-64 number that has this one on AArch64. It only serves the proof that no two calls share.
+abbrev back_among : List (ℕ × ℕ) → ℕ → ℕ
+back_among [] n = cond (leb 1000 n) (n - 1000) n
+back_among ((old, new) ∷ rest) n = cond (eqb new n) old (back_among rest n)
+
+abbrev back : ℕ → ℕ
+back = back_among renumbered
+
+abbrev Entry : Type 0
+Entry = ℕ × Option Service
+
+abbrev IsKnown : ℕ → Type 0
+IsKnown n = back (renumber n) ≡ n
+
+abbrev are_known : List Entry → Bool
+are_known = all λ (row : Entry). eqb (back (renumber row.0)) row.0
+
+table_is_known : (value : Regs.Gpr → ℕ) → are_known (Services.services value) ≡ true
+unfolding renumber
+table_is_known _ = refl
+
+same_test : (a n : ℕ) → IsKnown a → IsKnown n → eqb (renumber a) (renumber n) ≡ eqb a n
+same_test a n left right =
+    by_test (eqb a n)
+      (λ is.
+        rw is (ap (λ a. eqb (renumber a) (renumber n)) (eq_of_eqb a n is) ∙ eqb_self (renumber n)))
+      λ isn't. rw isn't (
+        by_test (eqb (renumber a) (renumber n))
+          (λ is.
+            let same : a ≡ n =
+              sym left ∙ ap back (eq_of_eqb (renumber a) (renumber n) is) ∙ right in
+            absurd (cc only (sym isn't ∙ ap (λ a. eqb a n) same ∙ eqb_self n)))
+          λ is. is)
+
+finds_same : (n : ℕ)
+    → IsKnown n
+    → (rows : List Entry) → are_known rows ≡ true
+    → find (λ (row : Entry). eqb (renumber row.0) (renumber n)) rows
+      ≡ find (λ (row : Entry). eqb row.0 n) rows
+finds_same n known [] _ = refl
+finds_same n known (first ∷ rest) all_known =
+    let own : eqb (back (renumber first.0)) first.0 ≡ true = grind_qf only all_known in
+    let others : are_known rest ≡ true = grind_qf only all_known in
+    λ i.
+      cond (same_test first.0 n (eq_of_eqb _ _ own) known i) (some first)
+        (finds_same n known rest others i)
+
+-- ## A call that has its own number and arguments
+
+abbrev Six : (a b c d e f : ℕ) → List ℕ
+Six a b c d e f = [ a, b, c, d, e, f ]
+
+record IsPlain (n : ℕ) : Type 0 where
+  is_known : IsKnown n
+  is_as_is : arrangement n ≡ (n, AsIs)
+  is_unmarked : (words : List ℕ) → arranged_call (renumber n) words ≡ none
+
+serves_plain : (n : ℕ) (words : List ℕ)
+    → IsPlain n
+    → service_with (renumber n) words ≡ service_numbered (argument words) n
+serves_plain n words plain = rw (plain.is_unmarked words) (
+    ap (λ (found : Option Entry). bind found λ row. row.1)
+      (finds_same n plain.is_known (Services.services (argument words))
+        (table_is_known (argument words))))
+
+plain_list : (call : Indirect) → IsPlain (indirect_row call).number
+unfolding renumber
+plain_list (by_list (true, at_cursor)) = record {
+  is_known = refl;
+  is_as_is = refl;
+  is_unmarked = λ _. refl;
+}
+plain_list (by_list (false, at_cursor)) = record {
+  is_known = refl;
+  is_as_is = refl;
+  is_unmarked = λ _. refl;
+}
+plain_list (by_header true) = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl }
+plain_list (by_attribute true) = record {
+  is_known = refl;
+  is_as_is = refl;
+  is_unmarked = λ _. refl;
+}
+plain_list _ = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl }
+
+-- The calls that the runtime makes for its own purposes.
+record OwnCalls : Type 0 where
+  maps : IsPlain 9
+  unmaps : IsPlain 11
+  sets_action : IsPlain 13
+  probes : IsPlain 14
+  yields : IsPlain 24
+  remaps : IsPlain 25
+  advises : IsPlain 28
+  clones : IsPlain 56
+  ends_thread : IsPlain 60
+  reads_limit : IsPlain 97
+  reads_memory : IsPlain 99
+  uses_futex : IsPlain 202
+  exits : IsPlain 231
+
+own_calls : OwnCalls
+unfolding renumber
+own_calls = record {
+  maps = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  unmaps = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  sets_action = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  probes = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  yields = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  remaps = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  advises = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  clones = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  ends_thread = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  reads_limit = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  reads_memory = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  uses_futex = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+  exits = record { is_known = refl; is_as_is = refl; is_unmarked = λ _. refl };
+}
+
+-- ## A call whose arguments differ
+
+abbrev is_arranged : ℕ → Bool
+is_arranged n = any (λ (row : ℕ × ℕ × Arrangement). eqb row.0 n) arrangements
+
+abbrev own_call : ℕ → Option ℕ
+own_call n = cond (is_arranged n) (some n) none
+
+abbrev same_call : (found own : Option ℕ) → Bool
+same_call none none = true
+same_call (some a) (some b) = eqb a b
+same_call _ _ = false
+
+is_same_call : (found own : Option ℕ) → same_call found own ≡ true → found ≡ own
+is_same_call none none _ = refl
+is_same_call (some a) (some b) same = ap (λ n. some n) (eq_of_eqb a b same)
+is_same_call none (some _) never = absurd (cc only never)
+is_same_call (some _) none never = absurd (cc only never)
+
+-- The arguments that matter to the call. Those of x86-64 have no more.
+abbrev kept : Arrangement → List ℕ → List ℕ
+kept Opens [ a, b, c, _, _, _ ] = [ a, b, c, 0, 0, 0 ]
+kept BehindDirectory [ a, b, c, _, _, _ ] = [ a, b, c, 0, 0, 0 ]
+kept BothBehindDirectory [ a, b, _, _, _, _ ] = [ a, b, 0, 0, 0, 0 ]
+kept LinksInDirectory [ a, b, _, _, _, _ ] = [ a, b, 0, 0, 0, 0 ]
+kept (Removes _) [ a, _, _, _, _, _ ] = [ a, 0, 0, 0, 0, 0 ]
+kept (Owns _) [ a, b, c, _, _, _ ] = [ a, b, c, 0, 0, 0 ]
+kept AddsFirst _ = [ 0, 0, 0, 0, 0, 0 ]
+kept AddsSecond [ a, _, _, _, _, _ ] = [ a, 0, 0, 0, 0, 0 ]
+kept AddsThird [ a, b, _, _, _, _ ] = [ a, b, 0, 0, 0, 0 ]
+kept _ words = words
+
+abbrev has_small_flags : Arrangement → List ℕ → Bool
+has_small_flags Opens words = ltb (get_or words 1 0) (2 ^ 32)
+has_small_flags SwapsSecond words = ltb (get_or words 1 0) (2 ^ 32)
+has_small_flags SwapsThird words = ltb (get_or words 2 0) (2 ^ 32)
+has_small_flags _ _ = true
+
+swaps_back : (flags : ℕ) → flags < 2 ^ 32 → swapped (swapped (flags % 2 ^ 32)) ≡ flags
+swaps_back _ small = omega only small
+
+abbrev word_in : List ℕ → (i : ℕ) → ℕ
+word_in words i =
+    get_or
+      [ get_or words 0 0, get_or words 1 0, get_or words 2 0, get_or words 3 0, get_or words 4 0 ] i
+      (get_or words 5 0)
+
+mod _ (a b c d e f : ℕ) where
+  is_read_back : (how : Arrangement)
+      → has_small_flags how (Six a b c d e f) ≡ true
+      → read_back how (arranged how (Six a b c d e f)) ≡ kept how (Six a b c d e f)
+  is_read_back Opens small = λ i. [ a, swaps_back b (grind_qf only small) i, c, 0, 0, 0 ]
+  is_read_back SwapsSecond small = λ i. [ a, swaps_back b (grind_qf only small) i, c, d, e, f ]
+  is_read_back SwapsThird small = λ i. [ a, b, swaps_back c (grind_qf only small) i, d, e, f ]
+  is_read_back AsIs _ = refl
+  is_read_back BehindDirectory _ = refl
+  is_read_back BothBehindDirectory _ = refl
+  is_read_back LinksInDirectory _ = refl
+  is_read_back (Removes _) _ = refl
+  is_read_back (Owns _) _ = refl
+  is_read_back AddsFirst _ = refl
+  is_read_back AddsSecond _ = refl
+  is_read_back AddsThird _ = refl
+
+  abbrev word : (i : ℕ) → ℕ
+  word i = get_or [ a, b, c, d, e ] i f
+
+  abbrev sent_for : ℕ → List ℕ
+  sent_for n = arranged (arrangement n).1 (Six a b c d e f)
+
+  abbrev is_read_right : Row → Bool
+  is_read_right row =
+      let n = row.number in
+      (same_call (arranged_call (renumber (arrangement n).0) (sent_for n)) (own_call n)
+        && has_small_flags (arrangement n).1 (Six a b c d e f))
+      || not (is_clear row word)
+
+  -- A mark isn't among the clear arguments of a newer call.
+  all_read_right : all is_read_right rows ≡ true
+  unfolding renumber
+  all_read_right = grind_qf
+
+  both_of : (test clear : Bool) → test || not clear ≡ true → clear ≡ true → test ≡ true
+  both_of _ _ either is_so = grind_qf only (either, is_so)
+
+  mod _ {row : Row} (member : row ∈ rows) where
+    reads_right :
+        is_clear row word ≡ true
+        → (arranged_call (renumber (arrangement row.number).0) (sent_for row.number)
+            ≡ own_call row.number)
+          × (has_small_flags (arrangement row.number).1 (Six a b c d e f) ≡ true)
+    reads_right clear =
+        let both = both_of _ _ (of_member is_read_right rows member all_read_right) clear in
+        (is_same_call _ _ (grind_qf only both), grind_qf only both)
+
+    is_plain_row : is_arranged row.number ≡ false → arrangement row.number ≡ (row.number, AsIs)
+    is_plain_row isn't =
+        let same =
+          for_rows member
+            (λ it. cond (is_arranged it.number) (it.number, AsIs) (arrangement it.number))
+            (λ it. (it.number, AsIs)) refl in
+        rw isn't at same
+
+    row_is_known : IsKnown row.number
+    unfolding renumber
+    row_is_known = for_rows member (λ it. back (renumber it.number)) (λ it. it.number) refl
+
+    -- The table gives an older call no more arguments than it keeps.
+    keeps_service :
+        is_arranged row.number ≡ true
+        → service_for row (word_in (kept (arrangement row.number).1 (Six a b c d e f)))
+          ≡ service_for row word
+    keeps_service is =
+        let same =
+          for_rows member
+            (λ it.
+              cond (is_arranged it.number)
+                (service_for it (word_in (kept (arrangement it.number).1 (Six a b c d e f)))) none)
+            (λ it. cond (is_arranged it.number) (service_for it word) none) refl in
+        rw is at same
+
+    serves_row : {service : Service}
+        → service_for row word ≡ some service
+        → service_with (renumber (arrangement row.number).0) (sent_for row.number) ≡ some service
+    serves_row {service} found =
+        let clear = (was_asked row word service found).2 in
+        let (is_call, small) = reads_right clear in
+        by_test (is_arranged row.number)
+          (λ is.
+            let all = kept (arrangement row.number).1 (Six a b c d e f) in
+            let means : Means [ row.number, get_or all 0 0, get_or all 1 0, get_or all 2 0,
+                  get_or all 3 0, get_or all 4 0, get_or all 5 0 ]
+                service =
+              to_transfer member (keeps_service is ∙ found) in
+            let is_own = is_call ∙ ap (λ is. cond is (some row.number) none) is in
+            ap
+              (λ found.
+                service_if found (renumber (arrangement row.number).0) (sent_for row.number))
+              is_own
+            ∙ ap (λ words. service_numbered (argument words) row.number)
+                (is_read_back (arrangement row.number).1 small)
+            ∙ is_service (argument all) row.number means refl)
+          λ isn't.
+            let as_is = is_plain_row isn't in
+            let unmarked : arranged_call (renumber row.number) (Six a b c d e f) ≡ none =
+              sym (
+                ap
+                  (λ (it : ℕ × Arrangement).
+                    arranged_call (renumber it.0) (arranged it.1 (Six a b c d e f)))
+                  as_is)
+              ∙ is_call
+              ∙ ap (λ is. cond is (some row.number) none) isn't in
+            ap
+              (λ (it : ℕ × Arrangement).
+                service_with (renumber it.0) (arranged it.1 (Six a b c d e f)))
+              as_is
+            ∙ ap (λ found. service_if found (renumber row.number) (Six a b c d e f)) unmarked
+            ∙ (ap (λ (found : Option Entry). bind found λ row. row.1)
+                  (finds_same row.number row_is_known
+                    (Services.services (argument (Six a b c d e f)))
+                    (table_is_known (argument (Six a b c d e f))))
+                ∙ is_service (argument (Six a b c d e f)) row.number (to_transfer member found)
+                    refl)
+
+-- ## Every call
+
+-- The number is Linux's own, and the arguments are the words.
+plain_names : {n : ℕ} (rest sent : List ℕ) (own : ℕ)
+    → IsPlain n
+    → take (length (n ∷ rest)) (own ∷ sent) ≡ as_called (n ∷ rest)
+    → (own ≡ renumber n) × (take (length (n ∷ rest)) (n ∷ sent) ≡ n ∷ rest)
+plain_names {n} rest _ _ plain names =
+    let same =
+      names
+      ∙ ap (λ (it : ℕ × Arrangement). renumber it.0 ∷ arranged (on_processor it.1 a64) rest)
+          plain.is_as_is in
+    (same_word_at 0 same, ap (λ words. n ∷ drop 1 words) same)
+
+mod _ (sent : List ℕ) (own : ℕ) where
+  abbrev IsSent : List ℕ → Type 0
+  IsSent words = take (length words) (own ∷ sent) ≡ as_called words
+
+  abbrev registers : List ℕ
+  registers = map (argument sent) [ Regs.rdi, Regs.rsi, Regs.rdx, Regs.r10, Regs.r8, Regs.r9 ]
+
+  plain_service : {n : ℕ} {rest : List ℕ} {service : Service}
+      → sent ≡ registers
+      → IsPlain n
+      → Means (n ∷ rest) service
+      → IsSent (n ∷ rest)
+      → service_with own sent ≡ some service
+  plain_service {n} {rest} are_six plain means names =
+      let (is_number, are_words) = plain_names rest sent own plain names in
+      ap (λ number. service_with number sent) is_number
+      ∙ serves_plain n sent plain
+      ∙ is_service (argument sent) n means
+          (ap (λ all. take (length (n ∷ rest)) (n ∷ all)) (sym are_six) ∙ are_words)
+
+  pub reads_back : {words : List ℕ} {service : Service}
+      → sent ≡ registers
+      → Means words service
+      → IsSent words
+      → service_with own sent ≡ some service
+  reads_back are_six (to_transfer {row} {a} {b} {c} {d} {e} {f} member found) names =
+      let same : take 7 (own ∷ sent)
+          ≡ call_number a64 row.number ∷ sent_for a b c d e f row.number =
+        names
+        ∙ ap (λ how. call_number a64 row.number ∷ arranged how (Six a b c d e f))
+            (sym (on_a64 (arrangement row.number).1)) in
+      let are_sent : sent ≡ sent_for a b c d e f row.number =
+        are_six
+        ∙ ap (λ (all : List ℕ). drop 1 all)
+            (ap (λ (all : List ℕ). take 7 (own ∷ all)) (sym are_six) ∙ same) in
+      (λ i. service_with (same_word_at 0 same i) (are_sent i)) ∙ serves_row a b c d e f member found
+  reads_back are_six (to_use_list call found) names =
+      plain_service are_six (plain_list call) (to_use_list call found) names
+  reads_back are_six (to_map has_size) names =
+      plain_service are_six own_calls.maps (to_map has_size) names
+  reads_back are_six (to_map_stack has_size) names =
+      plain_service are_six own_calls.maps (to_map_stack has_size) names
+  reads_back are_six (to_unmap is_aligned has_size) names =
+      plain_service are_six own_calls.unmaps (to_unmap is_aligned has_size) names
+  reads_back are_six (to_claim_stack has_place) names =
+      plain_service are_six own_calls.probes (to_claim_stack has_place) names
+  reads_back are_six to_yield names = plain_service are_six own_calls.yields to_yield names
+  reads_back are_six (to_remap grows) names =
+      plain_service are_six own_calls.remaps (to_remap grows) names
+  reads_back are_six (to_advise is_page has_size is_advice) names =
+      plain_service are_six own_calls.advises (to_advise is_page has_size is_advice) names
+  reads_back are_six (to_discard is_aligned has_size) names =
+      plain_service are_six own_calls.advises (to_discard is_aligned has_size) names
+  reads_back are_six (to_clone has_stack) names =
+      plain_service are_six own_calls.clones (to_clone has_stack) names
+  reads_back are_six to_end_thread names =
+      plain_service are_six own_calls.ends_thread to_end_thread names
+  reads_back are_six (to_read_limit has_place) names =
+      plain_service are_six own_calls.reads_limit (to_read_limit has_place) names
+  reads_back are_six (to_read_memory has_place) names =
+      plain_service are_six own_calls.reads_memory (to_read_memory has_place) names
+  reads_back are_six (to_wait is_small) names =
+      plain_service are_six own_calls.uses_futex (to_wait is_small) names
+  reads_back are_six (to_wake is_small) names =
+      plain_service are_six own_calls.uses_futex (to_wake is_small) names
+  reads_back are_six to_exit names = plain_service are_six own_calls.exits to_exit names
+
+  pub reads_setting_up : (action : ℕ)
+      → sent ≡ registers
+      → 0 < action
+      → IsSent [ 13, 13, action, 0, 8 ]
+      → service_with own sent ≡ some (sets_up (range action 32))
+  reads_setting_up action are_six is_above names =
+      let plain = own_calls.sets_action in
+      let (is_number, are_words) = plain_names [ 13, action, 0, 8 ] sent own plain names in
+      ap (λ number. service_with number sent) is_number
+      ∙ serves_plain 13 sent plain
+      ∙ is_setting_up (argument sent) 13 action is_above
+          (ap (λ (all : List ℕ). take 5 (13 ∷ all)) (sym are_six) ∙ are_words)
