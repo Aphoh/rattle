@@ -25,14 +25,11 @@ Three programs have a claim, a proof and code for each function: `cat`, and lean
 
 The claim, the program proof and the MIR are the same for both processors. The MIR has the target `x86_64` for both.
 
-## Instructions without a spelling
+## The instructions
 
-[`Arm64.antt`](../x86/assembler/specs/Arm64.antt) has one table, from each virtual instruction to its AArch64 words. The table has no words for these instructions:
+[`Arm64.antt`](../x86/assembler/specs/Arm64.antt) has one table, from each virtual instruction to its AArch64 words. The chip proof covers every instruction.
 
-- `Idiv`, `Rorx` and `Div`. `DivWord` divides a number of one word, and it has words.
-- The instructions on wide values: `LoadWide`, `StoreWide`, `EqualWide`, `SignsWide`, `SpreadWide` and `ClearHighHalves`.
-
-The small backend emits none of these. The compiler's own generators emit all of them.
+[`encode_a64.rt`](../x86/assembler/src/encode_a64.rt) writes these words, and it has a proof too. The compiler does not call it yet.
 
 The small backend does not compile every operation of the MIR. It has the same limits on both processors:
 
@@ -84,7 +81,8 @@ The spellings are simple and not yet short. For example, `ShiftImm` puts its cou
 | `Rsp` | `x4`. The hardware `sp` must have alignment, and `Rsp` has no such rule. |
 | The 8 float registers, by number | The low halves of `v0` to `v7` |
 | The wide register | `v30` and `v31` |
-| Scratch | `x16` for constants and offsets, `x17` for addresses and for an operand from memory |
+| Scratch for the wide register | `v28` and `v29` |
+| Scratch | `x16` for constants and offsets, `x17` for addresses and for an operand from memory, `x30` for the count of a long division |
 
 ## Atomics
 
