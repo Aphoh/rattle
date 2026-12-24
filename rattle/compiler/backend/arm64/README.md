@@ -40,7 +40,19 @@ The small backend does not compile every operation of the MIR. It has the same l
 
 A function that needs such an operation overflows when the program calls it, and the theorem permits this. `assemble.sh` lists these functions in the file `stubs`.
 
-## The assembler
+## The compiler's crates
+
+Three crates of the compiler serve both processors, and the processor is a value in each of them.
+
+| Crate | How it takes the processor |
+|---|---|
+| [assembler](../x86/assembler) | `Assembler::new(isa)` |
+| [linker](../link) | `link::link(isa, …)` |
+| [runtime](../runtime) | `runtime::object(isa, …)` |
+
+The code generators still ask for `Isa::X64`. So the compiler makes executables for x86-64 only.
+
+### The assembler
 
 The [assembler crate](../x86/assembler) serves both processors. The processor is a value: `Assembler::new(Isa::A64)` makes an assembler for AArch64. Its contracts are the same for both. They say that the finished code meets a fragment on the processor of the assembler.
 
@@ -48,7 +60,18 @@ The [assembler crate](../x86/assembler) serves both processors. The processor is
 - `AddsAtMost` counts units of eight bytes. So the size limits in the contracts of its callers hold for both processors.
 - `jump_bytes` gives the size of a jump, which a jump table needs.
 
-The callers still ask for `Isa::X64`, so the compiler makes executables for x86-64 only. The linker, the runtime and the code generator must take the processor as a value first.
+### The runtime
+
+Each routine has one source and one proof for both processors. [`Processor.antt`](../runtime/specs/Processor.antt) and `processor.rt` hold the only differences:
+
+- the number of each system call
+- the bytes of a trap
+- the use of the vDSO for the clock, which only x86-64 has here
+- the reuse of the stack of a thread that ended, which only x86-64 has here
+
+A routine reads the processor from the loaded image, through `WithIsa` in [`Assembler.antt`](../x86/assembler/specs/Assembler.antt). The small backend uses the same definitions.
+
+`linked_a64_test` in [`runtime/tests`](../runtime/tests) links a program for AArch64 with pages, a thread, a futex and thread locals. It runs the program on an AArch64 machine, or if `qemu-aarch64-static` is on `PATH`. Otherwise it only reads the processor from the header of the file.
 
 ## Floats
 

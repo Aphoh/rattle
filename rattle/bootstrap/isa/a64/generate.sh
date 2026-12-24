@@ -1,9 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# generate.sh: writes build/a64, which has the runtime, the small backend and their proofs for AArch64.
-# The files are the same as for x86-64, but the mounts name isa/a64 and not isa/x64, and the runtime
-# has Processor.antt from here. bootstrap/mounts/generate.sh has to run first.
+# generate.sh: writes build/a64, which has the small backend and its proof for AArch64. The files are the
+# same as for x86-64, but the mounts name isa/a64 and not isa/x64.
 
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -21,8 +20,7 @@ for part in code backend proof; do
   mkdir -p "$new"
   cp -Rp "bootstrap/$part/src" "$new/src"
   sed -E 's|"\.\./isa/x64/|"../../bootstrap/isa/x64/|; s|"\.\./\.\./|"../../../|
-    s|bootstrap/isa/x64/|bootstrap/isa/a64/|; s|bootstrap/(code\|backend\|proof)"|build/a64/\1"|
-    s|build/mounts/(runtime\|runtime_theory\|listing)"|build/a64/\1"|' \
+    s|bootstrap/isa/x64/|bootstrap/isa/a64/|; s|bootstrap/(code\|backend\|proof)"|build/a64/\1"|' \
     "bootstrap/$part/antt-project.json" > "$new/antt-project.json"
   # The end theorem names the processor, so it has a version here.
   if [ $part = proof ]; then
@@ -43,16 +41,3 @@ sed -E 's|"\.\./\.\./|"../../../|; s|"\.\./mounts/|"../../../reference/mounts/|;
   s|bootstrap/isa/x64/|bootstrap/isa/a64/|; s|bootstrap/(code\|backend)"|build/a64/\1"|' \
   reference/stage0/antt-project.json > "$new/antt-project.json"
 settle stage0
-
-for part in runtime runtime_theory listing; do
-  new=$out/$part.new
-  rm -rf "$new"
-  cp -RP "build/mounts/$part" "$new"
-  sed -E 's|"\.\./(runtime\|runtime_theory\|listing)"|"@/\1"|; s|"\.\./([a-z])|"../../mounts/\1|; s|"@/|"../|' \
-    "build/mounts/$part/antt-project.json" > "$new/antt-project.json"
-  if [ $part = runtime ]; then
-    rm "$new/src/specs/Processor.antt"
-    ln -s ../../../../../$here/runtime/Processor.antt "$new/src/specs/Processor.antt"
-  fi
-  settle $part
-done
