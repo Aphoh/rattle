@@ -5,15 +5,17 @@
 ghost { use Rattle.a64_spell.specs.Spelling as spec };
 ghost { from Rattle.a64.types use Inst as Word };
 ghost { from Rattle.a64_spell.types use Stance as Stands };
-ghost { from Rattle.x64.specs.Valid use RealMem, Vec };
+ghost { from Rattle.x64.specs.Valid use RealLong, RealMem, Vec };
+ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Tests use IsTrue };
 ghost { from std.Option use some };
 
+use crate::Stance;
 use crate::arithmetic::copy;
 use crate::place::{is_wide, load, of_size, put_place};
 use a64::{Inst, LogicOp};
 use machine::{Float, Size, Vreg, Width};
-use x64::Mem;
+use x64::{Long, Mem};
 
 pub fn vector(it: Vreg) -> u8
     requires { Vec it }
@@ -201,4 +203,138 @@ pub fn by_halves(op: LogicOp, target: u8, x: u8, y: u8, code: &mut Vec<Inst>)
     code.push(Inst::Half { high: true, target: 20, from: y });
     code.push(Inst::Logic { wide, op, target: 19, left: 19, right: 20, by: 0 });
     pair(target, 16, 19, code);
+}
+
+/// Four words of two vectors, to x16, x19, x20 and x23.
+fn gather(low: u8, high: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.gathers low high }
+{
+    code.push(Inst::Half { high: false, target: 16, from: low });
+    code.push(Inst::Half { high: true, target: 19, from: low });
+    code.push(Inst::Half { high: false, target: 20, from: high });
+    code.push(Inst::Half { high: true, target: 23, from: high });
+}
+
+fn scatter(target: u8, a: u8, b: u8, c: u8, d: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ spec.scatters target a b c d }
+{
+    join(target, a, b, code);
+    join(upper(target), c, d, code);
+}
+
+/// Where a word that `gather` read is.
+fn word_in(at: u8) -> u8
+    ensures { result ≡ spec.word_in at }
+{
+    if at == 0 {
+        return 16;
+    }
+    if at == 1 {
+        return 19;
+    }
+    if at == 2 {
+        return 20;
+    }
+    23
+}
+
+fn load_whole(target: u8, place: Mem, code: &mut Vec<Inst>) -> bool
+    requires { RealMem place }
+    requires is_empty { code.old ≡ [] }
+    requires is_low { target < 16 }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.loads_whole target place before ≡ some (record { code = code.new; stance = before })
+    }
+{
+    let at = put_place(Width::W64, place, code);
+    if at.count >= 4093 {
+        return false;
+    }
+    let (w, base) = (Width::W64, at.base);
+    code.push(Inst::Load { w, target: 16, base, count: at.count });
+    code.push(Inst::Load { w, target: 19, base, count: at.count + 1 });
+    code.push(Inst::Load { w, target: 20, base, count: at.count + 2 });
+    code.push(Inst::Load { w, target: 23, base, count: at.count + 3 });
+    scatter(target, 16, 19, 20, 23, code);
+    true
+}
+
+fn store_whole(from: u8, place: Mem, code: &mut Vec<Inst>) -> bool
+    requires { RealMem place }
+    requires is_empty { code.old ≡ [] }
+    requires is_low { from < 16 }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.stores_whole from place before ≡ some (record { code = code.new; stance = before })
+    }
+{
+    let at = put_place(Width::W64, place, code);
+    if at.count >= 4093 {
+        return false;
+    }
+    let (w, base) = (Width::W64, at.base);
+    gather(from, upper(from), code);
+    code.push(Inst::Store { w, from: 23, base, count: at.count + 3 });
+    code.push(Inst::Store { w, from: 20, base, count: at.count + 2 });
+    code.push(Inst::Store { w, from: 19, base, count: at.count + 1 });
+    code.push(Inst::Store { w, from: 16, base, count: at.count });
+    true
+}
+
+/// The operations on 256 bits. Declines the ones that are not here.
+pub fn long(op: Long, before: Stance, code: &mut Vec<Inst>) -> Option<Stance>
+    requires is_real { RealLong op }
+    requires is_empty { code.old ≡ [] }
+    ensures {
+        IfSome result λ stance.
+          spec.spelled_long op before ≡ Some (record { code = code.new; stance = stance })
+    }
+{
+    match op {
+        Long::Load { dst, src } => {
+            if !load_whole(vector(dst), src, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Long::Store { dst, src } => {
+            if !store_whole(vector(src), dst, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Long::Move { dst, src } => {
+            let from = vector(src);
+            gather(from, upper(from), code);
+            scatter(vector(dst), 16, 19, 20, 23, code);
+            return Some(before);
+        }
+        Long::Insert { dst, first, src, high: true } => {
+            gather(vector(first), vector(src), code);
+            scatter(vector(dst), 16, 19, 20, 23, code);
+            return Some(before);
+        }
+        Long::Insert { dst, first, src, high: false } => {
+            gather(vector(src), upper(vector(first)), code);
+            scatter(vector(dst), 16, 19, 20, 23, code);
+            return Some(before);
+        }
+        Long::Extract { dst, src } => {
+            copy_vector(vector(dst), upper(vector(src)), code);
+            return Some(before);
+        }
+        Long::Vpermq { dst, src, order } => {
+            let from = vector(src);
+            gather(from, upper(from), code);
+            let (a, b) = (word_in(order % 4), word_in(order / 4 % 4));
+            let (c, d) = (word_in(order / 16 % 4), word_in(order / 64 % 4));
+            scatter(vector(dst), a, b, c, d, code);
+            return Some(before);
+        }
+        _ => return None,
+    }
 }
