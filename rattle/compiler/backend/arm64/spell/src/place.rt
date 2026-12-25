@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Constants, addresses and operands. Each function adds the instructions that `specs/Spelling.antt`
+//! gives for it.
+
+ghost {
+    from Rattle.a64_spell.specs.Spelling use
+        constant, fetched_in, fetches, keeps_part, loads, moved, reach, result_in, settles, stores
+};
+ghost { use Rattle.a64_spell.specs.Spelling as spec };
+ghost { from Rattle.x64.specs.Places use imm_val };
+ghost { from RattleLemmas.Widths use of_ℤ, w64 };
+ghost { from Rattle.x64.specs.Valid use FitImm, Gpr, RealMem, RealRm };
+
+use a64::{FieldOp, Inst, PartOp, SumOp};
+use machine::{Reg, Scale, Size, Width};
+use x64::{Imm, Mem, Narrow, Rm};
+
+// ## Widths
+
+pub fn is_wide(w: Width) -> bool
+    ensures { result ≡ spec.is_wide w }
+{
+    matches!(w, Width::W64)
+}
+
+pub fn is_narrow(w: Width) -> bool
+    ensures { result ≡ spec.is_narrow w }
+{
+    matches!(w, Width::W8 | Width::W16)
+}
+
+pub fn of_size(s: Size) -> Width
+    ensures { result ≡ spec.of_size s }
+{
+    match s {
+        Size::S32 => Width::W32,
+        Size::S64 => Width::W64,
+    }
+}
+
+pub fn of_narrow(n: Narrow) -> Width
+    ensures { result ≡ spec.of_narrow n }
+{
+    match n {
+        Narrow::N8 => Width::W8,
+        Narrow::N16 => Width::W16,
+    }
+}
+
+pub fn imm_width(it: Imm) -> Width
+    ensures { result ≡ spec.imm_width it }
+{
+    match it {
+        Imm::I8 { .. } => Width::W8,
+        Imm::I16 { .. } => Width::W16,
+        Imm::I32 { .. } => Width::W32,
+        Imm::I64 { .. } => Width::W64,
+    }
+}
+
+pub fn imm_value(it: Imm) -> u64
+    ensures { result ≡ imm_val it }
+{
+    match it {
+        Imm::I8 { bits } => bits as u64,
+        Imm::I16 { bits } => bits as u64,
+        Imm::I32 { bits } => bits as u64,
+        Imm::I64 { value } => sign_extended(value),
+    }
+}
+
+pub fn sign_extended(value: i32) -> u64
+    ensures { result ≡ of_ℤ w64 value }
+{
+    (value as i64).cast_unsigned()
+}
+
+pub fn bits(w: Width) -> u8
+    ensures { result ≡ spec.bits w }
+    ensures is_small { (0 < result) × (result ≤ 64) }
+{
+    match w {
+        Width::W8 => 8,
+        Width::W16 => 16,
+        Width::W32 => 32,
+        Width::W64 => 64,
+    }
+}
+
+fn bytes(w: Width) -> u64
+    ensures { result ≡ spec.bytes w }
+    ensures is_some { 0 < result }
+{
+    match w {
+        Width::W8 => 1,
+        Width::W16 => 2,
+        Width::W32 => 4,
+        Width::W64 => 8,
+    }
+}
+
+fn log(scale: Scale) -> u8
+    ensures { result ≡ spec.log scale }
+{
+    match scale {
+        Scale::X1 => 0,
+        Scale::X2 => 1,
+        Scale::X4 => 2,
+        Scale::X8 => 3,
+    }
+}
+
+pub fn gap(w: Width) -> u8
+    ensures { result ≡ spec.gap w }
+{
+    match w {
+        Width::W8 => 24,
+        Width::W16 => 16,
+        Width::W32 => 0,
+        Width::W64 => 0,
+    }
+}
+
+pub fn number(it: Reg) -> u8
+    requires { Gpr it }
+    ensures { result ≡ it.n }
+{
+    it.n as u8
+}
+
+// ## Constants
+
+fn part(at: u8, value: u64) -> u16
+    requires { at < 4 }
+    ensures { result ≡ spec.part at value }
+{
+    ((value >> (16 * at as u32)) % 0x1_0000) as u16
+}
+
+fn keep_part(without: u16, target: u8, at: u8, value: u64, code: &mut Vec<Inst>)
+    requires { at < 4 }
+    ensures { code.new ≡ code.old ++ keeps_part without target at value }
+{
+    let part = part(at, value);
+    if part != without {
+        code.push(Inst::Part { op: PartOp::Kept, target, at, part });
+    }
+}
+
+pub fn put_constant(target: u8, value: u64, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ constant target value }
+{
+    let low = part(0, value);
+    if value >> 32 == 0xFFFF_FFFF {
+        code.push(Inst::Part { op: PartOp::Negated, target, at: 0, part: 0xFFFF - low });
+        keep_part(0xFFFF, target, 1, value, code);
+        return;
+    }
+
+    code.push(Inst::Part { op: PartOp::Zeroed, target, at: 0, part: low });
+    keep_part(0, target, 1, value, code);
+    keep_part(0, target, 2, value, code);
+    keep_part(0, target, 3, value, code);
+}
+
+// ## Addresses
+
+/// The address is that of `base` and `count` times the width.
+#[derive(Clone, Copy)]
+pub struct Base {
+    pub base: u8,
+    pub count: u16,
+}
+
+fn move_base(w: Width, base: u8, distance: u64, code: &mut Vec<Inst>) -> Base
+    ensures code_is { code.new ≡ code.old ++ (moved w base distance).code }
+    ensures base_is { result.base ≡ (moved w base distance).base }
+    ensures count_is { result.count ≡ (moved w base distance).count }
+{
+    let size = bytes(w);
+    if distance % size == 0 && distance / size < 4096 {
+        return Base { base, count: (distance / size) as u16 };
+    }
+
+    if distance < 4096 {
+        let value = distance as u16;
+        code.push(Inst::SumConstant { wide: true, op: SumOp::Add, target: 17, left: base, value });
+    } else if distance > 0u64.wrapping_sub(4096) {
+        let value = 0u64.wrapping_sub(distance) as u16;
+        code.push(Inst::SumConstant { wide: true, op: SumOp::Sub, target: 17, left: base, value });
+    } else {
+        put_constant(19, distance, code);
+        code.push(Inst::Sum { wide: true, op: SumOp::Add, target: 17, left: base, right: 19, by: 0 });
+    }
+    Base { base: 17, count: 0 }
+}
+
+pub fn put_place(w: Width, place: Mem, code: &mut Vec<Inst>) -> Base
+    requires { RealMem place }
+    ensures code_is { code.new ≡ code.old ++ (reach w place).code }
+    ensures base_is { result.base ≡ (reach w place).base }
+    ensures count_is { result.count ≡ (reach w place).count }
+{
+    match place {
+        Mem::Base { base, disp } => {
+            return move_base(w, number(base), sign_extended(disp), code);
+        }
+        Mem::Indexed { base, index, scale, disp } => {
+            let (left, right, by) = (number(base), number(index), log(scale));
+            code.push(Inst::Sum { wide: true, op: SumOp::Add, target: 17, left, right, by });
+            return move_base(w, 17, sign_extended(disp), code);
+        }
+        Mem::Scaled { index, scale, disp } => {
+            let (right, by) = (number(index), log(scale));
+            code.push(Inst::Sum { wide: true, op: SumOp::Add, target: 17, left: 31, right, by });
+            return move_base(w, 17, sign_extended(disp), code);
+        }
+    }
+}
+
+// ## Operands
+
+pub fn load(w: Width, target: u8, place: Mem, code: &mut Vec<Inst>)
+    requires { RealMem place }
+    ensures { code.new ≡ code.old ++ loads w target place }
+{
+    let Base { base, count } = put_place(w, place, code);
+    code.push(Inst::Load { w, target, base, count });
+}
+
+pub fn store(w: Width, from: u8, place: Mem, code: &mut Vec<Inst>)
+    requires { RealMem place }
+    ensures { code.new ≡ code.old ++ stores w from place }
+{
+    let Base { base, count } = put_place(w, place, code);
+    code.push(Inst::Store { w, from, base, count });
+}
+
+/// Gives the register that has the operand.
+pub fn fetch(w: Width, from: Rm, code: &mut Vec<Inst>) -> u8
+    requires { RealRm from }
+    ensures code_is { code.new ≡ code.old ++ fetches w from }
+    ensures is_in { result ≡ fetched_in from }
+{
+    match from {
+        Rm::Reg { reg } => return number(reg),
+        Rm::Mem { mem } => {
+            load(w, 16, mem, code);
+            return 16;
+        }
+    }
+}
+
+pub fn result_register(w: Width, place: Rm) -> u8
+    requires { RealRm place }
+    ensures { result ≡ result_in w place }
+{
+    match place {
+        Rm::Reg { reg } => {
+            if is_narrow(w) {
+                return 20;
+            }
+            return number(reg);
+        }
+        Rm::Mem { .. } => return 20,
+    }
+}
+
+fn base_of(w: Width, place: Mem) -> Base
+    requires { RealMem place }
+    ensures base_is { result.base ≡ (reach w place).base }
+    ensures count_is { result.count ≡ (reach w place).count }
+{
+    let mut unused = Vec::new();
+    put_place(w, place, &mut unused)
+}
+
+pub fn settle(w: Width, place: Rm, code: &mut Vec<Inst>)
+    requires { RealRm place }
+    ensures { code.new ≡ code.old ++ settles w place }
+{
+    match place {
+        Rm::Reg { reg } => {
+            if is_narrow(w) {
+                let target = number(reg);
+                let last = bits(w) - 1;
+                code.push(Inst::Field { wide: true, op: FieldOp::Keeps, target, from: 20, first: 0, last });
+            }
+        }
+        Rm::Mem { mem } => {
+            let Base { base, count } = base_of(w, mem);
+            code.push(Inst::Store { w, from: 20, base, count });
+        }
+    }
+}

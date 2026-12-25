@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sums, bitwise operations and shifts, from registers to a register.
+
+ghost {
+    from Rattle.a64_spell.specs.Spelling use
+        bitwise, compares, copies, does, shifts, shifts_by_cl, steps_by_one, sums, tests
+};
+ghost { use Rattle.a64_spell.specs.Spelling as spec };
+ghost { from Rattle.a64.types use LogicOp, SumOp };
+
+use crate::Stance;
+use crate::place::{bits, gap, is_narrow, is_wide, put_constant};
+use a64::{CarryOp, FieldOp, Inst, LogicOp, PartOp, SumOp, TwoOp};
+use machine::Width;
+use x64::{AluOp, ShiftOp};
+
+pub fn copy(wide: bool, target: u8, from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ copies wide target from }
+{
+    code.push(Inst::Logic { wide, op: LogicOp::Orr, target, left: 31, right: from, by: 0 });
+}
+
+#[derive(Clone, Copy)]
+struct Sides {
+    target: u8,
+    left: u8,
+    right: u8,
+}
+
+/// `flags` is `plain` with the flags.
+fn sum(w: Width, flagged: bool, plain: SumOp, flags: SumOp, sides: Sides, code: &mut Vec<Inst>)
+    ensures {
+        code.new
+        ≡ code.old
+          ++ sums (spec.is_narrow w) (spec.is_wide w) flagged (spec.gap w) plain flags
+            sides.target sides.left sides.right
+    }
+{
+    let Sides { target, left, right } = sides;
+    if !is_narrow(w) {
+        let op = if flagged { flags } else { plain };
+        code.push(Inst::Sum { wide: is_wide(w), op, target, left, right, by: 0 });
+        return;
+    }
+
+    if flagged {
+        let by = gap(w);
+        code.push(Inst::Sum { wide: false, op: SumOp::Add, target: 21, left: 31, right: left, by });
+        code.push(Inst::Sum { wide: false, op: flags, target: 31, left: 21, right, by });
+    }
+    code.push(Inst::Sum { wide: false, op: plain, target, left, right, by: 0 });
+}
+
+fn compare(w: Width, left: u8, right: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ compares w left right }
+{
+    if !is_narrow(w) {
+        code.push(Inst::Sum { wide: is_wide(w), op: SumOp::Subs, target: 31, left, right, by: 0 });
+        return;
+    }
+    let by = gap(w);
+    code.push(Inst::Sum { wide: false, op: SumOp::Add, target: 21, left: 31, right: left, by });
+    code.push(Inst::Sum { wide: false, op: SumOp::Subs, target: 31, left: 21, right, by });
+}
+
+fn test(w: Width, register: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ tests w register }
+{
+    if !is_narrow(w) {
+        code.push(Inst::Logic {
+            wide: is_wide(w),
+            op: LogicOp::Ands,
+            target: 31,
+            left: register,
+            right: register,
+            by: 0,
+        });
+        return;
+    }
+    let by = gap(w);
+    code.push(Inst::Sum { wide: false, op: SumOp::Add, target: 21, left: 31, right: register, by });
+    code.push(Inst::Logic { wide: false, op: LogicOp::Ands, target: 31, left: 21, right: 21, by: 0 });
+}
+
+fn logic(op: LogicOp, w: Width, flagged: bool, sides: Sides, code: &mut Vec<Inst>)
+    ensures {
+        code.new ≡ code.old ++ bitwise op w flagged sides.target sides.left sides.right
+    }
+{
+    let Sides { target, left, right } = sides;
+    code.push(Inst::Logic { wide: is_wide(w), op, target, left, right, by: 0 });
+    if flagged {
+        test(w, target, code);
+    }
+}
+
+pub fn calculate(
+    op: AluOp,
+    w: Width,
+    flagged: bool,
+    target: u8,
+    left: u8,
+    right: u8,
+    code: &mut Vec<Inst>,
+)
+    ensures { code.new ≡ code.old ++ does op w flagged target left right }
+{
+    let sides = Sides { target, left, right };
+    let wide = is_wide(w);
+    match op {
+        AluOp::Add => return sum(w, flagged, SumOp::Add, SumOp::Adds, sides, code),
+        AluOp::Sub => return sum(w, flagged, SumOp::Sub, SumOp::Subs, sides, code),
+        AluOp::Cmp => return compare(w, left, right, code),
+        AluOp::And => return logic(LogicOp::And, w, flagged, sides, code),
+        AluOp::Or => return logic(LogicOp::Orr, w, flagged, sides, code),
+        AluOp::Xor => return logic(LogicOp::Eor, w, flagged, sides, code),
+        AluOp::Adc => {
+            return code.push(Inst::Carry { wide, op: CarryOp::Adcs, target, left, right });
+        }
+        AluOp::Sbb => {
+            return code.push(Inst::Carry { wide, op: CarryOp::Sbcs, target, left, right });
+        }
+    }
+}
+
+pub fn can_do(op: AluOp, w: Width, before: Stance) -> bool
+    ensures { result ≡ spec.can_do op w before }
+{
+    match op {
+        AluOp::Adc => return matches!(before, Stance::Added) & !is_narrow(w),
+        AluOp::Sbb => return matches!(before, Stance::Taken) & !is_narrow(w),
+        _ => return true,
+    }
+}
+
+/// The stance after it.
+pub fn leaves(op: AluOp) -> Stance
+    ensures { result ≡ spec.leaves op }
+{
+    match op {
+        AluOp::Add | AluOp::Adc => Stance::Added,
+        AluOp::Sub | AluOp::Sbb | AluOp::Cmp => Stance::Taken,
+        AluOp::And | AluOp::Or | AluOp::Xor => Stance::Bitwise,
+    }
+}
+
+pub fn only_tests(op: AluOp) -> bool
+    ensures { result ≡ spec.only_tests op }
+{
+    matches!(op, AluOp::Cmp)
+}
+
+pub fn known_if(flagged: bool, stance: Stance) -> Stance
+    ensures { result ≡ spec.known_if flagged stance }
+{
+    if flagged { stance } else { Stance::Unknown }
+}
+
+/// Up by one, or down.
+pub fn step(up: bool, w: Width, flagged: bool, from: u8, target: u8, code: &mut Vec<Inst>)
+    ensures {
+        code.new
+        ≡ code.old
+          ++ steps_by_one (cond up SumOp.Add SumOp.Sub) (cond up SumOp.Adds SumOp.Subs) w flagged from
+            target
+    }
+{
+    let plain = if up { SumOp::Add } else { SumOp::Sub };
+    let flags = if up { SumOp::Adds } else { SumOp::Subs };
+    if !is_narrow(w) {
+        let op = if flagged { flags } else { plain };
+        code.push(Inst::SumConstant { wide: is_wide(w), op, target, left: from, value: 1 });
+        return;
+    }
+    code.push(Inst::Part { op: PartOp::Zeroed, target: 19, at: 0, part: 1 });
+    sum(w, flagged, plain, flags, Sides { target, left: from, right: 19 }, code);
+}
+
+pub fn shift(op: ShiftOp, w: Width, count: u8, from: u8, target: u8, code: &mut Vec<Inst>)
+    requires { count < spec.bits w }
+    ensures { code.new ≡ code.old ++ shifts op w count from target }
+{
+    let wide = is_wide(w);
+    let size = bits(w);
+    match op {
+        ShiftOp::Rol => {
+            let first = (size - count) % size;
+            code.push(Inst::Joined { wide, target, high: from, low: from, from: first });
+            return;
+        }
+        ShiftOp::Shl => {
+            if count == 0 {
+                copy(wide, target, from, code);
+                return;
+            }
+            let op = FieldOp::Unsigned;
+            let last = size - 1 - count;
+            code.push(Inst::Field { wide, op, target, from, first: size - count, last });
+            return;
+        }
+        ShiftOp::Shr => {
+            let op = FieldOp::Unsigned;
+            code.push(Inst::Field { wide, op, target, from, first: count, last: size - 1 });
+            return;
+        }
+        ShiftOp::Sar => {
+            let op = FieldOp::Signed;
+            code.push(Inst::Field { wide, op, target, from, first: count, last: size - 1 });
+            return;
+        }
+    }
+}
+
+/// The count is in register 1.
+pub fn shift_by_cl(op: ShiftOp, w: Width, from: u8, target: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ shifts_by_cl op w from target }
+{
+    let wide = is_wide(w);
+    match op {
+        ShiftOp::Rol => {
+            let op = SumOp::Sub;
+            code.push(Inst::Sum { wide: false, op, target: 19, left: 31, right: 1, by: 0 });
+            code.push(Inst::Two { wide, op: TwoOp::Ror, target, left: from, right: 19 });
+            return;
+        }
+        ShiftOp::Shl => {
+            return code.push(Inst::Two { wide, op: TwoOp::Lsl, target, left: from, right: 1 });
+        }
+        ShiftOp::Shr => {
+            return code.push(Inst::Two { wide, op: TwoOp::Lsr, target, left: from, right: 1 });
+        }
+        ShiftOp::Sar => {
+            return code.push(Inst::Two { wide, op: TwoOp::Asr, target, left: from, right: 1 });
+        }
+    }
+}
