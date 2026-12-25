@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The words of one line.
+
+ghost { from Rattle.a64.types use Inst as Word };
+ghost { from Rattle.a64_emit.specs.Internal use labelled, said };
+ghost { use Rattle.a64_spell.specs.Parts as spec };
+ghost { from Rattle.a64_spell.specs.Parts use IsReal, inst, part_word };
+ghost { from Rattle.assembler.specs.Arm64 use load_ahead };
+ghost { from Rattle.assembler.specs.Fields use word };
+ghost { from Rattle.o3_lines.specs.LineOf use line_of };
+ghost { use Rattle.o3_lines.specs.Lines as lines_spec };
+ghost { from Rattle.x64_asm.types use Item };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.List use map };
+
+use a64::{Inst as Word, SumOp, encode, fits};
+use a64_spell::{Stance, is_real, is_register, number, opposite, spell, test_of};
+use ids::Label;
+use machine::Width;
+use o3_lines::Line;
+use x64::Inst;
+use x64_asm::Item;
+
+/// What a line's code depends on besides the line and the labels.
+#[derive(Clone, Copy)]
+pub struct Reader {
+    pub wanted: bool,
+    pub before: Stance,
+    pub here: u32,
+}
+
+pub fn label_of(labels: &[u32], end: u32, label: Label) -> u32
+    ensures { result ≡ labelled labels.now end label.id }
+{
+    let id = label.id as usize;
+    if id < labels.len() {
+        return labels[id];
+    }
+    end
+}
+
+fn near_words(here: u32, there: u32) -> u32
+    ensures { result ≡ spec.words_to 19 here there }
+{
+    ((there as u64 + 0x100_0000_0000 - here as u64) / 4 % 0x8_0000) as u32
+}
+
+fn far_words(here: u32, there: u32) -> u32
+    ensures { result ≡ spec.words_to 26 here there }
+{
+    ((there as u64 + 0x100_0000_0000 - here as u64) / 4 % 0x400_0000) as u32
+}
+
+fn table_entry(table: u32, to: u32) -> u32
+    ensures { result ≡ (to + 2 ^ 64 - table) % 2 ^ 32 }
+{
+    ((to as u64 + 0x100_0000_0000 - table as u64) % 0x1_0000_0000) as u32
+}
+
+const IDLE: Word = Word::Sum { wide: true, op: SumOp::Add, target: 31, left: 31, right: 31, by: 0 };
+
+fn push_register(from: u8, code: &mut Vec<Word>)
+    ensures { code.new ≡ code.old ++ spec.pushes from }
+{
+    code.push(Word::SumConstant { wide: true, op: SumOp::Sub, target: 4, left: 4, value: 8 });
+    code.push(Word::Store { w: Width::W64, from, base: 4, count: 0 });
+}
+
+fn pop_register(target: u8, code: &mut Vec<Word>)
+    ensures { code.new ≡ code.old ++ spec.pops target }
+{
+    code.push(Word::Load { w: Width::W64, target, base: 4, count: 0 });
+    code.push(Word::SumConstant { wide: true, op: SumOp::Add, target: 4, left: 4, value: 8 });
+}
+
+fn instruction(inst: Inst, reader: Reader, code: &mut Vec<Word>) -> Option<Stance>
+    requires { code.old ≡ [] }
+    ensures {
+        IfSome result λ stance.
+          IsReal (lines_spec.item (Item.Inst inst))
+          × ((label : _) (here : _)
+              → spec.item_parts label reader.wanted reader.before here (Item.Inst inst)
+                ≡ spec.plain stance code.new)
+    }
+{
+    match inst {
+        Inst::Op { op, .. } => {
+            if !is_real(op) {
+                return None;
+            }
+            let stance = spell(op, reader.wanted, reader.before, code)?;
+            if code.is_empty() {
+                code.push(IDLE);
+                return Some(stance);
+            }
+            return Some(stance);
+        }
+        Inst::JmpTo { target } => {
+            if !is_register(target) {
+                return None;
+            }
+            code.push(Word::JumpTo { to: number(target) });
+            return Some(Stance::Unknown);
+        }
+        Inst::CallTo { target } => {
+            if !is_register(target) {
+                return None;
+            }
+            a64_spell::copy(true, 16, number(target), code);
+            code.push(Word::Address { target: 17, by: 4 });
+            push_register(17, code);
+            code.push(Word::JumpTo { to: 16 });
+            return Some(Stance::Unknown);
+        }
+        Inst::Ret => {
+            pop_register(16, code);
+            code.push(Word::JumpTo { to: 16 });
+            return Some(Stance::Unknown);
+        }
+        Inst::Ud2 => {
+            code.push(Word::Trap);
+            return Some(Stance::Unknown);
+        }
+        Inst::Vzeroupper | Inst::Pause => {
+            code.push(IDLE);
+            return Some(reader.before);
+        }
+        Inst::Push { src } => {
+            if !is_register(src) || src.n == 4 {
+                return None;
+            }
+            push_register(number(src), code);
+            return Some(reader.before);
+        }
+        Inst::Pop { dst } => {
+            if !is_register(dst) || dst.n == 4 {
+                return None;
+            }
+            pop_register(number(dst), code);
+            return Some(reader.before);
+        }
+        _ => return None,
+    }
+}
+
+/// An item that is all instructions.
+fn item(
+    it: Item,
+    labels: &[u32],
+    end: u32,
+    reader: Reader,
+    code: &mut Vec<Word>,
+) -> Option<Stance>
+    requires { code.old ≡ [] }
+    ensures {
+        IfSome result λ stance.
+          IsReal (lines_spec.item it)
+          × (spec.item_parts (labelled labels.now end) reader.wanted reader.before reader.here it
+              ≡ spec.plain stance code.new)
+    }
+{
+    match it {
+        Item::Inst { inst } => return instruction(inst, reader, code),
+        Item::Here { .. } => return Some(Stance::Unknown),
+        Item::Jmp { to } => {
+            code.push(Word::Jump { by: far_words(reader.here, label_of(labels, end, to)) });
+            return Some(Stance::Unknown);
+        }
+        Item::Jcc { cond, to } => {
+            let test = test_of(reader.before, cond)?;
+            let by = near_words(reader.here, label_of(labels, end, to));
+            code.push(Word::JumpIf { test, by });
+            return Some(reader.before);
+        }
+        Item::AddrOf { dst, label } => {
+            if !is_register(dst) {
+                return None;
+            }
+            let by = near_words(reader.here, label_of(labels, end, label));
+            code.push(Word::Address { target: number(dst), by });
+            return Some(reader.before);
+        }
+        _ => return None,
+    }
+}
+
+fn put(it: Word, words: &mut Vec<u32>) -> bool
+    ensures { IsTrue result → words.new ≡ words.old ++ [ part_word (inst it) ] }
+{
+    if !fits(it) {
+        return false;
+    }
+    words.push(encode(it));
+    true
+}
+
+fn put_all(code: &[Word], words: &mut Vec<u32>) -> bool
+    ensures { IsTrue result → words.new ≡ words.old ++ map part_word (map inst code.now) }
+{
+    for it in code {
+        if !put(*it, words) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Puts in `target` the address that is the distance in the last word from that word's end. The
+/// word is this many ahead.
+fn aim(count: u32, target: u8, words: &mut Vec<u32>) -> bool
+    requires { count < 2 ^ 19 }
+    ensures { IsTrue result → words.new ≡ words.old ++ map part_word (spec.aim count target) }
+{
+    words.push(0x9800_0010 + count * 32);
+    if !put(Word::Address { target: 17, by: count }, words) {
+        return false;
+    }
+    put(Word::Sum { wide: true, op: SumOp::Add, target, left: 16, right: 17, by: 0 }, words)
+}
+
+fn jump_far(last: u32, words: &mut Vec<u32>) -> bool
+    ensures { IsTrue result → words.new ≡ words.old ++ map part_word (spec.jumps_far last) }
+{
+    if !aim(4, 16, words) || !put(Word::JumpTo { to: 16 }, words) {
+        return false;
+    }
+    words.push(last);
+    true
+}
+
+fn call_far(last: u32, code: &mut Vec<Word>, words: &mut Vec<u32>) -> bool
+    requires { code.old ≡ [] }
+    ensures {
+        IsTrue result
+        → words.new
+          ≡ words.old
+            ++ map part_word (
+              spec.aim 6 16
+              ++ (map inst (spec.pushes 17 ++ [ Word.JumpTo 16 ]) ++ [ spec.data_word last ]))
+    }
+{
+    push_register(17, code);
+    code.push(Word::JumpTo { to: 16 });
+    if !aim(6, 16, words) || !put_all(code, words) {
+        return false;
+    }
+    words.push(last);
+    true
+}
+
+/// Gives what the flags say after the line, or declines. `last` is the distance to what the line
+/// names. `code` is a buffer.
+pub fn write_line(
+    line: Line,
+    labels: &[u32],
+    end: u32,
+    reader: Reader,
+    last: u32,
+    code: &mut Vec<Word>,
+    words: &mut Vec<u32>,
+) -> Option<Stance>
+    requires is_free { code.old ≡ [] }
+    requires is_empty { words.old ≡ [] }
+    ensures {
+        IfSome result λ stance.
+          IsReal (line_of line)
+          × (said (
+              spec.line_parts
+                (labelled labels.now end)
+                reader.wanted
+                reader.before
+                reader.here
+                last
+                (line_of line))
+            ≡ Some (record { words = words.new; stance = stance }))
+    }
+{
+    match line {
+        Line::Item(Item::Entry { table, to }) => {
+            let (table, to) = (label_of(labels, end, table), label_of(labels, end, to));
+            words.push(table_entry(table, to));
+            return Some(Stance::Unknown);
+        }
+        Line::Item(it) => {
+            let stance = item(it, labels, end, reader, code)?;
+            if !put_all(code, words) {
+                return None;
+            }
+            return Some(stance);
+        }
+        Line::JumpTo(_) => {
+            if !jump_far(last, words) {
+                return None;
+            }
+            return Some(Stance::Unknown);
+        }
+        Line::CallTo(_) => {
+            if !call_far(last, code, words) {
+                return None;
+            }
+            return Some(Stance::Unknown);
+        }
+        Line::BranchTo(cond, _) => {
+            let test = opposite(test_of(reader.before, cond)?);
+            if !put(Word::JumpIf { test, by: 6 }, words) || !jump_far(last, words) {
+                return None;
+            }
+            return Some(reader.before);
+        }
+        Line::AddressOf(dst, _) => {
+            if !is_register(dst) {
+                return None;
+            }
+            if !aim(4, number(dst), words) || !put(Word::Jump { by: 2 }, words) {
+                return None;
+            }
+            words.push(last);
+            return Some(reader.before);
+        }
+        Line::Release(_) => return None,
+    }
+}

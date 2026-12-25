@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes the words of all lines, and checks the plan.
+
+ghost { use Rattle.a64_emit.specs.Internal as spec };
+ghost { from Rattle.a64_emit.specs.Internal use Progress, Stepped, labelled };
+ghost { use Rattle.o3_lines.specs.Lines as lines_spec };
+ghost { from Rattle.o3_lines.specs.LineOf use line_of };
+ghost { from Rattle.object.specs.Code use AreInside, distance as distance_ };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.List use map };
+
+use crate::line::{Reader, label_of, write_line};
+use crate::plan::Plan;
+use a64::Inst as Word;
+use a64_spell::Stance;
+use o3_lines::{Line, Referent};
+use object::{Field, Relocation, Symbol};
+use x64_asm::Item;
+
+/// What is written of the lines so far.
+#[derive(Drop)]
+pub struct Written {
+    pub words: Vec<u32>,
+    /// What the flags say before each line, and after the last.
+    pub stances: Vec<Stance>,
+    /// The last word of each line that names something.
+    pub lasts: Vec<u32>,
+    /// Where each label is that a line had.
+    pub placed: Vec<u32>,
+    pub relocations: Vec<Relocation<Symbol>>,
+}
+
+/// The code takes the pool's address to be this far before its first constant.
+const POOL_HEADER: u32 = 16;
+
+/// In words. No line is longer.
+const LONGEST_LINE: usize = 0x1000;
+
+fn distance(from: u32, to: u32) -> u32
+    ensures { result ≡ distance_ from to }
+{
+    ((to as u64 + 0x1_0000_0000 - from as u64) % 0x1_0000_0000) as u32
+}
+
+/// The distance to the pool from a line that names it and ends here. The linker fills in the others.
+fn last_word(line: Line, end: u32, plan: &Plan) -> Option<u32>
+    ensures {
+        IfSome result λ last.
+          lines_spec.referent_of (line_of line) ≡ Some lines_spec.pool
+          → IsTrue plan.now.has_pool
+            × (lines_spec.pool_header ≤ plan.now.pool_start)
+            × (last ≡ distance_ end (plan.now.pool_start - lines_spec.pool_header))
+    }
+{
+    match line.referent() {
+        Some(Referent::Pool) => {
+            if !plan.has_pool || plan.pool_start < POOL_HEADER {
+                return None;
+            }
+            return Some(distance(end, plan.pool_start - POOL_HEADER));
+        }
+        _ => return Some(0),
+    }
+}
+
+/// Returns whether a label that the line has is where the plan says.
+fn place(line: Line, plan: &Plan, here: u32, placed: &mut Vec<u32>) -> bool
+    ensures {
+        IsTrue result → spec.Places (line_of line) plan.now here placed.old placed.new
+    }
+{
+    match line {
+        Line::Item(Item::Here { label }) => {
+            if label_of(&plan.labels, plan.end, label) != here {
+                return false;
+            }
+            let id = label.id as usize;
+            if id < placed.len() {
+                placed[id] = here;
+                return true;
+            }
+            return true;
+        }
+        _ => return true,
+    }
+}
+
+fn list(line: Line, end: u32, relocations: &mut Vec<Relocation<Symbol>>) -> bool
+    ensures {
+        IsTrue result
+        → (relocations.new ≡ relocations.old ++ spec.listed (line_of line) end)
+          × AreInside (spec.listed (line_of line) end) end
+    }
+{
+    match line.referent() {
+        Some(Referent::Symbol(symbol)) => {
+            if end < 4 {
+                return false;
+            }
+            relocations.push(Relocation::new(end - 4, Field::Near, symbol));
+            return true;
+        }
+        Some(Referent::Pool) => return true,
+        None => return true,
+    }
+}
+
+#[derive(Drop)]
+struct Buffers {
+    code: Vec<Word>,
+    words: Vec<u32>,
+}
+
+/// Writes a line that ends here, and gives what the flags say after it.
+fn step(
+    line: Line,
+    end: u32,
+    reader: Reader,
+    plan: &Plan,
+    buffers: &mut Buffers,
+    written: &mut Written,
+) -> Option<Stance>
+    ensures {
+        IfSome result λ stance.
+          Stepped (line_of line) end reader plan.now written.old written.new stance
+    }
+{
+    let last = last_word(line, end, plan)?;
+    if !place(line, plan, reader.here, &mut written.placed) {
+        return None;
+    }
+    buffers.code.clear();
+    buffers.words.clear();
+    let stance = write_line(
+        line,
+        &plan.labels,
+        plan.end,
+        reader,
+        last,
+        &mut buffers.code,
+        &mut buffers.words,
+    )?;
+    let count = buffers.words.len();
+    if count > LONGEST_LINE || reader.here as u64 + 4 * count as u64 != end as u64 {
+        return None;
+    }
+    if !list(line, end, &mut written.relocations) {
+        return None;
+    }
+    written.words.extend_from_slice(&buffers.words);
+    written.stances.push(stance);
+    written.lasts.push(last);
+    Some(stance)
+}
+
+pub fn write(lines: &[Line], plan: &Plan) -> Option<Written>
+    ensures {
+        IfSome result λ it.
+          Progress (map line_of lines.now) plan.now (length lines.now) it
+          × (spec.offset plan.now (length lines.now) ≡ plan.now.end)
+          × ((name : ℕ)
+              → labelled it.placed plan.now.end name ≡ labelled plan.now.labels plan.now.end name)
+    }
+{
+    if plan.ends.len() != lines.len() || plan.wanted.len() != lines.len() {
+        return None;
+    }
+    let mut stances = Vec::new();
+    stances.push(Stance::Unknown);
+    let mut written = Written {
+        words: Vec::new(),
+        stances,
+        lasts: Vec::new(),
+        placed: vec![plan.end; plan.labels.len()],
+        relocations: Vec::new(),
+    };
+    let mut buffers = Buffers { code: Vec::new(), words: Vec::new() };
+    let mut before = Stance::Unknown;
+    let mut here: u32 = 0;
+
+    for position in 0..lines.len() {
+        let end = plan.ends[position];
+        let reader = Reader { wanted: plan.wanted[position], before, here };
+        before = step(lines[position], end, reader, plan, &mut buffers, &mut written)?;
+        here = end;
+    }
+    if here != plan.end || !is_same(&written.placed, &plan.labels) {
+        return None;
+    }
+    Some(written)
+}
+
+fn is_same(one: &[u32], other: &[u32]) -> bool
+    ensures { IsTrue result → one.now ≡ other.now }
+{
+    one == other
+}

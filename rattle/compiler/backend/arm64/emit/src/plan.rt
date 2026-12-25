@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A guess at where each line ends, and at which flags are read.
+
+use crate::line::{Reader, write_line};
+use a64_spell::Stance;
+use o3_lines::Line;
+use x64::{AluOp, Inst, Op, UnaryOp};
+use x64_asm::Item;
+
+#[derive(Drop)]
+pub struct Plan {
+    /// Whether something reads the flags that each line leaves.
+    pub wanted: Vec<bool>,
+    /// Where each line ends.
+    pub ends: Vec<u32>,
+    /// Where each label is. One that no line has is at `end`.
+    pub labels: Vec<u32>,
+    pub end: u32,
+    /// Where the constants start, and whether there are any.
+    pub pool_start: u32,
+    pub has_pool: bool,
+}
+
+const NOWHERE: u32 = 0xFFFF_FFFF;
+
+pub fn plan(lines: &[Line], labels: usize, constants: usize) -> Plan {
+    let wanted = wanted(lines);
+    let mut places: Vec<u32> = vec![NOWHERE; labels];
+    let mut ends = Vec::with_capacity(lines.len());
+    let mut code = Vec::new();
+    let mut words = Vec::new();
+    let mut before = Stance::Unknown;
+    let mut here: u32 = 0;
+
+    for position in 0..lines.len() {
+        let line = lines[position];
+        if let Line::Item(Item::Here { label }) = line {
+            let id = label.id as usize;
+            if id < places.len() {
+                places[id] = here;
+            }
+        }
+        code.clear();
+        words.clear();
+        let wanted = position < wanted.len() && wanted[position];
+        let reader = Reader { wanted, before, here };
+        let Some(after) = write_line(line, &[], 0, reader, 0, &mut code, &mut words) else {
+            break;
+        };
+        before = after;
+        here = here.saturating_add((words.len() % 0x1000) as u32 * 4);
+        ends.push(here);
+    }
+    for id in 0..places.len() {
+        if id < places.len() && places[id] == NOWHERE {
+            places[id] = here;
+        }
+    }
+    let has_pool = constants != 0;
+    let pool_start = if has_pool { here.saturating_add(15) / 16 * 16 } else { here };
+    Plan { wanted, ends, labels: places, end: here, pool_start, has_pool }
+}
+
+/// Goes from the end.
+fn wanted(lines: &[Line]) -> Vec<bool> {
+    let mut wanted = vec![false; lines.len()];
+    let mut read = false;
+    for back in 0..lines.len() {
+        let position = lines.len() - 1 - back;
+        if position < wanted.len() {
+            wanted[position] = read;
+        }
+        read = reads(lines[position], read);
+    }
+    wanted
+}
+
+/// Whether the flags are read from before the line on.
+fn reads(line: Line, after: bool) -> bool {
+    match line {
+        Line::BranchTo(..) => true,
+        Line::AddressOf(..) => after,
+        Line::Item(Item::Jcc { .. }) => true,
+        Line::Item(Item::AddrOf { .. }) => after,
+        Line::Item(Item::Inst { inst: Inst::Op { op, .. } }) => op_reads(op, after),
+        Line::Item(Item::Inst {
+            inst: Inst::Push { .. } | Inst::Pop { .. } | Inst::Vzeroupper | Inst::Pause,
+        }) => after,
+        _ => false,
+    }
+}
+
+fn op_reads(op: Op, after: bool) -> bool {
+    match op {
+        Op::Set { .. } | Op::Cmov { .. } => true,
+        Op::Alu { op, .. } | Op::AluTo { op, .. } | Op::AluImm { op, .. } => {
+            matches!(op, AluOp::Adc | AluOp::Sbb)
+        }
+        Op::Unary { op, .. } => after & matches!(op, UnaryOp::Not | UnaryOp::Swap),
+        Op::Test { .. }
+        | Op::TestImm { .. }
+        | Op::Shift { .. }
+        | Op::ShiftCl { .. }
+        | Op::Imul { .. }
+        | Op::ImulImm { .. } => false,
+        _ => after,
+    }
+}
