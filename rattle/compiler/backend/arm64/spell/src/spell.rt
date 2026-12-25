@@ -20,7 +20,7 @@ use crate::vector::{
     by_halves, copy_vector, from_vector, load_float, load_pair, store_float, store_pair, to_vector,
     vector,
 };
-use a64::{FieldOp, Inst, LogicOp, OneOp, SelectOp, SumOp, Test, TwoOp};
+use a64::{CarryOp, FieldOp, Inst, LogicOp, OneOp, PartOp, SelectOp, SumOp, Test, TwoOp};
 use machine::{Reg, Size, Width};
 use x64::{AluOp, BitsOp, Cond, Mem, Op, PackedOp, Rm, ThreeOp, UnaryOp, Whole, WideOp, Xm};
 
@@ -222,6 +222,88 @@ fn divide_32(signed: bool, by: u8, code: &mut Vec<Inst>)
     code.push(Inst::Product { wide, subtracts: true, target: 16, left: 19, right: 17, sum: 16 });
     copy(false, 0, 19, code);
     copy(false, 2, 16, code);
+}
+
+const ROUND: [Inst; 10] = [
+    Inst::Sum { wide: true, op: SumOp::Sub, target: 16, left: 17, right: 2, by: 0 },
+    Inst::Field { wide: true, op: FieldOp::Unsigned, target: 20, from: 0, first: 63, last: 63 },
+    Inst::Sum { wide: true, op: SumOp::Add, target: 2, left: 2, right: 20, by: 0 },
+    Inst::Sum { wide: true, op: SumOp::Add, target: 0, left: 0, right: 0, by: 0 },
+    Inst::Sum { wide: true, op: SumOp::Subs, target: 2, left: 2, right: 16, by: 0 },
+    Inst::Sum { wide: true, op: SumOp::Add, target: 16, left: 2, right: 17, by: 0 },
+    Inst::Select {
+        wide: true,
+        op: SelectOp::Same,
+        test: Test::CarrySet,
+        target: 2,
+        left: 2,
+        right: 16,
+    },
+    Inst::Select {
+        wide: false,
+        op: SelectOp::Next,
+        test: Test::CarryClear,
+        target: 16,
+        left: 31,
+        right: 31,
+    },
+    Inst::Sum { wide: true, op: SumOp::Add, target: 0, left: 0, right: 16, by: 0 },
+    Inst::SumConstant { wide: true, op: SumOp::Subs, target: 19, left: 19, value: 1 },
+];
+
+/// Divides the words in `rdx` and `rax` by the one in x17: at once if `rdx` is zero, and bit by
+/// bit if not.
+fn divide_words(code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.divides_words }
+{
+    let wide = true;
+    code.push(Inst::Sum { wide, op: SumOp::Subs, target: 31, left: 2, right: 31, by: 0 });
+    code.push(Inst::JumpIf { test: Test::NotEqual, by: 5 });
+    code.push(Inst::Two { wide, op: TwoOp::Udiv, target: 16, left: 0, right: 17 });
+    code.push(Inst::Product { wide, subtracts: true, target: 2, left: 16, right: 17, sum: 0 });
+    copy(true, 0, 16, code);
+    code.push(Inst::Jump { by: 13 });
+    code.push(Inst::Part { op: PartOp::Zeroed, target: 19, at: 0, part: 64 });
+    code.extend_from_slice(&ROUND);
+    code.push(Inst::JumpIf { test: Test::NotEqual, by: 0x7_FFF6 });
+}
+
+/// Gives the opposite of a number, if all bits of `mask` are ones.
+fn flip(target: u8, mask: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.flips target mask }
+{
+    let (wide, left, right) = (true, target, mask);
+    code.push(Inst::Logic { wide, op: LogicOp::Eor, target, left, right, by: 0 });
+    code.push(Inst::Sum { wide, op: SumOp::Sub, target, left, right, by: 0 });
+}
+
+fn take_signs(code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.takes_signs true }
+{
+    let (wide, op) = (true, FieldOp::Signed);
+    code.push(Inst::Field { wide, op, target: 21, from: 2, first: 63, last: 63 });
+    code.push(Inst::Field { wide, op, target: 22, from: 17, first: 63, last: 63 });
+    flip(17, 22, code);
+    let (op, right) = (LogicOp::Eor, 21);
+    code.push(Inst::Logic { wide, op, target: 0, left: 0, right, by: 0 });
+    code.push(Inst::Logic { wide, op, target: 2, left: 2, right, by: 0 });
+    code.push(Inst::Sum { wide, op: SumOp::Subs, target: 0, left: 0, right, by: 0 });
+    code.push(Inst::Carry { wide, op: CarryOp::Sbcs, target: 2, left: 2, right });
+    code.push(Inst::Logic { wide, op, target: 22, left: 22, right, by: 0 });
+}
+
+fn divide_64(signed: bool, by: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.divides_64 signed by }
+{
+    copy(true, 17, by, code);
+    if signed {
+        take_signs(code);
+        divide_words(code);
+        flip(0, 22, code);
+        flip(2, 21, code);
+        return;
+    }
+    divide_words(code);
 }
 
 fn turn(op: TwoOp, s: Size, target: u8, from: Rm, count: u8, code: &mut Vec<Inst>)
@@ -468,6 +550,22 @@ pub fn spell(op: Op, wanted: bool, before: Stance, code: &mut Vec<Inst>) -> Opti
             }
             let by = fetch(Width::W32, src, code);
             divide_32(true, by, code);
+            return Some(Stance::Unknown);
+        }
+        Op::Wide { op: WideOp::Div, s: Size::S64, src } => {
+            if wanted {
+                return None;
+            }
+            let by = fetch(Width::W64, src, code);
+            divide_64(false, by, code);
+            return Some(Stance::Unknown);
+        }
+        Op::Wide { op: WideOp::Idiv, s: Size::S64, src } => {
+            if wanted {
+                return None;
+            }
+            let by = fetch(Width::W64, src, code);
+            divide_64(true, by, code);
             return Some(Stance::Unknown);
         }
         Op::Wide { op: WideOp::Mul, s: Size::S64, src } => {

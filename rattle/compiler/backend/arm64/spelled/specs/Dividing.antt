@@ -1,0 +1,716 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pieces of code that divide two words by one. `a64_lines` puts them together.
+
+use AArch64.Ops.{ConditionHolds}
+from Prim.Native.Nat use bit_xor, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64.types use CarryOp, FieldOp, Inst, LogicOp, PartOp, SelectOp, SumOp, Test, TwoOp
+from Rattle.a64_chip.specs.Dividing use
+    Halfway, counts_64, goes_further, longer, next_rest, next_word, starts_halfway
+from Rattle.a64_chip.specs.Fields use is_quotient, is_remainder
+from Rattle.a64_spell.specs.Spelling use
+    asks, copies, counts, directly, flips, gives_signs, round, takes_signs
+from Rattle.a64_spell.types use Stance
+from Rattle.a64_spelled.specs.Conditions use test_is
+from Rattle.a64_spelled.specs.Fields use shifts_right, shifts_signed
+from Rattle.a64_spelled.specs.Moving use copy_is
+from Rattle.a64_spelled.specs.Operands use Shown
+from Rattle.a64_spelled.specs.Quotients use Halves, by_signed, by_unsigned, pair, size_of
+from Rattle.a64_spelled.specs.Rules use
+    Put, carry_step, constant_step, field_step, logic_step, num, num-lt, part_step, rest_step,
+    select_step, set_step, sum_step, two_step
+from Rattle.a64_spelled.specs.Steady use
+    Keeps, again, and_then, at_first, is_there, then_free, then_keeps, then_none, then_target
+from Rattle.a64_spelled.specs.Values use narrow_is
+from Rattle.a64_spelled.specs.Wp use Wp, ends, implies
+from Rattle.a64_steps.specs.Machine use A64, product, rd
+from Rattle.a64_steps.specs.Shapes use code_of
+from Rattle.assembler.specs.Machine use negate_if
+from Rattle.machine.types use Size as Whole
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Wide use divided
+from Rattle.x64.types use Cond
+from Rattle.x64_theory.specs.Lemmas.Alu use taken
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleLemmas.Widths use of_bool, w64
+from RattleLemmas.Words use shift_right_signed, wrapping_sub
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+from X86.Syntax.General use Sign
+from native.Bits use bit_and-two-pow-sub-one, bit_xor-add-bit_and, bit_xor-zero
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-add-mod', div-le_self, mod-lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the loop leaves, and what the rest of the code does.
+abbrev pub is_apart : ℕ → Bool
+is_apart n = not (eqb n 2 || eqb n 16 || eqb n 19 || eqb n 20)
+
+abbrev pub is_outside : ℕ → Bool
+is_outside n = ltb n 16 && not (eqb n 2) || eqb n 31
+
+pub fewer : {keep less : ℕ → Bool} {target : ℕ} {s t : A64}
+    → ((n : ℕ) → less n ≡ true → keep n ≡ true)
+    → Keeps keep target s t
+    → Keeps less target s t
+fewer all kept = record {
+  others = λ n differs is. kept.others n differs (all n is);
+  vec = kept.vec;
+  mem = kept.mem;
+}
+
+pub shown_both : {core : Core} {s t : A64} (f : Flags) (v w : ℕ)
+    → Shown core s
+    → Keeps is_outside 0 s t
+    → num t 0 ≡ v
+    → num t 2 ≡ w
+    → Shown (set_gpr (set_gpr (set_flags core f) 0 v) 2 w) t
+shown_both {core} f v w shown kept first second =
+    let once = set_gpr (set_flags core f) 0 v in
+    record {
+      gpr = λ n low.
+          by_equality n 2 (λ is. rw (is, update_same once.gpr 2 w) second)
+            λ not_2. rw (update_other once.gpr 2 w n not_2) (
+              by_equality n 0 (λ is. rw (is, update_same core.gpr 0 v) first)
+                λ not_0.
+                  rw (update_other core.gpr 0 v n not_0)
+                    (kept.others n not_0 (grind_qf only (low, not_2)) ∙ shown.gpr n low));
+      zero = kept.others 31 omega refl ∙ shown.zero;
+      vec = λ n low. ap (λ (v : ℕ → Bits 128). Bits.toNat (v n)) kept.vec ∙ shown.vec n low;
+      mem = kept.mem ∙ shown.mem;
+    }
+
+pub record Divided (n d : ℕ) (q t : A64) : Type 0 where
+  pub quotient : num t 0 ≡ n / d
+  pub rest : num t 2 ≡ n % d
+  pub kept : Keeps is_apart 0 q t
+
+-- With this many rounds to go, `q` at the start.
+pub record Loops (n d left : ℕ) (q s : A64) : Type 0 where
+  pub half : Halfway n d left (num s 0) (num s 2)
+  pub by : num s 17 ≡ d
+  pub count : num s 19 ≡ left
+  pub zero : num s 31 ≡ 0
+  pub kept : Keeps is_apart 0 q s
+
+-- ## The numbers of a round
+
+abbrev taking : (d x rest : ℕ) → ℕ
+taking d x rest = wrapping_sub w64 ((rest + x / 2 ^ 63) % 2 ^ 64) (wrapping_sub w64 d rest)
+
+carry_is : (d x rest : ℕ)
+    → x < 2 ^ 64
+    → rest < d
+    → d < 2 ^ 64
+    → not (ltb ((rest + x / 2 ^ 63) % 2 ^ 64) (wrapping_sub w64 d rest)) ≡ leb d (longer x rest)
+carry_is d x rest small less fits = grind_qf only (small, less, fits)
+
+borrow_is : (d x rest : ℕ)
+    → x < 2 ^ 64
+    → rest < d
+    → d < 2 ^ 64
+    → ltb ((rest + x / 2 ^ 63) % 2 ^ 64) (wrapping_sub w64 d rest) ≡ not (leb d (longer x rest))
+borrow_is d x rest small less fits = grind_qf only (small, less, fits)
+
+rest_is : (d x rest : ℕ)
+    → x < 2 ^ 64
+    → rest < d
+    → d < 2 ^ 64
+    → cond (leb d (longer x rest)) (taking d x rest) ((taking d x rest + d) % 2 ^ 64)
+      ≡ next_rest d x rest
+rest_is d x rest small less fits = grind_qf only (small, less, fits)
+
+word_is : (d x rest : ℕ)
+    → ((x + x) % 2 ^ 64 + cond (not (leb d (longer x rest))) 0 1) % 2 ^ 64 ≡ next_word d x rest
+word_is d x rest = grind_qf
+
+chosen :
+    (b : Bool) (x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → cond b (x % 2 ^ 64) (y % 2 ^ 64) ≡ cond b x y
+chosen true x y x_small y_small = omega only x_small
+chosen false x y x_small y_small = omega only y_small
+
+-- ## The pieces
+
+mod _ (readable writable : ℕ → Bool) where
+  pub asks_is : {s : A64}
+      → num s 31 ≡ 0
+      → Wp readable writable asks
+          (λ t.
+            Keeps is_apart 0 s t
+            × (num t 0 ≡ num s 0)
+            × (num t 2 ≡ num s 2)
+            × (ConditionHolds (code_of Test.NotEqual) t.p ≡ not (eqb (num s 2) 0)))
+          s
+  unfolding holds
+  asks_is {s} zero =
+      let r = num s 2 in
+      sum_step readable writable true SumOp.Subs 31 2 31 0 r 0 (omega, omega, omega, omega)
+        (omega only (num-lt s 2)) (rw zero refl)
+        λ u p put same known.
+          let kept = then_none {keep = is_apart} {target = 0} at_first put zero in
+          ends readable writable (kept, put.others 0 omega, put.others 2 omega,
+            rw same (
+              test_is p Stance.Taken Cond.Ne (taken w64 r 0 0)
+                {t = not (eqb (wrapping_sub w64 r 0) 0)} known refl refl
+              ∙ ap (λ n. not (eqb n 0)) (omega only (num-lt s 2))))
+
+  pub directly_is : {d : ℕ} {s : A64}
+      → num s 31 ≡ 0
+      → num s 17 ≡ d
+      → 0 < d
+      → Wp readable writable directly (Divided (num s 0) d s) s
+  unfolding product
+  directly_is {d} {s} zero by some_ =
+      let n = num s 0 in
+      let small = num-lt s 0 in
+      let whole : (k : ℕ) → Bits.toNat (rd true k s) ≡ num s k =
+        λ k. narrow_is true (s.r k) ∙ omega only (num-lt s k) in
+      let real : ¬ (Bits.toNat (rd true 17 s) ≡ 0) =
+        λ none. omega only (none, whole 17, by, some_) in
+      two_step readable writable true TwoOp.Udiv 16 0 17 (n / d) (omega, omega, omega)
+        (is_quotient (rd true 0 s) (rd true 17 s) real ∙ rw (whole 0, whole 17, by) refl)
+        (omega only (small, div-le_self n d))
+        λ u first _.
+          let is_n : num u 0 ≡ n = first.others 0 omega in
+          let is_d : num u 17 ≡ d = first.others 17 omega ∙ by in
+          rest_step readable writable 2 16 17 0 (n % d) (omega, omega, omega, omega)
+            (is_remainder (u.r 16) (u.r 17) (u.r 0) (λ none. omega only (none, is_d, some_))
+                (is_there first omega ∙ rw (is_n, is_d) refl)
+              ∙ rw (is_n, is_d) refl)
+            (omega only (small, mod-lt n some_, num-lt s 17, by))
+            λ v second _.
+              implies readable writable (copies true 0 16) v
+                (λ t (third, _). record {
+                  quotient = is_there third omega ∙ second.others 16 omega ∙ is_there first omega;
+                  rest = third.others 2 omega ∙ is_there second omega;
+                  kept =
+                      then_target
+                        (then_free (then_free {target = 0} at_first first refl) second refl) third;
+                })
+                (copy_is readable writable Stance.Unknown Whole.S64 0 16 omega omega
+                  (second.others 31 omega ∙ first.others 31 omega ∙ zero))
+
+  pub counts_is : {d : ℕ} {q s : A64}
+      → Keeps is_apart 0 q s
+      → num s 31 ≡ 0
+      → num s 17 ≡ d
+      → num s 2 < d
+      → Wp readable writable counts (Loops (num s 2 * 2 ^ 64 + num s 0) d 64 q) s
+  counts_is {d} {s = s} kept zero by less =
+      part_step readable writable PartOp.Zeroed 19 0 64 64 (omega, omega, omega)
+        (counts_64 (s.r 19)) omega
+        λ u put _. ends readable writable (record {
+          half =
+              rw (put.others 0 omega, put.others 2 omega)
+                (starts_halfway d (num s 0) (num s 2) (num-lt s 0) less);
+          by = put.others 17 omega ∙ by;
+          count = is_there put omega;
+          zero = put.others 31 omega ∙ zero;
+          kept = then_free kept put refl;
+        })
+
+  pub round_is : {n d left : ℕ} {q s : A64}
+      → d < 2 ^ 64
+      → Loops n d (suc left) q s
+      → Wp readable writable round
+          (λ t.
+            Loops n d left q t × (ConditionHolds (code_of Test.NotEqual) t.p ≡ not (eqb left 0)))
+          s
+  unfolding holds
+  round_is {n} {d} {left} {q} {s} fits it =
+      let x = num s 0 in
+      let rest = num s 2 in
+      let x_small = num-lt s 0 in
+      let less = it.half.is_less in
+      let gap = wrapping_sub w64 d rest in
+      let top = x / 2 ^ 63 in
+      let high = (rest + top) % 2 ^ 64 in
+      let double = (x + x) % 2 ^ 64 in
+      let took = taking d x rest in
+      let undone = (took + d) % 2 ^ 64 in
+      let more = leb d (longer x rest) in
+      sum_step readable writable true SumOp.Sub 16 17 2 0 d rest (omega, omega, omega, omega)
+        (rw it.by (omega only fits)) (omega only (num-lt s 2))
+        λ s1 _ p1 _ _.
+          field_step readable writable true FieldOp.Unsigned 20 0 63 63 top
+            (omega, omega, omega, omega)
+            (shifts_right (rd true 20 s1) (rd true 0 s1) true 63 omega
+              ∙ rw (narrow_is true (s1.r 0), p1.others 0 omega) (omega only x_small))
+            (omega only x_small)
+            λ s2 p2 _.
+              sum_step readable writable true SumOp.Add 2 2 20 0 rest top
+                (omega, omega, omega, omega)
+                (rw (p2.others 2 omega, p1.others 2 omega) (omega only (num-lt s 2)))
+                (rw (is_there p2 omega) (omega only x_small))
+                λ s3 _ p3 _ _.
+                  sum_step readable writable true SumOp.Add 0 0 0 0 x x (omega, omega, omega, omega)
+                    (rw (p3.others 0 omega, p2.others 0 omega, p1.others 0 omega)
+                      (omega only x_small))
+                    (rw (p3.others 0 omega, p2.others 0 omega, p1.others 0 omega)
+                      (omega only x_small))
+                    λ s4 _ p4 _ _.
+                      sum_step readable writable true SumOp.Subs 2 2 16 0 high gap
+                        (omega, omega, omega, omega)
+                        (rw (p4.others 2 omega, is_there p3 omega) (omega only))
+                        (rw (p4.others 16 omega, p3.others 16 omega, p2.others 16 omega,
+                            is_there p1 omega)
+                          (omega only))
+                        λ s5 f p5 same5 known.
+                          let is_took : num s5 2 ≡ took = is_there p5 omega in
+                          let d5 : num s5 17 ≡ d =
+                            p5.others 17 omega
+                            ∙ p4.others 17 omega
+                            ∙ p3.others 17 omega
+                            ∙ p2.others 17 omega
+                            ∙ p1.others 17 omega
+                            ∙ it.by in
+                          sum_step readable writable true SumOp.Add 16 2 17 0 took d
+                            (omega, omega, omega, omega) (rw is_took (omega only))
+                            (rw d5 (omega only fits))
+                            λ s6 _ p6 same6 _.
+                              select_step readable writable true Test.CarrySet 2 2 16 more
+                                (omega, omega, omega)
+                                (rw (same6, same5)
+                                  (test_is f Stance.Taken Cond.Ae (taken w64 high gap gap)
+                                      {t = not (ltb high gap)} known refl refl
+                                    ∙ carry_is d x rest x_small less fits))
+                                λ s7 p7 same7.
+                                  let zero7 : num s7 31 ≡ 0 =
+                                    p7.others 31 omega
+                                    ∙ p6.others 31 omega
+                                    ∙ p5.others 31 omega
+                                    ∙ p4.others 31 omega
+                                    ∙ p3.others 31 omega
+                                    ∙ p2.others 31 omega
+                                    ∙ p1.others 31 omega
+                                    ∙ it.zero in
+                                  set_step readable writable Test.CarryClear 16 (not more)
+                                    (omega, omega, omega) zero7
+                                    (rw (same7, same6, same5)
+                                      (test_is f Stance.Taken Cond.B (taken w64 high gap gap)
+                                          {t = ltb high gap} known refl refl
+                                        ∙ borrow_is d x rest x_small less fits))
+                                    λ s8 p8 _.
+                                      let bit = cond (not more) 0 1 in
+                                      let bit_small : bit < 2 = grind_qf in
+                                      sum_step readable writable true SumOp.Add 0 0 16 0 double bit
+                                        (omega, omega, omega, omega)
+                                        (rw (p8.others 0 omega, p7.others 0 omega,
+                                            p6.others 0 omega, p5.others 0 omega, is_there p4 omega)
+                                          (omega only))
+                                        (rw (is_there p8 omega) (omega only bit_small))
+                                        λ s9 _ p9 _ _.
+                                          let count9 : num s9 19 ≡ suc left =
+                                            p9.others 19 omega
+                                            ∙ p8.others 19 omega
+                                            ∙ p7.others 19 omega
+                                            ∙ p6.others 19 omega
+                                            ∙ p5.others 19 omega
+                                            ∙ p4.others 19 omega
+                                            ∙ p3.others 19 omega
+                                            ∙ p2.others 19 omega
+                                            ∙ p1.others 19 omega
+                                            ∙ it.count in
+                                          let few : suc left < 2 ^ 64 =
+                                            subst (λ k. k < 2 ^ 64) count9 (num-lt s9 19) in
+                                          constant_step readable writable true SumOp.Subs 19 19 1
+                                            (suc left) (omega, omega, omega)
+                                            (rw count9 (omega only few))
+                                            λ s10 g p10 same10 told.
+                                              let next : num s10 0 ≡ next_word d x rest =
+                                                p10.others 0 omega
+                                                ∙ is_there p9 omega
+                                                ∙ word_is d x rest in
+                                              let rest_next : num s10 2 ≡ next_rest d x rest =
+                                                p10.others 2 omega
+                                                ∙ p9.others 2 omega
+                                                ∙ p8.others 2 omega
+                                                ∙ is_there p7 omega
+                                                ∙ rw (p6.others 2 omega, is_took, is_there p6 omega)
+                                                    (chosen more took undone (omega only)
+                                                      (omega only))
+                                                ∙ rest_is d x rest x_small less fits in
+                                              let one_less : wrapping_sub w64 (suc left) 1 ≡ left =
+                                                omega only few in
+                                              let kept =
+                                                then_free
+                                                  (then_target
+                                                    (then_free
+                                                      (then_free
+                                                        (then_free
+                                                          (then_free
+                                                            (then_target
+                                                            (then_free
+                                                            (then_free (then_free it.kept p1 refl)
+                                                            p2 refl)
+                                                            p3 refl)
+                                                            p4)
+                                                            p5 refl)
+                                                          p6 refl)
+                                                        p7 refl)
+                                                      p8 refl)
+                                                    p9)
+                                                  p10 refl in
+                                              ends readable writable
+                                                (record {
+                                                  half =
+                                                      rw (next, rest_next) (goes_further it.half);
+                                                  by =
+                                                      p10.others 17 omega
+                                                      ∙ p9.others 17 omega
+                                                      ∙ p8.others 17 omega
+                                                      ∙ p7.others 17 omega
+                                                      ∙ p6.others 17 omega
+                                                      ∙ d5;
+                                                  count = is_there p10 omega ∙ one_less;
+                                                  zero =
+                                                      p10.others 31 omega
+                                                      ∙ p9.others 31 omega
+                                                      ∙ p8.others 31 omega
+                                                      ∙ zero7;
+                                                  kept = kept;
+                                                },
+                                                  rw same10 (
+                                                    test_is g Stance.Taken Cond.Ne
+                                                      (taken w64 (suc left) 1 1)
+                                                      {t = not
+                                                        (eqb (wrapping_sub w64 (suc left) 1) 0)}
+                                                      told refl refl
+                                                    ∙ ap (λ k. not (eqb k 0)) one_less))
+
+-- ## Signs
+
+abbrev pub mask : Bool → ℕ
+mask b = cond b (2 ^ 64 - 1) 0
+
+abbrev turned : Bool → ℕ → ℕ
+turned b x = cond b (2 ^ 64 - 1 - x) x
+
+xor_is : (b : Bool) (x : ℕ) → x < 2 ^ 64 → bit_xor x (mask b) ≡ turned b x
+xor_is true x small =
+    omega only (bit_xor-add-bit_and x (2 ^ 64 - 1), bit_and-two-pow-sub-one 64 x, small)
+xor_is false x small = bit_xor-zero x
+
+mask-lt : (b : Bool) → mask b < 2 ^ 64
+mask-lt true = omega
+mask-lt false = omega
+
+mask_of : (x : ℕ) → x < 2 ^ 64 → shift_right_signed w64 x 63 ≡ mask (leb (2 ^ 63) x)
+mask_of x small = grind_qf only small
+
+mod _ (readable writable : ℕ → Bool) where
+  -- An exclusive or with a mask.
+  turns_is : (t m : ℕ) (b : Bool) {rest : List Inst} {Then : A64 → Type 0} {s : A64}
+      → t < 31
+      → m < 31
+      → num s m ≡ mask b
+      → ((u : A64) → Put t (turned b (num s t)) s u → u.p ≡ s.p → Wp readable writable rest Then u)
+      → Wp readable writable (Inst.Logic true LogicOp.Eor t t m 0 ∷ rest) Then s
+  turns_is t m b {s = s} t_low m_low is_m next =
+      logic_step readable writable true LogicOp.Eor t t m (num s t) (mask b)
+        (omega only t_low, omega only t_low, omega only m_low, omega) tt (omega only (num-lt s t))
+        (rw is_m (omega only (mask-lt b)))
+        λ u _ put same _.
+          next u (subst (λ v. Put t v s u) (xor_is b (num s t) (num-lt s t)) put) same
+
+  pub flips_is : (t m : ℕ) (b : Bool) {s : A64}
+      → t < 31
+      → m < 31
+      → t ≢ m
+      → num s m ≡ mask b
+      → Wp readable writable (flips t m) (Put t (negate_if b (num s t)) s) s
+  flips_is t m b {s} t_low m_low differs is_m = turns_is t m b t_low m_low is_m λ u first _.
+      sum_step readable writable true SumOp.Sub t t m 0 (turned b (num s t)) (mask b)
+        (omega only t_low, omega only t_low, omega only m_low, omega)
+        (rw (is_there first t_low) (cut b (num-lt s t)))
+        (rw (first.others m λ is. differs (sym is), is_m) (omega only (mask-lt b)))
+        λ v _ second _ _.
+          ends readable writable
+            (subst (λ n. Put t n s v) (minus_one b (num-lt s t)) (again first second))
+    where
+      cut : (b : Bool) {x : ℕ} → x < 2 ^ 64 → turned b x % 2 ^ 64 ≡ turned b x
+      cut true small = omega only small
+      cut false small = omega only small
+
+      minus_one :
+          (b : Bool) {x : ℕ} → x < 2 ^ 64 → wrapping_sub w64 (turned b x) (mask b) ≡ negate_if b x
+      minus_one true small = omega only small
+      minus_one false small = omega only small
+
+-- Whether two signs differ.
+abbrev pub unlike : Bool → Bool → Bool
+unlike true b = not b
+unlike false b = b
+
+abbrev pub below : ℕ → Bool
+below x = leb (2 ^ 63) x
+
+-- What the loop is given.
+pub record Ready (signed : Bool) (n d : ℕ) (q t : A64) : Type 0 where
+  pub zero : num t 31 ≡ 0
+  pub by : num t 17 ≡ cond signed (size_of 64 d) d
+  pub both : num t 2 * 2 ^ 64 + num t 0 ≡ cond signed (size_of 128 n) n
+  pub sign : signed ≡ true → num t 21 ≡ mask (leb (2 ^ 127) n)
+  pub other : signed ≡ true → num t 22 ≡ mask (unlike (below d) (leb (2 ^ 127) n))
+  pub kept : Keeps is_outside 0 q t
+
+mod _ (readable writable : ℕ → Bool) where
+  signs_is : (t from : ℕ) {rest : List Inst} {Then : A64 → Type 0} {s : A64}
+      → t < 31
+      → from < 31
+      → ((u : A64) → Put t (mask (below (num s from))) s u → Wp readable writable rest Then u)
+      → Wp readable writable (Inst.Field true FieldOp.Signed t from 63 63 ∷ rest) Then s
+  signs_is t from {s = s} t_low from_low next =
+      field_step readable writable true FieldOp.Signed t from 63 63 (mask (below (num s from)))
+        (omega only t_low, omega only from_low, omega, omega)
+        (shifts_signed (rd true t s) (rd true from s) true 63 omega
+          ∙ rw (narrow_is true (s.r from)) (
+              ap (λ x. shift_right_signed w64 x 63) (omega only (num-lt s from))
+              ∙ mask_of (num s from) (num-lt s from)))
+        (mask-lt _) λ u put _. next u put
+
+  pub takes_signs_is : (signed : Bool) {q s : A64}
+      → Keeps is_outside 0 q s
+      → num s 0 ≡ num q 0
+      → num s 31 ≡ 0
+      → Wp readable writable
+          (takes_signs signed)
+          (Ready signed (num s 2 * 2 ^ 64 + num s 0) (num s 17) q)
+          s
+  takes_signs_is false kept same zero = ends readable writable (record {
+    zero = zero;
+    by = refl;
+    both = refl;
+    sign = λ never. cc only never;
+    other = λ never. cc only never;
+    kept = kept;
+  })
+  takes_signs_is true {q} {s} kept same zero =
+      let lo = num s 0 in
+      let hi = num s 2 in
+      let d = num s 17 in
+      let a = below hi in
+      let b = below d in
+      let lo_small = num-lt s 0 in
+      let hi_small = num-lt s 2 in
+      signs_is 21 2 omega omega λ s1 p1. signs_is 22 17 omega omega λ s2 p2.
+        let is_21 : num s2 21 ≡ mask a = p2.others 21 omega ∙ is_there p1 omega in
+        let d2 : num s2 17 ≡ d = p2.others 17 omega ∙ p1.others 17 omega in
+        let is_22 : num s2 22 ≡ mask b =
+          is_there p2 omega ∙ ap (λ n. mask (below n)) (p1.others 17 omega) in
+        and_then (flips 17 22) (flips_is readable writable 17 22 b omega omega omega is_22) λ s3 p3.
+          turns_is readable writable 0 21 a omega omega (p3.others 21 omega ∙ is_21) λ s4 p4 _.
+            let lo4 : num s4 0 ≡ turned a lo =
+              is_there p4 omega
+              ∙ ap (turned a) (p3.others 0 omega ∙ p2.others 0 omega ∙ p1.others 0 omega) in
+            turns_is readable writable 2 21 a omega omega
+              (p4.others 21 omega ∙ p3.others 21 omega ∙ is_21)
+              λ s5 p5 _.
+                let hi5 : num s5 2 ≡ turned a hi =
+                  is_there p5 omega
+                  ∙ ap (turned a) (
+                      p4.others 2 omega
+                      ∙ p3.others 2 omega
+                      ∙ p2.others 2 omega
+                      ∙ p1.others 2 omega) in
+                let m5 : num s5 21 ≡ mask a =
+                  p5.others 21 omega ∙ p4.others 21 omega ∙ p3.others 21 omega ∙ is_21 in
+                let turned_small : (b : Bool) (x : ℕ) → x < 2 ^ 64 → turned b x < 2 ^ 64 =
+                  λ b x small. grind_qf only small in
+                sum_step readable writable true SumOp.Subs 0 0 21 0 (turned a lo) (mask a)
+                  (omega, omega, omega, omega)
+                  (rw (p5.others 0 omega, lo4) (omega only (turned_small a lo lo_small)))
+                  (rw m5 (omega only (mask-lt a)))
+                  λ s6 f p6 same known.
+                    let borrow = ltb (turned a lo) (mask a) in
+                    carry_step readable writable true CarryOp.Sbcs 2 2 21 (turned a hi) (mask a)
+                      borrow (omega, omega, omega)
+                      (rw (p6.others 2 omega, hi5) (omega only (turned_small a hi hi_small)))
+                      (rw (p6.others 21 omega, m5) (omega only (mask-lt a)))
+                      (rw same (grind_qf only known.c))
+                      λ s7 p7 _.
+                        let m7 : num s7 21 ≡ mask a =
+                          p7.others 21 omega ∙ p6.others 21 omega ∙ m5 in
+                        turns_is readable writable 22 21 a omega omega m7 λ s8 p8 _.
+                          let is_a : a ≡ leb (2 ^ 127) (hi * 2 ^ 64 + lo) =
+                            grind_qf only (lo_small, hi_small) in
+                          ends readable writable (record {
+                            zero =
+                                p8.others 31 omega
+                                ∙ p7.others 31 omega
+                                ∙ p6.others 31 omega
+                                ∙ p5.others 31 omega
+                                ∙ p4.others 31 omega
+                                ∙ p3.others 31 omega
+                                ∙ p2.others 31 omega
+                                ∙ p1.others 31 omega
+                                ∙ zero;
+                            by =
+                                p8.others 17 omega
+                                ∙ p7.others 17 omega
+                                ∙ p6.others 17 omega
+                                ∙ p5.others 17 omega
+                                ∙ p4.others 17 omega
+                                ∙ is_there p3 omega
+                                ∙ rw d2 (size_64 d (num-lt s 17));
+                            both =
+                                rw (p8.others 2 omega, is_there p7 omega, p8.others 0 omega,
+                                    p7.others 0 omega, is_there p6 omega)
+                                  (size_128 a hi lo hi_small lo_small refl);
+                            sign = λ _. p8.others 21 omega ∙ m7 ∙ ap mask is_a;
+                            other = λ _.
+                                is_there p8 omega
+                                ∙ ap (turned a) (
+                                    p7.others 22 omega
+                                    ∙ p6.others 22 omega
+                                    ∙ p5.others 22 omega
+                                    ∙ p4.others 22 omega
+                                    ∙ p3.others 22 omega
+                                    ∙ is_22)
+                                ∙ both_masks a b
+                                ∙ ap (λ c. mask (unlike b c)) is_a;
+                            kept = then_keeps kept (
+                                then_free
+                                  (then_free
+                                    (then_target
+                                      (then_free
+                                        (then_target
+                                          (then_free
+                                            (then_free (then_free at_first p1 refl) p2 refl) p3
+                                            refl)
+                                          p4)
+                                        p5 refl)
+                                      p6)
+                                    p7 refl)
+                                  p8 refl);
+                          })
+    where
+      both_masks : (a b : Bool) → turned a (mask b) ≡ mask (unlike b a)
+      both_masks true true = refl
+      both_masks true false = refl
+      both_masks false true = refl
+      both_masks false false = refl
+
+      size_64 : (d : ℕ) → d < 2 ^ 64 → negate_if (below d) d ≡ size_of 64 d
+      size_64 d small = grind_qf only small
+
+      size_128 : (a : Bool) (hi lo : ℕ)
+          → hi < 2 ^ 64
+          → lo < 2 ^ 64
+          → below hi ≡ a
+          → wrapping_sub w64 (turned a hi) (mask a + of_bool (ltb (turned a lo) (mask a))) * 2 ^ 64
+              + wrapping_sub w64 (turned a lo) (mask a)
+            ≡ size_of 128 (hi * 2 ^ 64 + lo)
+      size_128 true hi lo hi_small lo_small is = grind_qf only (hi_small, lo_small, is)
+      size_128 false hi lo hi_small lo_small is = grind_qf only (hi_small, lo_small, is)
+
+-- ## The whole
+
+abbrev pub sign_of : Bool → Sign
+sign_of true = Sign.signed
+sign_of false = Sign.unsigned
+
+-- The numbers that the loop divides.
+abbrev pub top : (signed : Bool) (n : ℕ) → ℕ
+top signed n = cond signed (size_of 128 n) n
+
+abbrev pub bottom : (signed : Bool) (d : ℕ) → ℕ
+bottom signed d = cond signed (size_of 64 d) d
+
+abbrev results : (signed : Bool) (n d quotient rest : ℕ) → ℕ × ℕ
+results true n d quotient rest =
+    (negate_if (unlike (below d) (leb (2 ^ 127) n)) quotient, negate_if (leb (2 ^ 127) n) rest)
+results false n d quotient rest = (quotient, rest)
+
+less_by : (hi lo d : ℕ) → 0 < d → (hi * 2 ^ 64 + lo) / d < 2 ^ 64 → hi < d
+less_by hi lo d some_ few =
+    let n = hi * 2 ^ 64 + lo in
+    let whole : n / d * d + n % d ≡ n = div-add-mod' n d in
+    let left : n % d < d = mod-lt n some_ in grind only (whole, left, few)
+
+pub agrees : (signed : Bool) (high low d : ℕ) (r : ℕ × ℕ)
+    → high < 2 ^ 64
+    → low < 2 ^ 64
+    → d < 2 ^ 64
+    → divided (sign_of signed) 64 high low d ≡ some r
+    → let n = high * 2 ^ 64 + low in
+      (0 < bottom signed d)
+      × (top signed n / bottom signed d < 2 ^ 64)
+      × (r ≡ results signed n d (top signed n / bottom signed d) (top signed n % bottom signed d))
+agrees false high low d r high_small low_small d_small is =
+    let is_n : pair 64 high low ≡ high * 2 ^ 64 + low = omega only (high_small, low_small) in
+    let is_d : d % 2 ^ 64 ≡ d = omega only d_small in
+    rw (is_n, is_d) at (by_unsigned w64 high low d r is)
+agrees true high low d r high_small low_small d_small is =
+    let is_n : pair 64 high low ≡ high * 2 ^ 64 + low = omega only (high_small, low_small) in
+    let is_d : d % 2 ^ 64 ≡ d = omega only d_small in
+    let it : Halves 64 (high * 2 ^ 64 + low) d r =
+      rw (is_n, is_d) at (by_signed 64 high low d r is) in
+    let n = high * 2 ^ 64 + low in
+    let a = size_of 128 n in
+    let b = size_of 64 d in
+    let a_small : a < 2 ^ 128 = grind_qf only (high_small, low_small) in
+    let some_ : 0 < b = grind_qf only (it.nonzero, d_small) in
+    let less : a % b < b = mod-lt a some_ in
+    let b_small : b < 2 ^ 64 = grind_qf only d_small in
+    let few : a / b < 2 ^ 128 = omega only (a_small, div-le_self a b) in
+    let q_few : a / b < 2 ^ 64 = grind_qf only (few, it.is_q, it.fits) in
+    let first : r.0 ≡ negate_if (unlike (below d) (leb (2 ^ 127) n)) (a / b) =
+      grind_qf only (q_few, it.first, it.is_q) in
+    let second : r.1 ≡ negate_if (leb (2 ^ 127) n) (a % b) =
+      grind_qf only (less, b_small, it.second) in
+    (some_, q_few, cc only (first, second))
+
+mod _ (readable writable : ℕ → Bool) where
+  -- The signs come back.
+  pub gives_signs_is : (signed : Bool) (high low d : ℕ) {r : ℕ × ℕ} {q t u : A64}
+      → let n = high * 2 ^ 64 + low in
+        Ready signed n d q t
+        → Divided (top signed n) (bottom signed d) t u
+        → r ≡ results signed n d (top signed n / bottom signed d) (top signed n % bottom signed d)
+        → Wp readable writable
+            (gives_signs signed)
+            (λ last. Keeps is_outside 0 q last × (num last 0 ≡ r.0) × (num last 2 ≡ r.1))
+            u
+  gives_signs_is false high low d ready did is =
+      ends readable writable (then_keeps ready.kept (fewer (λ n is. grind_qf only is) did.kept),
+        did.quotient ∙ sym (ap (λ (x : ℕ × ℕ). x.0) is),
+        did.rest ∙ sym (ap (λ (x : ℕ × ℕ). x.1) is))
+  gives_signs_is true high low d ready did is =
+      let n = high * 2 ^ 64 + low in
+      and_then (flips 0 22)
+        (flips_is readable writable 0 22 (unlike (below d) (leb (2 ^ 127) n)) omega omega omega
+          (did.kept.others 22 omega refl ∙ ready.other refl))
+        λ v first.
+          implies readable writable (flips 2 21) v
+            (λ last second.
+              (then_free
+                  (then_target (then_keeps ready.kept (fewer (λ n is. grind_qf only is) did.kept))
+                    first)
+                  second refl,
+                second.others 0 omega
+                  ∙ is_there first omega
+                  ∙ ap (negate_if (unlike (below d) (leb (2 ^ 127) n))) did.quotient
+                  ∙ sym (ap (λ (x : ℕ × ℕ). x.0) is),
+                is_there second omega
+                  ∙ ap (negate_if (leb (2 ^ 127) n)) (first.others 2 omega ∙ did.rest)
+                  ∙ sym (ap (λ (x : ℕ × ℕ). x.1) is)))
+            (flips_is readable writable 2 21 (leb (2 ^ 127) n) omega omega omega
+              (first.others 21 omega ∙ did.kept.others 21 omega refl ∙ ready.sign refl))
+
+pub rest_fits : (signed : Bool) (high low d : ℕ) {q t : A64}
+    → let n = high * 2 ^ 64 + low in
+      Ready signed n d q t
+      → 0 < bottom signed d
+      → top signed n / bottom signed d < 2 ^ 64
+      → num t 2 < num t 17
+rest_fits signed high low d {t = t} ready some_ few =
+    less_by (num t 2) (num t 0) (num t 17) (rw ready.by some_) (rw (ready.both, ready.by) few)
