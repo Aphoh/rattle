@@ -1,0 +1,343 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The state of x86-64 that the registers stand for, and the operands that are fetched from it.
+
+use AArch64.Ops.{BFM, W64, evalBitfield}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64.types use FieldOp, Inst, SumOp
+from Rattle.a64_chip.specs.Access use MayUse
+from Rattle.a64_spell.specs.Spelling use Place, after, fetched_in, fetches, loads, log, moved, reach, result_in, settles
+from Rattle.a64_spell.types use Stance
+from Rattle.a64_spelled.specs.Fields use keeps_16, keeps_8
+from Rattle.a64_spelled.specs.Places use Reached, is_named, moved_fits, moves_to
+from Rattle.a64_spelled.specs.Rules use Put, field_step, load_step, num, num-lt, store_step, sum_step
+from Rattle.a64_spelled.specs.Steady use Done, Holds, Keeps, and_then, at_first, is_kept, is_there, then_free, then_keeps, then_target
+from Rattle.a64_spelled.specs.Values use narrow_is
+from Rattle.a64_spelled.specs.Wp use Wp, ends, implies
+from Rattle.a64_steps.specs.Machine use A64, bytes_of, rd
+from Rattle.assembler_theory.specs.Lemmas.Words use load-eq, stored-eq
+from Rattle.assembler.specs.Machine use load, stored
+from Rattle.machine.specs.Sizes use factor, width
+from Rattle.machine.types use Scale, Width as Size
+from Rattle.x64.specs.Flags use Flags
+from Rattle.x64.specs.Places use put, rm, to_rm
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Valid use RealMem, RealRm
+from Rattle.x64.types use Mem-Type as Mem, Rm
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Instructions use read, write
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes
+from RattleLemmas.Processor use IsWellFormed, set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use allowed_at, load_bytes-lt, update_other, update_same
+from RattleLemmas.Proofs.Tests use Passes_of_true, by_equality, true_of_Passes
+from RattleLemmas.Widths use FitsSigned, bits, bytes, of_ℤ, w16, w32, w64, w8
+from RattleLemmas.Words use low_part, replace_low
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Std.BitVec
+from RattleLists.Cases use same_some
+from native.Nat use zero-add
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The registers and the memory of x86-64. Its flags are apart.
+pub record Shown (core : Core) (s : A64) : Type 0 where
+  pub gpr : (n : ℕ) → n < 16 → num s n ≡ core.gpr n
+  pub zero : num s 31 ≡ 0
+  pub vec : (n : ℕ) → n < 16 → Bits.toNat (s.v n) ≡ core.vec n
+  pub mem : s.mem ≡ core.mem
+
+-- What the permissions of the state let the program use.
+pub record Grants (readable writable : ℕ → Bool) (core : Core) : Type 0 where
+  pub reads : (a : ℕ) → can_read (core.perm a) ≡ true → (readable a ≡ true) × (a < 2 ^ 47)
+  pub writes : (a : ℕ) → can_write (core.perm a) ≡ true → (writable a ≡ true) × (a < 2 ^ 47)
+
+distance-lt : (z : ℤ) → FitsSigned w32 z → of_ℤ w64 z < 2 ^ 64
+distance-lt (pos n) small = omega only small.fits
+distance-lt (negsuc n) small = omega
+
+log_is : (scale : Scale) (i : ℕ) → i * 2 ^ log scale ≡ i * factor scale
+log_is Scale.X1 i = refl
+log_is Scale.X2 i = refl
+log_is Scale.X4 i = refl
+log_is Scale.X8 i = refl
+
+log-lt : (scale : Scale) → log scale < 64
+log-lt Scale.X1 = omega
+log-lt Scale.X2 = omega
+log-lt Scale.X4 = omega
+log-lt Scale.X8 = omega
+
+mod _ (readable writable : ℕ → Bool) {s : A64} {core : Core} (shown : Shown core s) where
+  -- From the sum of a base and a scaled index.
+  by_index : (w : Size) (base index : ℕ) (scale : Scale) (distance b i : ℕ)
+      → base < 32
+      → index < 32
+      → distance < 2 ^ 64
+      → num s base ≡ b
+      → num s index ≡ i
+      → let it = after [ Inst.Sum true SumOp.Add 17 base index (log scale) ] (moved w 17 distance) in
+        Wp readable writable it.code (Reached w it ((b + i * factor scale + distance) % 2 ^ 64) s) s
+  by_index w base index scale distance b i base_low index_low fits is_b is_i =
+      sum_step readable writable true SumOp.Add 17 base index (log scale) b (i * factor scale % 2 ^ 64)
+        (omega, base_low, index_low, log-lt scale)
+        (omega only (is_b, num-lt s base)) (scaled ∙ ap (λ t. t % 2 ^ 64) (log_is scale i)) λ t _ put same _.
+      implies readable writable (moved w 17 distance).code t
+        (λ u got. record {
+          kept = then_keeps (then_target at_first put) got.kept;
+          flags = got.flags ∙ same;
+          names = got.names ∙ ap (λ n. (n + distance) % 2 ^ 64) put.is ∙ omega;
+        })
+        (moves_to readable writable w 17 distance omega omega fits)
+    where
+      scaled : num s index % 2 ^ 64 * 2 ^ log scale % 2 ^ 64 ≡ i * 2 ^ log scale % 2 ^ 64
+      scaled = ap (λ n. n * 2 ^ log scale % 2 ^ 64) (omega only (is_i, num-lt s index))
+
+  pub reaches : (w : Size) (m : Mem)
+      → RealMem m
+      → Wp readable writable (reach w m).code (Reached w (reach w m) (address core.gpr m) s) s
+  reaches w (Mem.Base base d) (low, fits) =
+      rw (← shown.gpr base.n low)
+        (moves_to readable writable w base.n (of_ℤ w64 d) (omega only low) (omega only low) (distance-lt d fits))
+  reaches w (Mem.Indexed base index scale d) (low, index_low, _, fits) =
+      by_index w base.n index.n scale (of_ℤ w64 d) (core.gpr base.n) (core.gpr index.n)
+        (omega only low) (omega only index_low) (distance-lt d fits) (shown.gpr base.n low) (shown.gpr index.n index_low)
+  reaches w (Mem.Scaled index scale d) (index_low, _, fits) =
+      rw (← zero-add (core.gpr index.n * factor scale))
+        (by_index w 31 index.n scale (of_ℤ w64 d) 0 (core.gpr index.n)
+          omega (omega only index_low) (distance-lt d fits) shown.zero (shown.gpr index.n index_low))
+
+-- After a load the place still names the address.
+abbrev pub Names : Size → Rm → Core → A64 → Type 0
+Names w (Rm.Reg _) core s = Unit
+Names w (Rm.Mem m) core s =
+    let it = reach w m in (num s it.base + bytes_of w * it.count) % 2 ^ 64 ≡ address core.gpr m
+
+-- ## Loads
+
+pub may_use : (allows : ℕ → Bool) (test : Permission → Bool) (perm : ℕ → Permission) (size start : ℕ)
+    → 0 < size
+    → ((a : ℕ) → test (perm a) ≡ true → (allows a ≡ true) × (a < 2 ^ 47))
+    → allowed test perm size start ≡ true
+    → MayUse allows start size
+may_use allows test perm size start some_bytes grants passes =
+    let at : (offset : ℕ) → offset < size → test (perm (start + offset)) ≡ true =
+      λ offset inside. true_of_Passes _
+        (allowed_at test perm size start (Passes_of_true _ passes) offset inside) in
+    record {
+      each = λ a from to.
+          let is : start + (a - start) ≡ a = omega only from in
+          (grants a (rw is at (at (a - start) (omega only (from, to))))).0;
+      low = omega only (some_bytes, (grants _ (at (size - 1) (omega only some_bytes))).1);
+    }
+
+pub same_bytes : (w : Size) → bytes (width w) ≡ bytes_of w
+same_bytes Size.W8 = refl
+same_bytes Size.W16 = refl
+same_bytes Size.W32 = refl
+same_bytes Size.W64 = refl
+
+pub some_bytes : (w : Size) → 0 < bytes_of w
+some_bytes Size.W8 = omega
+some_bytes Size.W16 = omega
+some_bytes Size.W32 = omega
+some_bytes Size.W64 = omega
+
+fits_word : (w : Size) (n : ℕ) → n < 256 ^ bytes (width w) → n < 2 ^ 64
+fits_word Size.W8 n small = omega only small
+fits_word Size.W16 n small = omega only small
+fits_word Size.W32 n small = omega only small
+fits_word Size.W64 n small = omega only small
+
+-- What stays when no register of x86-64 changes.
+pub shown_after : {core : Core} {s t : A64} {keep : ℕ → Bool} {target : ℕ}
+    → Shown core s
+    → Keeps keep target s t
+    → ((n : ℕ) → n < 16 → keep n ≡ true)
+    → keep 31 ≡ true
+    → 15 < target
+    → target ≢ 31
+    → Shown core t
+shown_after shown kept low zero high other = record {
+  gpr = λ n small. kept.others n (omega only (small, high)) (low n small) ∙ shown.gpr n small;
+  zero = kept.others 31 (λ is. other (sym is)) zero ∙ shown.zero;
+  vec = λ n small. ap (λ (v : ℕ → Bits 128). Bits.toNat (v n)) kept.vec ∙ shown.vec n small;
+  mem = kept.mem ∙ shown.mem;
+}
+
+pub reach_fits : (w : Size) (m : Mem)
+    → RealMem m
+    → ((reach w m).base < 18) × ((reach w m).base ≢ 16) × ((reach w m).count < 4096)
+reach_fits w (Mem.Base base d) (low, _) = moved_fits w base.n (of_ℤ w64 d) (omega only low) (omega only low)
+reach_fits w (Mem.Indexed _ _ _ d) _ = moved_fits w 17 (of_ℤ w64 d) omega omega
+reach_fits w (Mem.Scaled _ _ d) _ = moved_fits w 17 (of_ℤ w64 d) omega omega
+
+mod _ (readable writable : ℕ → Bool) {s : A64} {core : Core} (shown : Shown core s)
+      (grants : Grants readable writable core) (formed : IsWellFormed core) where
+  -- What a load gives in any register.
+  pub loads_are : (w : Size) (target : ℕ) (m : Mem) (a : ℕ)
+      → target < 31
+      → RealMem m
+      → read core (rm (width w) (Rm.Mem m)) ≡ some a
+      → Wp readable writable (loads w target m)
+          (λ t. (u : A64) × (Reached w (reach w m) (address core.gpr m) s u × Put target a u t × (t.p ≡ s.p))) s
+  loads_are w target m a small real is =
+      let it = reach w m in
+      let start = address core.gpr m in
+      let found = only_if_found (allowed can_read core.perm (bytes (width w)) start) _ is in
+      let fits = reach_fits w m real in
+      let is_word : a < 2 ^ 64 =
+        fits_word w a (subst (λ n. n < 256 ^ bytes (width w)) found.1
+          (load_bytes-lt core.mem formed.2 (bytes (width w)) start)) in
+      let may_read : MayUse readable start (bytes_of w) =
+        rw (← same_bytes w)
+          (may_use readable can_read core.perm (bytes (width w)) start (rw (same_bytes w) (some_bytes w)) grants.reads found.0) in
+      and_then it.code (reaches readable writable shown w m real) λ u got.
+      let same : load (bytes_of w) start u.mem ≡ a =
+        rw (got.kept.mem, shown.mem, ← same_bytes w)
+          (sym (load-eq core.mem formed.2 (bytes (width w)) start) ∙ found.1) in
+      load_step readable writable w target it.base it.count start a (small, omega only (fits.0), fits.2) got.names may_read same is_word λ t put same.
+      ends readable writable (u, (got, put, same ∙ got.flags))
+
+  pub record Fetched (w : Size) (place : Rm) (a : ℕ) (t : A64) : Type 0 where
+    pub now : Shown core t
+    pub flags : t.p ≡ s.p
+    pub holds : low_part (width w) (num t (fetched_in place)) ≡ low_part (width w) a
+    pub names : Names w place core t
+
+  pub fetches_are : (w : Size) (place : Rm) (a : ℕ)
+      → RealRm place
+      → read core (rm (width w) place) ≡ some a
+      → Wp readable writable (fetches w place) (Fetched w place a) s
+  fetches_are w (Rm.Reg r) a real is =
+      ends readable writable (record {
+        now = shown;
+        flags = refl;
+        holds = ap (low_part (width w)) (shown.gpr r.n real ∙ same_some is);
+        names = tt;
+      })
+  fetches_are w (Rm.Mem m) a real is =
+      implies readable writable (loads w 16 m) s
+        (λ t (u, (got, put, same)).
+          let it = reach w m in
+          let fits = reach_fits w m real in
+          let first = shown_after shown got.kept (λ n small. grind_qf only small) refl omega omega in
+          record {
+            now = shown_after first (then_target {keep = is_named} at_first put) (λ n small. grind_qf only small) refl omega omega;
+            flags = same;
+            holds = ap (low_part (width w)) put.is;
+            names = ap (λ n. (n + bytes_of w * it.count) % 2 ^ 64) (put.others it.base fits.1) ∙ got.names;
+          })
+        (loads_are w 16 m a omega real is)
+
+-- ## Results
+
+abbrev pub IsRegister : Rm → Type 0
+IsRegister (Rm.Reg _) = Unit
+IsRegister (Rm.Mem _) = ⊥
+
+word-lt : (x : Bits 64) → Bits.toNat x < 2 ^ 64
+unfolding BitVec.toNat
+word-lt x = BitVec.toNat_lt x
+
+in_range : {n k : ℕ} → (n < k) ⊎ ⊥ → n < k
+in_range (inl is) = is
+in_range (inr never) = absurd never
+
+same_low : (w : Size) (a v x : ℕ)
+    → a < 256 ^ bytes (width w)
+    → v < 2 ^ bits (width w)
+    → Holds w x v
+    → put (width w) a v % 256 ^ bytes (width w) ≡ x % 256 ^ bytes (width w)
+same_low Size.W8 a v x small fits is = omega only (small, fits, is)
+same_low Size.W16 a v x small fits is = omega only (small, fits, is)
+same_low Size.W32 a v x small fits is = omega only is
+same_low Size.W64 a v x small fits is = omega only is
+
+-- One register has a new number.
+pub shown_set : {core : Core} {s t : A64}
+    → Shown core s
+    → (f : Flags) (r v : ℕ)
+    → r < 16
+    → Keeps is_kept r s t
+    → num t r ≡ v
+    → Shown (set_gpr (set_flags core f) r v) t
+shown_set {core} shown f r v small kept is = record {
+  gpr = λ n low. by_equality n r
+      (λ same. rw (same, update_same core.gpr r v) is)
+      λ differs.
+        rw (update_other core.gpr r v n differs)
+          (kept.others n differs (grind_qf only low) ∙ shown.gpr n low);
+  zero = kept.others 31 (omega only small) refl ∙ shown.zero;
+  vec = λ n low. ap (λ (v : ℕ → Bits 128). Bits.toNat (v n)) kept.vec ∙ shown.vec n low;
+  mem = kept.mem ∙ shown.mem;
+}
+
+mod _ (readable writable : ℕ → Bool) {s t : A64} {core : Core} (grants : Grants readable writable core) where
+  -- The result `v` goes to the place, which held `a`.
+  pub settles_are : (w : Size) (place : Rm) (a v : ℕ) (f : Flags) (stance : Stance) (g : Flags) {after : Core}
+      → Shown core s
+      → RealRm place
+      → read core (rm (width w) place) ≡ some a
+      → (a < 256 ^ bytes (width w)) ⊎ IsRegister place
+      → Names w place core s
+      → v < 2 ^ bits (width w)
+      → Done w (result_in w place) v stance g s t
+      → write core.gpr (set_flags core f) (to_rm (width w) place) (put (width w) a v) ≡ some after
+      → Wp readable writable (settles w place) (λ u. Shown after u × (u.p ≡ t.p)) t
+  settles_are Size.W64 (Rm.Reg r) a v f stance g shown real is small names small_v did wrote =
+      ends readable writable
+        (subst (λ c. Shown c t) (same_some wrote) (shown_set shown f r.n v real did.kept did.holds), refl)
+  settles_are Size.W32 (Rm.Reg r) a v f stance g shown real is small names small_v did wrote =
+      ends readable writable
+        (subst (λ c. Shown c t) (same_some wrote) (shown_set shown f r.n v real did.kept did.holds), refl)
+  settles_are Size.W8 (Rm.Reg r) a v f stance g shown real is small names small_v did wrote =
+      let now = shown_after shown did.kept (λ n small. grind_qf only small) refl omega omega in
+      let old : num t r.n ≡ a = now.gpr r.n real ∙ same_some is in
+      let joined : Bits.toNat (evalBitfield W64 BFM (rd true r.n t) (rd true 20 t) 0 7) ≡ replace_low w8 a v =
+        keeps_8 (rd true r.n t) (rd true 20 t)
+        ∙ rw (narrow_is true (t.r r.n), narrow_is true (t.r 20)) (omega only (old, did.holds, num-lt t r.n, num-lt t 20)) in
+      field_step readable writable true FieldOp.Keeps r.n 20 0 7 (replace_low w8 a v)
+        (omega only real, omega, omega, omega) joined (subst (λ n. n < 2 ^ 64) joined (word-lt _)) λ u put same.
+      ends readable writable
+        (subst (λ c. Shown c u) (same_some wrote)
+            (shown_set now f r.n (replace_low w8 a v) real (then_target at_first put) (is_there put (omega only real))),
+          same)
+  settles_are Size.W16 (Rm.Reg r) a v f stance g shown real is small names small_v did wrote =
+      let now = shown_after shown did.kept (λ n small. grind_qf only small) refl omega omega in
+      let old : num t r.n ≡ a = now.gpr r.n real ∙ same_some is in
+      let joined : Bits.toNat (evalBitfield W64 BFM (rd true r.n t) (rd true 20 t) 0 15) ≡ replace_low w16 a v =
+        keeps_16 (rd true r.n t) (rd true 20 t)
+        ∙ rw (narrow_is true (t.r r.n), narrow_is true (t.r 20)) (omega only (old, did.holds, num-lt t r.n, num-lt t 20)) in
+      field_step readable writable true FieldOp.Keeps r.n 20 0 15 (replace_low w16 a v)
+        (omega only real, omega, omega, omega) joined (subst (λ n. n < 2 ^ 64) joined (word-lt _)) λ u put same.
+      ends readable writable
+        (subst (λ c. Shown c u) (same_some wrote)
+            (shown_set now f r.n (replace_low w16 a v) real (then_target at_first put) (is_there put (omega only real))),
+          same)
+  settles_are w (Rm.Mem m) a v f stance g shown real is small names small_v did wrote =
+      let it = reach w m in
+      let start = address core.gpr m in
+      let fits = reach_fits w m real in
+      let now = shown_after shown did.kept (λ n small. grind_qf only small) refl omega omega in
+      let found = only_if_found (allowed can_write core.perm (bytes (width w)) start) _ wrote in
+      let may_write : MayUse writable start (bytes_of w) =
+        rw (← same_bytes w)
+          (may_use writable can_write core.perm (bytes (width w)) start (rw (same_bytes w) (some_bytes w)) grants.writes found.0) in
+      let there : (num t it.base + bytes_of w * it.count) % 2 ^ 64 ≡ start =
+        ap (λ n. (n + bytes_of w * it.count) % 2 ^ 64) (did.kept.others it.base (omega only (fits.0)) (grind_qf only (fits.0)))
+        ∙ names in
+      store_step readable writable w 20 it.base it.count start
+        (omega, omega only (fits.0), fits.2) there may_write
+        (ends readable writable (subst (λ c. Shown c _) found.1 (record {
+          gpr = now.gpr;
+          zero = now.zero;
+          vec = now.vec;
+          mem = rw (now.mem, ← same_bytes w)
+              (sym (stored-eq (bytes (width w)) start (put (width w) a v) (num t 20) core.mem
+                (same_low w a v (num t 20) (in_range small) small_v did.holds)));
+        }), refl))
