@@ -1,0 +1,132 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The AArch64 code of each line. Where a line names a symbol or the pool, its last word is the
+-- distance from its end, so that a linker finds it where x86-64 has it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.a64.specs.Rows use row_of
+from Rattle.a64.types use Inst as Word, SumOp, Test
+from Rattle.a64_spell.specs.Spelling use copies, opposite, spell, test_of
+from Rattle.a64_spell.types use Stance
+from Rattle.assembler.specs.Arm64 use load_ahead
+from Rattle.assembler.specs.Fields use word
+from Rattle.machine.types use Width as Size
+from Rattle.o3_bytes.specs.Lines use
+    Line, Referent, address_of, branch_to, call_to, item, jump_to, pool, releases, symbol
+from Rattle.x64.specs.Valid use RealOp
+from Rattle.x64.types use Inst
+from Rattle.x64_asm.types use Item
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Part : Type 0 where
+  inst : Word → Part
+  ahead : (words : ℕ) → Part  -- loads the word that is so far ahead to x16, with its sign
+  data_word : ℕ → Part
+
+abbrev pub part_word : Part → ℕ
+part_word (inst it) = word (row_of it)
+part_word (ahead words) = word (load_ahead words 16)
+part_word (data_word n) = n
+
+-- ## Pieces of code
+
+-- An instruction that does nothing. Each line that does something has one instruction at least.
+abbrev pub idle : Word
+idle = Word.Sum true SumOp.Add 31 31 31 0
+
+abbrev pub filled : List Word → List Word
+filled [] = [ idle ]
+filled (it ∷ rest) = it ∷ rest
+
+abbrev pub pushes : (from : ℕ) → List Word
+pushes from = [ Word.SumConstant true SumOp.Sub 4 4 8, Word.Store Size.W64 from 4 0 ]
+
+abbrev pub pops : (target : ℕ) → List Word
+pops target = [ Word.Load Size.W64 target 4 0, Word.SumConstant true SumOp.Add 4 4 8 ]
+
+-- From one place in the code to another, as a field with this many bits.
+abbrev pub words_to : (bits here there : ℕ) → ℕ
+words_to bits here there = (there + 2 ^ 64 - here) / 4 % 2 ^ bits
+
+-- `target` gets the address that is the last word's distance from the end, and x17 has the end.
+abbrev pub aim : (words target : ℕ) → List Part
+aim words target =
+    [ ahead words, inst (Word.Address 17 words), inst (Word.Sum true SumOp.Add target 16 17 0) ]
+
+abbrev pub jumps_far : (distance : ℕ) → List Part
+jumps_far distance = aim 4 16 ++ [ inst (Word.JumpTo 16), data_word distance ]
+
+-- ## Each line
+
+pub record Written : Type 0 where
+  pub parts : List Part
+  -- What the flags say after it.
+  pub stance : Stance
+
+abbrev pub plain : Stance → List Word → Option Written
+plain stance code = some (record { parts = map inst code; stance = stance })
+
+mod _ (label : ℕ → ℕ) (wanted : Bool) (before : Stance) (here : ℕ) where
+  abbrev pub item_parts : Item → Option Written
+  item_parts (Item.Inst (Inst.Op _ op)) =
+      elim (spell op wanted before) [ none ↦ none | some it ↦ plain it.stance (filled it.code) ]
+  item_parts (Item.Inst (Inst.JmpTo r)) = plain Stance.Unknown [ Word.JumpTo r.n ]
+  item_parts (Item.Inst (Inst.CallTo r)) =
+      plain Stance.Unknown (copies true 16 r.n ++ (Word.Address 17 4 ∷ (pushes 17 ++ [ Word.JumpTo 16 ])))
+  item_parts (Item.Inst Inst.Ret) = plain Stance.Unknown (pops 16 ++ [ Word.JumpTo 16 ])
+  item_parts (Item.Inst Inst.Ud2) = plain Stance.Unknown [ Word.Trap ]
+  item_parts (Item.Inst Inst.Vzeroupper) = plain before [ idle ]
+  item_parts (Item.Inst Inst.Pause) = plain before [ idle ]
+  item_parts (Item.Inst (Inst.Push r)) = cond (eqb r.n 4) none (plain before (pushes r.n))
+  item_parts (Item.Inst (Inst.Pop r)) = cond (eqb r.n 4) none (plain before (pops r.n))
+  item_parts (Item.Here _) = plain Stance.Unknown []
+  item_parts (Item.Jmp to) = plain Stance.Unknown [ Word.Jump (words_to 26 here (label to.id)) ]
+  item_parts (Item.Jcc condition to) =
+      elim (test_of before condition) [
+        | none ↦ none
+        | some test ↦ plain before [ Word.JumpIf test (words_to 19 here (label to.id)) ]
+      ]
+  item_parts (Item.AddrOf r it) = plain before [ Word.Address r.n (words_to 19 here (label it.id)) ]
+  item_parts (Item.Entry table to) = some (record {
+    parts = [ data_word ((label to.id + 2 ^ 64 - label table.id) % 2 ^ 32) ];
+    stance = Stance.Unknown;
+  })
+  item_parts _ = none
+
+  -- `distance` is the last word of a line that names a symbol or the pool.
+  abbrev pub line_parts : (distance : ℕ) → Line → Option Written
+  line_parts _ (item it) = item_parts it
+  line_parts distance (jump_to _) =
+      some (record { parts = jumps_far distance; stance = Stance.Unknown })
+  line_parts distance (call_to _) = some (record {
+    parts = aim 6 16 ++ (map inst (pushes 17 ++ [ Word.JumpTo 16 ]) ++ [ data_word distance ]);
+    stance = Stance.Unknown;
+  })
+  line_parts distance (branch_to condition _) =
+      elim (test_of before condition) [
+        | none ↦ none
+        | some test ↦ some (record {
+            parts = inst (Word.JumpIf (opposite test) 6) ∷ jumps_far distance;
+            stance = before;
+          })
+      ]
+  line_parts distance (address_of r _) = some (record {
+    parts = aim 4 r.n ++ [ inst (Word.Jump 2), data_word distance ];
+    stance = before;
+  })
+  line_parts _ (releases _) = none
+
+-- What the instructions of x86-64 must be for this to hold.
+abbrev pub IsReal : Line → Type 0
+IsReal (item (Item.Inst (Inst.Op c op))) = RealOp c op
+IsReal (item (Item.Inst (Inst.JmpTo r))) = r.n < 16
+IsReal (item (Item.Inst (Inst.CallTo r))) = r.n < 16
+IsReal (item (Item.Inst (Inst.Push r))) = r.n < 16
+IsReal (item (Item.Inst (Inst.Pop r))) = r.n < 16
+IsReal (item (Item.AddrOf r _)) = r.n < 16
+IsReal (address_of r _) = r.n < 16
+IsReal _ = Unit
