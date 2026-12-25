@@ -1,18 +1,19 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The O3 backend: MIR to x86-64 machine code, through the optimizer.
+//! The O3 backend: MIR to machine code, through the optimizer.
 
 #![targets("x86_64-linux")]
 #![total(derives)]
 #![never_panics]
 
+ghost { from Rattle.assembler.specs.Loaded use IsWhole };
 ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
 ghost { from Rattle.o3_graph.specs.Halves use MayLower };
 ghost { from Rattle.o3_interface.specs.Compiled use IsCompiled, IsJoinOf };
 ghost { from Rattle.o3_pipeline.specs.Ready use Ready as Ready_ };
-ghost { from Rattle.object.types use X64 };
 ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleLemmas.Tests use IsTrue };
 
 pub mod causes;
 
@@ -32,7 +33,7 @@ pub enum Declined {
     CannotStart,
     Lowering(to_mid::Declined),
     Optimizing(o3_pipeline::Declined),
-    /// The code is over `MAX_OFFSET`.
+    /// The code is over `MAX_OFFSET`, or has a part of an instruction.
     LargeCode,
 }
 
@@ -46,6 +47,7 @@ pub fn take_counts(tables: &mut Tables, shape: u32, counts: &[u8], marks: &[u16]
 
 /// Stands in for `x64_backend::compile`.
 pub fn compile<'a, level l>(
+    isa: Isa,
     id: ItemId,
     function: &'a Function<'a>,
     layouts: &'a Layouts<'a>,
@@ -61,14 +63,14 @@ where
     ensures has_shapes { IfOk result λ _. MayLower function.now layouts.now }
     ensures has_bytes { IfOk result λ it. 0 < length it.code.bytes }
     ensures is_compiled {
-        IfOk result λ it. IsCompiled X64 id function.now layouts.now signatures.now it.code it.slots
+        IfOk result λ it. IsCompiled isa id function.now layouts.now signatures.now it.code it.slots
     }
 {
     if function.generics.parameter_count == 0 && !x64_backend::can_start(function, layouts) {
         return Err(Declined::CannotStart);
     }
 
-    let lowered = to_mid::lower(Isa::X64, id, function, layouts, signatures);
+    let lowered = to_mid::lower(isa, id, function, layouts, signatures);
     let Lowered {
         graph,
         wrapper,
@@ -80,21 +82,35 @@ where
     };
 
     o3_pipeline::note_plan(tables, refused_plan);
-    let body = match o3_pipeline::optimize(&graph, options, tables) {
+    let body = match o3_pipeline::optimize(isa, &graph, options, tables) {
         Ok(body) => body,
         Err(reason) => return Err(Declined::Optimizing(reason)),
     };
-    if wrapper.bytes().len() + body.bytes().len() > MAX_OFFSET as usize {
+    let (before, after) = (wrapper.bytes().len(), body.bytes().len());
+    if before + after > MAX_OFFSET as usize || !is_whole(isa, before) || !is_whole(isa, after) {
         return Err(Declined::LargeCode);
     }
 
-    let code = join(&wrapper, body);
+    let code = join(isa, &wrapper, body);
     Ok(Compiled { code, slots })
 }
 
-fn join(first: &Code, second: Code) -> Code
-    requires { length first.now.bytes + length second.bytes ≤ MAX_OFFSET }
-    ensures joins { IsJoinOf X64 first.now second result }
+/// Whether code of this size can have other code after it.
+fn is_whole(isa: Isa, size: usize) -> bool
+    ensures { IsTrue result → IsWhole isa size }
+{
+    match isa {
+        Isa::X64 => true,
+        Isa::A64 => size % 4 == 0,
+    }
+}
+
+fn join(isa: Isa, first: &Code, second: Code) -> Code
+    requires are_whole {
+        IsWhole isa (length first.now.bytes) × IsWhole isa (length second.bytes)
+    }
+    requires is_small { length first.now.bytes + length second.bytes ≤ MAX_OFFSET }
+    ensures joins { IsJoinOf isa first.now second result }
     ensures has_second { length second.bytes ≤ length result.bytes }
 {
     let mut relocations = first.relocations().to_vec();
