@@ -1,0 +1,454 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for each access that other threads see does what its instruction of x86-64 does.
+
+use AArch64.Ops.{AtomicOp, LDADD, SWP, evalAtomicOp}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64.types use Inst as Word, UpdateOp
+from Rattle.a64_chip.specs.Access use is_whole, load_fits
+from Rattle.a64_chip.specs.Chip use index
+from Rattle.a64_chip.specs.Line use advance, put as put_word
+from Rattle.a64_chip.specs.Memory use size_of
+from Rattle.a64_chip.specs.Processor use Registers
+from Rattle.a64_chip.specs.Synchronizing use
+    acquires, acquires_fits, adds_low, exchanges_fits, exchanges_word, low, releases, releases_fits,
+    swaps_low, updates_fits, updates_word
+from Rattle.a64_lines.specs.Exclusive use
+    Effect, add_does, exchange_does, load_does, release_does, shown_as, swap_does
+from Rattle.a64_lines.specs.Machine use Knowing, a64_machine
+from Rattle.a64_lines.specs.Shared use Turned, syncs_by
+from Rattle.a64_lines.specs.Straight use HasWords
+from Rattle.a64_spell.specs.Sharing use
+    accesses, before_access, finishes, releases_to, restores, syncs, takes_old
+from Rattle.a64_spell.specs.Spelling use address_in
+from Rattle.a64_spelled.specs.Operands use Shown, same_bytes
+from Rattle.a64_spelled.specs.Rules use num, num-lt, put_gives
+from Rattle.a64_spelled.specs.Sharing use
+    Ready, address_is, passes, readies, restores_is, sets, takes_old_is
+from Rattle.a64_spelled.specs.Steady use is_there
+from Rattle.a64_spelled.specs.Wp use ends, implies
+from Rattle.a64_steps.specs.Machine use A64, bytes_of, gives
+from Rattle.a64_steps.specs.Runs use Is, stands_put
+from Rattle.a64_steps.specs.Shapes use update_of, wide_as
+from Rattle.assembler.specs.Machine use byte_count, load, stored
+from Rattle.assembler_theory.specs.Lemmas.Words use load-eq, stored-eq
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg, Width as Size
+from Rattle.o3_lines.specs.Behaves use Makes, Syncs, under
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Operand use sz
+from Rattle.x64.specs.Places use put
+from Rattle.x64.specs.State use Core, State, address
+from Rattle.x64.specs.Valid use RealMem
+from Rattle.x64.specs.Values use alu_val
+from Rattle.x64.types use AluOp, Coding, Inst, Mem-Type as Mem, Op-Type as Op, SyncOp
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_val_cut
+from Rattle.x86_processor.specs.Internal.Atomics use Accesses, by_store, by_update
+from RattleFunction.Processor use Access, Cpu, Image, atomic, reads, updates, writes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use range
+from RattleLemmas.Memory use load_bytes, store_bytes, update
+from RattleLemmas.Processor use set_mem
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+from RattleLemmas.Widths use bits, bytes
+from RattleLemmas.Words use low_part
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+from X86.Base.Size use bytes as Size-bytes
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Widths
+
+size_is : (w : Size) → Size-bytes (sz w) ≡ bytes_of w
+unfolding Size-bytes
+size_is Size.W8 = refl
+size_is Size.W16 = refl
+size_is Size.W32 = refl
+size_is Size.W64 = refl
+
+inside : (w : Size) (n : ℕ) → n % bytes_of w ≡ 0 → n < 2 ^ 64 → n + bytes_of w ≤ 2 ^ 64
+inside Size.W8 n whole small = omega only small
+inside Size.W16 n whole small = omega only (whole, small)
+inside Size.W32 n whole small = omega only (whole, small)
+inside Size.W64 n whole small = omega only (whole, small)
+
+in_bits : (w : Size) (n : ℕ) → n < 256 ^ bytes (width w) → n < 2 ^ bits (width w)
+in_bits Size.W8 n small = omega only small
+in_bits Size.W16 n small = omega only small
+in_bits Size.W32 n small = omega only small
+in_bits Size.W64 n small = omega only small
+
+cut_same : (w : Size) (n : ℕ) → low (wide_as w) n ≡ low (wide_as w) (low_part (width w) n)
+cut_same Size.W8 n = omega only
+cut_same Size.W16 n = omega only
+cut_same Size.W32 n = omega only
+cut_same Size.W64 n = refl
+
+sum_same : (w : Size) (a b : ℕ)
+    → low (wide_as w) (a + b)
+      ≡ low (wide_as w) (alu_val AluOp.Add 0 (width w) a (low_part (width w) b))
+sum_same Size.W8 a b = rw (alu_val_cut AluOp.Add false (width Size.W8) a _) (omega only)
+sum_same Size.W16 a b = rw (alu_val_cut AluOp.Add false (width Size.W16) a _) (omega only)
+sum_same Size.W32 a b = rw (alu_val_cut AluOp.Add false (width Size.W32) a _) (omega only)
+sum_same Size.W64 a b = rw (alu_val_cut AluOp.Add false (width Size.W64) a _) (omega only)
+
+exchanged_same : (w : Size) (a b x : ℕ)
+    → a < 2 ^ 64
+    → x < 256 ^ bytes (width w)
+    → cond (eqb (low_part (width w) a) x) (low_part (width w) b) x % 256 ^ bytes (width w)
+      ≡ cond (eqb x (low (wide_as w) a)) b x % 256 ^ bytes (width w)
+exchanged_same Size.W8 a b x fits small = grind only (fits, small)
+exchanged_same Size.W16 a b x fits small = grind only (fits, small)
+exchanged_same Size.W32 a b x fits small = grind only (fits, small)
+exchanged_same Size.W64 a b x fits small = grind only (fits, small)
+
+-- ## The access
+
+update_made : {g : ℕ → ℕ} {o : SyncOp} {w : Size} {m : Mem} {r : Reg} {access : Access}
+    → Accesses g (Inst.Sync o w m r) access
+    → access ≡ updates (range (address g m) (bytes_of w))
+update_made {w = w} (by_update _ _) = rw (size_is w) refl
+
+store_made : {g : ℕ → ℕ} {w : Size} {m : Mem} {r : Reg} {access : Access}
+    → Accesses g (Inst.Op Coding.Plain (Op.Store w m r)) access
+    → (address g m % bytes_of w ≡ 0) × (access ≡ writes (range (address g m) (bytes_of w)))
+store_made {w = w} (by_store aligned) = rw (← size_is w) (aligned, refl)
+
+-- Other threads may write memory.
+remembers : {core : Core} {t : A64}
+    → Shown core t
+    → (now : ℕ → ℕ) → Shown (record core { mem = now }) (record t { mem = now })
+remembers shown now = record { gpr = shown.gpr; zero = shown.zero; vec = shown.vec; mem = refl }
+
+mod _ (knowing : Knowing) (image : Image) (next : ℕ) (w : Size) (m : Mem) (r : Reg)
+    (small : r.n < 16) {core : Core} {t : A64} {cpu : Cpu Registers} {seen : ℕ → ℕ} {after : State}
+    (is : Is t cpu) (shown : Shown core t) (there : num t 17 ≡ address core.gpr m)
+    (are_seen : (address : ℕ) → seen address < 256) where
+  abbrev start : ℕ
+  start = address core.gpr m
+
+  abbrev old : ℕ
+  old = load_bytes seen (bytes (width w)) start
+
+  abbrev word : ℕ
+  word = load (bytes_of w) start seen
+
+  same_word : word ≡ old
+  same_word = rw (← same_bytes w) (sym (load-eq seen are_seen (bytes (width w)) start))
+
+  word_is : Bits.toNat (Bits.ofNat 64 word) ≡ old
+  word_is = is_whole word (load_fits (wide_as w) start seen) ∙ same_word
+
+  is_at : Bits.toNat (cpu.registers.regs (index 17)) ≡ start
+  is_at = ap Bits.toNat (is.stands.regs 17 omega) ∙ there
+
+  old_small : old < 256 ^ bytes (width w)
+  old_small = load_bytes-lt seen are_seen (bytes (width w)) start
+
+  room : start % bytes_of w ≡ 0 → start + bytes_of w ≤ 2 ^ 64
+  room whole = inside w start whole (subst (λ n. n < 2 ^ 64) there (num-lt t 17))
+
+  in_width : start % bytes (width w) ≡ 0 → start % bytes_of w ≡ 0
+  in_width whole = rw (← same_bytes w) whole
+
+  -- The numbers agree in the bytes that go to memory.
+  left : (theirs ours : ℕ) {mem : ℕ → ℕ}
+      → mem ≡ store_bytes seen (bytes (width w)) start theirs
+      → theirs % 256 ^ bytes (width w) ≡ ours % 256 ^ bytes (width w)
+      → (a : ℕ) → stored (bytes_of w) start ours seen a ≡ mem a
+  left theirs ours is_mem same a =
+      let stores : store_bytes seen (bytes (width w)) start theirs
+          ≡ stored (bytes_of w) start ours seen =
+        rw (← same_bytes w) (stored-eq (bytes (width w)) start theirs ours seen same) in
+      ap (λ (m : ℕ → ℕ). m a) (sym stores ∙ sym is_mem)
+
+  load_turns : (access : Access)
+      → Makes (set_mem core seen) (Inst.Sync SyncOp.Load w m r) access
+      → exec
+          (Inst.Sync SyncOp.Load w m r)
+          next
+          (under (a64_machine knowing) image (atomic access) (set_mem core seen))
+        ≡ some after
+      → Turned knowing image
+          (Word.Acquire w r.n 17)
+          [] next access
+          (record cpu { bytes = seen })
+          after
+  load_turns access makes did =
+      let (whole, effect) = load_does w m r next did in
+      let x = Bits.ofNat 64 word in
+      let made = reads (range start (bytes_of w)) in
+      subst
+        (λ access.
+          Turned knowing image (Word.Acquire w r.n 17) [] next access (record cpu { bytes = seen })
+            after)
+        (sym (makes ∙ ap (λ n. reads (range start n)) (same_bytes w)))
+        (record {
+          then = gives r.n x t;
+          last = record { registers = put_word r.n x cpu.registers; bytes = seen };
+          goes =
+              acquires {image = image} (wide_as w) cpu.registers seen start is_at are_seen
+                (in_width whole) (room (in_width whole)) (atomic made) r.n (omega only small)
+                λ k is_in. grind_qf is_in;
+          suits =
+              acquires_fits {image = image} (wide_as w) cpu.registers seen start is_at are_seen
+                (in_width whole) (room (in_width whole)) r.n;
+          moves = refl;
+          stands = stands_put image (λ _. false) (λ _. false) r.n x (omega only small) is.stands;
+          bytes = λ a. ap (λ (m : ℕ → ℕ). m a) (sym effect.mem);
+          ends_at = effect.ends_at;
+          settles = λ readable writable now. ends readable writable (
+              shown_as effect now core.perm (
+                sets r.n old (remembers shown now) small
+                  (put_gives r.n old x (record t { mem = now }) word_is)));
+        })
+
+  -- `Swap` and `Add`, which differ in the number that goes to memory.
+  update_turns : (o : UpdateOp) (new : ℕ) (access : Access)
+      → num t 20 ≡ core.gpr r.n
+      → (start % bytes (width w) ≡ 0)
+        × Effect
+            (update core.gpr r.n (put (width w) (core.gpr r.n) old))
+            (store_bytes seen (bytes (width w)) start new)
+            next
+            (under (a64_machine knowing) image (atomic access) (set_mem core seen))
+            after
+      → access ≡ updates (range start (bytes_of w))
+      → low (wide_as w) (
+          Bits.toNat (
+            evalAtomicOp
+              (update_of o)
+              (size_of (wide_as w))
+              (Bits.ofNat 64 word)
+              (cpu.registers.regs (index 20))))
+        ≡ low (wide_as w) new
+      → Turned knowing image
+          (Word.Update w o 20 17)
+          (takes_old w r.n)
+          next access
+          (record cpu { bytes = seen })
+          after
+  update_turns o new access has (whole, effect) made same =
+      let x = Bits.ofNat 64 word in
+      subst
+        (λ access.
+          Turned knowing image (Word.Update w o 20 17) (takes_old w r.n) next access
+            (record cpu { bytes = seen }) after)
+        (sym made)
+        (record {
+          then = gives 20 x t;
+          last = record {
+            registers = put_word 20 x cpu.registers;
+            bytes = stored (bytes_of w) start new seen;
+          };
+          goes =
+              updates_word {image = image} (wide_as w) cpu.registers seen start is_at are_seen
+                (in_width whole) (room (in_width whole)) (update_of o) 20 new omega same;
+          suits =
+              updates_fits {image = image} (wide_as w) cpu.registers seen start is_at are_seen
+                (in_width whole) (room (in_width whole)) (update_of o) 20;
+          moves = refl;
+          stands = stands_put image (λ _. false) (λ _. false) 20 x omega is.stands;
+          bytes = left new new effect.mem refl;
+          ends_at = effect.ends_at;
+          settles = λ readable writable now.
+              let put_there = put_gives 20 old x (record t { mem = now }) word_is in
+              implies readable writable (takes_old w r.n) _ (λ u. shown_as effect now core.perm)
+                (takes_old_is readable writable w r.n old (passes (remembers shown now) put_there)
+                  small (is_there put_there omega) (in_bits w old old_small));
+        })
+
+  exchange_turns : (access : Access)
+      → num t 20 ≡ core.gpr 0
+      → Makes (set_mem core seen) (Inst.Sync SyncOp.CompareSwap w m r) access
+      → exec
+          (Inst.Sync SyncOp.CompareSwap w m r)
+          next
+          (under (a64_machine knowing) image (atomic access) (set_mem core seen))
+        ≡ some after
+      → Turned knowing image
+          (Word.Exchange w 0 r.n 17)
+          (restores w)
+          next access
+          (record cpu { bytes = seen })
+          after
+  exchange_turns access has makes did =
+      let (whole, effect) = exchange_does w m r next did in
+      let x = Bits.ofNat 64 word in
+      let q = cpu.registers in
+      let a = Bits.toNat (q.regs (index 0)) in
+      let b = Bits.toNat (q.regs (index r.n)) in
+      let is_a : a ≡ core.gpr 0 = ap Bits.toNat (is.stands.regs 0 omega) ∙ shown.gpr 0 omega in
+      let is_b : b ≡ core.gpr r.n =
+        ap Bits.toNat (is.stands.regs r.n (omega only small)) ∙ shown.gpr r.n small in
+      let v = width w in
+      let theirs = cond (eqb (low_part v (core.gpr 0)) old) (low_part v (core.gpr r.n)) old in
+      let ours = cond (eqb word (low (wide_as w) a)) b word in
+      let same : theirs % 256 ^ bytes v ≡ ours % 256 ^ bytes v =
+        rw (is_a, is_b, same_word)
+          (exchanged_same w (core.gpr 0) (core.gpr r.n) old
+            (subst (λ n. n < 2 ^ 64) (shown.gpr 0 omega) (num-lt t 0)) old_small) in
+      subst
+        (λ access.
+          Turned knowing image (Word.Exchange w 0 r.n 17) (restores w) next access
+            (record cpu { bytes = seen }) after)
+        (sym (update_made makes))
+        (record {
+          then = gives 0 x t;
+          last = record { registers = put_word 0 x q; bytes = stored (bytes_of w) start ours seen };
+          goes =
+              exchanges_word {image = image} (wide_as w) q seen start is_at are_seen
+                (in_width whole) (room (in_width whole)) r.n (omega only small);
+          suits =
+              exchanges_fits {image = image} (wide_as w) q seen start is_at are_seen
+                (in_width whole) (room (in_width whole)) r.n;
+          moves = refl;
+          stands = stands_put image (λ _. false) (λ _. false) 0 x omega is.stands;
+          bytes = left theirs ours effect.mem same;
+          ends_at = effect.ends_at;
+          settles = λ readable writable now.
+              let put_there = put_gives 0 old x (record t { mem = now }) word_is in
+              implies readable writable (restores w) _ (λ u. shown_as effect now core.perm)
+                (restores_is readable writable w old {core = record core { mem = now }}
+                  (sets 0 old (remembers shown now) omega put_there)
+                  (put_there.others 20 omega ∙ has) (in_bits w old old_small));
+        })
+
+  release_turns : (access : Access)
+      → Makes (set_mem core seen) (Inst.Op Coding.Plain (Op.Store w m r)) access
+      → exec
+          (Inst.Op Coding.Plain (Op.Store w m r))
+          next
+          (under (a64_machine knowing) image (atomic access) (set_mem core seen))
+        ≡ some after
+      → Turned knowing image
+          (Word.Release w r.n 17)
+          [] next access
+          (record cpu { bytes = seen })
+          after
+  release_turns access makes did =
+      let effect = release_does w m r next did in
+      let (whole, made) = store_made makes in
+      let q = cpu.registers in
+      let b = Bits.toNat (q.regs (index r.n)) in
+      let is_b : b ≡ core.gpr r.n =
+        ap Bits.toNat (is.stands.regs r.n (omega only small)) ∙ shown.gpr r.n small in
+      subst
+        (λ access.
+          Turned knowing image (Word.Release w r.n 17) [] next access (record cpu { bytes = seen })
+            after)
+        (sym made)
+        (record {
+          then = t;
+          last = record {
+            registers = record q { pc = advance q.pc };
+            bytes = stored (bytes_of w) start b seen;
+          };
+          goes =
+              releases {image = image} (wide_as w) q seen start is_at are_seen whole (room whole)
+                r.n (omega only small);
+          suits =
+              releases_fits {image = image} (wide_as w) q seen start is_at are_seen whole
+                (room whole) r.n;
+          moves = refl;
+          stands = record {
+            zero = is.stands.zero;
+            regs = is.stands.regs;
+            vregs = is.stands.vregs;
+            pstate = is.stands.pstate;
+          };
+          bytes = left (low_part (width w) (core.gpr r.n)) b effect.mem (rw is_b (cut_there w _));
+          ends_at = effect.ends_at;
+          settles = λ readable writable now.
+              ends readable writable (shown_as effect now core.perm (remembers shown now));
+        })
+    where
+      cut_there : (w : Size) (n : ℕ)
+          → low_part (width w) n % 256 ^ bytes (width w) ≡ n % 256 ^ bytes (width w)
+      cut_there Size.W8 n = omega only
+      cut_there Size.W16 n = omega only
+      cut_there Size.W32 n = omega only
+      cut_there Size.W64 n = refl
+
+-- ## The lines
+
+mod _ (knowing : Knowing) (image : Image) (here next : ℕ) (w : Size) (m : Mem) (r : Reg)
+    (real : RealMem m) (small : r.n < 16) (aligned : here % 4 ≡ 0) (low_end : next < 2 ^ 47) where
+  pub sync_does : (op : SyncOp)
+      → next ≡ here + 4 * length (syncs op w m r.n)
+      → HasWords image here (syncs op w m r.n)
+      → Syncs (a64_machine knowing) image here (Inst.Sync op w m r) next
+  sync_does SyncOp.Load ends_at has =
+      syncs_by knowing image here next (Inst.Sync SyncOp.Load w m r)
+        (before_access SyncOp.Load m r.n) (accesses SyncOp.Load w r.n) (finishes SyncOp.Load w r.n)
+        aligned ends_at low_end has (omega only small, omega) refl
+        (λ core s readable writable shown.
+          readies readable writable SyncOp.Load m r.n shown real small)
+        (λ core t ready. ready.now)
+        λ core t cpu seen access after is ready are_seen makes did.
+          load_turns knowing image next w m r small is ready.now ready.there are_seen access makes
+            did
+  sync_does SyncOp.Swap ends_at has =
+      syncs_by knowing image here next (Inst.Sync SyncOp.Swap w m r)
+        (before_access SyncOp.Swap m r.n) (accesses SyncOp.Swap w r.n) (finishes SyncOp.Swap w r.n)
+        aligned ends_at low_end has (omega, omega) refl
+        (λ core s readable writable shown.
+          readies readable writable SyncOp.Swap m r.n shown real small)
+        (λ core t ready. ready.now)
+        λ core t cpu seen access after is ready are_seen makes did.
+          let has_operand : Bits.toNat (cpu.registers.regs (index 20)) ≡ core.gpr r.n =
+            ap Bits.toNat (is.stands.regs 20 omega) ∙ ready.has in
+          update_turns knowing image next w m r small is ready.now ready.there are_seen
+            UpdateOp.Swap (low_part (width w) (core.gpr r.n)) access ready.has
+            (swap_does w m r next did) (update_made makes)
+            (swaps_low (wide_as w) _ _
+              ∙ ap (low (wide_as w)) has_operand
+              ∙ cut_same w (core.gpr r.n))
+  sync_does SyncOp.Add ends_at has =
+      syncs_by knowing image here next (Inst.Sync SyncOp.Add w m r) (before_access SyncOp.Add m r.n)
+        (accesses SyncOp.Add w r.n) (finishes SyncOp.Add w r.n) aligned ends_at low_end has
+        (omega, omega) refl
+        (λ core s readable writable shown.
+          readies readable writable SyncOp.Add m r.n shown real small)
+        (λ core t ready. ready.now)
+        λ core t cpu seen access after is ready are_seen makes did.
+          let has_operand : Bits.toNat (cpu.registers.regs (index 20)) ≡ core.gpr r.n =
+            ap Bits.toNat (is.stands.regs 20 omega) ∙ ready.has in
+          let old = load_bytes seen (bytes (width w)) (address core.gpr m) in
+          let is_old =
+            word_is knowing image next w m r small {after = after} is ready.now ready.there
+              are_seen in
+          update_turns knowing image next w m r small is ready.now ready.there are_seen UpdateOp.Add
+            (alu_val AluOp.Add 0 (width w) old (low_part (width w) (core.gpr r.n))) access ready.has
+            (add_does w m r next did) (update_made makes)
+            (adds_low (wide_as w) _ _ ∙ rw (is_old, has_operand) (sum_same w old (core.gpr r.n)))
+  sync_does SyncOp.CompareSwap ends_at has =
+      syncs_by knowing image here next (Inst.Sync SyncOp.CompareSwap w m r)
+        (before_access SyncOp.CompareSwap m r.n) (accesses SyncOp.CompareSwap w r.n)
+        (finishes SyncOp.CompareSwap w r.n) aligned ends_at low_end has
+        (omega, omega only small, omega) refl
+        (λ core s readable writable shown.
+          readies readable writable SyncOp.CompareSwap m r.n shown real small)
+        (λ core t ready. ready.now)
+        λ core t cpu seen access after is ready are_seen makes did.
+          exchange_turns knowing image next w m r small is ready.now ready.there are_seen access
+            ready.has makes did
+
+  pub release_line_does :
+      next ≡ here + 4 * length (releases_to w r.n m)
+      → HasWords image here (releases_to w r.n m)
+      → Syncs (a64_machine knowing) image here (Inst.Op Coding.Plain (Op.Store w m r)) next
+  release_line_does ends_at has =
+      syncs_by knowing image here next (Inst.Op Coding.Plain (Op.Store w m r))
+        (address_in true 17 m) (Word.Release w r.n 17) [] aligned ends_at low_end has
+        (omega only small, omega) refl
+        (λ core s readable writable shown. address_is readable writable m shown real)
+        (λ core t ready. ready.0)
+        λ core t cpu seen access after is ready are_seen makes did.
+          release_turns knowing image next w m r small is ready.0 ready.1 are_seen access makes did
