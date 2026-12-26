@@ -6,31 +6,32 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
 from RattleDenotation.Operations use AtomicOp, atomic, wait
 from RattleFunction.Processor use Setting, atomic
-from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Bytes use Bytes, in_range, range
 from RattleLanguage.Options use any, is_some
 from RattleLanguage.Proofs.Options use index_in_bounds
 from RattleLanguage.Syntax use Ordering
 from RattleLanguage.Target use x86_64
 from RattleLanguage.Value use BlockId, Pointer
 from RattleMachine.History use
-    Access, History, View, after_fence, after_wake, collide, empty_history, learn, record_access,
-    same_location
+    Access, History, View, after_fence, after_wake, collide, conflict, empty_history, learn,
+    record_access, same_location
 from RattleMachine.World use World, perform
 from RattleMemory.Memory use ThreadId, load_bytes
 from RattleMemory.Result use done, undefined
 from RattleThreads.Buffers use
-    Action, Buffered, CanAct, IsWithin, Patch, Store, after_action, assigned, loads, locks,
-    no_patch, patched, seen_by, stores, written_by
+    Action, Buffered, CanAct, IsWithin, Patch, Store, acquires, after_action, assigned, loads,
+    locks, no_patch, patched, seen_by, stores, synchronized, with_landed, written_by
 from RattleThreads.Proofs.Foresight use IsFirstDue, Retags, Tag, Tags
 from RattleThreads.Proofs.Landing.Atomic use does_atomic, does_wait
 from RattleThreads.Proofs.Landing.Facts use
     collide_commutes, covers_parts, either_true, found_after, found_in_longer, is_false, learned,
     never_both, not_both, one_true, recorded, remembered, share_a_byte, true_or_false
-from RattleThreads.Proofs.Landing.Ghost use MatchesAtomic, MatchesWait
+from RattleThreads.Proofs.Landing.Ghost use MatchesAtomic, MatchesWait, lands_outdated
 pub from RattleThreads.Proofs.Landing.Ghost use Lands
 from RattleThreads.Proofs.Landing.Invariant use final_is_unique, final_of_same
 from RattleThreads.Proofs.Landing.Ledger use
-    Appends, HoldsNothing, HoldsWrite, IsCalm, IsPlaced, Ledger, Misses, Reshapes, covers
+    Appends, HoldsNothing, HoldsWrite, IsCalm, IsPlaced, LearnsNothing, Ledger, Misses, Reshapes,
+    covers
 from RattleThreads.Proofs.Landing.Performing use MayKnow, plainly_recorded
 from RattleThreads.Proofs.Landing.Plain use
     length_after_store, locked_plainly, loose_leaked, oldest_landed, one_more_tag, same_tags,
@@ -117,6 +118,22 @@ missed_write_races id new before after block address went is_plain covering
         → a && (b || c) && not (d && e && f) ≡ true
     clashes a b c d e f one two three = grind_qf only (one, two, three)
 
+-- A plain read of one byte.
+abbrev reading_of : BlockId → (address : ℕ) → Access
+reading_of block address = record {
+  location = record { block = block; addresses = range address 1 };
+  writes = false;
+  is_atomic = false;
+}
+
+reads_it : (address : ℕ) → in_range (range address 1) address ≡ true
+reads_it address = grind_qf
+
+write_covers : (old : Access) (block : BlockId) (address : ℕ)
+    → conflict old (reading_of block address) ≡ true
+    → (old.writes ≡ true) × (covers old.location block address ≡ true)
+write_covers old block address clash = grind_qf
+
 pub record_keeps_missed :
     (id other : ThreadId) (new : Access) (before after : History) (block : BlockId) (address : ℕ)
     → record_access id new before ≡ done after
@@ -133,6 +150,24 @@ record_keeps_missed id other new before after block address went
             | inr fresh ↦ omega ((eqb-eq-true_iff (length before.accesses) number).0 fresh.1,
                 index_in_bounds before.accesses number _ found)
           ])
+
+-- As long as it acquires nothing, a thread goes on missing what it missed.
+pub still_misses_own :
+    (id : ThreadId) (new : Access) (before after : History) (block : BlockId) (address : ℕ)
+    → Appends id new before after
+    → LearnsNothing id before after
+    → Misses before id block address
+    → Misses after id block address
+still_misses_own id new before _ _ _ appends learns
+      (number, old, found, is_write, covering, unseen) =
+    (number, old,
+      ap (λ list. get_elem? list number) appends.accesses
+        ∙ found_in_longer before.accesses [ new ] number found,
+      is_write, covering,
+      is_false _ λ seen. elim (learns number seen) [
+        | inl earlier ↦ never_both earlier unseen
+        | inr fresh ↦ omega (fresh, index_in_bounds before.accesses number _ found)
+      ])
 
 pub others_still_miss :
     (id other : ThreadId) (new : Access) (before after : History) (block : BlockId) (address : ℕ)
@@ -195,6 +230,23 @@ mod _ (real : Buffered) (tags : Tags) (ledger : Ledger) (holds : Lands real tags
       let secret = (holds.coherent.held id it held).1 in
       (secret.0, it, secret.1, is_write, covering,
         is_false _ λ seen. differs ((secret.2 0).by_others other seen))
+
+  -- When a store lands, no other thread has seen the write that it is for.
+  pub buffered_is_missed : (id other : ThreadId) (block : BlockId) (address : ℕ)
+      → is_buffered real id address ≡ true
+      → ledger.Place address block
+      → ¬ (other ≡ id)
+      → Misses ledger.history other block address
+  buffered_is_missed id other block address waiting placed differs =
+      let puts = buffered_puts holds.queue id address waiting in
+      elim (holds.coherent.guarded id puts.0 address puts.1 (reading_of block address) puts.2 placed
+        (reads_it address)) [
+          | inl (number, old, found, clash, unseen) ↦
+              let write = write_covers old block address clash in
+              (number, old, found, write.0, write.1,
+                is_false _ λ seen. differs (unseen.by_others other seen))
+          | inr (never, _) ↦ absurd (never_both never refl)
+        ]
 
   pub new_write_is_missed :
       (id other : ThreadId) (new : Access) (after : History) (block : BlockId) (address : ℕ)
@@ -276,6 +328,9 @@ mod _ (real : Buffered) (tags : Tags) (ledger : Ledger) (holds : Lands real tags
           (record ledger { flat = patched (written_by action) ledger.flat })
   lands_acted _ (loads _) _ _ _ retags _ =
       subst (λ it. Lands real it ledger) (same_tags retags refl) holds
+  lands_acted id (acquires _) _ _ _ retags _ =
+      subst (λ it. Lands (synchronized id real) it ledger) (same_tags retags refl)
+        (lands_outdated holds (synchronized id real).older)
   lands_acted id (stores it) stamp _ _ retags may =
       let tag = one_more_tag retags (length_after_store real id it) in
       subst
@@ -328,10 +383,7 @@ mod _ (real : Buffered) (tags : Tags) (ledger : Ledger) (holds : Lands real tags
       → real.buffers id ≡ oldest ∷ rest
       → tags id ≡ first ∷ others
       → IsFirstDue tags first
-      → Lands
-          (record { ram = patched oldest.patch real.ram; buffers = assigned real.buffers id rest })
-          (assigned tags id others)
-          ledger
+      → Lands (with_landed real id oldest.patch rest) (assigned tags id others) ledger
   lands_landed = oldest_landed holds
 
   pub lands_leaked :
@@ -339,11 +391,8 @@ mod _ (real : Buffered) (tags : Tags) (ledger : Ledger) (holds : Lands real tags
       → real.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
       → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
       → Lands
-          (record {
-            ram = patched patch real.ram;
-            buffers = assigned real.buffers id (
-                older ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer);
-          })
+          (with_landed real id patch
+            (older ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer))
           tags ledger
   lands_leaked = loose_leaked holds
 

@@ -4,16 +4,18 @@
 -- A memory with junk in some bytes, and the same memory without it.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Bytes use Range, in_range, range
 from RattleLanguage.Options use any, is_some
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use
-    Action, Buffered, CanAct, IsWithin, Patch, Store, after_action, after_move, assigned, loads,
-    locks, moved_memory, moved_store, no_patch, patched, read_by, seen_by, stores, through
+    Action, Buffered, CanAct, IsWithin, MayRecall, Patch, Store, acquires, after_action, after_move,
+    assigned, loads, locks, moved_memory, moved_store, no_patch, outdated, patched, read_by,
+    seen_by, stores, through, with_landed, with_zeroed
 from RattleThreads.Kernel use bytes_in, filled_with, in_ranges
 from native.Bool use eqb, eqb-eq-true_iff
 from native.List use get_or, length
-from std.Bool use Bool, cond, false, false≢true, true
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use none
@@ -99,6 +101,17 @@ mod _ (spoiled : Spoiled) (owner : ThreadId) where
   veiled_within _ _ (inr (empty, _)) = λ address has.
       absurd (false≢true (ap (λ (it : Patch). is_some (it address)) (sym empty) ∙ has))
 
+  pub stores_fewer : (real clean : List Store)
+      → VeilsStores real clean
+      → (address : ℕ) → has_address clean address ≡ true
+      → has_address real address ≡ true
+  stores_fewer [] [] _ _ = λ never. never
+  stores_fewer (first ∷ rest) (clean ∷ others) veils address =
+      grind_qf only (veiled_within first.patch clean.patch veils.0 address,
+        stores_fewer rest others veils.2 address)
+  stores_fewer [] (_ ∷ _) never _ = absurd never
+  stores_fewer (_ ∷ _) [] never _ = absurd never
+
   pub record Split (older : List Store) (middle : Store) (newer clean : List Store) : Type 0 where
     pub clean_older : List Store
     pub patch : Patch
@@ -145,12 +158,56 @@ mod _ (spoiled : Spoiled) (owner : ThreadId) where
 pub record Veils (spoiled : Spoiled) (real clean : Buffered) : Type 0 where
   pub ram : AreAlike spoiled real.ram clean.ram
   pub buffers : (id : ThreadId) → VeilsStores spoiled id (real.buffers id) (clean.buffers id)
+  pub older : (id : ThreadId) (address value : ℕ)
+      → IsUnspoiled spoiled address
+      → real.older id address value ≡ true
+      → clean.older id address value ≡ true
 
 mod _ {spoiled : Spoiled} {real clean : Buffered} (veils : Veils spoiled real clean) where
   pub seen_alike : (id : ThreadId) → AreAlike spoiled (seen_by real id) (seen_by clean id)
   seen_alike id =
       through_alike spoiled id (real.buffers id) (clean.buffers id) real.ram clean.ram
         (veils.buffers id) veils.ram
+
+  pub veiled_recall : (id : ThreadId) (old : Patch)
+      → ((address : ℕ) → is_some (old address) ≡ true → IsUnspoiled spoiled address)
+      → MayRecall real id old
+      → MayRecall clean id old
+  veiled_recall id old fine may address n found =
+      let unspoiled = fine address (ap is_some found) in
+      elim (may address n found) [
+        | inl same ↦ inl (sym (seen_alike id address unspoiled) ∙ same)
+        | inr (is_older, unbuffered) ↦ inr (veils.older id address n unspoiled is_older,
+            by_test (has_address (clean.buffers id) address)
+              (λ has. absurd (false≢true (
+                  sym unbuffered
+                  ∙ stores_fewer spoiled id (real.buffers id) (clean.buffers id) (veils.buffers id)
+                      address has)))
+              λ unhad. unhad)
+      ]
+
+  -- Both forget the same older values.
+  pub veiled_forgetting : (forgets : ThreadId → (address : ℕ) → Bool)
+      → Veils spoiled
+          (record real {
+            older = λ id address value. not (forgets id address) && real.older id address value;
+          })
+          (record clean {
+            older = λ id address value. not (forgets id address) && clean.older id address value;
+          })
+  veiled_forgetting forgets = record {
+    ram = veils.ram;
+    buffers = veils.buffers;
+    older = λ id address value fine. grind_qf only (veils.older id address value fine);
+  }
+
+  pub veiled_zeroing :
+      (area : ℕ → Bool) → Veils spoiled (with_zeroed area real) (with_zeroed area clean)
+  veiled_zeroing area = record {
+    ram = λ address fine. ap (cond (area address) 0) (veils.ram address fine);
+    buffers = veils.buffers;
+    older = λ id address value fine. grind_qf only (veils.older id address value fine);
+  }
 
   pub veiled_length : (id : ThreadId) → length (clean.buffers id) ≡ length (real.buffers id)
   veiled_length id =
@@ -180,6 +237,33 @@ mod _ {spoiled : Spoiled} {real clean : Buffered} (veils : Veils spoiled real cl
                 ]
         refl
 
+  pub veiled_landing :
+      (id : ThreadId) (patch clean_patch : Patch) (buffer clean_buffer : List Store)
+      → VeilsPatch spoiled id patch clean_patch
+      → VeilsStores spoiled id buffer clean_buffer
+      → Veils spoiled
+          (with_landed real id patch buffer)
+          (with_landed clean id clean_patch clean_buffer)
+  veiled_landing id patch clean_patch buffer clean_buffer here rest = record {
+    ram = patched_alike spoiled id patch clean_patch real.ram clean.ram here veils.ram;
+    buffers = veiled_assigned id buffer clean_buffer rest;
+    older = λ other address value fine.
+        outdated_alike other address value fine here (veils.older other address value fine)
+          (veils.ram address fine);
+  }
+    where
+      outdated_alike : (other : ThreadId) (address value : ℕ)
+          → IsUnspoiled spoiled address
+          → VeilsPatch spoiled id patch clean_patch
+          → (real.older other address value ≡ true → clean.older other address value ≡ true)
+          → real.ram address ≡ clean.ram address
+          → outdated id patch real.ram real.older other address value ≡ true
+          → outdated id clean_patch clean.ram clean.older other address value ≡ true
+      outdated_alike _ address _ _ (inl same) older ram =
+          grind_qf only (older, ram, ap (λ (it : Patch). it address) same)
+      outdated_alike _ address _ fine (inr (empty, junk)) older ram =
+          grind_qf only (older, ram, fine id, junk address, ap (λ (it : Patch). it address) empty)
+
   pub veiled_store : (id : ThreadId) (new : Store) (patch : Patch)
       → VeilsPatch spoiled id new.patch patch
       → Veils spoiled
@@ -190,15 +274,18 @@ mod _ {spoiled : Spoiled} {real clean : Buffered} (veils : Veils spoiled real cl
     buffers = veiled_assigned id _ _ (
         stores_joined spoiled id (real.buffers id) (clean.buffers id) [ new ]
           [ record new { patch = patch } ] (veils.buffers id) (here, refl, tt));
+    older = veils.older;
   }
 
   pub veiled_action : (id : ThreadId) (action : Action)
       → Veils spoiled (after_action real id action) (after_action clean id action)
   veiled_action _ (loads _) = veils
+  veiled_action id (acquires _) = veiled_forgetting λ other _. eqb other id
   veiled_action id (stores new) = veiled_store id new new.patch (inl refl)
   veiled_action id (locks _ new) = record {
     ram = patched_alike spoiled id new new real.ram clean.ram (inl refl) veils.ram;
     buffers = veils.buffers;
+    older = λ other address value fine. grind_qf only (veils.older other address value fine);
   }
 
   pub veiled_can_act : (id : ThreadId) (action : Action)
@@ -233,6 +320,8 @@ mod _ (spoiled wider : Spoiled)
   veils_widen {real} {clean} veils = record {
     ram = λ address fine. veils.ram address λ id. grind_qf only (fine id, widens id address);
     buffers = λ id. stores_widen id (real.buffers id) (clean.buffers id) (veils.buffers id);
+    older = λ id address value fine.
+        veils.older id address value λ other. grind_qf only (fine other, widens other address);
   }
 
 mod _ (spoiled : Spoiled) (old new : Range)
@@ -264,6 +353,7 @@ mod _ (spoiled : Spoiled) (old new : Range)
         grind_qf only (veils.ram address fine,
           λ (inside : in_range old source ≡ true). veils.ram source (is_clean source inside));
     buffers = λ id. stores_move id (real.buffers id) (clean.buffers id) (veils.buffers id);
+    older = λ id address value fine. grind_qf only (veils.older id address value fine);
   }
 
 -- ## What the kernel reads depends only on its buffers

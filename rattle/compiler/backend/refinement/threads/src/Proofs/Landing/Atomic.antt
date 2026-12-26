@@ -13,14 +13,14 @@ from RattleLanguage.Options use is_some
 from RattleLanguage.Syntax use Ordering, acquire_release
 from RattleLanguage.Target use little_endian, x86_64
 from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, uninit
-from RattleMachine.History use Location, Message, View, collide, same_location
+from RattleMachine.History use History, Location, Message, View, collide, same_location
 from RattleMachine.World use World, atomic_answer, latest_writes, perform, written
 from RattleMemory.Memory use Block, Memory, ThreadId, access, load_bytes, store_bytes, write_block
 from RattleMemory.Proofs.Memory use IfDone
 from RattleMemory.Result use Result, done, impossible, require, undefined, ◌>>=◌
 from RattleThreads.Buffers use
-    Action, Buffered, CanAct, Covers, Holds, Patch, Permits, Store, after_action, assigned, loads,
-    locks, patched, seen_by, stores, through, written_by
+    Action, Buffered, CanAct, Covers, Holds, Patch, Permits, Store, acquires, after_action,
+    assigned, loads, locks, patched, seen_by, stores, synchronized, through, written_by
 from RattleThreads.Machine use word_at
 from RattleThreads.Proofs.Foresight use MayAppend, Retags, Tag, Tags
 from RattleThreads.Proofs.Forward use IsRecent
@@ -28,10 +28,11 @@ from RattleThreads.Proofs.Landing.Facts use
     Cut, IsAmong, IsSorted, StartsWith, cut_at, eqb_differs, eqb_same, never_both, none_or_some,
     not_both, patched_at, patched_off, sorted_parts, true_or_false
 from RattleThreads.Proofs.Landing.Ghost use
-    Lands, LandsAfter, MatchesAtomic, MatchesWait, message_of, scene_of
+    KeepsOlder, Lands, LandsAfter, MatchesAtomic, MatchesWait, lands_outdated, message_of, scene_of
 from RattleThreads.Proofs.Landing.Invariant use AnyPuts, Final, IsSettled, IsTrimmed, Release
 from RattleThreads.Proofs.Landing.Ledger use
-    Appends, CanPerform, HoldsNothing, IsPlaced, Ledger, MeansAt, atomic_at, location_at
+    Appends, CanPerform, HoldsNothing, IsPlaced, LearnsNothing, Ledger, MeansAt, atomic_at,
+    location_at
 from RattleThreads.Proofs.Landing.Performing use
     AtomicOutcome, HasPerformed, MayKnow, Pick, WaitOutcome, atomic_succeeds, new_message,
     passes_newer, succeeded, wait_succeeds
@@ -144,7 +145,7 @@ read_value (suc size) bytes digit n found each = elim (none_or_some (byte_number
 
 -- Which action does an atomic operation.
 data Suits (part : Range) : Ordering → AtomicOp → Action → Type 0 where
-  by_load : {order : Ordering} {old : Patch} → Suits part order atomic_load (loads old)
+  by_load : {order : Ordering} {old : Patch} → Suits part order atomic_load (acquires old)
   by_store : {new : Bytes} {it : Store}
       → Covers it.patch part
       → it.is_unordered ≡ false
@@ -158,12 +159,14 @@ suits_lock : (part : Range) (order : Ordering) (o : AtomicOp) (action : Action)
     → Suits part order o action
 suits_lock _ _ _ (locks _ _) permits = by_lock permits.1
 suits_lock _ _ _ (loads _) never = absurd never
+suits_lock _ _ _ (acquires _) never = absurd never
 suits_lock _ _ _ (stores _) never = absurd never
 
 suits_load : (part : Range) (order : Ordering) (action : Action)
     → Permits (atomic (reads part)) action
     → Suits part order atomic_load action
-suits_load _ _ (loads _) _ = by_load
+suits_load _ _ (acquires _) _ = by_load
+suits_load _ _ (loads _) never = absurd never
 suits_load _ _ (stores _) never = absurd never
 suits_load _ _ (locks _ _) never = absurd never
 
@@ -176,6 +179,7 @@ suits _ part order atomic_load _ action = suits_load part order action
 suits _ _ acquire_release (atomic_store _) false (stores _) =
     λ permits. by_store permits.0 permits.1
 suits _ _ acquire_release (atomic_store _) false (loads _) = λ never. absurd never
+suits _ _ acquire_release (atomic_store _) false (acquires _) = λ never. absurd never
 suits _ _ acquire_release (atomic_store _) false (locks _ _) = λ never. absurd never
 suits _ part order o _ action = suits_lock part order o action
 
@@ -355,12 +359,15 @@ mod _ {real : Buffered} {tags : Tags} {ledger : Ledger} (holds : Lands real tags
       inl (performed.1.0,
         subst⁻¹
           (λ (ram : ℕ → ℕ).
-            Lands (record real { ram = ram }) tags (record ledger { history = after.history }))
+            Lands (synchronized id (record real { ram = ram })) tags
+              (record ledger { history = after.history }))
           {x = patched new real.ram} {y = real.ram} (λ i address. same address i)
-          (has_read o after performed λ number it. elim (fenced number it) [
-            | inl old ↦ old
-            | inr never ↦ absurd (false≢true never.0)
-          ]))
+          (lands_outdated
+            (has_read o after performed λ number it. elim (fenced number it) [
+              | inl old ↦ old
+              | inr never ↦ absurd (false≢true never.0)
+            ])
+            (synchronized id real).older))
   has_locked o old new after agrees covering is_drained (some bytes) performed fenced _ means =
       let message = new_message ledger.history o size bytes (after.history.views id) in
       let settled = is_settled true performed.0.sees agrees in
@@ -382,12 +389,15 @@ mod _ {real : Buffered} {tags : Tags} {ledger : Ledger} (holds : Lands real tags
             (is_flat : (address : ℕ)
               → Final (AnyPuts (QueuePuts holds.ghost.queue) address) (patched new real.ram address)
                   (flat address)).
-          lands_updated holds id let_go location placed.has_bytes base.first base.older settled
-            after.history performed.0 message new has (λ _ it. it) is_drained flat is_flat rewrites
-            λ number it. elim (fenced number it) [
-              | inl before ↦ inl before
-              | inr own ↦ inr own.1
-            ] in
+          lands_outdated
+            (lands_updated holds id let_go location placed.has_bytes base.first base.older settled
+              after.history performed.0 message new has (λ _ it. it) is_drained flat is_flat
+              rewrites
+              λ number it. elim (fenced number it) [
+                | inl before ↦ inl before
+                | inr own ↦ inr own.1
+              ])
+            (synchronized id real).older in
       latest_or_hidden bytes (locks old new) tags after own_cut.front performed.1.0
         (λ never. finish (patched new ledger.flat) (
           lock_is_latest holds id let_go location placed.has_bytes base.first base.older settled
@@ -404,6 +414,7 @@ mod _ {real : Buffered} {tags : Tags} {ledger : Ledger} (holds : Lands real tags
       (after : World) × CanPerform tags id world (atomic order o pointer size)
         (atomic_answer o reading.found.bytes) after
       × Appends id (atomic_at location (is_some wrote)) ledger.history after.history
+      × KeepsOlder real id action ledger.history after.history
       × Outcome wrote action new_tags after
 
   has_stored : (bytes : Bytes) (patch : Patch) (due : ℕ)
@@ -475,6 +486,7 @@ mod _ {real : Buffered} {tags : Tags} {ledger : Ledger} (holds : Lands real tags
             ] in
       (after, (length pick.newer, run.1, passes_recent cut.front cut.back cut.splits foreign),
         record { accesses = performed.0.appends; other_views = performed.0.others },
+        λ _ _ _. run.2.3 refl,
         latest_or_hidden bytes (stores new) (assigned tags id (tags id ++ [ tag ])) after cut.front
           performed.1.0
           (λ never. finish (patched patch ledger.flat) (
@@ -538,6 +550,11 @@ mod _ {real : Buffered} {tags : Tags} {ledger : Ledger} (holds : Lands real tags
               is_loaded op (λ _. is_known.1) ordering)
             (is_defined (length reading.newer))
 
+      no_older : (before after : History) (address value : ℕ)
+          → (synchronized id real).older id address value ≡ true
+          → LearnsNothing id before after
+      no_older _ _ _ _ never = absurd (grind_qf only never)
+
       by_action : (new_tags : Tags)
           → MeansAt ledger part current ledger.flat
           → (ordering : Ordering) (op : AtomicOp) (action : Action) → Suits part ordering op action
@@ -557,15 +574,18 @@ mod _ {real : Buffered} {tags : Tags} {ledger : Ledger} (holds : Lands real tags
           → Finishes ordering op action new_tags
       by_action _ _ ordering _ _ (by_load {old}) is_defined _ retags _ _ =
           let run = first_run ordering atomic_load is_defined in
-          subst (Finishes ordering atomic_load (loads old)) (same_tags retags refl) (run.0.1,
+          subst (Finishes ordering atomic_load (acquires old)) (same_tags retags refl) (run.0.1,
             (length reading.newer, run.1 ∙ ap (λ answer. done (answer, run.0.1)) run.2.0,
               passes_recent own_cut.front own_cut.back own_cut.splits are_foreign),
             record { accesses = run.2.1.0.appends; other_views = run.2.1.0.others },
+            no_older ledger.history run.0.1.history,
             inl (run.2.1.1.0,
-              has_read atomic_load run.0.1 run.2.1 λ number it. elim (run.2.2 number it) [
-                | inl before ↦ before
-                | inr never ↦ absurd (false≢true never.1)
-              ]))
+              lands_outdated
+                (has_read atomic_load run.0.1 run.2.1 λ number it. elim (run.2.2 number it) [
+                  | inl before ↦ before
+                  | inr never ↦ absurd (false≢true never.1)
+                ])
+                (synchronized id real).older))
       by_action new_tags agrees _ _ _ (by_store {new} {it} covering is_firm) is_defined _ retags _
             means =
           let tag = one_more_tag retags (length_after_store real id it) in
@@ -586,6 +606,7 @@ mod _ {real : Buffered} {tags : Tags} {ledger : Ledger} (holds : Lands real tags
             (length reading.newer, run.1 ∙ ap (λ answer. done (answer, run.0.1)) run.2.0,
               passes_recent own_cut.front own_cut.back own_cut.splits are_foreign),
             record { accesses = run.2.1.0.appends; other_views = run.2.1.0.others },
+            no_older ledger.history run.0.1.history,
             has_locked op old new run.0.1 agrees covering (can.is_drained tt)
               (written little_endian op size reading.found.bytes) run.2.1
               (λ number it. elim (run.2.2 number it) [

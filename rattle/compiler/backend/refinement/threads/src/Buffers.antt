@@ -1,16 +1,20 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- Memory with a store buffer for each thread, as in x86-TSO, and what an instruction does to it.
+-- Memory with a store buffer for each thread, and what an instruction does to it.
+--
+-- Plain stores may leave the buffer out of order, and plain loads may find values that other threads
+-- have since replaced, as on Arm. So this has every behavior of x86-TSO too.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
 from RattleFunction.Processor use Rights, atomic, plain, reads, updates, writes
 from RattleLanguage.Bytes use Range, in_range
-from RattleLanguage.Options use is_some
+from RattleLanguage.Options use any, is_some
 from RattleMemory.Memory use ThreadId
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -40,6 +44,10 @@ pub record Store : Type 0 where
 pub record Buffered : Type 0 where
   pub ram : (address : ℕ) → ℕ
   pub buffers : ThreadId → List Store  -- oldest first
+  -- The byte had this value at some time since the thread last synchronized, or since the thread's
+  -- own last store to it landed, and a store of another thread replaced it. What a locked action
+  -- replaces isn't here, so for that this memory is stronger than Arm's.
+  pub older : ThreadId → (address value : ℕ) → Bool
 
 abbrev pub assigned : {A : Type 0} → (ThreadId → A) → ThreadId → A → ThreadId → A
 assigned table id new other = cond (eqb other id) new (table other)
@@ -51,6 +59,37 @@ through (oldest ∷ rest) ram = through rest (patched oldest.patch ram)
 abbrev pub seen_by : Buffered → ThreadId → (address : ℕ) → ℕ
 seen_by memory id = through (memory.buffers id) memory.ram
 
+-- `id` has replaced these bytes. A load of its own can't go behind its own store.
+abbrev pub outdated :
+    ThreadId
+    → Patch
+    → (ram : ℕ → ℕ) (older : ThreadId → (address value : ℕ) → Bool) → ThreadId
+    → (address value : ℕ) → Bool
+outdated id patch ram older other address value = elim (patch address) [
+  | some new ↦
+      not (eqb other id)
+      && (older other address value || eqb value (ram address) && not (eqb value new))
+  | none ↦ older other address value
+]
+
+-- The thread's next loads come after this point.
+abbrev pub synchronized : ThreadId → Buffered → Buffered
+synchronized id memory = record memory {
+  older = λ other address value. not (eqb other id) && memory.older other address value;
+}
+
+-- Every thread's next loads come after this point.
+abbrev pub all_synchronized : Buffered → Buffered
+all_synchronized memory = record memory { older = λ _ _ _. false }
+
+-- A store of `id` reaches memory, which leaves this buffer.
+abbrev pub with_landed : Buffered → ThreadId → Patch → (buffer : List Store) → Buffered
+with_landed memory id patch buffer = record {
+  ram = patched patch memory.ram;
+  buffers = assigned memory.buffers id buffer;
+  older = outdated id patch memory.ram memory.older;
+}
+
 -- What was at `old` is now at the start of `new`, and the rest of both is blank.
 abbrev pub after_move : {A : Type 0} (old new : Range) (blank : A) → (ℕ → A) → (address : ℕ) → A
 after_move old new blank table address =
@@ -61,26 +100,43 @@ after_move old new blank table address =
 abbrev pub moved_store : (old new : Range) → Store → Store
 moved_store old new it = record it { patch = after_move old new none it.patch }
 
+-- No load can find what was at an address before its page was mapped there.
+abbrev pub without_older : (area : ℕ → Bool) (older : ThreadId → (address value : ℕ) → Bool)
+    → ThreadId
+    → (address value : ℕ) → Bool
+without_older area older id address value = not (area address) && older id address value
+
+-- Fresh pages, which hold zeros.
+abbrev pub with_zeroed : (area : ℕ → Bool) → Buffered → Buffered
+with_zeroed area memory = record memory {
+  ram = λ address. cond (area address) 0 (memory.ram address);
+  older = without_older area memory.older;
+}
+
 -- A buffered store has a physical address, so it moves with its page.
 abbrev pub moved_memory : (old new : Range) → Buffered → Buffered
 moved_memory old new memory = record {
   ram = after_move old new 0 memory.ram;
   buffers = λ id. map (moved_store old new) (memory.buffers id);
+  older = without_older (λ address. in_range old address || in_range new address) memory.older;
 }
 
 -- One access, or any piece of one.
 pub data Action : Type 0 where
   loads : Patch → Action
+  acquires : Patch → Action  -- a load that the thread's later ones can't go before
   stores : Store → Action
   locks : (old new : Patch) → Action
 
 abbrev pub read_by : Action → Patch
 read_by (loads old) = old
+read_by (acquires old) = old
 read_by (stores _) = no_patch
 read_by (locks old _) = old
 
 abbrev pub written_by : Action → Patch
 written_by (loads _) = no_patch
+written_by (acquires _) = no_patch
 written_by (stores it) = it.patch
 written_by (locks _ new) = new
 
@@ -93,17 +149,28 @@ pub record CanAct (memory : Buffered) (id : ThreadId) (action : Action) : Type 0
   pub writes_bytes : (address n : ℕ) → written_by action address ≡ some n → n < 256
   pub is_drained : IsLocked action → memory.buffers id ≡ []
 
+-- What a plain load may find: the byte as it is, or as it was. A thread sees its own stores.
+abbrev pub MayRecall : Buffered → ThreadId → (old : Patch) → Type 0
+MayRecall memory id old =
+    (address n : ℕ)
+    → old address ≡ some n
+    → (seen_by memory id address ≡ n)
+      ⊎ ((memory.older id address n ≡ true)
+          × (any (λ (it : Store). is_some (it.patch address)) (memory.buffers id) ≡ false))
+
 abbrev pub after_action : Buffered → ThreadId → Action → Buffered
 after_action memory _ (loads _) = memory
+after_action memory id (acquires _) = synchronized id memory
 after_action memory id (stores it) = record memory {
   buffers = assigned memory.buffers id (memory.buffers id ++ [ it ]);
 }
-after_action memory _ (locks _ new) = record memory { ram = patched new memory.ram }
+after_action memory id (locks _ new) =
+    synchronized id (record memory { ram = patched new memory.ram })
 
 abbrev pub Permits : Rights → Action → Type 0
 Permits (plain readable writable) action =
     IsWithin (read_by action) readable × IsWithin (written_by action) writable
-Permits (atomic (reads part)) (loads old) = Covers old part
+Permits (atomic (reads part)) (acquires old) = Covers old part
 Permits (atomic (writes part)) (stores it) = Covers it.patch part × (it.is_unordered ≡ false)
 Permits (atomic (updates part)) (locks old new) = Covers old part × Covers new part
 Permits (atomic _) _ = ⊥

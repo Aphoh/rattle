@@ -1,8 +1,8 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- A process of many threads over store buffers. It sits between MIR's machine and the model of x86
--- and Linux, and knows nothing of MIR or of the calling convention.
+-- A process of many threads over store buffers. It sits between MIR's machine and the models of
+-- processors and Linux, and knows nothing of MIR or of the calling convention.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
@@ -17,9 +17,10 @@ from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use fits
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use
-    Action, Buffered, CanAct, Holds, IsPlain, IsWithin, Log, Patch, Permits, Replays, Store,
-    after_action, assigned, lets_read, lets_write, moved_memory, no_patch, patched, replayed,
-    seen_by, stores
+    Action, Buffered, CanAct, Holds, IsPlain, IsWithin, Log, MayRecall, Patch, Permits, Replays,
+    Store, after_action, all_synchronized, assigned, lets_read, lets_write, loads, moved_memory,
+    no_patch, patched, replayed, seen_by, stores, synchronized, with_landed, with_zeroed,
+    without_older
 from RattleThreads.Kernel use
     IsEnough, Kernel, LentStack, Service, Size, Transfer, advises, claims_stack, discards,
     ends_process, ends_thread, filled_with, fits_buffers, found_in, in_lent, kernel_fills,
@@ -198,6 +199,16 @@ mod _ {processor : Processor} (host : Host processor) where
               (executing start log)
               other_step
               (with_task (with_action now id action) id (executing start (action ∷ log)))
+      -- As `acts`, but the load may find what other threads have since replaced.
+      recalls : {start : processor.Registers} {log : Log} (old : Patch)
+          → MayRecall now.memory id old
+          → ((rights : Rights) (bytes : ℕ → ℕ)
+              → MayBeAlone (now.stable id) start log rights bytes
+              → IsPlain rights × Permits rights (loads old))
+          → UserStep
+              (executing start log)
+              other_step
+              (with_task now id (executing start (loads old ∷ log)))
       -- An instruction with no last action has `loads no_patch`.
       retires :
           {start : processor.Registers} {log : Log} (last : Action)
@@ -240,8 +251,7 @@ mod _ {processor : Processor} (host : Host processor) where
           → KernelStep registers (maps size) working (answered (pos start)) (record now {
             mapped =
                 λ address. in_range (whole_pages (range start size)) address || now.mapped address;
-            memory.ram = λ address.
-                cond (in_range (whole_pages (range start size)) address) 0 (now.memory.ram address);
+            memory = with_zeroed (in_range (whole_pages (range start size))) now.memory;
           })
       refuses_pages : {size : ℕ} (error : ℕ)
           → KernelStep registers (maps size) entered (answered (negsuc error)) (record now {
@@ -312,6 +322,8 @@ mod _ {processor : Processor} (host : Host processor) where
           })
       has_discarded : {part : Range} (result : ℤ)
           → KernelStep registers (discards part) working (answered result) now
+      -- A new thread takes far longer to start than a load can wait, so no load of any thread finds
+      -- what was there before.
       grants_thread : (child : processor.Registers) (number : ℕ)
           → now.memory.buffers id ≡ []
           → host.kernel.Forks registers child
@@ -319,6 +331,7 @@ mod _ {processor : Processor} (host : Host processor) where
               (answered (pos (suc number)))
               (record (with_task now now.task_count (ready child)) {
                 task_count = suc now.task_count;
+                memory = all_synchronized now.memory;
                 ledger = charged now.ledger starts_thread;
               })
       refuses_thread : (error : ℕ)
@@ -355,6 +368,7 @@ mod _ {processor : Processor} (host : Host processor) where
             stable =
                 λ other address. in_range (stack_above probe) address && now.stable other address;
             memory.ram = with_bytes (stack_above probe) bytes now.memory.ram;
+            memory.older = without_older (in_range (stack_above probe)) now.memory.older;
             has_stack = true;
             main_stack = stack_above probe;
           })
@@ -365,18 +379,31 @@ mod _ {processor : Processor} (host : Host processor) where
               (ends_process status)
               entered entered
               (record now { ended = some status })
+      -- Linux takes a lock before it reads the word, so a wait synchronizes.
       sleeps : {address expected : ℕ} {timeout : Option Range}
           → now.memory.buffers id ≡ []
           → word_at now.memory.ram address ≡ expected
-          → KernelStep registers (waits address expected timeout) entered (asleep true) now
+          → KernelStep registers
+              (waits address expected timeout)
+              entered
+              (asleep true)
+              (record now { memory = synchronized id now.memory })
       -- Soon after it sleeps, the kernel either starts the wait again or leaves it be.
       retries : {service : Service} → KernelStep registers service (asleep true) entered now
       settles : {service : Service} → KernelStep registers service (asleep true) (asleep false) now
       skips_sleep : {address expected : ℕ} {timeout : Option Range} (result : ℤ)
-          → KernelStep registers (waits address expected timeout) entered (answered result) now
+          → KernelStep registers
+              (waits address expected timeout)
+              entered
+              (answered result)
+              (record now { memory = synchronized id now.memory })
       stops_sleeping : {service : Service} {may_retry : Bool} (result : ℤ)
           → KernelStep registers service (asleep may_retry) (answered result) now
-      has_yielded : (result : ℤ) → KernelStep registers yields entered (answered result) now
+      -- A yield always runs Linux's scheduler, which has a full barrier.
+      has_yielded : (result : ℤ)
+          → KernelStep registers yields entered
+              (answered result)
+              (record now { memory = synchronized id now.memory })
       -- A wake empties the store buffer first, unless Linux rejects the address.
       wakes_some : {address : ℕ} {count : Option ℕ} (is_woken : ThreadId → Bool) (result : ℤ)
           → (address % 4 ≡ 0 → address + 4096 < 2 ^ 47 → now.memory.buffers id ≡ [])
@@ -459,21 +486,14 @@ mod _ {processor : Processor} (host : Host processor) where
           → ProcessStep other_step (with_task after id (in_kernel registers service next))
       flushes : (oldest : Store) (rest : List Store)
           → now.memory.buffers id ≡ oldest ∷ rest
-          → ProcessStep (landing id) (record now {
-            memory = record {
-              ram = patched oldest.patch now.memory.ram;
-              buffers = assigned now.memory.buffers id rest;
-            };
-          })
+          → ProcessStep
+              (landing id)
+              (record now { memory = with_landed now.memory id oldest.patch rest })
       -- A loose store reaches memory early. It stays in the buffer, or leaves an empty one there.
       flushes_early : (older : List Store) (patch : Patch) (newer : List Store) (stays : Bool)
           → now.memory.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
           → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
           → ProcessStep other_step (record now {
-            memory = record {
-              ram = patched patch now.memory.ram;
-              buffers = assigned now.memory.buffers id (
-                  older
-                  ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer);
-            };
+            memory = with_landed now.memory id patch (
+                older ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer);
           })
