@@ -21,7 +21,7 @@ Give the program `target = "aarch64-linux"` in its `rattle_binary`, or give `--t
 
 - Only a verdict takes the option, because an unproved build links objects for x86-64.
 - The program can have no foreign code, and no `asm fn` that runs its machine code. An `asm fn` for AVX-512 runs its ordinary body.
-- With `-O3`, all the passes on MIR run. The baseline generator then compiles each function.
+- With `-O3`, all the passes on MIR run. The [optimizing generator](#the-optimizing-generator) then compiles each function. If it has no code for a function, the baseline generator compiles that function, and `--notes` names it.
 
 `aarch64_too = True` in a `program_test` adds a verdict test for AArch64. It also adds tests that run the program, which run only when you name them.
 
@@ -61,7 +61,7 @@ Three crates of the compiler serve both processors, and the processor is a value
 | [linker](../link) | `link::link(isa, …)` |
 | [runtime](../runtime) | `runtime::object(isa, …)` |
 
-The [baseline generator](../codegen/baseline) also takes the processor as a value. So do the crates that build a program, through `build_for` in [`build`](../build/src/anywhere.rt). The quick and the optimizing generators make code for x86-64 only.
+The [baseline generator](../codegen/baseline) also takes the processor as a value. So do the crates that build a program, through `build_for` in [`build`](../build/src/anywhere.rt). The optimizing generator has a last part for each processor. The quick generator makes code for x86-64 only.
 
 ### The build
 
@@ -87,6 +87,38 @@ Each routine has one source and one proof for both processors. [`Processor.antt`
 A routine reads the processor from the loaded image, through `WithIsa` in [`Assembler.antt`](../x86/assembler/specs/Assembler.antt). The small backend uses the same definitions.
 
 `linked_a64_test` in [`runtime/tests`](../runtime/tests) links a program for AArch64 with pages, a thread, a futex and thread locals. It runs the program on an AArch64 machine, or if `qemu-aarch64-static` is on `PATH`. Otherwise it only reads the processor from the header of the file.
+
+## The optimizing generator
+
+The [optimizing generator](../codegen/optimizing) selects x86-64 operations and gives them registers. This is the same for both processors. For AArch64, a last part writes AArch64 instructions for each operation, and five crates here hold it:
+
+| Crate | What it does or proves |
+|---|---|
+| `inst/` | The AArch64 instructions that the generator writes, and their words |
+| `steps/` | What each word does on the AArch64 model |
+| `spell/` | The instructions for each x86-64 operation: `spell` in `spell/src/spell.rt`, and its specification in `spell/specs/Spelling.antt` |
+| `spelled/` | The proof that these instructions do the work of the operation: `spells` in `spelled/specs/Theorem.antt` |
+| `emit/`, `lines/` | The code of a whole function, and its proof |
+
+`spell` returns `None` for an operation that it does not support. The baseline generator then compiles the function. These operations have no code now:
+
+- `Pdep` and `Pext`
+- `Adc`, `Sbb` and `Swap` on 8 or 16 bits
+- an operation whose flags the program reads, if AArch64 cannot give them
+
+### Flags
+
+`Stance` in `spell/src/lib.rt` says what the AArch64 flags mean at a point of the code. For example, `Taken` means that the carry is the opposite of a borrow, and `Result` means that only the zero flag and the sign are known. `test_of` gives the AArch64 condition for an x86-64 condition, or `None`.
+
+### Vectors
+
+A 128-bit x86-64 vector `xmm n` is `v n`. The high half of `ymm n` is `v (16 + n)`. Most operations on lanes use the general registers, 64 bits at a time. This is slower than NEON, but one proof covers each operation for all sizes of a lane.
+
+### Add an operation
+
+1. Write the instructions in `spell/src`, and the same list in `spell/specs/Spelling.antt`.
+2. Prove in `spelled/specs` that the list does what `meaning` says of the operation.
+3. Add the clause to `spelled/specs/Theorem.antt`.
 
 ## Floats
 
