@@ -8,7 +8,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.a64.types use
     CarryOp, FieldOp, FloatAlone, FloatPair, Inst, LogicOp, OneOp, PartOp, SelectOp, SumOp, Test,
     TwoOp
-from Rattle.a64_spell.types use Job, Pick, Piece, Stance, Then
+from Rattle.a64_spell.types use Both, Job, Pick, Piece, Stance, Then
 from Rattle.machine.types use Float, FloatUn, Scale, Size, Width
 from Rattle.x64.specs.Places use imm_val
 from Rattle.x64.types use
@@ -606,6 +606,24 @@ abbrev pub lesser : LogicOp → List Inst
 lesser op = [ Inst.Sum true SumOp.Sub 22 17 21 0, mask_of 17 22, Inst.Logic true op 22 22 17 0,
     Inst.Sum true SumOp.Add 17 21 22 0 ]
 
+abbrev pub highest : (signed : Bool) → Width → ℕ
+highest signed w = cond signed (2 ^ (bits w - 1) - 1) (2 ^ bits w - 1)
+
+abbrev pub lowest : (signed : Bool) → Width → ℕ
+lowest signed w = cond signed (2 ^ 64 - 2 ^ (bits w - 1)) 0
+
+-- The number in x17, or the end of the range that is nearer.
+abbrev pub clamps : (signed : Bool) → Width → List Inst
+clamps signed w =
+    constant 21 (highest signed w)
+    ++ (lesser LogicOp.And ++ (constant 21 (lowest signed w) ++ lesser LogicOp.Bic))
+
+-- All ones if x21 is less than x17 as a signed number, and else zeros.
+abbrev pub less_wide : List Inst
+less_wide = [ Inst.Sum true SumOp.Sub 22 21 17 0, Inst.Logic true LogicOp.Eor 28 21 17 0,
+    Inst.Logic true LogicOp.Bic 22 22 28 0, Inst.Logic true LogicOp.Bic 17 21 17 0,
+    Inst.Logic true LogicOp.Orr 17 17 22 0, mask_of 17 17 ]
+
 -- For lanes in x17 and x21, and whether these are signed.
 abbrev pub acts : LaneOp → Width → Option (Bool × List Inst)
 acts LaneOp.Add _ = some (false, [ Inst.Sum true SumOp.Add 17 17 21 0 ])
@@ -617,9 +635,10 @@ acts LaneOp.UnpackLow _ = none
 acts LaneOp.UnpackHigh _ = none
 acts LaneOp.Extend _ = none
 acts LaneOp.Magnitude _ = none
-acts LaneOp.AddClampedSigned _ = none
-acts LaneOp.SubClampedSigned _ = none
+acts LaneOp.Gt Width.W64 = some (false, less_wide)
 acts _ Width.W64 = none
+acts LaneOp.AddClampedSigned w = some (true, Inst.Sum true SumOp.Add 17 17 21 0 ∷ clamps true w)
+acts LaneOp.SubClampedSigned w = some (true, Inst.Sum true SumOp.Sub 17 17 21 0 ∷ clamps true w)
 acts LaneOp.Gt _ = some (true, [ Inst.Sum true SumOp.Sub 17 21 17 0, mask_of 17 17 ])
 acts LaneOp.MinSigned _ = some (true, lesser LogicOp.And)
 acts LaneOp.MinUnsigned _ = some (false, lesser LogicOp.And)
@@ -666,6 +685,12 @@ picked (Pick.From start) i = (false, (start + i) % 2 ^ 8)
 picked (Pick.Zip start) i = (eqb (i % 2) 0, (start + i / 2) % 2 ^ 8)
 picked Pick.Lowest _ = (false, 0)
 picked (Pick.Order order) i = (false, order / named_at i % 4)
+picked (Pick.Halves half) i = (ltb i half, i % half)
+
+-- What the numbers in one have to be.
+abbrev pub IsPicked : Pick → Type 0
+IsPicked (Pick.Halves half) = 0 < half
+IsPicked _ = Unit {0}
 
 abbrev pub no_lane : List Inst
 no_lane = [ Inst.Logic true LogicOp.Orr 17 31 31 0 ]
@@ -687,16 +712,94 @@ done Then.Nothing = []
 done Then.Magnitude =
     [ mask_of 21 17, Inst.Logic true LogicOp.Eor 17 17 21 0, Inst.Sum true SumOp.Sub 17 17 21 0 ]
 done (Then.Shift op count) = shifts_lane op count
+done (Then.Clamp signed w) = clamps signed w
+
+-- All ones in x22 if the count in x21 is 64 or more.
+abbrev pub finds_far : List Inst
+finds_far = [ Inst.Field true FieldOp.Unsigned 22 21 6 63, Inst.Sum true SumOp.Sub 22 31 22 0,
+    mask_of 22 22 ]
+
+-- A shift of the lane in x17 by the count in x21, which is not masked.
+abbrev pub shifts_far : ShiftOp → Width → List Inst
+shifts_far ShiftOp.Shl _ =
+    finds_far ++ [ Inst.Two true TwoOp.Lsl 17 17 21, Inst.Logic true LogicOp.Bic 17 17 22 0 ]
+shifts_far ShiftOp.Shr _ =
+    finds_far ++ [ Inst.Two true TwoOp.Lsr 17 17 21, Inst.Logic true LogicOp.Bic 17 17 22 0 ]
+shifts_far ShiftOp.Sar w =
+    Inst.Field true FieldOp.Signed 17 17 0 (bits w - 1)
+    ∷ (finds_far ++ [ Inst.Logic true LogicOp.Orr 21 21 22 0, Inst.Two true TwoOp.Asr 17 17 21 ])
+shifts_far ShiftOp.Rol _ = []
+
+abbrev pub on_both : Both → List Inst
+on_both Both.High =
+    [ Inst.Product true false 17 17 21 31, Inst.Field true FieldOp.Unsigned 17 17 16 63 ]
+on_both (Both.Long signed) =
+    let op = cond signed FieldOp.Signed FieldOp.Unsigned in
+    [ Inst.Field true op 17 17 0 31, Inst.Field true op 21 21 0 31,
+      Inst.Product true false 17 17 21 31 ]
+on_both (Both.Shift op w) = shifts_far op w
+
+-- Those of the lanes at `at` and after it.
+abbrev pub sums_products : (signed : Bool) → Width → (at : ℕ) → List Inst
+sums_products signed w at =
+    takes_lane signed w 17 16 at
+    ++ (takes_lane true w 21 20 at
+        ++ (Inst.Product true false 22 17 21 31
+            ∷ (takes_lane signed w 17 16 (at + 1)
+                ++ (takes_lane true w 21 20 (at + 1) ++ [ Inst.Product true false 17 17 21 31,
+                    Inst.Sum true SumOp.Add 17 22 17 0 ]))))
+
+-- Each goes to x22.
+abbrev pub each_distance : (count at : ℕ) → List Inst
+each_distance zero at = []
+each_distance (suc count) at =
+    takes_lane false Width.W8 17 16 at
+    ++ (takes_lane false Width.W8 21 20 at
+        ++ (Inst.Sum true SumOp.Sub 17 17 21 0
+            ∷ mask_of 21 17
+            ∷ Inst.Logic true LogicOp.Eor 17 17 21 0
+            ∷ Inst.Sum true SumOp.Sub 17 17 21 0
+            ∷ Inst.Sum true SumOp.Add 22 22 17 0
+            ∷ each_distance count (at + 1)))
+
+abbrev pub distances : (at : ℕ) → List Inst
+distances at =
+    Inst.Logic true LogicOp.Orr 22 31 31 0
+    ∷ (each_distance 8 (8 * at) ++ [ Inst.Logic true LogicOp.Orr 17 31 22 0 ])
+
+-- One of the two words, by bit 3 of the byte, and then the byte in it. Bit 7 asks for zero.
+abbrev pub looks_up : (at : ℕ) → List Inst
+looks_up at = takes_lane false Width.W8 21 20 at ++ [ Inst.Sum true SumOp.Sub 17 19 16 0,
+    Inst.Field true FieldOp.Unsigned 22 21 4 3, mask_of 22 22,
+    Inst.Logic true LogicOp.And 17 17 22 0, Inst.Sum true SumOp.Add 17 17 16 0,
+    Inst.Field true FieldOp.Unsigned 22 21 61 60, Inst.Two true TwoOp.Lsr 17 17 22,
+    Inst.Field true FieldOp.Unsigned 22 21 8 7, mask_of 22 22,
+    Inst.Logic true LogicOp.Bic 17 17 22 0 ]
 
 -- What puts a lane of the result in x17.
 abbrev pub made : Piece → ℕ → List Inst
 made (Piece.Act op w) = lane_done (acts op w) w
 made (Piece.One signed w from then) =
     λ i. takes_lane signed w 17 (cond (picked from i).0 16 20) (picked from i).1 ++ done then
+made (Piece.Two signed w it) =
+    λ i. takes_lane signed w 17 16 i ++ (takes_lane signed w 21 20 i ++ on_both it)
+made (Piece.Products signed w then) = λ i. sums_products signed w (i + i) ++ done then
+made Piece.Distances = distances
+made Piece.LookUp = looks_up
+made (Piece.ShiftAll op w) =
+    λ i. takes_lane false w 17 16 i ++ (Inst.Logic true LogicOp.Orr 21 31 20 0 ∷ shifts_far op w)
 
 abbrev pub can_make : Piece → Bool
 can_make (Piece.Act op w) = is_found (acts op w)
 can_make _ = true
+
+abbrev pub IsFormed : Piece → Type 0
+IsFormed (Piece.One _ _ from _) = IsPicked from
+IsFormed _ = Unit {0}
+
+abbrev pub IsJob : Job → Type 0
+IsJob (Job.By _) = Unit {0}
+IsJob (Job.Make _ it) = IsFormed it
 
 abbrev pub makes : Width → Piece → Option (List Inst)
 makes w piece = some (both_words w (made piece))
@@ -734,11 +837,34 @@ abbrev pub on_words : LogicOp → (left right : ℕ) → List Inst
 on_words op left right =
     [ Inst.Logic true op 24 left right 0, Inst.Logic true op 25 (left + 3) (right + 3) 0 ]
 
+-- The lanes of both operands, at half the width.
+abbrev pub packs : (signed : Bool) (to from : Width) → Option (List Inst)
+packs signed to from =
+    makes to (Piece.One true from (Pick.Halves (lanes_in to)) (Then.Clamp signed to))
+
 abbrev pub works : Whole → Option (List Inst)
 works (Whole.Packed PackedOp.Andps) = some (on_words LogicOp.And 16 20)
 works (Whole.Packed PackedOp.Orps) = some (on_words LogicOp.Orr 16 20)
 works (Whole.Packed PackedOp.Xorps) = some (on_words LogicOp.Eor 16 20)
 works (Whole.Packed PackedOp.Andnps) = some (on_words LogicOp.Bic 20 16)
+works (Whole.Packed PackedOp.Packsswb) = packs true Width.W8 Width.W16
+works (Whole.Packed PackedOp.Packuswb) = packs false Width.W8 Width.W16
+works (Whole.Packed PackedOp.Packssdw) = packs true Width.W16 Width.W32
+works (Whole.Packed PackedOp.Packusdw) = packs false Width.W16 Width.W32
+works (Whole.Packed PackedOp.Pmulhuw) = makes Width.W16 (Piece.Two false Width.W16 Both.High)
+works (Whole.Packed PackedOp.Pmulhw) = makes Width.W16 (Piece.Two true Width.W16 Both.High)
+works (Whole.Packed PackedOp.Pmuludq) =
+    makes Width.W64 (Piece.Two false Width.W64 (Both.Long false))
+works (Whole.Packed PackedOp.Pmuldq) = makes Width.W64 (Piece.Two false Width.W64 (Both.Long true))
+works (Whole.Packed PackedOp.Pmaddwd) = makes Width.W32 (Piece.Products true Width.W16 Then.Nothing)
+works (Whole.Packed PackedOp.Pmaddubsw) =
+    makes Width.W16 (Piece.Products false Width.W8 (Then.Clamp true Width.W16))
+works (Whole.Packed PackedOp.Psadbw) = makes Width.W64 Piece.Distances
+works (Whole.Packed PackedOp.Pshufb) = makes Width.W8 Piece.LookUp
+works (Whole.ShiftBy ShiftOp.Rol _) = none
+works (Whole.ShiftBy op w) = makes w (Piece.Two false w (Both.Shift op w))
+works (Whole.ShiftAll ShiftOp.Rol _) = none
+works (Whole.ShiftAll op w) = makes w (Piece.ShiftAll op w)
 works (Whole.Lanes op w) = works_lanes (acts op w) op w
 works (Whole.Spread w) = makes w (Piece.One false w Pick.Lowest Then.Nothing)
 works (Whole.Align skip) = some (aligns skip)
