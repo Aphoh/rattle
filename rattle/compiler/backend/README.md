@@ -2,12 +2,14 @@
 
 The backend takes MIR to an executable. A preset chooses its passes and its code generator.
 
-| Preset | MIR to MIR | MIR to x86-64 |
+| Preset | MIR to MIR | MIR to machine code |
 |---|---|---|
 | dev | `passes/quick-specialize/`, in one walk | `codegen/quick/`, which gives values registers |
 | O3 | `passes/optimize/`, in rounds, and the smaller passes beside it | `codegen/optimizing/`, through two more IRs |
 
 Either generator may leave a function to a third, `codegen/baseline/`, which compiles it in one pass. All three have one ABI, one linker and [one theorem](codegen/specs/Program.antt), so their code can be mixed.
+
+For [AArch64](arm64/README.md#the-generators), the baseline and the optimizing generators make code. The quick generator does not, so the baseline generator takes its place in a dev build.
 
 Each preset has its own specializer, since one for both is slower. A dev build's specializes, inlines and folds in one walk, on a budget for each function. O3's is a step of `passes/optimize/` that only copies, by a plan for the crate or the program.
 
@@ -17,6 +19,7 @@ Each preset has its own specializer, since one for both is slower. A dev build's
 | `passes/` | The passes over MIR, with the theory that they share. |
 | `codegen/` | The three code generators, what they share, and the crate that calls them. |
 | `x86/` | x86-64's instructions, their bytes and the assembler. |
+| `arm64/` | The proof that AArch64 Linux runs the same programs, and AArch64 code for the optimizing generator. |
 | `abi/` | Layouts, the tables that generic code reads, and foreign calls. |
 | `object/`, `link/`, `runtime/` | Object files, the linker, and the code that every executable has. |
 | `refinement/` | What it means for machine code to do what its MIR does. |

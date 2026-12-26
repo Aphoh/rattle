@@ -25,6 +25,25 @@ Give the program `target = "aarch64-linux"` in its `rattle_binary`, or give `--t
 
 `aarch64_too = True` in a `program_test` adds a verdict test for AArch64. It also adds tests that run the program, which run only when you name them.
 
+### The generators
+
+The compiler has three code generators. Each one has a proof for the processors in this table.
+
+| Generator | Used for | x86-64 | AArch64 |
+|---|---|---|---|
+| Quick | A dev build | Yes | No. The baseline generator takes its place. |
+| Baseline | `--baseline`, and each function that another generator refuses | Yes | Yes |
+| Optimizing | `-O3` | Yes | Yes |
+
+In the program tests with `-O3`, the optimizing generator refuses 37 functions for AArch64. It refuses 34 of them for x86-64 too, for the same reason. The other 3 are very large functions in tests of floats.
+
+This table shows the speed on NVIDIA Grace of the `faster` variant of [`examples/zlib`](../../../examples/zlib), with one thread and 23 MB of text. Each time is the median of 7 runs. Both columns use the passes of `-O3`.
+
+| Program | Baseline generator | Optimizing generator |
+|---|---|---|
+| `compress` | 16.75 s | 1.17 s |
+| `decompress` | 1.17 s | 0.087 s |
+
 ## Compile a program with the small backend
 
 The small backend needs no compiler that was built before. Set `ISA=a64`. The scripts are the same as for x86-64.
@@ -61,7 +80,7 @@ Three crates of the compiler serve both processors, and the processor is a value
 | [linker](../link) | `link::link(isa, …)` |
 | [runtime](../runtime) | `runtime::object(isa, …)` |
 
-The [baseline generator](../codegen/baseline) also takes the processor as a value. So do the crates that build a program, through `build_for` in [`build`](../build/src/anywhere.rt). The optimizing generator has a last part for each processor. The quick generator makes code for x86-64 only, so a dev build for AArch64 uses the baseline generator.
+The [baseline generator](../codegen/baseline) also takes the processor as a value. So do the crates that build a program, through `build_for` in [`build`](../build/src/anywhere.rt). The optimizing generator has a last part for each processor.
 
 ### The build
 
@@ -102,7 +121,7 @@ The [optimizing generator](../codegen/optimizing) selects x86-64 operations and 
 
 `spell` returns `None` for an operation that it does not support. The baseline generator then compiles the function. These operations have no code now:
 
-- `Pdep` and `Pext`
+- `Pdep` and `Pext`, which no program test needs
 - `Swap` on 8 or 16 bits
 - `Adc` and `Sbb` on 8 or 16 bits, if the program reads their flags
 - an operation whose flags the program reads, if AArch64 cannot give them
