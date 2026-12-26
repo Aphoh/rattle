@@ -14,7 +14,8 @@ from Rattle.x64.specs.Places use imm_val
 from Rattle.x64.types use
     AluOp, BitOp, BitsOp, Coding, Cond, FloatOp, Imm, Mem-Type as Mem, Narrow, Op-Type as Op, Rm,
     ShiftOp, ThreeOp, UnaryOp, WideOp, Xm, vector-FloatLaneOp as FloatLaneOp, vector-Lane as Lane,
-    vector-LaneOp as LaneOp, vector-Long as Long, vector-PackedOp as PackedOp, vector-Whole as Whole
+    vector-LaneOp as LaneOp, vector-Long as Long, vector-Mix as Mix, vector-PackedOp as PackedOp,
+    vector-Whole as Whole
 from RattleLemmas.Widths use of_ℤ, w64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
@@ -585,13 +586,21 @@ each_lane w piece target (suc count) at =
 abbrev pub word_with : Width → (first at : ℕ) → ℕ
 word_with w first at = cond (ltb at (lanes_in w)) first (first + 3)
 
-abbrev pub takes_lane : (signed : Bool) → Width → (target first at : ℕ) → List Inst
-takes_lane signed w target first at =
-    let from = word_with w first at in
+-- The lane at `at` of a vector, from the word that has it.
+abbrev pub cuts_lane : (signed : Bool) → Width → (target from at : ℕ) → List Inst
+cuts_lane signed w target from at =
     let place = bits w * (at % lanes_in w) in
     cond signed [ Inst.Field true FieldOp.Unsigned target from place 63,
         Inst.Field true FieldOp.Signed target target 0 (bits w - 1) ]
       [ Inst.Field true FieldOp.Unsigned target from place (place + (bits w - 1)) ]
+
+abbrev pub takes_lane : (signed : Bool) → Width → (target first at : ℕ) → List Inst
+takes_lane signed w target first at = cuts_lane signed w target (word_with w first at) at
+
+-- The same from a vector register.
+abbrev pub reads_lane : (signed : Bool) → Width → (target from at : ℕ) → List Inst
+reads_lane signed w target from at =
+    Inst.Half (not (ltb at (lanes_in w))) target from ∷ cuts_lane signed w target target at
 
 -- Both words, from the lanes of a vector.
 abbrev pub both_words : Width → (piece : ℕ → List Inst) → List Inst
@@ -997,6 +1006,56 @@ recasts it start i =
     cond (is_shortened it && leb 2 i) (copies true 17 31)
       (takes_lane (from_ints it) (float_size (from_double it)) 17 20 (start + i) ++ casts it)
 
+-- ## Three vectors
+
+-- The product of the lanes in x17 and x21 and its sum with that of `third`, in x30. The three vector
+-- registers have their own values again after it, but x16 and x19 do not.
+abbrev pub lends_three : (double : Bool) (third at : ℕ) → List Inst
+lends_three double third at =
+    reads_lane false (float_size double) 22 third at
+    ++ (Inst.Half false 28 0
+        ∷ Inst.Half true 29 0
+        ∷ Inst.Twice 0 22
+        ∷ Inst.Half false 22 16
+        ∷ Inst.Half true 30 16
+        ∷ Inst.Twice 16 21
+        ∷ Inst.Half false 16 17
+        ∷ Inst.Half true 19 17
+        ∷ Inst.Twice 17 17
+        ∷ Inst.Fused double 0 17 16 0
+        ∷ (joins 17 16 19 ++ (joins 16 22 30 ++ (Inst.Half false 30 0 ∷ joins 0 28 29))))
+
+-- The words of the first operand come back from `first`.
+abbrev pub fuses_lane : (double : Bool) (first third at : ℕ) → List Inst
+fuses_lane double first third at =
+    lends_three double third at
+    ++ (reads_lane false (float_size double) 16 third at
+        ++ (constant 22 (infinity double)
+            ++ (settles_lane double
+                ++ (keeps_lane double 16
+                    ++ (keeps_lane double 21
+                        ++ (keeps_lane double 17
+                            ++ (Inst.Half false 16 first
+                                ∷ Inst.Half true 19 first
+                                ∷ copies true 17 30)))))))
+
+abbrev pub mix_width : Mix → Width
+mix_width Mix.Singles = Width.W32
+mix_width Mix.Doubles = Width.W64
+mix_width Mix.Tops = Width.W8
+
+abbrev pub mixing : Mix → (first third at : ℕ) → List Inst
+mixing Mix.Singles first third at = fuses_lane false first third at
+mixing Mix.Doubles first third at = fuses_lane true first third at
+mixing Mix.Tops _ third at = reads_lane true Width.W8 22 third at ++ [ mask_of 22 22,
+    Inst.Logic true LogicOp.And 21 21 22 0, Inst.Logic true LogicOp.Bic 17 17 22 0,
+    Inst.Logic true LogicOp.Orr 17 17 21 0 ]
+
+abbrev pub mixes : Mix → (first third : ℕ) → ℕ → List Inst
+mixes it first third at =
+    takes_lane false (mix_width it) 17 16 at
+    ++ (takes_lane false (mix_width it) 21 20 at ++ mixing it first third at)
+
 -- What puts a lane of the result in x17.
 abbrev pub made : Piece → ℕ → List Inst
 made (Piece.Act op w) = lane_done (acts op w) w
@@ -1011,6 +1070,7 @@ made (Piece.ShiftAll op w) =
     λ i. takes_lane false w 17 16 i ++ (Inst.Logic true LogicOp.Orr 21 31 20 0 ∷ shifts_far op w)
 made (Piece.Floats op double) = piece_of (floats op double)
 made (Piece.Recast it start) = recasts it start
+made (Piece.Mixed it first third) = mixes it first third
 
 abbrev pub can_make : Piece → Bool
 can_make (Piece.Act op w) = is_found (acts op w)
@@ -1138,17 +1198,20 @@ abbrev pub on_pair : (code : List Inst) (d x : ℕ) → List Inst
 on_pair code d x = Inst.Half false 16 x ∷ Inst.Half true 19 x ∷ (code ++ pairs d 24 25)
 
 -- The low half of the result, and then the high one.
-abbrev pub on_whole : (code : List Inst) (d x : ℕ) → List Inst
-on_whole code d x =
+abbrev pub on_halves : (low high : List Inst) (d x : ℕ) → List Inst
+on_halves low high d x =
     Inst.Half false 16 x
     ∷ Inst.Half true 19 x
-    ∷ (code
+    ∷ (low
         ++ (joins d 24 25
             ++ (copies true 20 26
                 ++ (copies true 23 27
                     ++ (Inst.Half false 16 (upper x)
                         ∷ Inst.Half true 19 (upper x)
-                        ∷ (code ++ joins (upper d) 24 25))))))
+                        ∷ (high ++ joins (upper d) 24 25))))))
+
+abbrev pub on_whole : (code : List Inst) (d x : ℕ) → List Inst
+on_whole code = on_halves code code
 
 abbrev pub spelled_two : Option (List Inst) → (d x : ℕ) → Xm → Stance → Option Spelled
 spelled_two none _ _ _ _ = none
@@ -1163,6 +1226,13 @@ spelled_four (some code) d x from before = elim (takes_four from) [
   | none ↦ none
   | some it ↦ quiet before (it ++ on_whole code d x)
 ]
+
+-- The third operand is the destination.
+abbrev pub mix_job : Mix → (first third : ℕ) → Job
+mix_job it first third = Job.Make (mix_width it) (Piece.Mixed it first third)
+
+abbrev pub mixes_all : Mix → (first third : ℕ) → List Inst
+mixes_all it first third = both_words (mix_width it) (mixes it first third)
 
 -- ## Two vectors for the result
 
@@ -1267,9 +1337,14 @@ spelled_long (Long.WidenFloats ints d from) before = elim (takes_two from) [
   | none ↦ none
   | some it ↦ quiet before (it ++ grows_floats ints d.n)
 ]
+spelled_long (Long.Mix it d x from) before = elim (takes_four from) [
+  | none ↦ none
+  | some code ↦
+      quiet before
+        (code ++ on_halves (mixes_all it x.n d.n) (mixes_all it (upper x.n) (upper d.n)) d.n x.n)
+]
 spelled_long (Long.Broadcast w d from) before = quiet before (takes_one w from ++ fills_whole w d.n)
 spelled_long (Long.Signs w d x) before = quiet before (takes_signs_four w d.n x.n)
-spelled_long _ _ = none
 
 -- Whether the result is a vector. Only under VEX does such an operation reach the high halves.
 abbrev pub into_vector : Op → Bool
@@ -1557,6 +1632,8 @@ spelled (Op.FloatStore t place x) _ before =
 spelled (Op.Vector by d x from) _ before = spelled_two (works by) d.n x.n from before
 spelled (Op.ShiftLanes op w d x count) _ before =
     spelled_two (worked (shift_job op w count)) d.n x.n (Xm.Xmm x) before
+spelled (Op.MixLanes it d x from) _ before =
+    spelled_two (worked (mix_job it x.n d.n)) d.n x.n from before
 spelled (Op.Pshufd d x order) _ before =
     spelled_two (worked (order_job order)) d.n x.n (Xm.Xmm x) before
 spelled (Op.Signs w d x) _ before = quiet before (takes_signs_two w d.n x.n)

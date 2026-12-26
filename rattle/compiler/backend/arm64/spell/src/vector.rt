@@ -14,12 +14,12 @@ ghost { from std.Option use some };
 
 use crate::arithmetic::copy;
 use crate::float::is_double;
-use crate::lanes::{can_float, cast_size, floats, less_wide, recast};
+use crate::lanes::{can_float, cast_size, floats, less_wide, mix, mix_width, recast};
 use crate::place::{bits, is_wide, load, number, of_size, put_constant, put_place};
 use crate::{Both, Cast, Job, Pick, Piece, Stance, Then};
 use a64::{FieldOp, Inst, LogicOp, OneOp, SumOp, TwoOp};
 use machine::{Float, Size, Vreg, Width};
-use x64::{Lane, LaneOp, Long, Mem, PackedOp, ShiftOp, Whole, Xm};
+use x64::{Lane, LaneOp, Long, Mem, Mix, PackedOp, ShiftOp, Whole, Xm};
 
 pub fn vector(it: Vreg) -> u8
     requires { Vec it }
@@ -222,10 +222,15 @@ pub fn take_lane(signed: bool, w: Width, target: u8, first: u8, at: u8, code: &m
     requires { first < 32 }
     ensures { code.new ≡ code.old ++ spec.takes_lane signed w target first at }
 {
-    let count = lanes_in(w);
-    let from = if at < count { first } else { first + 3 };
+    cut_lane(signed, w, target, if at < lanes_in(w) { first } else { first + 3 }, at, code);
+}
+
+/// The lane at `at` of a vector, from the word that has it.
+fn cut_lane(signed: bool, w: Width, target: u8, from: u8, at: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.cuts_lane signed w target from at }
+{
     let (wide, size) = (true, bits(w));
-    let place = size * (at % count);
+    let place = size * (at % lanes_in(w));
     if signed {
         let op = FieldOp::Unsigned;
         code.push(Inst::Field { wide, op, target, from, first: place, last: 63 });
@@ -235,6 +240,14 @@ pub fn take_lane(signed: bool, w: Width, target: u8, first: u8, at: u8, code: &m
         let (op, last) = (FieldOp::Unsigned, place + (size - 1));
         code.push(Inst::Field { wide, op, target, from, first: place, last });
     }
+}
+
+/// The same from the vector register `from`.
+pub fn read_lane(signed: bool, w: Width, target: u8, from: u8, at: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.reads_lane signed w target from at }
+{
+    code.push(Inst::Half { high: at >= lanes_in(w), target, from });
+    cut_lane(signed, w, target, target, at, code);
 }
 
 /// Ones in all of `target` if the top bit of `from` is set, and else zeros.
@@ -595,6 +608,7 @@ fn make(it: Piece, at: u8, code: &mut Vec<Inst>)
         }
         Piece::Floats { op, double } => floats(op, double, at, code),
         Piece::Recast { it, start } => recast(it, start, at, code),
+        Piece::Mixed { it, first, third } => mix(it, first, third, at, code),
     }
 }
 
@@ -993,17 +1007,41 @@ fn four(job: Job, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> bool
     if !take_four(from, code) {
         return false;
     }
+    on_halves(job, job, target, first, code);
+    true
+}
+
+/// The low half of the result, and then the high one.
+fn on_halves(low: Job, high: Job, target: u8, first: u8, code: &mut Vec<Inst>)
+    requires low_formed { spec.IsJob low }
+    requires high_formed { spec.IsJob high }
+    requires low_found { IsTrue (spec.is_found (spec.worked low)) }
+    requires high_found { IsTrue (spec.is_found (spec.worked high)) }
+    requires is_low { (target < 16) × (first < 16) }
+    ensures {
+        code.new
+        ≡ code.old
+          ++ spec.on_halves (spec.code_of (spec.worked low)) (spec.code_of (spec.worked high)) target
+            first
+    }
+{
     code.push(Inst::Half { high: false, target: 16, from: first });
     code.push(Inst::Half { high: true, target: 19, from: first });
-    do_job(job, code);
+    do_job(low, code);
     join(target, 24, 25, code);
     copy(true, 20, 26, code);
     copy(true, 23, 27, code);
     code.push(Inst::Half { high: false, target: 16, from: upper(first) });
     code.push(Inst::Half { high: true, target: 19, from: upper(first) });
-    do_job(job, code);
+    do_job(high, code);
     join(upper(target), 24, 25, code);
-    true
+}
+
+pub fn mix_job(it: Mix, first: u8, third: u8) -> Job
+    ensures value { result ≡ spec.mix_job it first third }
+    ensures formed { spec.IsJob result }
+{
+    Job::Make { w: mix_width(it), it: Piece::Mixed { it, first, third } }
 }
 
 pub fn shift_job(op: ShiftOp, w: Width, count: u8) -> Job
@@ -1202,6 +1240,15 @@ pub fn long(op: Long, before: Stance, code: &mut Vec<Inst>) -> Option<Stance>
                 return None;
             }
             grow_floats(ints, vector(dst), code);
+            return Some(before);
+        }
+        Long::Mix { f, dst, first, src } => {
+            if !take_four(src, code) {
+                return None;
+            }
+            let (target, first) = (vector(dst), vector(first));
+            let low = mix_job(f, first, target);
+            on_halves(low, mix_job(f, upper(first), upper(target)), target, first, code);
             return Some(before);
         }
         Long::Broadcast { w, dst, src } => {
