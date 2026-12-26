@@ -61,7 +61,7 @@ Three crates of the compiler serve both processors, and the processor is a value
 | [linker](../link) | `link::link(isa, …)` |
 | [runtime](../runtime) | `runtime::object(isa, …)` |
 
-The [baseline generator](../codegen/baseline) also takes the processor as a value. So do the crates that build a program, through `build_for` in [`build`](../build/src/anywhere.rt). The optimizing generator has a last part for each processor. The quick generator makes code for x86-64 only.
+The [baseline generator](../codegen/baseline) also takes the processor as a value. So do the crates that build a program, through `build_for` in [`build`](../build/src/anywhere.rt). The optimizing generator has a last part for each processor. The quick generator makes code for x86-64 only, so a dev build for AArch64 uses the baseline generator.
 
 ### The build
 

@@ -1,8 +1,8 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! A build for any processor. It runs the passes from MIR to MIR that every build has, and the baseline
-//! generator compiles what they leave.
+//! A build for any processor. It runs the passes from MIR to MIR that every build has. Then the
+//! generator that the [`Config`] picks compiles what they leave.
 
 ghost { from Rattle.codegen.specs.Internal.Executable use IsBuiltFor };
 ghost { from Rattle.codegen.specs.Internal.Index use Every };
@@ -12,24 +12,39 @@ ghost { from Rattle.inlined.specs.Built use IsBuiltOn };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from std.List use map };
 
-use crate::generate::{self, Optimizing};
+use crate::fallbacks::{self, Crates};
+use crate::generate::{self, Report};
 use crate::{Config, Generator, Program, Retry, optimize, passes};
 use codegen::{BuildError, Isa, Piece, Unit, executable_on, link_pieces};
+use fallback::Fallback;
 use lanes::context;
 use limits::CompilationConfig;
 use link::Rope;
+use o3_worker::Worker;
 use pool::Pool;
 
-/// Builds the program for this processor, which takes no function without MIR. The code generators that
-/// `config` picks are for x86-64 only, so this uses just its passes.
+/// What [`build_for`] makes. The fields are those of [`crate::Built`].
+#[derive(Drop)]
+pub struct BuiltFor {
+    pub bytes: Rope,
+    pub offered: usize,
+    pub optimized: usize,
+    pub fallbacks: Vec<Fallback>,
+    pub retries: Vec<Retry>,
+}
+
+/// Builds the program for this processor, which takes no function without MIR. The quick generator is
+/// for x86-64 only, so the baseline generator takes its place.
 ///
-/// As in [`crate::build`], a failure is tried again with less. The second result has those tries.
+/// As in [`crate::build`], a failure is tried again with less, and `workers` run the optimizing
+/// generator.
 pub fn build_for<level l>(
     isa: Isa,
     program: Program<'_>,
     mut config: Config,
+    workers: &mut Vec<Worker>,
     pool: &Pool,
-) -> Result<(Rope, Vec<Retry>), BuildError>
+) -> Result<BuiltFor, BuildError>
 where
     l >= 1,
     logic l
@@ -37,13 +52,16 @@ where
         IfOk result λ it.
           IsBuiltOn isa program.limits program.runtime
             (map code_of program.crates.now)
-            program.main it.0
+            program.main it.bytes
     }
 {
     let mut retries = Vec::new();
     loop {
-        match run_stages(isa, program, &mut config, pool) {
-            Ok(bytes) => return Ok((bytes, retries)),
+        match run_stages(isa, program, &mut config, workers, pool) {
+            Ok(mut built) => {
+                built.retries = retries;
+                return Ok(built);
+            }
             Err(error) => {
                 let Some(without) = config.give_up(&error) else {
                     return Err(error);
@@ -58,65 +76,89 @@ fn run_stages<level l>(
     isa: Isa,
     program: Program<'_>,
     config: &mut Config,
+    workers: &mut Vec<Worker>,
     pool: &Pool,
-) -> Result<Rope, BuildError>
+) -> Result<BuiltFor, BuildError>
 where
     l >= 1,
     logic l
     ensures {
-        IfOk result
-          (IsBuiltOn isa program.limits program.runtime
+        IfOk result λ it.
+          IsBuiltOn isa program.limits program.runtime
             (map code_of program.crates.now)
-            program.main)
+            program.main it.bytes
     }
 {
     let units = passes::run(config.passes(), program, pool)?;
     let kept = optimize::without_copies(units, config.optimizer_mut(), program, pool)?;
-    let bytes = generated(isa, kept.as_slice(), program, pool)?;
-    Ok(bytes)
+    let built = generated(isa, kept.as_slice(), program, config.generator(), workers, pool)?;
+    Ok(built)
 }
 
 fn generated<level l>(
     isa: Isa,
     crates: &[Unit],
     program: Program<'_>,
+    generator: Generator,
+    workers: &mut Vec<Worker>,
     pool: &Pool,
-) -> Result<Rope, BuildError>
+) -> Result<BuiltFor, BuildError>
 where
     l >= 1,
     logic l
     ensures {
-        IfOk result
-          (IsBuiltFor isa program.limits program.runtime (map code_of crates.now) program.main)
+        IfOk result λ it.
+          IsBuiltFor isa program.limits program.runtime
+            (map code_of crates.now)
+            program.main it.bytes
     }
 {
     let Program {
+        hints,
         main,
         limits,
         runtime,
         ..
     } = program;
-    let pieces = compiled(isa, crates, limits, pool)?;
+    let (pieces, report) = compiled(isa, crates, limits, generator, workers, pool)?;
     let linked = link_pieces(isa, pieces, main, limits, runtime, pool)?;
     let bytes = executable_on(isa, crates, main, limits, &linked)?;
-    Ok(bytes.clone())
+    let bytes = bytes.clone();
+
+    let Report {
+        optimized,
+        fallbacks,
+        crowded,
+    } = report;
+    let parts = lanes::parts_of(crates);
+    let units = Crates::Units(crates);
+    Ok(BuiltFor {
+        bytes,
+        offered: generate::count_offered(generator, crates),
+        optimized,
+        fallbacks: fallbacks::of(&parts, &[], units, hints, fallbacks, &crowded, pool),
+        retries: Vec::new(),
+    })
 }
 
 fn compiled<level l>(
     isa: Isa,
     crates: &[Unit],
     limits: CompilationConfig,
+    generator: Generator,
+    workers: &mut Vec<Worker>,
     pool: &Pool,
-) -> Result<Vec<Piece>, BuildError>
+) -> Result<(Vec<Piece>, Report), BuildError>
 where
     l >= 1,
     logic l
-    ensures { IfOk result (Every IsPiece) }
+    ensures { IfOk result λ it. Every IsPiece it.0 }
 {
     let parts = lanes::parts_of(crates);
     let mut context = context::of_units(crates, limits, pool);
     context.use_isa(isa);
-    let mut backends: Vec<Optimizing> = generate::take(Generator::Baseline, &mut Vec::new());
-    let pieces = lanes::whole_program(&parts, &[], &context, &mut backends, pool)?;
-    Ok(pieces)
+    let mut backends = generate::take(generator, workers);
+    let pieces = lanes::whole_program(&parts, &[], &context, &mut backends, pool);
+    let report = generate::put_back(backends, workers);
+    Ok((pieces?, report))
 }
