@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tells why a function was declined, for the notes of a build. Nothing is proved from it.
+
+use crate::plan::{plan, reads};
+use a64_spell::Stance;
+use o3_lines::Line;
+use x64::{AluOp, Coding, Cond, Inst, Long, Op, ThreeOp, UnaryOp, Whole};
+use x64_asm::Item;
+
+/// The first line that has no code decides.
+pub fn why(lines: &[Line], labels: usize, constants: usize) -> &'static str {
+    let plan = plan(lines, labels, constants);
+    let position = plan.ends.len();
+    if position >= lines.len() {
+        return "it is too long, or the distances in it were not as planned";
+    }
+    let wanted = position < plan.wanted.len() && plan.wanted[position];
+    if let Stance::Unknown = plan.last && reads(lines[position], false) {
+        return lost(lines, position);
+    }
+    of_line(lines[position], wanted, plan.last)
+}
+
+fn of_line(line: Line, wanted: bool, before: Stance) -> &'static str {
+    match line {
+        Line::Item(Item::Inst { inst: Inst::Op { coding, op } }) => {
+            if wanted {
+                return of_flags(coding, op, before);
+            }
+            of_op(coding, op, before)
+        }
+        Line::Item(Item::Inst { inst: Inst::Sync { .. } }) => "an atomic operation has no code",
+        Line::Item(Item::Jcc { cond, .. }) | Line::BranchTo(cond, _) => of_condition(cond, before),
+        Line::Item(_) => "an item of the code has no instructions",
+        _ => "a line that names a symbol has no code",
+    }
+}
+
+fn of_flags(coding: Coding, op: Op, before: Stance) -> &'static str {
+    match op {
+        Op::Shift { .. } | Op::ShiftCl { .. } => "the flags of a shift have no code",
+        Op::Imul { .. } | Op::ImulImm { .. } | Op::Wide { .. } => {
+            "the flags of a product have no code"
+        }
+        Op::Bits { .. } => "the flags of an operation on bits have no code",
+        _ => of_op(coding, op, before),
+    }
+}
+
+/// What lost the flags that the line at `position` reads.
+fn lost(lines: &[Line], position: usize) -> &'static str {
+    for back in 0..position {
+        let at = position - 1 - back;
+        if at >= lines.len() {
+            break;
+        }
+        let line = lines[at];
+        if let Line::Item(Item::Here { .. }) = line {
+            return "flags are read after a label";
+        }
+        if let Line::Item(Item::Inst { inst: Inst::Op { op, .. } }) = line {
+            match op {
+                Op::FloatArith { .. }
+                | Op::Fma { .. }
+                | Op::IntToFloat { .. }
+                | Op::FloatToInt { .. }
+                | Op::FloatToFloat { .. } => return "flags are read after an operation on floats",
+                Op::Vector { .. } | Op::Long { .. } | Op::MixLanes { .. } => {
+                    return "flags are read after an operation on lanes";
+                }
+                _ => {}
+            }
+        }
+        if !reads(line, true) {
+            return "flags are read that the operation does not leave on AArch64";
+        }
+    }
+    "flags are read that nothing sets"
+}
+
+fn of_condition(cond: Cond, before: Stance) -> &'static str {
+    let of_carry = matches!(cond, Cond::B | Cond::Ae | Cond::Be | Cond::A);
+    match before {
+        Stance::Unknown => "a condition is read where nothing is known of the flags",
+        Stance::Signs if of_carry => "a carry is read after a step by one",
+        Stance::Added if of_carry => "a carry or a zero is read after a sum",
+        Stance::Bitwise if of_carry => "a carry is read after a bitwise operation",
+        Stance::Taken => "a parity is read after a difference",
+        Stance::Compared => "a sign is read after a comparison of floats",
+        Stance::Result => "more than a sign is read after a shift",
+        Stance::Product => "more than an overflow is read after a product",
+        _ => "a parity is read after an operation on integers",
+    }
+}
+
+fn of_carry_in(before: Stance) -> &'static str {
+    match before {
+        Stance::Unknown => "a sum takes a carry where nothing is known of the flags",
+        Stance::Added | Stance::Taken => "a narrow sum takes a carry",
+        _ => "a sum takes the carry of another operation",
+    }
+}
+
+fn of_op(coding: Coding, op: Op, before: Stance) -> &'static str {
+    match op {
+        Op::Alu { op: AluOp::Adc | AluOp::Sbb, .. }
+        | Op::AluTo { op: AluOp::Adc | AluOp::Sbb, .. }
+        | Op::AluImm { op: AluOp::Adc | AluOp::Sbb, .. } => of_carry_in(before),
+        Op::Set { cond, .. } | Op::Cmov { cond, .. } => of_condition(cond, before),
+        Op::Unary { op: UnaryOp::Swap, .. } => "a swap of bytes has no code",
+        Op::Three { op: ThreeOp::Pdep | ThreeOp::Pext, .. } => "`pdep` and `pext` have no code",
+        Op::Vector { by, .. } => of_whole(by),
+        Op::Long { op: Long::Vector { by, .. } } => of_whole(by),
+        Op::Long { .. } => "an operation on 256 bits has no code",
+        Op::Movaps { .. }
+        | Op::VecLoad { .. }
+        | Op::ToXmm { .. }
+        | Op::FloatLoad { .. } => match coding {
+            Coding::Plain => "a move to a vector keeps the high half",
+            Coding::Vex => "a move to a vector has no code",
+        },
+        Op::VecStore { .. } | Op::FromXmm { .. } | Op::FloatStore { .. } => {
+            "a move from a vector has no code"
+        }
+        Op::FloatArith { .. }
+        | Op::Fma { .. }
+        | Op::Ucomis { .. }
+        | Op::IntToFloat { .. }
+        | Op::FloatToInt { .. }
+        | Op::FloatToFloat { .. } => "an operation on floats has no code",
+        Op::ShiftLanes { .. } | Op::Pshufd { .. } | Op::Signs { .. } | Op::MixLanes { .. } => {
+            "an operation on lanes has no code"
+        }
+        Op::Bits { .. } | Op::Bit { .. } | Op::Rorx { .. } | Op::Three { .. } => {
+            "an operation on bits has no code"
+        }
+        Op::Mulx { .. } | Op::Wide { .. } | Op::Imul { .. } | Op::ImulImm { .. } => {
+            "a product or a quotient has no code"
+        }
+        Op::Mov { .. } | Op::Const { .. } | Op::Store { .. } | Op::StoreImm { .. } => {
+            "a move has no code"
+        }
+        Op::Movzx { .. } | Op::Movsx { .. } | Op::Movsxd { .. } => "an extension has no code",
+        Op::Lea { .. } => "an address has no code",
+        _ => "an operation has no code",
+    }
+}
+
+fn of_whole(by: Whole) -> &'static str {
+    match by {
+        Whole::Packed { .. } => "a packed operation has no code",
+        Whole::Lanes { .. } => "an operation on lanes has no code",
+        Whole::Floats { .. } => "an operation on lanes of floats has no code",
+        _ => "a move of lanes has no code",
+    }
+}
