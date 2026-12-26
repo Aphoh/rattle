@@ -3,22 +3,26 @@
 -- What each instruction does, on registers that are plain numbers. `Sound.antt` proves that the
 -- model agrees.
 
+from A64Floats.Formats use shape
+from A64Floats.Results use Word
 use AArch64.Eval.{
   condSelectResult, dataProc1Result, dataProc2Result, evalAddSub, evalLogical, moveWideResult,
   narrow, shiftVal,
 }
-use AArch64.Ops.{ConditionHolds, PState, W32, W64, evalBitfield}
+use AArch64.Float.{RNE, RTZ, fixedToFp, fp1Op, fp2Op, fpCmp, fpConvert, fpFma, fpToInt}
+use AArch64.Ops.{ConditionHolds, PState, PState-ofBits4, W32, W64, evalBitfield}
 use AArch64.Simd.{mapSimdLanes}
 use AArch64.Syntax.{LSL}
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
-from Rattle.a64.types use Inst
+from Rattle.a64.types use FloatAlone, FloatPair, Inst
 from Rattle.a64_chip.specs.Access use MayUse
 from Rattle.a64_chip.specs.Vectors use half
 from Rattle.a64_steps.specs.Shapes use
-    carry_of, code_of, field_of, logic_of, one_of, part_of, select_of, sized, sum_of, two_of,
-    wide_as
+    alone_of, carry_of, code_of, field_of, logic_of, one_of, pair_of, part_of, select_of, sized,
+    sum_of, two_of, wide_as
 from Rattle.assembler.specs.Machine use byte_count, load, stored
 from Rattle.machine.types use Width
+from RattleIeee.Float use Format, binary32, binary64
 from RattleLanguage.Bytes use range
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
@@ -93,6 +97,52 @@ with_high old x =
     (old &&& ~~~ ((0xFFFF_FFFF_FFFF_FFFF # 128) <<< 64))
     ||| ((Bits.zext 128 x &&& 0xFFFF_FFFF_FFFF_FFFF # 128) <<< 64)
 
+-- ## Floats
+
+abbrev pub format : (double : Bool) → Format
+format double = cond double binary64 binary32
+
+-- The low bits of a vector register, as the model has a float.
+abbrev pub float_word : (double : Bool) → Bits 128 → Word (format double)
+float_word true v = Bits.zext 64 v
+float_word false v = Bits.zext 32 v
+
+unfoldable pub pair_result : (double : Bool) → FloatPair → (a b : Bits 128) → Bits 128
+pair_result true op a b =
+    Bits.zext 128 (fp2Op (shape binary64) (pair_of op) (float_word true a) (float_word true b)).0
+pair_result false op a b =
+    Bits.zext 128 (fp2Op (shape binary32) (pair_of op) (float_word false a) (float_word false b)).0
+
+unfoldable pub alone_result : (double : Bool) → FloatAlone → Bits 128 → Bits 128
+alone_result true FloatAlone.Across a =
+    Bits.zext 128 (fpConvert (shape binary64) (shape binary32) RNE (float_word true a)).0
+alone_result false FloatAlone.Across a =
+    Bits.zext 128 (fpConvert (shape binary32) (shape binary64) RNE (float_word false a)).0
+alone_result true op a =
+    Bits.zext 128 (fp1Op (shape binary64) (alone_of true op) (float_word true a)).0
+alone_result false op a =
+    Bits.zext 128 (fp1Op (shape binary32) (alone_of false op) (float_word false a)).0
+
+unfoldable pub fused_result : (double : Bool) (sum left right : Bits 128) → Bits 128
+fused_result true c a b =
+    Bits.zext 128
+      (fpFma (shape binary64) RNE (float_word true c) (float_word true a) (float_word true b)).0
+fused_result false c a b =
+    Bits.zext 128
+      (fpFma (shape binary32) RNE (float_word false c) (float_word false a) (float_word false b)).0
+
+unfoldable pub of_int_result : (double : Bool) → Bits 64 → Bits 128
+of_int_result true a = Bits.zext 128 (fixedToFp (shape binary64) false RNE 0 a).0
+of_int_result false a = Bits.zext 128 (fixedToFp (shape binary32) false RNE 0 a).0
+
+unfoldable pub to_int_result : (double : Bool) → Bits 128 → Bits 64
+to_int_result true a = (fpToInt (shape binary64) 64 false RTZ 0 (float_word true a)).0
+to_int_result false a = (fpToInt (shape binary32) 64 false RTZ 0 (float_word false a)).0
+
+unfoldable pub compared : (double : Bool) (a b : Bits 128) → PState
+compared true a b = (fpCmp (shape binary64) false (float_word true a) (float_word true b)).0
+compared false a b = (fpCmp (shape binary32) false (float_word false a) (float_word false b)).0
+
 -- The effect of an instruction that goes on to the next. `Address` needs the address of its own.
 abbrev pub run : Inst → (pc : Bits 64) → A64 → A64
 run (Inst.Sum wide op t l r by) _ s =
@@ -142,6 +192,17 @@ run (Inst.Select wide op test t l r) _ s =
 run (Inst.Half high t from) _ s = writes true t (half (cond high 1 0) (s.v from)) s
 run (Inst.Twice t from) _ s = gives_vector t (twice (s.r from)) s
 run (Inst.PutHigh t from) _ s = gives_vector t (with_high (s.v t) (s.r from)) s
+run (Inst.FloatTwo double op t l r) _ s = gives_vector t (pair_result double op (s.v l) (s.v r)) s
+run (Inst.FloatOne double op t from) _ s = gives_vector t (alone_result double op (s.v from)) s
+run (Inst.Fused double t l r sum) _ s =
+    gives_vector t (fused_result double (s.v sum) (s.v l) (s.v r)) s
+run (Inst.OfInt double t from) _ s = gives_vector t (of_int_result double (s.r from)) s
+run (Inst.ToInt double t from) _ s = writes true t (to_int_result double (s.v from)) s
+run (Inst.Compare double again l r) _ s = record s {
+  p =
+      cond again (cond s.p.v (PState-ofBits4 (5 # 4)) (compared double (s.v l) (s.v r)))
+        (compared double (s.v l) (s.v r));
+}
 run (Inst.Load w t base count) _ s =
     gives t (Bits.ofNat 64 (load (bytes_of w) (place w base count s) s.mem)) s
 run (Inst.Store w from base count) _ s = record s {

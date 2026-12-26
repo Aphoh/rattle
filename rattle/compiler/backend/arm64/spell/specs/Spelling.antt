@@ -6,14 +6,15 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from Rattle.a64.types use
-    CarryOp, FieldOp, Inst, LogicOp, OneOp, PartOp, SelectOp, SumOp, Test, TwoOp
+    CarryOp, FieldOp, FloatAlone, FloatPair, Inst, LogicOp, OneOp, PartOp, SelectOp, SumOp, Test,
+    TwoOp
 from Rattle.a64_spell.types use Job, Pick, Piece, Stance, Then
-from Rattle.machine.types use Float, Scale, Size, Width
+from Rattle.machine.types use Float, FloatUn, Scale, Size, Width
 from Rattle.x64.specs.Places use imm_val
 from Rattle.x64.types use
-    AluOp, BitOp, BitsOp, Coding, Cond, Imm, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, ShiftOp,
-    ThreeOp, UnaryOp, WideOp, Xm, vector-Lane as Lane, vector-LaneOp as LaneOp, vector-Long as Long,
-    vector-PackedOp as PackedOp, vector-Whole as Whole
+    AluOp, BitOp, BitsOp, Coding, Cond, FloatOp, Imm, Mem-Type as Mem, Narrow, Op-Type as Op, Rm,
+    ShiftOp, ThreeOp, UnaryOp, WideOp, Xm, vector-Lane as Lane, vector-LaneOp as LaneOp,
+    vector-Long as Long, vector-PackedOp as PackedOp, vector-Whole as Whole
 from RattleLemmas.Widths use of_ℤ, w64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
@@ -909,6 +910,95 @@ into_vector _ = false
 abbrev pub KeepsHigh : Coding → Op → Type 0
 KeepsHigh coding op = coding ≡ Coding.Plain → into_vector op ≡ false
 
+-- ## Floats
+
+abbrev pub is_double : Float → Bool
+is_double t = is_wide (float_width t)
+
+unfoldable pub infinity : (double : Bool) → ℕ
+infinity true = 0x7FF0000000000000
+infinity false = 0x7F800000
+
+-- What a NaN of x86-64 has set.
+unfoldable pub quiet_bit : (double : Bool) → ℕ
+quiet_bit true = 0x8000000000000
+quiet_bit false = 0x400000
+
+-- What x86-64 gives where no operand is a NaN, but the result is.
+unfoldable pub any_nan : (double : Bool) → ℕ
+any_nan true = 0xFFF8000000000000
+any_nan false = 0xFFC00000
+
+abbrev pub takes_float : Float → Xm → List Inst
+takes_float _ (Xm.Xmm x) = [ Inst.Half false 20 x.n ]
+takes_float t (Xm.Mem place) = loads (float_width t) 20 place
+
+abbrev pub nan_constants : (double : Bool) → List Inst
+nan_constants double = constant 21 (infinity double) ++ constant 22 (quiet_bit double)
+
+-- After this, a carry that is clear says that `from` has a NaN.
+abbrev pub finds_nan : (double : Bool) (from : ℕ) → List Inst
+finds_nan double from = [ Inst.Field true FieldOp.Unsigned 17 from 0 (cond double 62 30),
+    Inst.Sum true SumOp.Subs 31 21 17 0 ]
+
+abbrev pub selects_nan : (target : ℕ) → List Inst
+selects_nan target = [ Inst.Select true SelectOp.Same Test.CarryClear target 17 target ]
+
+-- A NaN in `target` becomes the one of x86-64.
+abbrev pub settles_nan : (double : Bool) (target : ℕ) → List Inst
+settles_nan double target =
+    finds_nan double target ++ (constant 17 (any_nan double) ++ selects_nan target)
+
+-- A NaN in `from` takes the place of what `target` has.
+abbrev pub keeps_nan : (double : Bool) (target from : ℕ) → List Inst
+keeps_nan double target from =
+    finds_nan double from ++ (Inst.Logic double LogicOp.Orr 17 from 22 0 ∷ selects_nan target)
+
+-- The result in x24 goes over the low bits of x16 and x19, which make the vector.
+abbrev pub puts_float : (double : Bool) (d : ℕ) → List Inst
+puts_float double d = Inst.Field true FieldOp.Keeps 16 24 0 (cond double 63 31) ∷ pairs d 16 19
+
+abbrev pub float_inst : (double : Bool) → FloatOp → (target left right : ℕ) → Option Inst
+float_inst double FloatOp.Add t l r = some (Inst.FloatTwo double FloatPair.Add t l r)
+float_inst double FloatOp.Mul t l r = some (Inst.FloatTwo double FloatPair.Mul t l r)
+float_inst double FloatOp.Sub t l r = some (Inst.FloatTwo double FloatPair.Sub t l r)
+float_inst double FloatOp.Div t l r = some (Inst.FloatTwo double FloatPair.Div t l r)
+float_inst double (FloatOp.Of FloatUn.Sqrt) t _ r = some (Inst.FloatOne double FloatAlone.Sqrt t r)
+float_inst double (FloatOp.Of FloatUn.Trunc) t _ r =
+    some (Inst.FloatOne double FloatAlone.Inward t r)
+float_inst double (FloatOp.Of FloatUn.Floor) t _ r = some (Inst.FloatOne double FloatAlone.Down t r)
+float_inst double (FloatOp.Of FloatUn.Ceil) t _ r = some (Inst.FloatOne double FloatAlone.Up t r)
+float_inst double (FloatOp.Of FloatUn.RoundEven) t _ r =
+    some (Inst.FloatOne double FloatAlone.Nearest t r)
+float_inst _ (FloatOp.Of FloatUn.Round) _ _ _ = none
+
+-- Whether the first operand counts.
+abbrev pub has_first : FloatOp → Bool
+has_first (FloatOp.Of _) = false
+has_first _ = true
+
+-- The second operand is in x20.
+abbrev pub calculates : (double first : Bool) → Inst → (d x : ℕ) → List Inst
+calculates double first it d x =
+    Inst.Half false 16 x
+    ∷ Inst.Half true 19 x
+    ∷ Inst.Twice (upper d) 20
+    ∷ it
+    ∷ Inst.Half false 24 d
+    ∷ (nan_constants double
+        ++ (settles_nan double 24
+            ++ (keeps_nan double 24 20
+                ++ (cond first (keeps_nan double 24 16) [] ++ puts_float double d))))
+
+abbrev pub spelled_float : FloatOp → Float → (d x : ℕ) → Xm → Option Spelled
+spelled_float op t d x from =
+    let double = is_double t in
+    elim (float_inst double op d x (upper d)) [
+      | none ↦ none
+      | some it ↦
+          quiet Stance.Unknown (takes_float t from ++ calculates double (has_first op) it d x)
+    ]
+
 -- `wanted` says whether something reads the flags that this leaves.
 abbrev pub spelled : Op → (wanted : Bool) → Stance → Option Spelled
 spelled (Op.Mov s d (Rm.Reg r)) _ before = quiet before (copies (is_wide (of_size s)) d.n r.n)
@@ -1068,6 +1158,7 @@ spelled (Op.Bits BitsOp.Popcnt s d from) wanted _ =
 spelled (Op.Bit op s d at) _ _ =
     let wide = is_wide (of_size s) in
     quiet Stance.Taken (tests_bit wide d.n at.n ++ by_bit op wide d.n at.n)
+spelled (Op.FloatArith op t d x from) _ _ = spelled_float op t d.n x.n from
 spelled _ _ _ = none
 
 pub lanes_done : (it : Option (Bool × List Inst)) (op : LaneOp) (w : Width)

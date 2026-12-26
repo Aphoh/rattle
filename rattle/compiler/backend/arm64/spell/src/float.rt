@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Operations on floats. The processor calculates them as x86-64 does, but for which NaN it gives.
+
+ghost { use Rattle.a64_spell.specs.Spelling as spec };
+ghost { from Rattle.x64.specs.Valid use RealXm };
+ghost { from Rattle.a64_spell.types use Stance as Stands };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.Option use some };
+
+use crate::place::{load, put_constant};
+use crate::vector::{float_width, pair, upper, vector};
+use a64::{FieldOp, FloatAlone, FloatPair, Inst, LogicOp, SelectOp, SumOp, Test};
+use machine::{Float, FloatUn};
+use x64::{FloatOp, Xm};
+
+fn is_double(f: Float) -> bool
+    ensures { result ≡ spec.is_double f }
+{
+    match f {
+        Float::F32 => false,
+        Float::F64 => true,
+    }
+}
+
+fn infinity(double: bool) -> u64
+    ensures { result ≡ spec.infinity double }
+{
+    if double { 0x7FF0_0000_0000_0000 } else { 0x7F80_0000 }
+}
+
+fn quiet_bit(double: bool) -> u64
+    ensures { result ≡ spec.quiet_bit double }
+{
+    if double { 0x8_0000_0000_0000 } else { 0x40_0000 }
+}
+
+fn any_nan(double: bool) -> u64
+    ensures { result ≡ spec.any_nan double }
+{
+    if double { 0xFFF8_0000_0000_0000 } else { 0xFFC0_0000 }
+}
+
+/// An operand goes to x20.
+fn take_float(f: Float, from: Xm, code: &mut Vec<Inst>)
+    requires { RealXm from }
+    ensures { code.new ≡ code.old ++ spec.takes_float f from }
+{
+    match from {
+        Xm::Xmm { xmm } => code.push(Inst::Half { high: false, target: 20, from: vector(xmm) }),
+        Xm::Mem { mem } => load(float_width(f), 20, mem, code),
+    }
+}
+
+fn put_nan_constants(double: bool, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.nan_constants double }
+{
+    put_constant(21, infinity(double), code);
+    put_constant(22, quiet_bit(double), code);
+}
+
+/// After this, a carry that is clear says that `from` has a NaN.
+fn find_nan(double: bool, from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.finds_nan double from }
+{
+    let last = if double { 62 } else { 30 };
+    code.push(Inst::Field { wide: true, op: FieldOp::Unsigned, target: 17, from, first: 0, last });
+    code.push(Inst::Sum { wide: true, op: SumOp::Subs, target: 31, left: 21, right: 17, by: 0 });
+}
+
+fn select_nan(target: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.selects_nan target }
+{
+    code.push(Inst::Select {
+        wide: true,
+        op: SelectOp::Same,
+        test: Test::CarryClear,
+        target,
+        left: 17,
+        right: target,
+    });
+}
+
+/// A NaN in `target` becomes the one of x86-64.
+fn settle_nan(double: bool, target: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.settles_nan double target }
+{
+    find_nan(double, target, code);
+    put_constant(17, any_nan(double), code);
+    select_nan(target, code);
+}
+
+/// A NaN in `from` takes the place of what `target` has.
+fn keep_nan(double: bool, target: u8, from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.keeps_nan double target from }
+{
+    find_nan(double, from, code);
+    code.push(Inst::Logic {
+        wide: double,
+        op: LogicOp::Orr,
+        target: 17,
+        left: from,
+        right: 22,
+        by: 0,
+    });
+    select_nan(target, code);
+}
+
+/// The result in x24 goes over the low bits of x16 and x19, which make the vector.
+fn put_float(double: bool, target: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ spec.puts_float double target }
+{
+    let last = if double { 63 } else { 31 };
+    code.push(Inst::Field { wide: true, op: FieldOp::Keeps, target: 16, from: 24, first: 0, last });
+    pair(target, 16, 19, code);
+}
+
+fn float_inst(double: bool, op: FloatOp, target: u8, left: u8, right: u8) -> Option<Inst>
+    ensures { result ≡ spec.float_inst double op target left right }
+{
+    let from = right;
+    let alone = match op {
+        FloatOp::Add => {
+            return Some(Inst::FloatTwo { double, op: FloatPair::Add, target, left, right });
+        }
+        FloatOp::Mul => {
+            return Some(Inst::FloatTwo { double, op: FloatPair::Mul, target, left, right });
+        }
+        FloatOp::Sub => {
+            return Some(Inst::FloatTwo { double, op: FloatPair::Sub, target, left, right });
+        }
+        FloatOp::Div => {
+            return Some(Inst::FloatTwo { double, op: FloatPair::Div, target, left, right });
+        }
+        FloatOp::Of { op: FloatUn::Sqrt } => FloatAlone::Sqrt,
+        FloatOp::Of { op: FloatUn::Trunc } => FloatAlone::Inward,
+        FloatOp::Of { op: FloatUn::Floor } => FloatAlone::Down,
+        FloatOp::Of { op: FloatUn::Ceil } => FloatAlone::Up,
+        FloatOp::Of { op: FloatUn::RoundEven } => FloatAlone::Nearest,
+        FloatOp::Of { op: FloatUn::Round } => return None,
+    };
+    Some(Inst::FloatOne { double, op: alone, target, from })
+}
+
+fn has_first(op: FloatOp) -> bool
+    ensures { result ≡ spec.has_first op }
+{
+    match op {
+        FloatOp::Of { .. } => false,
+        _ => true,
+    }
+}
+
+fn calculate(double: bool, first: bool, it: Inst, target: u8, left: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ spec.calculates double first it target left }
+{
+    code.push(Inst::Half { high: false, target: 16, from: left });
+    code.push(Inst::Half { high: true, target: 19, from: left });
+    code.push(Inst::Twice { target: upper(target), from: 20 });
+    code.push(it);
+    code.push(Inst::Half { high: false, target: 24, from: target });
+    put_nan_constants(double, code);
+    settle_nan(double, 24, code);
+    keep_nan(double, 24, 20, code);
+    if first {
+        keep_nan(double, 24, 16, code);
+    }
+    put_float(double, target, code);
+}
+
+/// Whether the operation has instructions.
+pub fn float(op: FloatOp, f: Float, target: u8, left: u8, from: Xm, code: &mut Vec<Inst>) -> bool
+    requires { RealXm from }
+    requires is_low { target < 16 }
+    requires is_empty { code.old ≡ [] }
+    ensures {
+        IsTrue result
+        → spec.spelled_float op f target left from
+          ≡ some (record { code = code.new; stance = Stands.Unknown })
+    }
+{
+    let double = is_double(f);
+    let Some(it) = float_inst(double, op, target, left, upper(target)) else {
+        return false;
+    };
+    take_float(f, from, code);
+    calculate(double, has_first(op), it, target, left, code);
+    true
+}
