@@ -103,12 +103,20 @@ The [optimizing generator](../codegen/optimizing) selects x86-64 operations and 
 `spell` returns `None` for an operation that it does not support. The baseline generator then compiles the function. These operations have no code now:
 
 - `Pdep` and `Pext`
-- `Adc`, `Sbb` and `Swap` on 8 or 16 bits
+- `Swap` on 8 or 16 bits
+- `Adc` and `Sbb` on 8 or 16 bits, if the program reads their flags
 - an operation whose flags the program reads, if AArch64 cannot give them
 
 ### Flags
 
 `Stance` in `spell/src/lib.rt` says what the AArch64 flags mean at a point of the code. For example, `Taken` means that the carry is the opposite of a borrow, and `Result` means that only the zero flag and the sign are known. `test_of` gives the AArch64 condition for an x86-64 condition, or `None`.
+
+A sum takes a carry, and a difference takes a borrow. If the flags hold the opposite, two instructions turn the carry first (`turned` in `Spelling.antt`).
+
+Nothing is known of the flags at a label. So `optimize` in [`pipeline`](../codegen/optimizing/pipeline/src/lib.rt) changes two options for AArch64:
+
+- `flags_cross` is off: each block sets the flags that it reads.
+- `shares_tails` is off: the common last lines of blocks stay in each block. The code is a little larger.
 
 ### Vectors
 
