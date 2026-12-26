@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lanes of floats. The processor calculates one lane at a time, on borrowed vector registers.
+
+ghost { use Rattle.a64_spell.specs.Spelling as spec };
+ghost { from Rattle.a64.types use FieldOp as Fields, Inst as Word, LogicOp as Logics };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.List use ◌++◌, ◌∷◌ };
+
+use crate::arithmetic::copy;
+use crate::Cast;
+use crate::float::{any_nan, carry_nan, float_inst, has_first, infinity, quiet_bit};
+use crate::place::put_constant;
+use crate::vector::{field, join, logic, mask, sum, take_lane};
+use a64::{FieldOp, FloatAlone, Inst, LogicOp, OneOp, SumOp};
+use machine::Width;
+use x64::{FloatLaneOp, FloatOp};
+
+/// `it` calculates from the lanes in x17 and x21. The result goes to x30.
+fn lend(it: Inst, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.lends it }
+{
+    code.push(Inst::Half { high: false, target: 28, from: 0 });
+    code.push(Inst::Half { high: true, target: 29, from: 0 });
+    code.push(Inst::Half { high: false, target: 22, from: 16 });
+    code.push(Inst::Half { high: true, target: 30, from: 16 });
+    code.push(Inst::Twice { target: 0, from: 17 });
+    code.push(Inst::Twice { target: 16, from: 21 });
+    code.push(it);
+    join(16, 22, 30, code);
+    code.push(Inst::Half { high: false, target: 30, from: 0 });
+    join(0, 28, 29, code);
+}
+
+/// All ones in x28 if `from` has a NaN, and else zeros.
+fn mask_nan(double: bool, from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.masks_nan double from }
+{
+    let (wide, op, last) = (true, FieldOp::Unsigned, if double { 62 } else { 30 });
+    code.push(Inst::Field { wide, op, target: 28, from, first: 0, last });
+    sum(SumOp::Sub, 28, 22, 28, code);
+    mask(28, 28, code);
+}
+
+/// What x29 has goes to x30 where x28 has ones.
+fn blend(code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.blends }
+{
+    logic(LogicOp::And, 29, 29, 28, code);
+    logic(LogicOp::Bic, 30, 30, 28, code);
+    logic(LogicOp::Orr, 30, 30, 29, code);
+}
+
+fn settle_lane(double: bool, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.settles_lane double }
+{
+    mask_nan(double, 30, code);
+    put_constant(29, any_nan(double), code);
+    blend(code);
+}
+
+fn keep_lane(double: bool, from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.keeps_lane double from }
+{
+    mask_nan(double, from, code);
+    put_constant(29, quiet_bit(double), code);
+    logic(LogicOp::Orr, 29, from, 29, code);
+    blend(code);
+}
+
+fn float_size(double: bool) -> Width
+    ensures { result ≡ spec.float_size double }
+{
+    if double { Width::W64 } else { Width::W32 }
+}
+
+fn calculate_lane(double: bool, first: bool, it: Inst, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.calculates_lane double first it }
+{
+    lend(it, code);
+    put_constant(22, infinity(double), code);
+    settle_lane(double, code);
+    keep_lane(double, 21, code);
+    if first {
+        keep_lane(double, 17, code);
+    }
+    copy(true, 17, 30, code);
+}
+
+/// A signed integer that has the order of the float in `at`.
+fn give_key(double: bool, at: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.gives_key double at }
+{
+    mask(22, at, code);
+    let (wide, op, last) = (true, FieldOp::Unsigned, if double { 62 } else { 30 });
+    code.push(Inst::Field { wide, op, target: at, from: at, first: 0, last });
+    logic(LogicOp::Eor, at, at, 22, code);
+    sum(SumOp::Sub, at, at, 22, code);
+}
+
+/// All ones in `target` if `left` is less than `right` as a signed number, and else zeros.
+pub fn less_wide(target: u8, left: u8, right: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.less_wide target left right }
+{
+    sum(SumOp::Sub, 22, left, right, code);
+    logic(LogicOp::Eor, 28, left, right, code);
+    logic(LogicOp::Bic, 22, 22, 28, code);
+    logic(LogicOp::Bic, target, left, right, code);
+    logic(LogicOp::Orr, target, target, 22, code);
+    mask(target, target, code);
+}
+
+/// All ones in x29 if the lane in x17 is less than that in x21, in x17 if it is greater, and in x30
+/// if the two have no order.
+fn order_lane(double: bool, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.orders_lane double }
+{
+    put_constant(22, infinity(double), code);
+    mask_nan(double, 17, code);
+    copy(true, 30, 28, code);
+    mask_nan(double, 21, code);
+    logic(LogicOp::Orr, 30, 30, 28, code);
+    give_key(double, 17, code);
+    give_key(double, 21, code);
+    less_wide(29, 17, 21, code);
+    less_wide(17, 21, 17, code);
+    logic(LogicOp::Bic, 29, 29, 30, code);
+    logic(LogicOp::Bic, 17, 17, 30, code);
+}
+
+fn opposite_mask(code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.opposite_mask }
+{
+    put_constant(22, 0xFFFF_FFFF_FFFF_FFFF, code);
+    logic(LogicOp::Bic, 17, 22, 17, code);
+}
+
+/// The first operand where x30 has ones, and else the second.
+fn one_of_floats(double: bool, at: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.one_of_floats double at }
+{
+    let w = float_size(double);
+    take_lane(false, w, 17, 16, at, code);
+    take_lane(false, w, 21, 20, at, code);
+    logic(LogicOp::And, 17, 17, 30, code);
+    logic(LogicOp::Bic, 21, 21, 30, code);
+    logic(LogicOp::Orr, 17, 17, 21, code);
+}
+
+fn answer(op: FloatLaneOp, double: bool, at: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.answers op double at }
+{
+    match op {
+        FloatLaneOp::Lt => copy(true, 17, 29, code),
+        FloatLaneOp::Le => {
+            logic(LogicOp::Orr, 17, 17, 30, code);
+            opposite_mask(code);
+        }
+        FloatLaneOp::Eq => {
+            logic(LogicOp::Orr, 17, 17, 29, code);
+            logic(LogicOp::Orr, 17, 17, 30, code);
+            opposite_mask(code);
+        }
+        FloatLaneOp::Ne => {
+            logic(LogicOp::Orr, 17, 17, 29, code);
+            logic(LogicOp::Orr, 17, 17, 30, code);
+        }
+        FloatLaneOp::Min => {
+            copy(true, 30, 29, code);
+            one_of_floats(double, at, code);
+        }
+        FloatLaneOp::Max => {
+            copy(true, 30, 17, code);
+            one_of_floats(double, at, code);
+        }
+        _ => {}
+    }
+}
+
+fn calculation(op: FloatLaneOp) -> Option<FloatOp>
+    ensures { result ≡ spec.calculation op }
+{
+    match op {
+        FloatLaneOp::Add => Some(FloatOp::Add),
+        FloatLaneOp::Mul => Some(FloatOp::Mul),
+        FloatLaneOp::Sub => Some(FloatOp::Sub),
+        FloatLaneOp::Div => Some(FloatOp::Div),
+        FloatLaneOp::Of { op } => Some(FloatOp::Of { op }),
+        _ => None,
+    }
+}
+
+/// Whether `floats` has the operation.
+pub fn can_float(op: FloatLaneOp, double: bool) -> bool
+    ensures { result ≡ spec.is_found (spec.floats op double) }
+{
+    let Some(by) = calculation(op) else {
+        return true;
+    };
+    match float_inst(double, by, 0, 0, 16) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The lane at `at` of the result goes to x17.
+pub fn floats(op: FloatLaneOp, double: bool, at: u8, code: &mut Vec<Inst>)
+    requires { IsTrue (spec.is_found (spec.floats op double)) }
+    ensures { code.new ≡ code.old ++ spec.piece_of (spec.floats op double) at }
+{
+    let w = float_size(double);
+    let Some(by) = calculation(op) else {
+        take_lane(true, w, 17, 16, at, code);
+        take_lane(true, w, 21, 20, at, code);
+        order_lane(double, code);
+        answer(op, double, at, code);
+        return;
+    };
+    let Some(it) = float_inst(double, by, 0, 0, 16) else {
+        return;
+    };
+    take_lane(false, w, 17, 16, at, code);
+    take_lane(false, w, 21, 20, at, code);
+    calculate_lane(double, has_first(by), it, code);
+}
+
+/// The same as `lend`, from x17 alone.
+fn lend_one(it: Inst, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.lends_one it }
+{
+    code.push(Inst::Half { high: false, target: 28, from: 0 });
+    code.push(Inst::Half { high: true, target: 29, from: 0 });
+    code.push(Inst::Twice { target: 0, from: 17 });
+    code.push(it);
+    code.push(Inst::Half { high: false, target: 30, from: 0 });
+    join(0, 28, 29, code);
+}
+
+/// The first half of `unless_from_nan`. What is to take the place of a NaN then goes to x29.
+fn find_from_nan(double: bool, code: &mut Vec<Inst>)
+    ensures {
+        code.new ≡ code.old ++ (spec.constant 22 (spec.infinity double) ++ spec.masks_nan double 17)
+    }
+{
+    put_constant(22, infinity(double), code);
+    mask_nan(double, 17, code);
+}
+
+fn end_from_nan(code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ (spec.blends ++ spec.copies true 17 30) }
+{
+    blend(code);
+    copy(true, 17, 30, code);
+}
+
+/// All ones in x28 if x30 is not a signed integer of 32 bits.
+fn find_long(code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.finds_long }
+{
+    let wide = true;
+    field(FieldOp::Signed, 28, 30, 0, 31, code);
+    sum(SumOp::Sub, 28, 28, 30, code);
+    code.push(Inst::One { wide, op: OneOp::Clz, target: 28, from: 28 });
+    field(FieldOp::Unsigned, 28, 28, 6, 63, code);
+    code.push(Inst::SumConstant { wide, op: SumOp::Sub, target: 28, left: 28, value: 1 });
+}
+
+fn cast(it: Cast, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.casts it }
+{
+    match it {
+        Cast::FromInts { double } => {
+            lend_one(Inst::OfInt { double, target: 0, from: 17 }, code);
+            copy(true, 17, 30, code);
+        }
+        Cast::Across { double } => {
+            let op = FloatAlone::Across;
+            lend_one(Inst::FloatOne { double: !double, op, target: 0, from: 0 }, code);
+            find_from_nan(!double, code);
+            carry_nan(double, 17, 29, 21, code);
+            end_from_nan(code);
+        }
+        Cast::ToInts { double } => {
+            code.push(Inst::Half { high: false, target: 28, from: 0 });
+            code.push(Inst::Half { high: true, target: 29, from: 0 });
+            code.push(Inst::Twice { target: 0, from: 17 });
+            code.push(Inst::ToInt { double, target: 30, from: 0 });
+            join(0, 28, 29, code);
+            find_long(code);
+            put_constant(29, 0x8000_0000, code);
+            blend(code);
+            find_from_nan(double, code);
+            put_constant(29, 0x8000_0000, code);
+            end_from_nan(code);
+        }
+    }
+}
+
+fn from_double(it: Cast) -> bool
+    ensures { result ≡ spec.from_double it }
+{
+    match it {
+        Cast::FromInts { .. } => false,
+        Cast::ToInts { double } => double,
+        Cast::Across { double } => !double,
+    }
+}
+
+fn to_double(it: Cast) -> bool
+    ensures { result ≡ spec.to_double it }
+{
+    match it {
+        Cast::FromInts { double } => double,
+        Cast::ToInts { .. } => false,
+        Cast::Across { double } => double,
+    }
+}
+
+/// The lane at `at` of the result goes to x17.
+pub fn recast(it: Cast, start: u8, at: u8, code: &mut Vec<Inst>)
+    requires { start + at < 256 }
+    ensures { code.new ≡ code.old ++ spec.recasts it start at }
+{
+    if from_double(it) && !to_double(it) && at >= 2 {
+        copy(true, 17, 31, code);
+        return;
+    }
+    let signed = matches!(it, Cast::FromInts { .. });
+    take_lane(signed, float_size(from_double(it)), 17, 20, start + at, code);
+    cast(it, code);
+}
+
+/// The width of the lanes that a conversion gives.
+pub fn cast_size(it: Cast) -> Width
+    ensures { result ≡ spec.float_size (spec.to_double it) }
+{
+    float_size(to_double(it))
+}
