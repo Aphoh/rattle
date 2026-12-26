@@ -191,7 +191,19 @@ The spellings are simple and not yet short. For example, `ShiftImm` puts its cou
 
 The processor must have the Large System Extensions (LSE) of ARMv8.1. The spellings are `LDAR`, `SWPAL`, `LDADDAL` and `CASAL`. They acquire and release, because each Rattle atomic is sequentially consistent.
 
-The model runs one instruction at a time. So the proof does not cover the weak memory of AArch64 for a program with threads.
+The model runs one instruction at a time. The machine of `refinement/threads` adds the memory order between threads. It has these behaviors of AArch64:
+
+- **Plain stores.** They wait in a buffer and can reach memory out of order.
+- **Plain loads.** They can find a value that another thread already replaced. An atomic load ends this for the older values of its thread.
+- **A `CASAL` that fails.** It is only a load that acquires. It does not wait for the plain stores before it.
+
+It does not have all of them. These limits apply to a program with threads:
+
+- **Late loads.** Arm lets a plain load take its value after a later store of the same thread. The machine runs each load before the instructions after it.
+- **Old values.** A store leaves an old value that other threads can find. An atomic update, such as `CASAL`, does not.
+- **The kernel.** A new thread, a futex wait and `sched_yield` see current memory. The machine assumes that Linux has the barriers for this.
+
+A program with one thread does not depend on these limits.
 
 ## System calls
 

@@ -3,19 +3,19 @@
 
 -- Reading and rewriting the bytes that an atomic access aims at.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleDenotation.Operations use
     AtomicAnswer, AtomicOp, atomic, atomic_load, atomic_store, compare_exchange, on_world, update,
     update_if, wait
 from RattleFunction.Agreement use Encodes, has_byte, is_real
 use RattleFunction.Operations
 from RattleFunction.Operations use at_builtin, atomic_access, resumed
-from RattleFunction.Processor use Access, Rights, Setting, atomic, reads, updates, writes
+from RattleFunction.Processor use Access, Rights, Setting, atomic, compares, reads, updates, writes
 from RattleFunction.Proofs.Blocks use by_test, load_reads, when_done
 from RattleLanguage.Bytes use
     Bytes, Range, byte_number, from_offset, in_range, is_inside, overlap, overwrite, range,
     read_digits, read_number
-from RattleLanguage.Options use any, is_some
+from RattleLanguage.Options use any, bind, is_some, only_if
 from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
 from RattleLanguage.Syntax use Ordering, acquire_release, seq_cst
 from RattleLanguage.Target use little_endian, x86_64
@@ -31,8 +31,10 @@ from RattleMemory.Proofs.Memory use IfDone, if_done-bind
 from RattleMemory.Result use
     Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
 from RattleThreads.Buffers use
-    Action, Patch, Permits, acquires, lets_read, lets_write, loads, locks, patched, stores,
-    written_by
+    Action, Holds, IsWithin, Patch, Permits, acquires, lets_read, lets_write, loads, locks, patched,
+    read_by, stores, written_by
+from RattleThreads.Proofs.Landing.Atomic use read_value
+from RattleThreads.Proofs.Landing.Ghost use Acquires
 from RattleThreads.Proofs.Sharing.Blocks use
     Becomes, KeepsReal, Replaces, SameShape, becomes_each, block_at, block_cases, block_found_at,
     clear_of_holes, encodes_grows, own_view, same_own_view, set_replaces, shape_has, some_has
@@ -43,7 +45,7 @@ from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, none-ne-some, some
+from std.Option use Option, get_or, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Memories that differ only in what their real blocks hold
@@ -608,6 +610,17 @@ update_fits o part is_write = record {
   wrote = λ _ _. is_write;
 }
 
+compare_fits : {expected : ℕ} (o : AtomicOp) (part : Range)
+    → may_write o ≡ true
+    → needs_a_number o ≡ true
+    → FitsAccess o part (atomic (compares part expected))
+compare_fits o part is_write is_number = record {
+  read = λ _ inside. inside;
+  write = λ address. sym (ap (λ it. it && in_range part address) is_write);
+  unwritten = λ _ _ _. (is_number, refl);
+  wrote = λ _ _. is_write;
+}
+
 pub access_fits :
     (setting : Setting) (order : Ordering) (o : AtomicOp) (is_locked : Bool) (part : Range)
     → FitsAccess o part (atomic (atomic_access setting order o is_locked part))
@@ -623,12 +636,84 @@ access_fits _ acquire_release (atomic_store new) false _ = record {
   unwritten = λ _ never. absurd (none-ne-some new (sym never));
   wrote = λ _ _. refl;
 }
+access_fits _ _ (compare_exchange _ _) _ part = compare_fits _ part refl refl
+access_fits _ _ (update_if _ _) _ part = compare_fits _ part refl refl
 access_fits _ _ _ _ part = update_fits _ part refl
 
 pub writes_all : (kind : Access) (action : Action)
     → Permits (atomic kind) action
+    → ¬ (Acquires action)
     → (address : ℕ) → is_some (written_by action address) ≡ lets_write (atomic kind) address
-writes_all (reads _) (acquires _) _ = λ _. refl
-writes_all (writes _) (stores _) permits = permits.0
-writes_all (updates _) (locks _ _) permits = permits.1
-writes_all _ _ never = absurd never
+writes_all (reads _) (acquires _) _ _ = λ _. refl
+writes_all (writes _) (stores _) permits _ = permits.0
+writes_all (updates _) (locks _ _) permits _ = permits.1
+writes_all (compares _ _) (locks _ _) permits _ = permits.1
+writes_all (compares _ _) (acquires _) _ is_firm = absurd (is_firm tt)
+writes_all _ _ never _ = absurd never
+
+pub writes_within : (kind : Access) (action : Action)
+    → Permits (atomic kind) action
+    → IsWithin (written_by action) (lets_write (atomic kind))
+writes_within kind (stores new) permits address found =
+    sym (writes_all kind (stores new) permits (λ never. never) address) ∙ found
+writes_within kind (locks old new) permits address found =
+    sym (writes_all kind (locks old new) permits (λ never. never) address) ∙ found
+writes_within _ _ _ _ never = absurd (false≢true never)
+
+pub update_is_firm :
+    (part : Range) (action : Action) → Permits (atomic (updates part)) action → ¬ (Acquires action)
+update_is_firm _ (acquires _) permits _ = permits
+update_is_firm _ _ _ never = never
+
+pub encodes_number : (Describes : Provenance → Type 0) (memory : Memory) (it : Byte) (m actual : ℕ)
+    → byte_number it ≡ some m
+    → Encodes Describes memory it actual
+    → actual ≡ m
+encodes_number _ _ uninit _ _ never _ = absurd (none-ne-some _ never)
+encodes_number _ _ (byte n _) m _ same means = means.0 ∙ some-injective n m same
+
+-- An exchange that writes has found the number that it expected.
+exchange_is_firm :
+    (part : Range) (expected : ℕ) (old new result : Bytes) (action : Action) (seen : ℕ → ℕ)
+    → Permits (atomic (compares part expected)) action
+    → Holds seen (read_by action)
+    → ((i m : ℕ) → i < part.size → byte_number (old i) ≡ some m → seen (part.start + i) ≡ m)
+    → (bind (read_number little_endian part.size old) λ n. only_if (eqb n expected) new)
+      ≡ some result
+    → ¬ (Acquires action)
+exchange_is_firm part expected old _ result (acquires patch) seen permits finds means is_written _ =
+    elim (option_cases (read_number little_endian part.size old)) [
+      | inl empty ↦ none-ne-some result (grind_qf only (is_written, empty))
+      | inr (n, found) ↦
+          let same : n ≡ expected = grind_qf only (is_written, found) in
+          permits.1 (
+            sym (
+              read_value part.size old (λ i. get_or (patch (part.start + i)) 0) n found
+                λ i m less is_number. elim (option_cases (patch (part.start + i))) [
+                  | inl empty ↦ absurd (false≢true
+                        (sym (ap is_some empty) ∙ permits.0 (part.start + i) ∙ grind_qf only less))
+                  | inr (k, has) ↦
+                      ap (λ it. get_or it 0) has
+                      ∙ sym (finds (part.start + i) k has)
+                      ∙ means i m less is_number
+                ])
+            ∙ same)
+    ]
+exchange_is_firm _ _ _ _ _ _ _ _ _ _ _ never = never
+
+pub is_firm :
+    (setting : Setting) (order : Ordering) (o : AtomicOp) (is_locked : Bool) (part : Range)
+    (old new : Bytes) (action : Action) (seen : ℕ → ℕ)
+    → Permits (atomic (atomic_access setting order o is_locked part)) action
+    → Holds seen (read_by action)
+    → ((i m : ℕ) → i < part.size → byte_number (old i) ≡ some m → seen (part.start + i) ≡ m)
+    → written little_endian o part.size old ≡ some new
+    → ¬ (Acquires action)
+is_firm _ _ atomic_load _ _ _ _ _ _ _ _ _ never = absurd (none-ne-some _ never)
+is_firm _ acquire_release (atomic_store _) false _ _ _ (acquires _) _ permits _ _ _ = λ _. permits
+is_firm _ acquire_release (atomic_store _) false _ _ _ _ _ _ _ _ _ = λ never. never
+is_firm _ _ (compare_exchange expected value) _ part old new action seen permits finds means wrote =
+    exchange_is_firm part expected old value new action seen permits finds means wrote
+is_firm _ _ (update_if expected change) _ part old new action seen permits finds means wrote =
+    exchange_is_firm part expected old (change old) new action seen permits finds means wrote
+is_firm _ _ _ _ part _ _ action _ permits _ _ _ = update_is_firm part action permits
