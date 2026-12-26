@@ -4,18 +4,18 @@
 
 ghost { use Rattle.a64_spell.specs.Spelling as spec };
 ghost { from Rattle.a64.types use Inst as Word };
-ghost { from Rattle.a64_spell.types use Stance as Stands };
-ghost { from Rattle.x64.specs.Valid use RealLong, RealMem, RealXm, Vec };
+ghost { from Rattle.a64_spell.types use Piece as Way, Stance as Stands };
+ghost { from Rattle.x64.specs.Valid use RealLane, RealLong, RealMem, RealXm, Vec };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Tests use IsTrue };
 ghost { from std.Option use some };
 
 use crate::arithmetic::copy;
-use crate::place::{bits, is_wide, load, of_size, put_place};
-use crate::{Piece, Stance};
+use crate::place::{bits, is_wide, load, number, of_size, put_place};
+use crate::{Job, Pick, Piece, Stance, Then};
 use a64::{FieldOp, Inst, LogicOp, OneOp, SumOp};
 use machine::{Float, Size, Vreg, Width};
-use x64::{LaneOp, Long, Mem, PackedOp, Whole, Xm};
+use x64::{Lane, LaneOp, Long, Mem, PackedOp, ShiftOp, Whole, Xm};
 
 pub fn vector(it: Vreg) -> u8
     requires { Vec it }
@@ -215,7 +215,7 @@ fn put_lane(w: Width, target: u8, code: &mut Vec<Inst>)
 }
 
 fn take_lane(signed: bool, w: Width, target: u8, first: u8, at: u8, code: &mut Vec<Inst>)
-    requires { (first < 32) × (at < 16) }
+    requires { first < 32 }
     ensures { code.new ≡ code.old ++ spec.takes_lane signed w target first at }
 {
     let count = lanes_in(w);
@@ -332,6 +332,69 @@ fn act(op: LaneOp, w: Width, code: &mut Vec<Inst>)
     }
 }
 
+/// Whether the lane for this place is one of the first operand, and its number.
+fn pick(from: Pick, at: u8) -> (bool, u8)
+    requires { at < 16 }
+    ensures first { result.0 ≡ (spec.picked from at).0 }
+    ensures lane { result.1 ≡ (spec.picked from at).1 }
+{
+    match from {
+        Pick::From { start } => (false, start.wrapping_add(at)),
+        Pick::Zip { start } => (at % 2 == 0, start.wrapping_add(at / 2)),
+        Pick::Lowest => (false, 0),
+        Pick::Order { order } => {
+            let by = if at == 0 { 1 } else if at == 1 { 4 } else if at == 2 { 16 } else { 64 };
+            (false, order / by % 4)
+        }
+    }
+}
+
+fn shift_lane(op: ShiftOp, count: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.shifts_lane op count }
+{
+    let (wide, target, from, last) = (true, 17, 17, 63);
+    match op {
+        ShiftOp::Shl => {
+            if count == 0 {
+                return;
+            }
+            if count < 64 {
+                let (op, first, last) = (FieldOp::Unsigned, 64 - count, 63 - count);
+                code.push(Inst::Field { wide, op, target, from, first, last });
+            } else {
+                logic(LogicOp::Orr, 17, 31, 31, code);
+            }
+        }
+        ShiftOp::Shr => {
+            if count < 64 {
+                let op = FieldOp::Unsigned;
+                code.push(Inst::Field { wide, op, target, from, first: count, last });
+            } else {
+                logic(LogicOp::Orr, 17, 31, 31, code);
+            }
+        }
+        ShiftOp::Sar => {
+            let (op, first) = (FieldOp::Signed, if count < 64 { count } else { 63 });
+            code.push(Inst::Field { wide, op, target, from, first, last });
+        }
+        ShiftOp::Rol => {}
+    }
+}
+
+fn finish(it: Then, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.done it }
+{
+    match it {
+        Then::Nothing => {}
+        Then::Magnitude => {
+            mask(21, 17, code);
+            logic(LogicOp::Eor, 17, 17, 21, code);
+            sum(SumOp::Sub, 17, 17, 21, code);
+        }
+        Then::Shift { op, count } => shift_lane(op, count, code),
+    }
+}
+
 fn make(it: Piece, at: u8, code: &mut Vec<Inst>)
     requires { at < 16 }
     requires can { IsTrue (spec.can_make it) }
@@ -343,6 +406,11 @@ fn make(it: Piece, at: u8, code: &mut Vec<Inst>)
             take_lane(signed, w, 17, 16, at, code);
             take_lane(signed, w, 21, 20, at, code);
             act(op, w, code);
+        }
+        Piece::One { signed, w, from, then } => {
+            let (is_first, lane) = pick(from, at);
+            take_lane(signed, w, 17, if is_first { 16 } else { 20 }, lane, code);
+            finish(then, code);
         }
     }
 }
@@ -377,6 +445,47 @@ fn on_words(op: LogicOp, left: u8, right: u8, code: &mut Vec<Inst>)
     logic(op, 25, left + 3, right + 3, code);
 }
 
+fn twice(w: Width) -> Width
+    ensures { result ≡ spec.twice w }
+{
+    match w {
+        Width::W8 => Width::W16,
+        Width::W16 => Width::W32,
+        _ => Width::W64,
+    }
+}
+
+/// Lanes that go to another place, one by one.
+fn move_lanes(signed: bool, w: Width, to: Width, from: Pick, then: Then, code: &mut Vec<Inst>)
+    ensures {
+        code.new ≡ code.old ++ spec.both_words to (spec.made (Way.One signed w from then))
+    }
+{
+    both_words(to, Piece::One { signed, w, from, then }, code);
+}
+
+fn word_from(at: u8) -> u8
+    ensures { result ≡ spec.word_from at }
+{
+    match at {
+        0 => 20,
+        1 => 23,
+        2 => 16,
+        3 => 19,
+        _ => 31,
+    }
+}
+
+/// The bytes of both operands from the `skip`-th on.
+fn align(skip: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.aligns skip }
+{
+    let (wide, at, from) = (true, skip / 8, 8 * (skip % 8));
+    let middle = word_from(at + 1);
+    code.push(Inst::Joined { wide, target: 24, high: middle, low: word_from(at), from });
+    code.push(Inst::Joined { wide, target: 25, high: word_from(at + 2), low: middle, from });
+}
+
 /// Whether `work` has the operation.
 fn can_work(by: Whole) -> bool
     ensures { result ≡ spec.is_found (spec.works by) }
@@ -386,7 +495,12 @@ fn can_work(by: Whole) -> bool
             PackedOp::Andps | PackedOp::Orps | PackedOp::Xorps | PackedOp::Andnps => true,
             _ => false,
         },
-        Whole::Lanes { op, w } => can_act(op, w),
+        Whole::Lanes { op, w } => match op {
+            LaneOp::UnpackLow | LaneOp::UnpackHigh | LaneOp::Magnitude => true,
+            LaneOp::Extend => !is_wide(w),
+            _ => can_act(op, w),
+        },
+        Whole::Spread { .. } | Whole::Align { .. } => true,
         _ => false,
     }
 }
@@ -404,8 +518,45 @@ fn work(by: Whole, code: &mut Vec<Inst>)
             PackedOp::Andnps => on_words(LogicOp::Bic, 20, 16, code),
             _ => {}
         },
-        Whole::Lanes { op, w } => both_words(w, Piece::Act { op, w }, code),
+        Whole::Lanes { op, w } => {
+            let none = Then::Nothing;
+            match op {
+                LaneOp::UnpackLow => move_lanes(false, w, w, Pick::Zip { start: 0 }, none, code),
+                LaneOp::UnpackHigh => {
+                    move_lanes(false, w, w, Pick::Zip { start: lanes_in(w) }, none, code);
+                }
+                LaneOp::Magnitude => {
+                    move_lanes(true, w, w, Pick::From { start: 0 }, Then::Magnitude, code);
+                }
+                LaneOp::Extend => {
+                    move_lanes(true, w, twice(w), Pick::From { start: 0 }, none, code);
+                }
+                _ => both_words(w, Piece::Act { op, w }, code),
+            }
+        }
+        Whole::Spread { w } => move_lanes(false, w, w, Pick::Lowest, Then::Nothing, code),
+        Whole::Align { skip } => align(skip, code),
         _ => {}
+    }
+}
+
+fn can_do(it: Job) -> bool
+    ensures { result ≡ spec.is_found (spec.worked it) }
+{
+    match it {
+        Job::By { by } => can_work(by),
+        Job::Make { it: Piece::Act { op, w }, .. } => can_act(op, w),
+        Job::Make { it: Piece::One { .. }, .. } => true,
+    }
+}
+
+fn do_job(it: Job, code: &mut Vec<Inst>)
+    requires { IsTrue (spec.is_found (spec.worked it)) }
+    ensures { code.new ≡ code.old ++ spec.code_of (spec.worked it) }
+{
+    match it {
+        Job::By { by } => work(by, code),
+        Job::Make { w, it } => both_words(w, it, code),
     }
 }
 
@@ -544,18 +695,18 @@ fn take_four(from: Xm, code: &mut Vec<Inst>) -> bool
 }
 
 /// The operations on two vectors of 128 bits. Declines the ones that are not here.
-pub fn two(by: Whole, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> bool
+pub fn two(job: Job, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> bool
     requires { RealXm from }
     requires is_empty { code.old ≡ [] }
     requires is_low { target < 16 }
     ensures {
         IsTrue result
         → (before : Stands)
-        → spec.spelled_two (spec.works by) target first from before
+        → spec.spelled_two (spec.worked job) target first from before
           ≡ some (record { code = code.new; stance = before })
     }
 {
-    if !can_work(by) {
+    if !can_do(job) {
         return false;
     }
     if !take_two(from, code) {
@@ -563,24 +714,24 @@ pub fn two(by: Whole, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> 
     }
     code.push(Inst::Half { high: false, target: 16, from: first });
     code.push(Inst::Half { high: true, target: 19, from: first });
-    work(by, code);
+    do_job(job, code);
     pair(target, 24, 25, code);
     true
 }
 
 /// The same on each half of 256 bits.
-fn four(by: Whole, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> bool
+fn four(job: Job, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> bool
     requires { RealXm from }
     requires is_empty { code.old ≡ [] }
     requires is_low { (target < 16) × (first < 16) }
     ensures {
         IsTrue result
         → (before : Stands)
-        → spec.spelled_four (spec.works by) target first from before
+        → spec.spelled_four (spec.worked job) target first from before
           ≡ some (record { code = code.new; stance = before })
     }
 {
-    if !can_work(by) {
+    if !can_do(job) {
         return false;
     }
     if !take_four(from, code) {
@@ -588,15 +739,102 @@ fn four(by: Whole, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> boo
     }
     code.push(Inst::Half { high: false, target: 16, from: first });
     code.push(Inst::Half { high: true, target: 19, from: first });
-    work(by, code);
+    do_job(job, code);
     join(target, 24, 25, code);
     copy(true, 20, 26, code);
     copy(true, 23, 27, code);
     code.push(Inst::Half { high: false, target: 16, from: upper(first) });
     code.push(Inst::Half { high: true, target: 19, from: upper(first) });
-    work(by, code);
+    do_job(job, code);
     join(upper(target), 24, 25, code);
     true
+}
+
+pub fn shift_job(op: ShiftOp, w: Width, count: u8) -> Job
+    ensures { result ≡ spec.shift_job op w count }
+{
+    let signed = matches!(op, ShiftOp::Sar);
+    let (from, then) = (Pick::From { start: 0 }, Then::Shift { op, count });
+    Job::Make { w, it: Piece::One { signed, w, from, then } }
+}
+
+/// Lanes of the operand in x20 and x23, at a greater width.
+fn grow(signed: bool, w: Width, to: Width, target: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ spec.grows signed w to target }
+{
+    move_lanes(signed, w, to, Pick::From { start: 0 }, Then::Nothing, code);
+    join(target, 24, 25, code);
+    let start = lanes_in(to) + lanes_in(to);
+    move_lanes(signed, w, to, Pick::From { start }, Then::Nothing, code);
+    join(upper(target), 24, 25, code);
+}
+
+fn halves_of(from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ [ Word.Half false 20 from, Word.Half true 23 from ] }
+{
+    code.push(Inst::Half { high: false, target: 20, from });
+    code.push(Inst::Half { high: true, target: 23, from });
+}
+
+fn repeat(w: Width, target: u8, from: Lane, code: &mut Vec<Inst>)
+    requires { RealLane from }
+    requires is_low { target < 16 }
+    ensures { code.new ≡ code.old ++ (spec.takes_one w from ++ spec.fills_whole w target) }
+{
+    match from {
+        Lane::Xmm { xmm } => halves_of(vector(xmm), code),
+        Lane::Mem { mem } => {
+            load(w, 20, mem, code);
+            copy(true, 23, 31, code);
+        }
+    }
+    move_lanes(false, w, w, Pick::Lowest, Then::Nothing, code);
+    join(target, 24, 25, code);
+    join(upper(target), 24, 25, code);
+}
+
+/// The top bits of lanes go into x24 from above.
+fn each_sign(w: Width, count: u8, at: u8, code: &mut Vec<Inst>)
+    requires { at + count ≤ 16 }
+    ensures { code.new ≡ code.old ++ spec.each_sign w count at }
+{
+    if count == 0 {
+        return;
+    }
+    let from = if at < lanes_in(w) { 20 } else { 23 };
+    let (wide, size) = (true, bits(w));
+    let place = size * (at % lanes_in(w)) + (size - 1);
+    let op = FieldOp::Unsigned;
+    code.push(Inst::Field { wide, op, target: 17, from, first: place, last: place });
+    code.push(Inst::Joined { wide, target: 24, high: 17, low: 24, from: 1 });
+    each_sign(w, count - 1, at + 1, code);
+}
+
+pub fn take_signs_two(w: Width, target: u8, from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.takes_signs_two w target from }
+{
+    let count = lanes_in(w) + lanes_in(w);
+    halves_of(from, code);
+    each_sign(w, count, 0, code);
+    let (wide, op, first) = (true, FieldOp::Unsigned, 64 - count);
+    code.push(Inst::Field { wide, op, target, from: 24, first, last: 63 });
+}
+
+fn take_signs_four(w: Width, target: u8, from: u8, code: &mut Vec<Inst>)
+    requires { from < 16 }
+    ensures { code.new ≡ code.old ++ spec.takes_signs_four w target from }
+{
+    let count = lanes_in(w) + lanes_in(w);
+    halves_of(from, code);
+    code.push(Inst::Half { high: false, target: 26, from: upper(from) });
+    code.push(Inst::Half { high: true, target: 27, from: upper(from) });
+    each_sign(w, count, 0, code);
+    copy(true, 20, 26, code);
+    copy(true, 23, 27, code);
+    each_sign(w, count, 0, code);
+    let (wide, op, first) = (true, FieldOp::Unsigned, 64 - (count + count));
+    code.push(Inst::Field { wide, op, target, from: 24, first, last: 63 });
 }
 
 /// The operations on 256 bits. Declines the ones that are not here.
@@ -650,9 +888,51 @@ pub fn long(op: Long, before: Stance, code: &mut Vec<Inst>) -> Option<Stance>
             return Some(before);
         }
         Long::Vector { by, dst, first, src } => {
-            if !four(by, vector(dst), vector(first), src, code) {
+            if !four(Job::By { by }, vector(dst), vector(first), src, code) {
                 return None;
             }
+            return Some(before);
+        }
+        Long::Shift { op, w, dst, src, count } => {
+            let from = Xm::Xmm { xmm: src };
+            if !four(shift_job(op, w, count), vector(dst), vector(src), from, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Long::Pshufd { dst, src, order } => {
+            let (signed, w, from) = (false, Width::W32, Pick::Order { order });
+            let job = Job::Make { w, it: Piece::One { signed, w, from, then: Then::Nothing } };
+            let from = Xm::Xmm { xmm: src };
+            if !four(job, vector(dst), vector(src), from, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Long::Widen { signed, from, dst, src } => {
+            if is_wide(from) {
+                return None;
+            }
+            if !take_two(src, code) {
+                return None;
+            }
+            grow(signed, from, twice(from), vector(dst), code);
+            return Some(before);
+        }
+        Long::Grow { signed, from, to, dst, src } => {
+            if bits(from) >= bits(to) {
+                return None;
+            }
+            halves_of(vector(src), code);
+            grow(signed, from, to, vector(dst), code);
+            return Some(before);
+        }
+        Long::Broadcast { w, dst, src } => {
+            repeat(w, vector(dst), src, code);
+            return Some(before);
+        }
+        Long::Signs { w, dst, src } => {
+            take_signs_four(w, number(dst), vector(src), code);
             return Some(before);
         }
         _ => return None,

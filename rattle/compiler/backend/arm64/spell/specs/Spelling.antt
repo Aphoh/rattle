@@ -7,12 +7,12 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from Rattle.a64.types use
     CarryOp, FieldOp, Inst, LogicOp, OneOp, PartOp, SelectOp, SumOp, Test, TwoOp
-from Rattle.a64_spell.types use Piece, Stance
+from Rattle.a64_spell.types use Job, Pick, Piece, Stance, Then
 from Rattle.machine.types use Float, Scale, Size, Width
 from Rattle.x64.specs.Places use imm_val
 from Rattle.x64.types use
     AluOp, BitOp, BitsOp, Coding, Cond, Imm, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, ShiftOp,
-    ThreeOp, UnaryOp, WideOp, Xm, vector-LaneOp as LaneOp, vector-Long as Long,
+    ThreeOp, UnaryOp, WideOp, Xm, vector-Lane as Lane, vector-LaneOp as LaneOp, vector-Long as Long,
     vector-PackedOp as PackedOp, vector-Whole as Whole
 from RattleLemmas.Widths use of_ℤ, w64
 from native.Bool use eqb, leb, ltb
@@ -586,6 +586,12 @@ acts LaneOp.Sub _ = some (false, [ Inst.Sum true SumOp.Sub 17 17 21 0 ])
 acts LaneOp.Mul _ = some (false, [ Inst.Product true false 17 17 21 31 ])
 acts LaneOp.Eq _ = some (false, [ Inst.Sum true SumOp.Sub 17 17 21 0, Inst.One true OneOp.Clz 17 17,
       Inst.Field true FieldOp.Unsigned 17 17 6 63, Inst.Sum true SumOp.Sub 17 31 17 0 ])
+acts LaneOp.UnpackLow _ = none
+acts LaneOp.UnpackHigh _ = none
+acts LaneOp.Extend _ = none
+acts LaneOp.Magnitude _ = none
+acts LaneOp.AddClampedSigned _ = none
+acts LaneOp.SubClampedSigned _ = none
 acts _ Width.W64 = none
 acts LaneOp.Gt _ = some (true, [ Inst.Sum true SumOp.Sub 17 21 17 0, mask_of 17 17 ])
 acts LaneOp.MinSigned _ = some (true, lesser LogicOp.And)
@@ -597,7 +603,6 @@ acts LaneOp.SubClamped _ = some (false,
 acts LaneOp.AddClamped w = some (false, [ Inst.Sum true SumOp.Add 17 17 21 0,
       Inst.Field true FieldOp.Unsigned 21 17 (bits w) 63, Inst.Sum true SumOp.Sub 21 31 21 0,
       Inst.Logic true LogicOp.Orr 17 17 21 0 ])
-acts _ _ = none
 
 abbrev pub on_lanes : (signed : Bool) → Width → List Inst → List Inst
 on_lanes signed w code =
@@ -624,12 +629,78 @@ abbrev pub action : Option (Bool × List Inst) → List Inst
 action none = []
 action (some it) = it.1
 
+-- Where the two bits are that name the lane for a place.
+abbrev pub named_at : ℕ → ℕ
+named_at at = cond (eqb at 0) 1 (cond (eqb at 1) 4 (cond (eqb at 2) 16 64))
+
+-- Which lane goes to which place: whether it is one of the first operand, and its number.
+abbrev pub picked : Pick → ℕ → Bool × ℕ
+picked (Pick.From start) i = (false, (start + i) % 2 ^ 8)
+picked (Pick.Zip start) i = (eqb (i % 2) 0, (start + i / 2) % 2 ^ 8)
+picked Pick.Lowest _ = (false, 0)
+picked (Pick.Order order) i = (false, order / named_at i % 4)
+
+abbrev pub no_lane : List Inst
+no_lane = [ Inst.Logic true LogicOp.Orr 17 31 31 0 ]
+
+-- A shift of the lane in x17. Its count is not masked.
+abbrev pub shifts_lane : ShiftOp → (count : ℕ) → List Inst
+shifts_lane ShiftOp.Shl count = cond (eqb count 0) [] (
+    cond (ltb count 64) [ Inst.Field true FieldOp.Unsigned 17 17 (64 - count) (63 - count) ]
+      no_lane)
+shifts_lane ShiftOp.Shr count =
+    cond (ltb count 64) [ Inst.Field true FieldOp.Unsigned 17 17 count 63 ] no_lane
+shifts_lane ShiftOp.Sar count =
+    [ Inst.Field true FieldOp.Signed 17 17 (cond (ltb count 64) count 63) 63 ]
+shifts_lane ShiftOp.Rol _ = []
+
+-- What is done to one lane, in x17.
+abbrev pub done : Then → List Inst
+done Then.Nothing = []
+done Then.Magnitude =
+    [ mask_of 21 17, Inst.Logic true LogicOp.Eor 17 17 21 0, Inst.Sum true SumOp.Sub 17 17 21 0 ]
+done (Then.Shift op count) = shifts_lane op count
+
 -- What puts a lane of the result in x17.
 abbrev pub made : Piece → ℕ → List Inst
 made (Piece.Act op w) = lane_done (acts op w) w
+made (Piece.One signed w from then) =
+    λ i. takes_lane signed w 17 (cond (picked from i).0 16 20) (picked from i).1 ++ done then
 
 abbrev pub can_make : Piece → Bool
 can_make (Piece.Act op w) = is_found (acts op w)
+can_make _ = true
+
+abbrev pub makes : Width → Piece → Option (List Inst)
+makes w piece = some (both_words w (made piece))
+
+abbrev pub twice : Width → Width
+twice Width.W8 = Width.W16
+twice Width.W16 = Width.W32
+twice _ = Width.W64
+
+abbrev pub moves_lanes : LaneOp → Width → Option (List Inst)
+moves_lanes LaneOp.UnpackLow w = makes w (Piece.One false w (Pick.Zip 0) Then.Nothing)
+moves_lanes LaneOp.UnpackHigh w = makes w (Piece.One false w (Pick.Zip (lanes_in w)) Then.Nothing)
+moves_lanes LaneOp.Magnitude w = makes w (Piece.One true w (Pick.From 0) Then.Magnitude)
+moves_lanes LaneOp.Extend w =
+    cond (is_wide w) none (makes (twice w) (Piece.One true w (Pick.From 0) Then.Nothing))
+moves_lanes _ _ = none
+
+abbrev pub works_lanes : Option (Bool × List Inst) → LaneOp → Width → Option (List Inst)
+works_lanes (some it) _ w = some (on_lanes it.0 w it.1)
+works_lanes none op w = moves_lanes op w
+
+-- A word of the second operand, the first one, and then zeros.
+abbrev pub word_from : ℕ → ℕ
+word_from at = cond (eqb at 0) 20 (cond (eqb at 1) 23 (cond (eqb at 2) 16 (cond (eqb at 3) 19 31)))
+
+abbrev pub aligns : (skip : ℕ) → List Inst
+aligns skip =
+    let at = skip / 8 in
+    let shift = 8 * (skip % 8) in
+    [ Inst.Joined true 24 (word_from (at + 1)) (word_from at) shift,
+      Inst.Joined true 25 (word_from (at + 2)) (word_from (at + 1)) shift ]
 
 -- Each word by itself.
 abbrev pub on_words : LogicOp → (left right : ℕ) → List Inst
@@ -641,8 +712,14 @@ works (Whole.Packed PackedOp.Andps) = some (on_words LogicOp.And 16 20)
 works (Whole.Packed PackedOp.Orps) = some (on_words LogicOp.Orr 16 20)
 works (Whole.Packed PackedOp.Xorps) = some (on_words LogicOp.Eor 16 20)
 works (Whole.Packed PackedOp.Andnps) = some (on_words LogicOp.Bic 20 16)
-works (Whole.Lanes op w) = elim (acts op w) [ none ↦ none | some it ↦ some (on_lanes it.0 w it.1) ]
+works (Whole.Lanes op w) = works_lanes (acts op w) op w
+works (Whole.Spread w) = makes w (Piece.One false w Pick.Lowest Then.Nothing)
+works (Whole.Align skip) = some (aligns skip)
 works _ = none
+
+abbrev pub worked : Job → Option (List Inst)
+worked (Job.By by) = works by
+worked (Job.Make w it) = cond (can_make it) (makes w it) none
 
 -- The words of the second operand.
 abbrev pub takes_two : Xm → Option (List Inst)
@@ -698,6 +775,72 @@ spelled_four (some code) d x from before = elim (takes_four from) [
   | some it ↦ quiet before (it ++ on_whole code d x)
 ]
 
+-- ## Two vectors for the result
+
+abbrev pub two_halves : (low high : List Inst) (d : ℕ) → List Inst
+two_halves low high d = low ++ (joins d 24 25 ++ (high ++ joins (upper d) 24 25))
+
+abbrev pub grown_from : (signed : Bool) (from to : Width) (start : ℕ) → List Inst
+grown_from signed from to start =
+    both_words to (made (Piece.One signed from (Pick.From start) Then.Nothing))
+
+-- Lanes of the operand in x20 and x23, at a greater width.
+abbrev pub grows : (signed : Bool) (from to : Width) (d : ℕ) → List Inst
+grows signed from to d =
+    two_halves (grown_from signed from to 0) (grown_from signed from to (lanes_in to + lanes_in to))
+      d
+
+-- One lane, to x20 and x23.
+abbrev pub takes_one : Width → Lane → List Inst
+takes_one _ (Lane.Xmm x) = [ Inst.Half false 20 x.n, Inst.Half true 23 x.n ]
+takes_one w (Lane.Mem place) = loads w 20 place ++ copies true 23 31
+
+abbrev pub fills_whole : Width → (d : ℕ) → List Inst
+fills_whole w d =
+    both_words w (made (Piece.One false w Pick.Lowest Then.Nothing))
+    ++ (joins d 24 25 ++ joins (upper d) 24 25)
+
+-- ## The top bits of lanes
+
+-- Each goes into x24 from above.
+abbrev pub each_sign : Width → (count at : ℕ) → List Inst
+each_sign w zero at = []
+each_sign w (suc count) at =
+    let place = bits w * (at % lanes_in w) + (bits w - 1) in
+    Inst.Field true FieldOp.Unsigned 17 (word_with w 20 at) place place
+    ∷ Inst.Joined true 24 17 24 1
+    ∷ each_sign w count (at + 1)
+
+abbrev pub takes_signs_two : Width → (d x : ℕ) → List Inst
+takes_signs_two w d x =
+    let count = lanes_in w + lanes_in w in
+    Inst.Half false 20 x
+    ∷ Inst.Half true 23 x
+    ∷ (each_sign w count 0 ++ [ Inst.Field true FieldOp.Unsigned d 24 (64 - count) 63 ])
+
+abbrev pub takes_signs_four : Width → (d x : ℕ) → List Inst
+takes_signs_four w d x =
+    let count = lanes_in w + lanes_in w in
+    Inst.Half false 20 x
+    ∷ Inst.Half true 23 x
+    ∷ Inst.Half false 26 (upper x)
+    ∷ Inst.Half true 27 (upper x)
+    ∷ (each_sign w count 0
+        ++ (copies true 20 26
+            ++ (copies true 23 27
+                ++ (each_sign w count 0
+                    ++ [ Inst.Field true FieldOp.Unsigned d 24 (64 - (count + count)) 63 ]))))
+
+abbrev pub is_sar : ShiftOp → Bool
+is_sar ShiftOp.Sar = true
+is_sar _ = false
+
+abbrev pub shift_job : ShiftOp → Width → (count : ℕ) → Job
+shift_job op w count = Job.Make w (Piece.One (is_sar op) w (Pick.From 0) (Then.Shift op count))
+
+abbrev pub order_job : (order : ℕ) → Job
+order_job order = Job.Make Width.W32 (Piece.One false Width.W32 (Pick.Order order) Then.Nothing)
+
 abbrev pub spelled_long : Long → Stance → Option Spelled
 spelled_long (Long.Load d place) before = loads_whole d.n place before
 spelled_long (Long.Store place x) before = stores_whole x.n place before
@@ -714,6 +857,19 @@ spelled_long (Long.Vpermq d x order) before = quiet before (
     ++ scatters d.n (word_in (order % 4)) (word_in (order / 4 % 4)) (word_in (order / 16 % 4))
         (word_in (order / 64 % 4)))
 spelled_long (Long.Vector by d x from) before = spelled_four (works by) d.n x.n from before
+spelled_long (Long.Shift op w d x count) before =
+    spelled_four (worked (shift_job op w count)) d.n x.n (Xm.Xmm x) before
+spelled_long (Long.Pshufd d x order) before =
+    spelled_four (worked (order_job order)) d.n x.n (Xm.Xmm x) before
+spelled_long (Long.Widen signed w d from) before = cond (is_wide w) none (elim (takes_two from) [
+  | none ↦ none
+  | some it ↦ quiet before (it ++ grows signed w (twice w) d.n)
+])
+spelled_long (Long.Grow signed w to d x) before =
+    cond (ltb (bits w) (bits to))
+      (quiet before (Inst.Half false 20 x.n ∷ Inst.Half true 23 x.n ∷ grows signed w to d.n)) none
+spelled_long (Long.Broadcast w d from) before = quiet before (takes_one w from ++ fills_whole w d.n)
+spelled_long (Long.Signs w d x) before = quiet before (takes_signs_four w d.n x.n)
 spelled_long _ _ = none
 
 -- Whether the result is a vector. Only under VEX does such an operation reach the high halves.
@@ -869,6 +1025,11 @@ spelled (Op.FloatStore t place x) _ before =
     quiet before
       (it.code ++ [ Inst.Half false 16 x.n, Inst.Store (float_width t) 16 it.base it.count ])
 spelled (Op.Vector by d x from) _ before = spelled_two (works by) d.n x.n from before
+spelled (Op.ShiftLanes op w d x count) _ before =
+    spelled_two (worked (shift_job op w count)) d.n x.n (Xm.Xmm x) before
+spelled (Op.Pshufd d x order) _ before =
+    spelled_two (worked (order_job order)) d.n x.n (Xm.Xmm x) before
+spelled (Op.Signs w d x) _ before = quiet before (takes_signs_two w d.n x.n)
 spelled (Op.Long long) _ before = spelled_long long before
 spelled (Op.Bits BitsOp.Lzcnt s d from) wanted _ =
     let w = of_size s in
@@ -889,12 +1050,31 @@ spelled (Op.Bit op s d at) _ _ =
     quiet Stance.Taken (tests_bit wide d.n at.n ++ by_bit op wide d.n at.n)
 spelled _ _ _ = none
 
-pub lanes_done : (it : Option (Bool × List Inst)) (w : Width)
+pub lanes_done : (it : Option (Bool × List Inst)) (op : LaneOp) (w : Width)
     → is_found it ≡ true
-    → both_words w (lane_done it w)
-      ≡ code_of (elim it [ none ↦ none | some it ↦ some (on_lanes it.0 w it.1) ])
-lanes_done (some _) _ _ = refl
-lanes_done none _ never = absurd (cc only never)
+    → both_words w (lane_done it w) ≡ code_of (works_lanes it op w)
+lanes_done (some _) _ _ _ = refl
+lanes_done none _ _ never = absurd (cc only never)
+
+pub each_sign_next : (w : Width) (count at : ℕ)
+    → 0 < count
+    → each_sign w count at
+      ≡ Inst.Field true FieldOp.Unsigned 17
+          (word_with w 20 at)
+          (bits w * (at % lanes_in w) + (bits w - 1))
+          (bits w * (at % lanes_in w) + (bits w - 1))
+        ∷ Inst.Joined true 24 17 24 1
+        ∷ each_sign w (count - 1) (at + 1)
+each_sign_next w (suc count) at _ =
+    let less : count ≡ suc count - 1 = omega in
+    let place = bits w * (at % lanes_in w) + (bits w - 1) in
+    ap
+      (λ n.
+        Inst.Field true FieldOp.Unsigned 17 (word_with w 20 at) place place
+        ∷ Inst.Joined true 24 17 24 1
+        ∷ each_sign w n (at + 1))
+      less
+each_sign_next w zero at never = absurd (omega only never)
 
 -- One more lane, by its number.
 pub each_lane_next : (w : Width) (piece : ℕ → List Inst) (target count at : ℕ)
