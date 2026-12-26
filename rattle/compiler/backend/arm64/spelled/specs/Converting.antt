@@ -1,0 +1,1074 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations of x86-64 that fuse, convert and compare floats.
+
+use AArch64.Eval.{narrow as narrow_bits}
+use AArch64.Ops.{ConditionHolds, PState, PState-ofBits4, SBFM, UBFM, W64, evalBitfield}
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.a64.specs.Rows use Fits
+from Rattle.a64.types use FieldOp, FloatAlone, Inst, LogicOp, SumOp, Test
+from Rattle.a64_spell.specs.Spelling use
+    any_nan, bits as width_bits, carries_nan, changes_precision, constant, copies, fetched_in,
+    fetches, finds_nan, from_integer, fuses, infinity, is_double, joins, keeps_nan, lands,
+    nan_constants, of_size, orders, other_float, pairs, puts_float, quiet_bit, selects_nan,
+    settled_in, takes_float, to_integer, upper
+from Rattle.a64_spell.types use Stance
+from Rattle.a64_spelled.specs.Arithmetic use Spells, fetched-lt
+from Rattle.a64_spelled.specs.Assembling use taken_is
+from Rattle.a64_spelled.specs.Conditions use test_is
+from Rattle.a64_spelled.specs.Constants use constant_is
+from Rattle.a64_spelled.specs.Conversions use
+    across_is, carried_fraction, carried_is, carried_nan, carried_nan-lt, carried_sign,
+    converted_given, fused_given, integer_given, limit_is, ordered_is, shorter_is, signed_32,
+    signed_64, to_64, whole_field
+from Rattle.a64_spelled.specs.Fields use extends_64_32
+from Rattle.a64_spelled.specs.Floating use
+    Loose, Now, Ready, finds_are, float_taken, is_firm, keeps_are, loose_first, loose_high,
+    loose_kept, loose_put, loose_vec, puts_are, ready_is, replaced, scalar_is, selects_are,
+    settled_in_is, word_digits
+from Rattle.a64_spelled.specs.Floats use Given, digits, float_of, infinity-lt, quiet_bit-lt
+from Rattle.a64_spelled.specs.Moving use arrives, copy_is, into
+from Rattle.a64_spelled.specs.Operands use Grants, Shown, fetches_are, shown_after
+from Rattle.a64_spelled.specs.Operations use Final, three, two
+from Rattle.a64_spelled.specs.Rules use
+    Put, field_step, logic_step, num, num-lt, put_writes, select_step, sum_step
+from Rattle.a64_spelled.specs.Steady use
+    Keeps, Ordered, and_then, at_first, is_there, then_free, then_none, then_target
+from Rattle.a64_spelled.specs.Values use low, narrow_is
+from Rattle.a64_spelled.specs.Vectors use
+    PutVector, half_of, half_shown, half_step, is_real, joins_step, put_gives_vector, twice_step,
+    word-lt
+from Rattle.a64_spelled.specs.Wp use Wp, ends, implies
+from Rattle.a64_steps.specs.Machine use A64, compared, format, rd
+from Rattle.a64_steps.specs.Shapes use code_of
+from Rattle.machine.specs.Sizes use format as format_of, size, width
+from Rattle.machine.types use Float as FloatTy, Reg, Size as Whole, Vreg
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.Floats use compare_flags, fused, of_int, to_format, to_int
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.Places use rm, xm
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Valid use RealRm, RealXm
+from Rattle.x64.types use Cond, Op-Type as Op, Rm, Xm
+from Rattle.x64_theory.specs.Lemmas.Alu use taken
+from Rattle.x64_theory.specs.Lemmas.Floats use
+    fused-lt, fused_is, of_int-lt, of_int_is, on_three, to_format-lt, to_format_is, to_int_is
+from RattleIeee.Arithmetic use mul_add
+from RattleIeee.Bits use nan_bits, of_bits, to_bits
+from RattleIeee.Convert use of_int as float_of_int, rounded
+from RattleIeee.Float use Float, binary32, binary64, is_nan
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleLemmas.Floats use convert, convert_nan, from_int, other_format, quieted
+from RattleLemmas.Instructions use gives, perform, read, to_gpr, to_vec, vec, write_all
+from RattleLemmas.Processor use IsWellFormed, set_flags, set_gpr, set_vec
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleLemmas.Widths use bits, to_ℤ, w32, w64, width_of
+from RattleLemmas.Words use low_part, replace_low, sign_extend, truncate, wrapping_sub
+from RattleLists.Cases use same_some
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is
+from RattleX86Floats.Results use result_bits, truncate_value, unless_nan
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{◌#◌}
+use X86.Std.BitVec
+from native.Bits use two-pow-pos
+from native.Bool use eqb, ltb
+from native.Nat use mul-le-mul_left
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The instructions
+
+mod _ (readable writable : ℕ → Bool) {rest : List Inst} {Then : A64 → Type 0} {s : A64} where
+  abbrev After : A64 → Type 0
+  After = Wp readable writable rest Then
+
+  fused_step : (double : Bool) (t l r sum a b c : ℕ)
+      → Fits (Inst.Fused double t l r sum)
+      → Bits.toNat (s.v l) ≡ a
+      → Bits.toNat (s.v r) ≡ b
+      → Bits.toNat (s.v sum) ≡ c
+      → ((u : A64) (n : ℕ)
+          → PutVector t n s u
+          → Given
+              (format double)
+              n
+              (mul_add (format double) (float_of double a) (float_of double b) (float_of double c))
+          → After u)
+      → Wp readable writable (Inst.Fused double t l r sum ∷ rest) Then s
+  unfolding Wp
+  fused_step double t l r sum a b c fits is_a is_b is_c after = (fits, tt,
+      λ pc.
+        after _ _ (put_gives_vector t _ _ s refl)
+          (rw (← is_a, ← is_b, ← is_c) (fused_given double (s.v sum) (s.v l) (s.v r))))
+
+  of_int_step : (double : Bool) (t from a : ℕ)
+      → Fits (Inst.OfInt double t from)
+      → num s from ≡ a
+      → ((u : A64)
+          → PutVector t
+              (to_bits (format double) (float_of_int (format double) (from_bits i64 a)))
+              s u
+          → After u)
+      → Wp readable writable (Inst.OfInt double t from ∷ rest) Then s
+  unfolding Wp
+  of_int_step double t from a fits is_a after = (fits, tt,
+      λ pc. after _ (
+        put_gives_vector t _ _ s (
+          integer_given double (s.r from)
+          ∙ ap (λ n. to_bits (format double) (float_of_int (format double) (from_bits i64 n)))
+              is_a)))
+
+  across_step : (double : Bool) (t from a : ℕ)
+      → Fits (Inst.FloatOne (not double) FloatAlone.Across t from)
+      → Bits.toNat (s.v from) ≡ a
+      → ((u : A64) (n : ℕ)
+          → PutVector t n s u
+          → Given (format double) n (rounded (format double) (float_of (not double) a))
+          → After u)
+      → Wp readable writable (Inst.FloatOne (not double) FloatAlone.Across t from ∷ rest) Then s
+  unfolding Wp
+  across_step double t from a fits is_a after = (fits, tt,
+      λ pc.
+        after _ _ (put_gives_vector t _ _ s refl) (rw (← is_a) (converted_given double (s.v from))))
+
+  to_int_step : (double : Bool) (t from : ℕ)
+      → Fits (Inst.ToInt double t from)
+      → ((u : A64) → Put t (to_64 double (s.v from)) s u → After u)
+      → Wp readable writable (Inst.ToInt double t from ∷ rest) Then s
+  unfolding Wp
+  to_int_step double t from fits after =
+      (fits, tt, λ pc. after _ (put_writes true t _ _ s refl (word-lt _)))
+
+  -- Both comparisons.
+  orders_step : (double : Bool) (l r : ℕ)
+      → Fits (Inst.Compare double false l r)
+      → ((u : A64)
+          → u.v ≡ s.v
+          → ((n : ℕ) → num u n ≡ num s n)
+          → u.mem ≡ s.mem
+          → Ordered u.p (
+              compare_flags
+                (format double)
+                (Bits.toNat (s.v l) % 2 ^ digits double)
+                (Bits.toNat (s.v r) % 2 ^ digits double))
+          → After u)
+      → Wp readable writable
+          (Inst.Compare double false l r ∷ Inst.Compare double true l r ∷ rest)
+          Then s
+  unfolding Wp
+  orders_step double l r fits after = (fits, tt,
+      λ pc. (fits, tt, λ also. after _ refl (λ n. refl) refl (ordered_is double (s.v l) (s.v r))))
+
+-- ## A vector register that is free for a moment
+
+shown_again : {core : Core} {s t : A64} (k : ℕ)
+    → Shown core s
+    → ((n : ℕ) → is_real n ≡ true → num t n ≡ num s n)
+    → ((n : ℕ) → n ≢ k → t.v n ≡ s.v n)
+    → Bits.toNat (t.v k) ≡ Bits.toNat (s.v k)
+    → t.mem ≡ s.mem
+    → Shown core t
+shown_again {s = s} {t = t} k shown regs others back same = record {
+  gpr = λ n low. regs n (grind_qf only low) ∙ shown.gpr n low;
+  zero = regs 31 refl ∙ shown.zero;
+  vec = λ n low. each n ∙ shown.vec n low;
+  high = λ n low. each (upper n) ∙ shown.high n low;
+  mem = same ∙ shown.mem;
+}
+  where
+    each : (n : ℕ) → Bits.toNat (t.v n) ≡ Bits.toNat (s.v n)
+    each n =
+        by_equality n k (λ is. subst (λ m. Bits.toNat (t.v m) ≡ Bits.toNat (s.v m)) (sym is) back)
+          λ differs. ap Bits.toNat (others n differs)
+
+-- Nothing of x86-64 changes.
+stays : {core : Core} {s t : A64} {target : ℕ}
+    → Shown core s
+    → Keeps is_firm target s t
+    → 15 < target
+    → target ≢ 31
+    → Shown core t
+stays shown kept high other =
+    shown_after shown kept (λ n small. grind_qf only small) refl high other
+
+halves : (a : ℕ) → a % 2 ^ 64 + 2 ^ 64 * (a / 2 ^ 64) ≡ a
+halves a = omega
+
+digits-lt : (double : Bool) (a : ℕ) → a % 2 ^ digits double < 2 ^ digits double
+digits-lt true a = omega
+digits-lt false a = omega
+
+word_cut : (double : Bool) (n : ℕ) → n < 2 ^ digits double → n % 2 ^ 64 ≡ n
+word_cut true n small = omega only small
+word_cut false n small = omega only small
+
+given-lt : (double : Bool) {n : ℕ} {x : Float} → Given (format double) n x → n < 2 ^ digits double
+given-lt true given = omega only given.small
+given-lt false given = omega only given.small
+
+-- Both halves have the float.
+doubled : (double : Bool) (r : ℕ) → (r + 2 ^ 64 * r) % 2 ^ digits double ≡ r % 2 ^ digits double
+doubled true r = omega
+doubled false r = omega
+
+either :
+    (b : Bool) (m n : ℕ) → m < 2 ^ 64 → n < 2 ^ 64 → cond b (low true m) (low true n) ≡ cond b m n
+either true m n p q = omega only p
+either false m n p q = omega only q
+
+no_difference : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → eqb (wrapping_sub w64 a b) 0 ≡ eqb a b
+no_difference a b p q = grind_qf only (p, q)
+
+-- ## The NaN of the other precision
+
+abbrev is_calm : ℕ → Bool
+is_calm n = not (eqb n 17 || eqb n 22)
+
+loose_calm : {d : ℕ} {s t u : A64} → Loose d s t → Keeps is_calm 23 t u → Loose d s u
+loose_calm loose kept = record {
+  regs = λ n is. kept.others n (grind_qf only is) (grind_qf only is) ∙ loose.regs n is;
+  vec = λ n other also. ap (λ (r : ℕ → Bits 128). r n) kept.vec ∙ loose.vec n other also;
+  mem = kept.mem ∙ loose.mem;
+}
+
+mod _ (readable writable : ℕ → Bool) where
+  carries_are : (double : Bool) (r : ℕ) {s : A64}
+      → num s 20 ≡ r
+      → Wp readable writable
+          (carries_nan double)
+          (λ t.
+            Keeps is_calm 23 s t
+            × (t.p ≡ s.p)
+            × (num t 23
+                ≡ quieted
+                    (format double)
+                    (convert_nan (format double) (r % 2 ^ digits (not double)))))
+          s
+  carries_are double r {s} is_r =
+      let b = r % 2 ^ digits (not double) in
+      let i = infinity double in
+      let m = carried_fraction double b in
+      let n = carried_sign double b in
+      let by = cond double 29 0 in
+      let far = cond double 63 31 in
+      let all-lt = small double b in
+      and_then (constant 22 i) (constant_is readable writable 22 i omega (omega only all-lt))
+        λ s1 (p1, q1).
+          field_step readable writable true FieldOp.Unsigned 23 20 (cond double 0 29)
+            (cond double 22 51) m (omega, omega, within double, also double)
+            (fraction double (rd true 23 s1) (rd true 20 s1)
+              (narrow_is true (s1.r 20) ∙ word (num-lt s1 20) ∙ p1.others 20 omega ∙ is_r))
+            (fraction-lt double b)
+            λ s2 p2 q2.
+              sum_step readable writable true SumOp.Add 23 22 23 by i (m * 2 ^ by)
+                (omega, omega, omega, by-lt double)
+                (rw (p2.others 22 omega ∙ is_there p1 omega) (omega only all-lt))
+                (rw (is_there p2 omega) (moved m by (omega only all-lt)))
+                λ s3 _ p3 q3 _.
+                  field_step readable writable true FieldOp.Unsigned 17 20 (cond double 31 63)
+                    (cond double 31 63) n (omega, omega, sign_at double, sign_at double)
+                    (sign double (rd true 17 s3) (rd true 20 s3) (
+                      narrow_is true (s3.r 20)
+                      ∙ word (num-lt s3 20)
+                      ∙ p3.others 20 omega
+                      ∙ p2.others 20 omega
+                      ∙ p1.others 20 omega
+                      ∙ is_r))
+                    (sign-lt double b)
+                    λ s4 p4 q4.
+                      sum_step readable writable true SumOp.Add 23 23 17 far (i + m * 2 ^ by)
+                        (n * 2 ^ far) (omega, omega, omega, far-lt double)
+                        (rw (p4.others 23 omega ∙ is_there p3 omega) (omega only all-lt))
+                        (rw (is_there p4 omega) (moved n far (omega only all-lt)))
+                        λ s5 _ p5 q5 _.
+                          and_then (constant 22 (quiet_bit double))
+                            (constant_is readable writable 22 (quiet_bit double) omega
+                              (word_digits double (quiet_bit-lt double)))
+                            λ s6 (p6, q6).
+                              logic_step readable writable true LogicOp.Orr 23 23 22
+                                (carried_nan double b) (quiet_bit double)
+                                (omega, omega, omega, omega) tt
+                                (rw (p6.others 23 omega ∙ is_there p5 omega) (omega only all-lt))
+                                (rw (is_there p6 omega)
+                                  (word (word_digits double (quiet_bit-lt double))))
+                                λ s7 _ p7 q7 _.
+                                  ends readable writable
+                                    (then_target
+                                        (then_free
+                                          (then_target
+                                            (then_free
+                                              (then_target
+                                                (then_target (then_free at_first p1 refl) p2) p3)
+                                              p4 refl)
+                                            p5)
+                                          p6 refl)
+                                        p7,
+                                      q7 ∙ q6 ∙ q5 ∙ q4 ∙ q3 ∙ q2 ∙ q1,
+                                      is_there p7 omega
+                                        ∙ carried_is double b (digits-lt (not double) r))
+    where
+      word : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+      word few = omega only few
+
+      small : (double : Bool) (b : ℕ) → carried_nan double b < 2 ^ 64
+      small double b = word_digits double (carried_nan-lt double b)
+
+      moved : (m by : ℕ) → m * 2 ^ by < 2 ^ 64 → low true (low true m * 2 ^ by) ≡ m * 2 ^ by
+      moved m by few =
+          let less : m < 2 ^ 64 = omega only (few, mul-le-mul_left m (two-pow-pos by)) in
+          rw (word less) (word few)
+
+      within : (double : Bool) → cond double 0 29 < 64
+      within true = omega
+      within false = omega
+
+      also : (double : Bool) → cond double 22 51 < 64
+      also true = omega
+      also false = omega
+
+      sign_at : (double : Bool) → cond double 31 63 < 64
+      sign_at true = omega
+      sign_at false = omega
+
+      by-lt : (double : Bool) → cond double 29 0 < 64
+      by-lt true = omega
+      by-lt false = omega
+
+      far-lt : (double : Bool) → cond double 63 31 < 64
+      far-lt true = omega
+      far-lt false = omega
+
+      fraction-lt : (double : Bool) (b : ℕ) → carried_fraction double b < 2 ^ 64
+      fraction-lt true b = omega
+      fraction-lt false b = omega
+
+      sign-lt : (double : Bool) (b : ℕ) → carried_sign double b < 2 ^ 64
+      sign-lt true b = omega
+      sign-lt false b = omega
+
+      fraction : (double : Bool) (old x : Bits 64)
+          → Bits.toNat x ≡ r
+          → Bits.toNat (evalBitfield W64 UBFM old x (cond double 0 29) (cond double 22 51))
+            ≡ carried_fraction double (r % 2 ^ digits (not double))
+      fraction true old x is = taken_is old x 0 23 omega omega ∙ rw is omega
+      fraction false old x is = taken_is old x 29 23 omega omega ∙ rw is omega
+
+      sign : (double : Bool) (old x : Bits 64)
+          → Bits.toNat x ≡ r
+          → Bits.toNat (evalBitfield W64 UBFM old x (cond double 31 63) (cond double 31 63))
+            ≡ carried_sign double (r % 2 ^ digits (not double))
+      sign true old x is = taken_is old x 31 1 omega omega ∙ rw is omega
+      sign false old x is = taken_is old x 63 1 omega omega ∙ rw is omega
+
+  -- The integer of 64 bits goes to its register.
+  lands_are : (x : Whole) (d v : ℕ) (a : Float) {core after : Core} {s : A64}
+      → d < 16
+      → Shown core s
+      → num s 24 ≡ truncate_value w64 a
+      → truncate_value (size x) a ≡ v
+      → set_gpr (set_flags core core.flags) d v ≡ after
+      → Wp readable writable (lands x d) (Final after Stance.Unknown) s
+  unfolding holds
+  lands_are Whole.S64 d v a {s = s} d_low shown is_n is_v is =
+      implies readable writable (copies true d 24) s
+        (λ u (put, _).
+          arrives {s = u} d v Stance.Unknown shown d_low
+            (subst (λ n. Put d n s u) (is_n ∙ is_v) put) refl tt is)
+        (copy_is readable writable Stance.Unknown Whole.S64 d 24 (omega only d_low) omega
+          shown.zero)
+    where
+      word : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+      word few = omega only few
+  lands_are Whole.S32 d v a {core} {s = s} d_low shown is_n is_v is =
+      let n = truncate_value w64 a in
+      let n-lt : n < 2 ^ 64 = subst (λ k. k < 2 ^ 64) is_n (num-lt s 24) in
+      let m = sign_extend w32 w64 (n % 2 ^ 32) in
+      let m-lt : m < 2 ^ 64 = grind_qf in
+      field_step readable writable true FieldOp.Signed 21 24 0 31 m (omega, omega, omega, omega)
+        (extends_64_32 (rd true 21 s) (rd true 24 s)
+          ∙ rw (narrow_is true (s.r 24), is_n, word n-lt) refl)
+        m-lt
+        λ s1 p1 _.
+          and_then (constant 17 (2 ^ 31)) (constant_is readable writable 17 (2 ^ 31) omega omega)
+            λ s2 (p2, _).
+              sum_step readable writable true SumOp.Subs 31 21 24 0 m n (omega, omega, omega, omega)
+                (rw (p2.others 21 omega ∙ is_there p1 omega) (word m-lt))
+                (rw (p2.others 24 omega ∙ p1.others 24 omega ∙ is_n) (omega only n-lt))
+                λ s3 f3 p3 same3 known3.
+                  let zero_there : num s2 31 ≡ 0 =
+                    p2.others 31 omega ∙ p1.others 31 omega ∙ shown.zero in
+                  select_step readable writable false Test.Equal d 24 17 (eqb m n)
+                    (omega only d_low, omega, omega)
+                    (rw same3 (
+                        test_is f3 Stance.Taken Cond.E (taken w64 m n n)
+                          {t = eqb (wrapping_sub w64 m n) 0} known3 refl refl)
+                      ∙ no_difference m n m-lt n-lt)
+                    λ s4 p4 _. ends readable writable (
+                      arrives {s = s4} d v Stance.Unknown
+                        (shown_after
+                          (shown_after
+                            (shown_after shown (then_target {keep = is_real} at_first p1)
+                              (λ k small. grind_qf only small) refl omega omega)
+                            (then_target {keep = is_real} at_first p2)
+                            (λ k small. grind_qf only small) refl omega omega)
+                          (then_none {keep = is_real} {target = 21} at_first p3 zero_there)
+                          (λ k small. grind_qf only small) refl omega omega)
+                        d_low
+                        (subst (λ k. Put d k s3 s4)
+                          (rw (p3.others 24 omega ∙ p2.others 24 omega ∙ p1.others 24 omega ∙ is_n,
+                                p3.others 17 omega ∙ is_there p2 omega)
+                              refl
+                            ∙ shorter_is a
+                            ∙ is_v)
+                          p4)
+                        refl tt is)
+    where
+      word : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+      word few = omega only few
+
+mod _ (readable writable : ℕ → Bool) (before : Stance) where
+  -- ## The fused product
+
+  pub fma_is : (t : FloatTy) (d x : Vreg) (p : Xm)
+      → d.n < 16
+      → x.n < 16
+      → RealXm p
+      → Spells readable writable (Op.Fma t d x p) before (record {
+        code = takes_float t p ++ fuses (is_double t) d.n x.n;
+        stance = Stance.Unknown;
+      })
+  unfolding meaning on_three
+  fma_is t d x p low x_low real s core after shown grants formed known did =
+      let double = is_double t in
+      let f = format double in
+      let k = digits double in
+      let w = width_of (format_of t) in
+      let a = core.vec x.n in
+      let c = core.vec d.n in
+      let k3 : ℕ → ℕ → ℕ → ℕ = λ i j m.
+        replace_low w i (fused (format_of t) (truncate w j) (truncate w m) (truncate w i)) in
+      let it =
+        three (vec d.n) (vec x.n) (xm (format_of t) p) [ to_vec d.n ]
+          (λ i j m g. gives (k3 i j m) g) did in
+      let b = it.z in
+      let is : set_vec (set_flags core core.flags) d.n (k3 c a b) ≡ after =
+        ap (λ i. set_vec (set_flags core core.flags) d.n (k3 i a b)) (same_some it.had)
+        ∙ ap (λ j. set_vec (set_flags core core.flags) d.n (k3 it.x j b)) (same_some it.also)
+        ∙ same_some (
+            subst
+              (λ (o : List ℕ × Flags).
+                write_all core.gpr [ to_vec d.n ] o.0 (set_flags core o.1) ≡ some after)
+              (sym (same_some it.gave)) it.wrote) in
+      and_then (takes_float t p)
+        (float_taken readable writable t p b shown grants formed real it.last)
+        λ s1 taken.
+          half_shown readable writable false 16 d.n taken.shown omega omega low λ s2 shown2 p2 _.
+            half_shown readable writable true 19 d.n shown2 omega omega low λ s3 shown3 p3 _.
+              half_shown readable writable false 23 x.n shown3 omega omega x_low λ s4 shown4 p4 _.
+                let r = num s4 20 in
+                let q = r + 2 ^ 64 * r in
+                let has : r % 2 ^ k ≡ b % 2 ^ k =
+                  ap (λ n. n % 2 ^ k) (p4.others 20 omega ∙ p3.others 20 omega ∙ p2.others 20 omega)
+                  ∙ taken.has in
+                twice_step readable writable (upper d.n) 20 r (omega only low, omega) refl
+                  λ s5 p5 _.
+                    fused_step readable writable double d.n x.n (upper d.n) d.n a q c
+                      (omega only low, omega only x_low, omega only low, omega only low)
+                      (ap Bits.toNat (p5.others x.n (omega only x_low)) ∙ shown4.vec x.n x_low)
+                      p5.is (ap Bits.toNat (p5.others d.n (omega only low)) ∙ shown4.vec d.n low)
+                      λ s6 n p6 given.
+                        let regs : (m : ℕ) → num s6 m ≡ num s4 m = λ m. p6.regs m ∙ p5.regs m in
+                        and_then (settled_in double d.n)
+                          (settled_in_is readable writable double d.n n _ (omega only low)
+                            (regs 31 ∙ shown4.zero) p6.is given)
+                          λ s7 n7.
+                            and_then (keeps_nan double 24 16)
+                              (keeps_are readable writable double 24 16 (c % 2 ^ 64) _ omega refl
+                                omega refl n7.ready n7.is
+                                (n7.kept.others 16 omega refl
+                                  ∙ regs 16
+                                  ∙ p4.others 16 omega
+                                  ∙ p3.others 16 omega
+                                  ∙ is_there p2 omega))
+                              λ s8 n8.
+                                and_then (keeps_nan double 24 20)
+                                  (keeps_are readable writable double 24 20 r _ omega refl omega
+                                    refl n8.ready n8.is
+                                    (n8.kept.others 20 omega refl
+                                      ∙ n7.kept.others 20 omega refl
+                                      ∙ regs 20))
+                                  λ s9 n9.
+                                    and_then (keeps_nan double 24 23)
+                                      (keeps_are readable writable double 24 23 (a % 2 ^ 64) _ omega
+                                        refl omega refl n9.ready n9.is
+                                        (n9.kept.others 23 omega refl
+                                          ∙ n8.kept.others 23 omega refl
+                                          ∙ n7.kept.others 23 omega refl
+                                          ∙ regs 23
+                                          ∙ is_there p4 omega))
+                                      λ s10 n10.
+                                        let same : (m : ℕ)
+                                            → m ≢ 24
+                                            → is_firm m ≡ true
+                                            → num s10 m ≡ num s4 m =
+                                          λ m differs firm.
+                                            n10.kept.others m differs firm
+                                            ∙ n9.kept.others m differs firm
+                                            ∙ n8.kept.others m differs firm
+                                            ∙ n7.kept.others m differs firm
+                                            ∙ regs m in
+                                        puts_are readable writable double d.n (c % 2 ^ 64)
+                                          (c / 2 ^ 64) _ (k3 c a b) {s = s4} shown4
+                                          (loose_kept
+                                            (loose_kept
+                                              (loose_kept
+                                                (loose_kept
+                                                  (loose_vec (loose_high loose_first p5) p6) n7.kept
+                                                  refl)
+                                                n8.kept refl)
+                                              n9.kept refl)
+                                            n10.kept refl)
+                                          low
+                                          (same 16 omega refl
+                                            ∙ p4.others 16 omega
+                                            ∙ p3.others 16 omega
+                                            ∙ is_there p2 omega)
+                                          (same 19 omega refl
+                                            ∙ p4.others 19 omega
+                                            ∙ is_there p3 omega)
+                                          (n10.is ∙ value t a b c r has) (small t a b c)
+                                          (replaced t c _) is
+    where
+      value : (t : FloatTy) (a b c r : ℕ)
+          → r % 2 ^ digits (is_double t) ≡ b % 2 ^ digits (is_double t)
+          → let double = is_double t in
+            let f = format double in
+            let k = digits double in
+            let w = width_of (format_of t) in
+            unless_nan f (a % 2 ^ 64 % 2 ^ k) (
+              unless_nan f (r % 2 ^ k) (
+                unless_nan f (c % 2 ^ 64 % 2 ^ k) (
+                  result_bits f (
+                    mul_add f
+                      (float_of double a)
+                      (float_of double (r + 2 ^ 64 * r))
+                      (float_of double c)))))
+            ≡ fused (format_of t) (truncate w a) (truncate w b) (truncate w c)
+      value FloatTy.F32 a b c r has =
+          let twice : (r + 2 ^ 64 * r) % 2 ^ 32 ≡ r % 2 ^ 32 = omega in
+          let cut : (n : ℕ) → n % 2 ^ 64 % 2 ^ 32 ≡ n % 2 ^ 32 = λ n. omega in
+          rw (twice, has, cut a, cut c)
+            (sym (fused_is binary32 (a % 2 ^ 32) (b % 2 ^ 32) (c % 2 ^ 32) omega omega omega))
+      value FloatTy.F64 a b c r has =
+          let twice : (r + 2 ^ 64 * r) % 2 ^ 64 ≡ r % 2 ^ 64 = omega in
+          let cut : (n : ℕ) → n % 2 ^ 64 % 2 ^ 64 ≡ n % 2 ^ 64 = λ n. omega in
+          rw (twice, has, cut a, cut c)
+            (sym (fused_is binary64 (a % 2 ^ 64) (b % 2 ^ 64) (c % 2 ^ 64) omega omega omega))
+
+      small : (t : FloatTy) (a b c : ℕ)
+          → let w = width_of (format_of t) in
+            fused (format_of t) (truncate w a) (truncate w b) (truncate w c)
+            < 2 ^ digits (is_double t)
+      small FloatTy.F32 a b c = fused-lt binary32 _ _ _
+      small FloatTy.F64 a b c = fused-lt binary64 _ _ _
+
+  -- ## From an integer
+
+  pub int_to_float_is : (t : FloatTy) (x : Whole) (d l : Vreg) (p : Rm)
+      → d.n < 16
+      → l.n < 16
+      → RealRm p
+      → Spells readable writable (Op.IntToFloat t x d l p) before (record {
+        code = fetches (of_size x) p ++ from_integer (is_double t) x d.n l.n (fetched_in p);
+        stance = Stance.Unknown;
+      })
+  unfolding meaning from_int
+  int_to_float_is t x d l p d_low l_low real s core after shown grants formed known did =
+      let double = is_double t in
+      let a = core.vec l.n in
+      let it =
+        scalar_is t d l (rm (size x) p) (λ _ b. of_int (format_of t) (size x) (low_part (size x) b))
+          did in
+      let b = it.y in
+      let n = of_int (format_of t) (size x) (low_part (size x) b) in
+      and_then (fetches (of_size x) p)
+        (fetches_are readable writable shown grants formed (of_size x) p b real
+          (its_width x it.had))
+        λ s1 got.
+          let v = wide x b in
+          let few = bounded x _ b (num-lt s1 (fetched_in p)) (holds x got.holds) in
+          field_step readable writable true FieldOp.Signed 20 (fetched_in p) 0 (last x) v
+            (omega, (fetched-lt p real).0, omega, last-lt x)
+            (extended x (s1.r 20) (s1.r (fetched_in p)) b (holds x got.holds)) (wide-lt x b few)
+            λ s2 p2 _.
+              let shown2 =
+                shown_after got.now (then_target {keep = is_real} at_first p2)
+                  (λ n small. grind_qf only small) refl omega omega in
+              half_shown readable writable false 16 l.n shown2 omega omega l_low λ s3 shown3 p3 _.
+                half_shown readable writable true 19 l.n shown3 omega omega l_low λ s4 shown4 p4 _.
+                  of_int_step readable writable double d.n 20 v (omega only d_low, omega)
+                    (p4.others 20 omega ∙ p3.others 20 omega ∙ is_there p2 omega)
+                    λ s5 p5.
+                      half_step readable writable false 24 d.n n (omega, omega only d_low)
+                        (ap (half_of false) (p5.is ∙ value t x b few)
+                          ∙ word_cut double n (small t x b))
+                        λ s6 p6 _.
+                          puts_are readable writable double d.n (a % 2 ^ 64) (a / 2 ^ 64) n _
+                            {s = s4} shown4 (loose_put (loose_vec loose_first p5) p6 refl) d_low
+                            (p6.others 16 omega
+                              ∙ p5.regs 16
+                              ∙ p4.others 16 omega
+                              ∙ is_there p3 omega)
+                            (p6.others 19 omega ∙ p5.regs 19 ∙ is_there p4 omega)
+                            (is_there p6 omega) (small t x b) (replaced t a n) it.is
+    where
+      last : Whole → ℕ
+      last x = width_bits (of_size x) - 1
+
+      last-lt : (x : Whole) → last x < 64
+      last-lt Whole.S32 = omega
+      last-lt Whole.S64 = omega
+
+      wide : Whole → ℕ → ℕ
+      wide Whole.S32 b = sign_extend w32 w64 (b % 2 ^ 32)
+      wide Whole.S64 b = b
+
+      wide-lt : (x : Whole) (b : ℕ) → low_part (size x) b < 2 ^ bits (size x) → wide x b < 2 ^ 64
+      wide-lt Whole.S32 b few = grind_qf
+      wide-lt Whole.S64 b few = few
+
+      bounded : (x : Whole) (n b : ℕ)
+          → n < 2 ^ 64
+          → low_part (size x) n ≡ low_part (size x) b
+          → low_part (size x) b < 2 ^ bits (size x)
+      bounded Whole.S32 n b few is = omega
+      bounded Whole.S64 n b few is = omega only (few, is)
+
+      its_width : (x : Whole) {b : ℕ}
+          → read core (rm (size x) p) ≡ some b
+          → read core (rm (width (of_size x)) p) ≡ some b
+      its_width Whole.S32 is = is
+      its_width Whole.S64 is = is
+
+      holds : (x : Whole) {n b : ℕ}
+          → low_part (width (of_size x)) n ≡ low_part (width (of_size x)) b
+          → low_part (size x) n ≡ low_part (size x) b
+      holds Whole.S32 is = is
+      holds Whole.S64 is = is
+
+      extended : (x : Whole) (old y : Bits 64) (b : ℕ)
+          → low_part (size x) (Bits.toNat y) ≡ low_part (size x) b
+          → Bits.toNat (evalBitfield W64 SBFM (narrow_bits W64 old) (narrow_bits W64 y) 0 (last x))
+            ≡ wide x b
+      extended Whole.S32 old y b is =
+          let cut : low true (Bits.toNat y) % 2 ^ 32 ≡ b % 2 ^ 32 = omega only is in
+          extends_64_32 (narrow_bits W64 old) (narrow_bits W64 y) ∙ rw (narrow_is true y, cut) refl
+      extended Whole.S64 old y b is =
+          whole_field (narrow_bits W64 old) (narrow_bits W64 y)
+          ∙ narrow_is true y
+          ∙ omega only (is, BitVec.toNat_lt y)
+
+      integer : (x : Whole) (b : ℕ)
+          → low_part (size x) b < 2 ^ bits (size x)
+          → from_bits i64 (wide x b) ≡ to_ℤ (size x) (low_part (size x) b)
+      integer Whole.S32 b few = signed_32 (b % 2 ^ 32) few
+      integer Whole.S64 b few = signed_64 b few
+
+      value : (t : FloatTy) (x : Whole) (b : ℕ)
+          → low_part (size x) b < 2 ^ bits (size x)
+          → let f = format (is_double t) in
+            to_bits f (float_of_int f (from_bits i64 (wide x b)))
+            ≡ of_int (format_of t) (size x) (low_part (size x) b)
+      value FloatTy.F32 x b few =
+          ap (λ z. to_bits binary32 (float_of_int binary32 z)) (integer x b few)
+          ∙ sym (of_int_is binary32 (size x) (low_part (size x) b) few)
+      value FloatTy.F64 x b few =
+          ap (λ z. to_bits binary64 (float_of_int binary64 z)) (integer x b few)
+          ∙ sym (of_int_is binary64 (size x) (low_part (size x) b) few)
+
+      small : (t : FloatTy) (x : Whole) (b : ℕ)
+          → of_int (format_of t) (size x) (low_part (size x) b) < 2 ^ digits (is_double t)
+      small FloatTy.F32 x b = of_int-lt binary32 (size x) _
+      small FloatTy.F64 x b = of_int-lt binary64 (size x) _
+
+  -- ## Between the precisions
+
+  float_to_float_does : (t : FloatTy) (d x : Vreg) (p : Xm)
+      → d.n < 16
+      → x.n < 16
+      → RealXm p
+      → is_double (other_float t) ≡ not (is_double t)
+      → format_of (other_float t) ≡ other_format (format_of t)
+      → Spells readable writable (Op.FloatToFloat t d x p) before (record {
+        code = takes_float (other_float t) p ++ changes_precision (is_double t) d.n x.n;
+        stance = Stance.Unknown;
+      })
+  unfolding meaning
+  float_to_float_does t d x p d_low x_low real wide also s core after shown grants formed known
+        did =
+      let double = is_double t in
+      let f = format double in
+      let k = digits (not double) in
+      let a = core.vec x.n in
+      let g : ℕ → ℕ =
+        λ b. to_format (format_of t) (truncate (width_of (other_format (format_of t))) b) in
+      let it = scalar_is t d x (xm (other_format (format_of t)) p) (λ _ b. g b) did in
+      let b = it.y in
+      and_then (takes_float (other_float t) p)
+        (float_taken readable writable (other_float t) p b shown grants formed real
+          (subst (λ o. read core (xm o p) ≡ some b) (sym also) it.had))
+        λ s1 taken.
+          half_shown readable writable false 16 x.n taken.shown omega omega x_low λ s2 shown2 p2 _.
+            half_shown readable writable true 19 x.n shown2 omega omega x_low λ s3 shown3 p3 _.
+              let r = num s3 20 in
+              let q = r + 2 ^ 64 * r in
+              let m = r % 2 ^ k in
+              let has : m ≡ b % 2 ^ k =
+                ap (λ n. n % 2 ^ k) (p3.others 20 omega ∙ p2.others 20 omega)
+                ∙ subst (λ o. num s1 20 % 2 ^ digits o ≡ b % 2 ^ digits o) wide taken.has in
+              twice_step readable writable (upper d.n) 20 r (omega only d_low, omega) refl
+                λ s4 p4 _.
+                  across_step readable writable double d.n (upper d.n) q
+                    (omega only d_low, omega only d_low) p4.is
+                    λ s5 n p5 given.
+                      half_step readable writable false 24 d.n n (omega, omega only d_low)
+                        (ap (half_of false) p5.is ∙ word_cut double n (given-lt double given))
+                        λ s6 p6 _.
+                          let regs : (j : ℕ) → j ≢ 24 → num s6 j ≡ num s3 j =
+                            λ j differs. p6.others j differs ∙ p5.regs j ∙ p4.regs j in
+                          and_then (nan_constants (not double))
+                            (ready_is readable writable (not double) (regs 31 omega ∙ shown3.zero))
+                            λ s7 (k7, ready7).
+                              and_then (finds_nan (not double) 20)
+                                (finds_are readable writable (not double) 20 r omega ready7
+                                  (k7.others 20 omega refl ∙ regs 20 omega))
+                                λ s8 found.
+                                  and_then (carries_nan double)
+                                    (carries_are readable writable double r (
+                                      found.kept.others 20 omega refl
+                                      ∙ k7.others 20 omega refl
+                                      ∙ regs 20 omega))
+                                    λ s9 (k9, same9, is9).
+                                      let kept : (j : ℕ)
+                                          → j ≢ 24
+                                          → j ≢ 23
+                                          → is_firm j ≡ true
+                                          → num s9 j ≡ num s3 j =
+                                        λ j isn't differs firm.
+                                          k9.others j differs (grind_qf only firm)
+                                          ∙ found.kept.others j (grind_qf only firm) firm
+                                          ∙ k7.others j (grind_qf only firm) firm
+                                          ∙ regs j isn't in
+                                      let kept_24 : num s9 24 ≡ n =
+                                        k9.others 24 omega refl
+                                        ∙ found.kept.others 24 omega refl
+                                        ∙ k7.others 24 omega refl
+                                        ∙ is_there p6 omega in
+                                      let is_nan_there = nan_bits (format (not double)) m in
+                                      select_step readable writable true Test.CarryClear 24 23 24
+                                        is_nan_there (omega, omega, omega)
+                                        (ap (λ c. ConditionHolds (code_of Test.CarryClear) c) same9
+                                          ∙ found.says)
+                                        λ s10 p10 _.
+                                          puts_are readable writable double d.n (a % 2 ^ 64)
+                                            (a / 2 ^ 64) (g b) _ {s = s3} shown3
+                                            (loose_put
+                                              (loose_calm
+                                                (loose_kept
+                                                  (loose_kept
+                                                    (loose_put
+                                                      (loose_vec (loose_high loose_first p4) p5) p6
+                                                      refl)
+                                                    k7 refl)
+                                                  found.kept refl)
+                                                k9)
+                                              p10 refl)
+                                            d_low
+                                            (p10.others 16 omega
+                                              ∙ kept 16 omega omega refl
+                                              ∙ p3.others 16 omega
+                                              ∙ is_there p2 omega)
+                                            (p10.others 19 omega
+                                              ∙ kept 19 omega omega refl
+                                              ∙ is_there p3 omega)
+                                            (is_there p10 omega
+                                              ∙ either is_nan_there (num s9 23) (num s9 24)
+                                                  (num-lt s9 23) (num-lt s9 24)
+                                              ∙ rw (is9, kept_24) refl
+                                              ∙ across_is double m n (
+                                                  subst
+                                                    (λ j.
+                                                      Given f n (
+                                                        rounded f
+                                                          (of_bits (format (not double)) j)))
+                                                    (doubled (not double) r) given)
+                                              ∙ ap (convert f) has
+                                              ∙ value t b)
+                                            (small t b) (replaced t a _) it.is
+    where
+      value : (t : FloatTy) (b : ℕ)
+          → convert (format (is_double t)) (b % 2 ^ digits (not (is_double t)))
+            ≡ to_format (format_of t) (truncate (width_of (other_format (format_of t))) b)
+      value FloatTy.F32 b = sym (to_format_is binary32 (b % 2 ^ 64) omega)
+      value FloatTy.F64 b = sym (to_format_is binary64 (b % 2 ^ 32) omega)
+
+      small : (t : FloatTy) (b : ℕ)
+          → to_format (format_of t) (truncate (width_of (other_format (format_of t))) b)
+            < 2 ^ digits (is_double t)
+      small FloatTy.F32 b = to_format-lt binary32 _
+      small FloatTy.F64 b = to_format-lt binary64 _
+
+  pub float_to_float_is : (t : FloatTy) (d x : Vreg) (p : Xm)
+      → d.n < 16
+      → x.n < 16
+      → RealXm p
+      → Spells readable writable (Op.FloatToFloat t d x p) before (record {
+        code = takes_float (other_float t) p ++ changes_precision (is_double t) d.n x.n;
+        stance = Stance.Unknown;
+      })
+  float_to_float_is FloatTy.F32 d x p low x_low real =
+      float_to_float_does FloatTy.F32 d x p low x_low real refl refl
+  float_to_float_is FloatTy.F64 d x p low x_low real =
+      float_to_float_does FloatTy.F64 d x p low x_low real refl refl
+
+  -- ## To an integer
+
+  pub float_to_int_is : (t : FloatTy) (x : Whole) (d : Reg) (p : Xm)
+      → d.n < 16
+      → RealXm p
+      → Spells readable writable (Op.FloatToInt t x d p) before (record {
+        code = takes_float t p ++ to_integer (is_double t) x d.n;
+        stance = Stance.Unknown;
+      })
+  unfolding meaning holds
+  float_to_int_is t x d p d_low real s core after shown grants formed known did =
+      let double = is_double t in
+      let f = format double in
+      let k = digits double in
+      let g : ℕ → ℕ = λ a. to_int (format_of t) (size x) (truncate (width_of (format_of t)) a) in
+      let it = into (xm (format_of t) p) d.n g did in
+      let b = it.x in
+      let c = core.vec 0 in
+      and_then (takes_float t p)
+        (float_taken readable writable t p b shown grants formed real it.had)
+        λ s1 has1.
+          half_shown readable writable false 16 0 has1.shown omega omega omega λ s2 shown2 p2 _.
+            half_shown readable writable true 19 0 shown2 omega omega omega λ s3 shown3 p3 _.
+              let r = num s3 20 in
+              let has : r % 2 ^ k ≡ b % 2 ^ k =
+                ap (λ n. n % 2 ^ k) (p3.others 20 omega ∙ p2.others 20 omega) ∙ has1.has in
+              twice_step readable writable 0 20 r (omega, omega) refl
+                λ s4 p4 _.
+                  let v = float_of double (Bits.toNat (s4.v 0)) in
+                  let is_v : v ≡ of_bits f (b % 2 ^ k) =
+                    ap (float_of double) p4.is ∙ ap (of_bits f) (doubled double r ∙ has) in
+                  let n = to_64 double (s4.v 0) in
+                  let is_nan_there = nan_bits f (r % 2 ^ k) in
+                  let none_there : is_nan_there ≡ is_nan v =
+                    nan_bits_is f (r % 2 ^ k) ∙ ap is_nan (ap (of_bits f) has ∙ sym is_v) in
+                  to_int_step readable writable double 24 0 (omega, omega)
+                    λ s5 p5.
+                      joins_step readable writable 0 16 19 (c % 2 ^ 64) (c / 2 ^ 64) c omega omega
+                        omega
+                        (p5.others 16 omega ∙ p4.regs 16 ∙ p3.others 16 omega ∙ is_there p2 omega)
+                        (p5.others 19 omega ∙ p4.regs 19 ∙ is_there p3 omega) (halves c)
+                        λ s6 p6 _.
+                          let regs : (j : ℕ) → j ≢ 24 → num s6 j ≡ num s3 j =
+                            λ j differs. p6.regs j ∙ p5.others j differs ∙ p4.regs j in
+                          let shown6 : Shown core s6 =
+                            shown_again 0 shown3 (λ j is. regs j (grind_qf only is))
+                              (λ j differs.
+                                p6.others j differs
+                                ∙ ap (λ (o : ℕ → Bits 128). o j) p5.vec
+                                ∙ p4.others j differs)
+                              (p6.is ∙ sym (shown3.vec 0 omega)) (p6.mem ∙ p5.mem ∙ p4.mem) in
+                          and_then (nan_constants double)
+                            (ready_is readable writable double shown6.zero)
+                            λ s7 (k7, ready7).
+                              and_then (finds_nan double 20)
+                                (finds_are readable writable double 20 r omega ready7
+                                  (k7.others 20 omega refl ∙ regs 20 omega))
+                                λ s8 found.
+                                  and_then (constant 17 (2 ^ 63))
+                                    (constant_is readable writable 17 (2 ^ 63) omega omega)
+                                    λ s9 (p9, same9).
+                                      select_step readable writable true Test.CarryClear 24 17 24
+                                        is_nan_there (omega, omega, omega)
+                                        (ap (λ o. ConditionHolds (code_of Test.CarryClear) o) same9
+                                          ∙ found.says)
+                                        λ s10 p10 _.
+                                          let is10 : num s10 24 ≡ cond is_nan_there (2 ^ 63) n =
+                                            is_there p10 omega
+                                            ∙ either is_nan_there (num s9 17) (num s9 24)
+                                                (num-lt s9 17) (num-lt s9 24)
+                                            ∙ rw (is_there p9 omega,
+                                                  p9.others 24 omega
+                                                    ∙ found.kept.others 24 omega refl
+                                                    ∙ k7.others 24 omega refl
+                                                    ∙ p6.regs 24
+                                                    ∙ is_there p5 omega)
+                                                refl in
+                                          let shown10 : Shown core s10 =
+                                            stays
+                                              (stays
+                                                (stays (stays shown6 k7 omega omega) found.kept
+                                                  omega omega)
+                                                (then_target at_first p9) omega omega)
+                                              (then_target at_first p10) omega omega in
+                                          let u = cond is_nan_there (2 ^ 63) n in
+                                          and_then (constant 21 (2 ^ 63 - 1))
+                                            (constant_is readable writable 21 (2 ^ 63 - 1) omega
+                                              omega)
+                                            λ s11 (p11, _).
+                                              sum_step readable writable true SumOp.Subs 31 24 21 0
+                                                u (2 ^ 63 - 1) (omega, omega, omega, omega)
+                                                (ap (low true) (p11.others 24 omega ∙ is10)
+                                                  ∙ kept_word (
+                                                      subst (λ j. j < 2 ^ 64) is10 (num-lt s10 24)))
+                                                (ap (λ j. low true (low true j * 2 ^ 0))
+                                                  (is_there p11 omega))
+                                                λ s12 f12 p12 same12 known12.
+                                                  select_step readable writable true Test.Equal 24
+                                                    17 24 (eqb u (2 ^ 63 - 1)) (omega, omega, omega)
+                                                    (rw same12 (
+                                                        test_is f12 Stance.Taken Cond.E
+                                                          (taken w64 u (2 ^ 63 - 1) (2 ^ 63 - 1))
+                                                          {t = eqb (wrapping_sub w64 u (2 ^ 63 - 1))
+                                                            0}
+                                                          known12 refl refl)
+                                                      ∙ no_difference u (2 ^ 63 - 1)
+                                                          (subst (λ j. j < 2 ^ 64) is10
+                                                            (num-lt s10 24))
+                                                          omega)
+                                                    λ s13 p13 _.
+                                                      lands_are readable writable x d.n (g b) v
+                                                        d_low
+                                                        (stays
+                                                          (stays
+                                                            (stays shown10
+                                                            (then_target at_first p11) omega omega)
+                                                            (then_none {target = 21} at_first p12
+                                                            (p11.others 31 omega ∙ shown10.zero))
+                                                            omega omega)
+                                                          (then_target at_first p13) omega omega)
+                                                        (is_there p13 omega
+                                                          ∙ either (eqb u (2 ^ 63 - 1)) (num s12 17)
+                                                            (num s12 24) (num-lt s12 17)
+                                                            (num-lt s12 24)
+                                                          ∙ rw
+                                                            (p12.others 17 omega
+                                                            ∙ p11.others 17 omega
+                                                            ∙ p10.others 17 omega
+                                                            ∙ is_there p9 omega,
+                                                            p12.others 24 omega
+                                                            ∙ p11.others 24 omega
+                                                            ∙ is10,
+                                                            none_there)
+                                                            (limit_is double (s4.v 0)))
+                                                        (rw is_v (value t x b)) it.is
+    where
+      kept_word : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+      kept_word small = omega only small
+
+      value : (t : FloatTy) (x : Whole) (b : ℕ)
+          → truncate_value (size x) (of_bits (format (is_double t)) (b % 2 ^ digits (is_double t)))
+            ≡ to_int (format_of t) (size x) (truncate (width_of (format_of t)) b)
+      value FloatTy.F32 x b = sym (to_int_is binary32 (size x) (b % 2 ^ 32) omega)
+      value FloatTy.F64 x b = sym (to_int_is binary64 (size x) (b % 2 ^ 64) omega)
+
+  -- ## The order
+
+  pub ucomis_is : (t : FloatTy) (x : Vreg) (p : Xm)
+      → x.n < 16
+      → RealXm p
+      → Spells readable writable
+          (Op.Ucomis t x p)
+          before
+          (record { code = takes_float t p ++ orders (is_double t) x.n; stance = Stance.Compared })
+  unfolding meaning
+  ucomis_is t x p x_low real s core after shown grants formed known did =
+      let double = is_double t in
+      let k = digits double in
+      let w = width_of (format_of t) in
+      let g : ℕ → ℕ → Flags = λ a b. compare_flags (format_of t) (truncate w a) (truncate w b) in
+      let it = two (vec x.n) (xm (format_of t) p) [] (λ a b _. some ([], g a b)) did in
+      let a = core.vec x.n in
+      let b = it.y in
+      let is : set_flags core (g a b) ≡ after =
+        ap (λ i. set_flags core (g i b)) (same_some it.had)
+        ∙ same_some (
+            subst
+              (λ (o : List ℕ × Flags). write_all core.gpr [] o.0 (set_flags core o.1) ≡ some after)
+              (sym (same_some it.gave)) it.wrote) in
+      and_then (takes_float t p)
+        (float_taken readable writable t p b shown grants formed real it.also)
+        λ s1 taken.
+          let h = Bits.toNat (s1.v 16) in
+          half_step readable writable false 16 16 (h % 2 ^ 64) (omega, omega) refl
+            λ s2 p2 _.
+              half_step readable writable true 19 16 (h / 2 ^ 64) (omega, omega)
+                (ap (λ (o : ℕ → Bits 128). Bits.toNat (o 16) / 2 ^ 64) p2.vec)
+                λ s3 p3 _.
+                  let r = num s3 20 in
+                  let has : r % 2 ^ k ≡ b % 2 ^ k =
+                    ap (λ n. n % 2 ^ k) (p3.others 20 omega ∙ p2.others 20 omega) ∙ taken.has in
+                  twice_step readable writable 16 20 r (omega, omega) refl
+                    λ s4 p4 _.
+                      let is_a : Bits.toNat (s4.v x.n) ≡ a =
+                        ap Bits.toNat (
+                          p4.others x.n (omega only x_low)
+                          ∙ ap (λ (o : ℕ → Bits 128). o x.n) (p3.vec ∙ p2.vec))
+                        ∙ taken.shown.vec x.n x_low in
+                      orders_step readable writable double x.n 16 (omega only x_low, omega)
+                        λ s5 v5 r5 m5 order.
+                          joins_step readable writable 16 16 19 (h % 2 ^ 64) (h / 2 ^ 64) h omega
+                            omega omega
+                            (r5 16 ∙ p4.regs 16 ∙ p3.others 16 omega ∙ is_there p2 omega)
+                            (r5 19 ∙ p4.regs 19 ∙ is_there p3 omega) (halves h)
+                            λ s6 p6 same.
+                              let now : Shown core s6 =
+                                shown_again 16 taken.shown
+                                  (λ j is.
+                                    p6.regs j
+                                    ∙ r5 j
+                                    ∙ p4.regs j
+                                    ∙ p3.others j (grind_qf only is)
+                                    ∙ p2.others j (grind_qf only is))
+                                  (λ j differs.
+                                    p6.others j differs
+                                    ∙ ap (λ (o : ℕ → Bits 128). o j) v5
+                                    ∙ p4.others j differs
+                                    ∙ ap (λ (o : ℕ → Bits 128). o j) (p3.vec ∙ p2.vec))
+                                  p6.is (p6.mem ∙ m5 ∙ p4.mem ∙ p3.mem ∙ p2.mem) in
+                              let flags : compare_flags (format double)
+                                    (Bits.toNat (s4.v x.n) % 2 ^ k) (Bits.toNat (s4.v 16) % 2 ^ k)
+                                  ≡ g a b =
+                                rw (is_a, p4.is, doubled double r, has) (value t a b) in
+                              ends readable writable (
+                                subst (λ o. Final o Stance.Compared s6) is
+                                  (record {
+                                    gpr = now.gpr;
+                                    zero = now.zero;
+                                    vec = now.vec;
+                                    high = now.high;
+                                    mem = now.mem;
+                                  },
+                                    subst (λ o. Ordered s6.p o) flags
+                                      (subst (λ o. Ordered o _) (sym same) order)))
+    where
+      value : (t : FloatTy) (a b : ℕ)
+          → compare_flags
+              (format (is_double t))
+              (a % 2 ^ digits (is_double t))
+              (b % 2 ^ digits (is_double t))
+            ≡ compare_flags
+                (format_of t)
+                (truncate (width_of (format_of t)) a)
+                (truncate (width_of (format_of t)) b)
+      value FloatTy.F32 a b = refl
+      value FloatTy.F64 a b = refl

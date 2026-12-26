@@ -8,10 +8,11 @@ ghost { from Rattle.a64_spell.types use Stance as Stands };
 ghost { from RattleLemmas.Tests use IsTrue };
 ghost { from std.Option use some };
 
+use crate::arithmetic::copy;
 use crate::place::{load, put_constant};
-use crate::vector::{float_width, pair, upper, vector};
+use crate::vector::{float_width, join, pair, upper, vector};
 use a64::{FieldOp, FloatAlone, FloatPair, Inst, LogicOp, SelectOp, SumOp, Test};
-use machine::{Float, FloatUn};
+use machine::{Float, FloatUn, Size};
 use x64::{FloatOp, Xm};
 
 fn is_double(f: Float) -> bool
@@ -152,6 +153,15 @@ fn has_first(op: FloatOp) -> bool
     }
 }
 
+/// What the processor gave in a vector goes to x24, with x86-64's NaN if it is one.
+fn settle_in(double: bool, from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.settled_in double from }
+{
+    code.push(Inst::Half { high: false, target: 24, from });
+    put_nan_constants(double, code);
+    settle_nan(double, 24, code);
+}
+
 fn calculate(double: bool, first: bool, it: Inst, target: u8, left: u8, code: &mut Vec<Inst>)
     requires { target < 16 }
     ensures { code.new ≡ code.old ++ spec.calculates double first it target left }
@@ -160,9 +170,7 @@ fn calculate(double: bool, first: bool, it: Inst, target: u8, left: u8, code: &m
     code.push(Inst::Half { high: true, target: 19, from: left });
     code.push(Inst::Twice { target: upper(target), from: 20 });
     code.push(it);
-    code.push(Inst::Half { high: false, target: 24, from: target });
-    put_nan_constants(double, code);
-    settle_nan(double, 24, code);
+    settle_in(double, target, code);
     keep_nan(double, 24, 20, code);
     if first {
         keep_nan(double, 24, 16, code);
@@ -188,4 +196,222 @@ pub fn float(op: FloatOp, f: Float, target: u8, left: u8, from: Xm, code: &mut V
     take_float(f, from, code);
     calculate(double, has_first(op), it, target, left, code);
     true
+}
+
+/// `target` has the summand.
+pub fn fuse(f: Float, target: u8, left: u8, from: Xm, code: &mut Vec<Inst>)
+    requires { RealXm from }
+    requires is_low { target < 16 }
+    ensures {
+        code.new
+        ≡ code.old ++ (spec.takes_float f from ++ spec.fuses (spec.is_double f) target left)
+    }
+{
+    let double = is_double(f);
+    take_float(f, from, code);
+    let right = upper(target);
+    code.push(Inst::Half { high: false, target: 16, from: target });
+    code.push(Inst::Half { high: true, target: 19, from: target });
+    code.push(Inst::Half { high: false, target: 23, from: left });
+    code.push(Inst::Twice { target: right, from: 20 });
+    code.push(Inst::Fused { double, target, left, right, sum: target });
+    settle_in(double, target, code);
+    keep_nan(double, 24, 16, code);
+    keep_nan(double, 24, 20, code);
+    keep_nan(double, 24, 23, code);
+    put_float(double, target, code);
+}
+
+/// An integer in a register becomes a float.
+pub fn from_integer(f: Float, s: Size, target: u8, left: u8, from: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ spec.from_integer (spec.is_double f) s target left from }
+{
+    let double = is_double(f);
+    let last = match s {
+        Size::S32 => 31,
+        Size::S64 => 63,
+    };
+    code.push(Inst::Field { wide: true, op: FieldOp::Signed, target: 20, from, first: 0, last });
+    code.push(Inst::Half { high: false, target: 16, from: left });
+    code.push(Inst::Half { high: true, target: 19, from: left });
+    code.push(Inst::OfInt { double, target, from: 20 });
+    code.push(Inst::Half { high: false, target: 24, from: target });
+    put_float(double, target, code);
+}
+
+fn other_float(f: Float) -> Float
+    ensures { result ≡ spec.other_float f }
+{
+    match f {
+        Float::F32 => Float::F64,
+        Float::F64 => Float::F32,
+    }
+}
+
+/// The NaN in x20 with the other precision, in x23.
+fn carry_nan(double: bool, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.carries_nan double }
+{
+    let first = if double { 0 } else { 29 };
+    let last = if double { 22 } else { 51 };
+    let sign = if double { 31 } else { 63 };
+    let by = if double { 29 } else { 0 };
+    let sign_by = if double { 63 } else { 31 };
+    put_constant(22, infinity(double), code);
+    code.push(Inst::Field {
+        wide: true,
+        op: FieldOp::Unsigned,
+        target: 23,
+        from: 20,
+        first,
+        last,
+    });
+    code.push(Inst::Sum { wide: true, op: SumOp::Add, target: 23, left: 22, right: 23, by });
+    code.push(Inst::Field {
+        wide: true,
+        op: FieldOp::Unsigned,
+        target: 17,
+        from: 20,
+        first: sign,
+        last: sign,
+    });
+    code.push(Inst::Sum {
+        wide: true,
+        op: SumOp::Add,
+        target: 23,
+        left: 23,
+        right: 17,
+        by: sign_by,
+    });
+    put_constant(22, quiet_bit(double), code);
+    code.push(Inst::Logic {
+        wide: true,
+        op: LogicOp::Orr,
+        target: 23,
+        left: 23,
+        right: 22,
+        by: 0,
+    });
+}
+
+/// `f` is the format of the result.
+pub fn change_precision(f: Float, target: u8, left: u8, from: Xm, code: &mut Vec<Inst>)
+    requires { RealXm from }
+    requires is_low { target < 16 }
+    ensures {
+        code.new
+        ≡ code.old
+          ++ (spec.takes_float (spec.other_float f) from
+            ++ spec.changes_precision (spec.is_double f) target left)
+    }
+{
+    let double = is_double(f);
+    take_float(other_float(f), from, code);
+    code.push(Inst::Half { high: false, target: 16, from: left });
+    code.push(Inst::Half { high: true, target: 19, from: left });
+    code.push(Inst::Twice { target: upper(target), from: 20 });
+    code.push(Inst::FloatOne {
+        double: !double,
+        op: FloatAlone::Across,
+        target,
+        from: upper(target),
+    });
+    code.push(Inst::Half { high: false, target: 24, from: target });
+    put_nan_constants(!double, code);
+    find_nan(!double, 20, code);
+    carry_nan(double, code);
+    code.push(Inst::Select {
+        wide: true,
+        op: SelectOp::Same,
+        test: Test::CarryClear,
+        target: 24,
+        left: 23,
+        right: 24,
+    });
+    put_float(double, target, code);
+}
+
+/// The integer in x24 goes to a register. One that needs more bits becomes the least integer.
+fn land(s: Size, target: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.lands s target }
+{
+    match s {
+        Size::S64 => copy(true, target, 24, code),
+        Size::S32 => {
+            code.push(Inst::Field {
+                wide: true,
+                op: FieldOp::Signed,
+                target: 21,
+                from: 24,
+                first: 0,
+                last: 31,
+            });
+            put_constant(17, 0x8000_0000, code);
+            code.push(Inst::Sum {
+                wide: true,
+                op: SumOp::Subs,
+                target: 31,
+                left: 21,
+                right: 24,
+                by: 0,
+            });
+            code.push(Inst::Select {
+                wide: false,
+                op: SelectOp::Same,
+                test: Test::Equal,
+                target,
+                left: 24,
+                right: 17,
+            });
+        }
+    }
+}
+
+pub fn to_integer(f: Float, s: Size, target: u8, from: Xm, code: &mut Vec<Inst>)
+    requires { RealXm from }
+    ensures {
+        code.new
+        ≡ code.old ++ (spec.takes_float f from ++ spec.to_integer (spec.is_double f) s target)
+    }
+{
+    let double = is_double(f);
+    take_float(f, from, code);
+    code.push(Inst::Half { high: false, target: 16, from: 0 });
+    code.push(Inst::Half { high: true, target: 19, from: 0 });
+    code.push(Inst::Twice { target: 0, from: 20 });
+    code.push(Inst::ToInt { double, target: 24, from: 0 });
+    join(0, 16, 19, code);
+    put_nan_constants(double, code);
+    find_nan(double, 20, code);
+    put_constant(17, 0x8000_0000_0000_0000, code);
+    select_nan(24, code);
+    put_constant(21, 0x7FFF_FFFF_FFFF_FFFF, code);
+    code.push(Inst::Sum { wide: true, op: SumOp::Subs, target: 31, left: 24, right: 21, by: 0 });
+    code.push(Inst::Select {
+        wide: true,
+        op: SelectOp::Same,
+        test: Test::Equal,
+        target: 24,
+        left: 17,
+        right: 24,
+    });
+    land(s, target, code);
+}
+
+/// Compares two floats. After this, the flags are those of `Stance::Compared`.
+pub fn compare(f: Float, left: u8, from: Xm, code: &mut Vec<Inst>)
+    requires { RealXm from }
+    ensures {
+        code.new ≡ code.old ++ (spec.takes_float f from ++ spec.orders (spec.is_double f) left)
+    }
+{
+    let double = is_double(f);
+    take_float(f, from, code);
+    code.push(Inst::Half { high: false, target: 16, from: 16 });
+    code.push(Inst::Half { high: true, target: 19, from: 16 });
+    code.push(Inst::Twice { target: 16, from: 20 });
+    code.push(Inst::Compare { double, again: false, left, right: 16 });
+    code.push(Inst::Compare { double, again: true, left, right: 16 });
+    join(16, 16, 19, code);
 }
