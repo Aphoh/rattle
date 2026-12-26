@@ -4,22 +4,22 @@
 -- others are free: 16 has what was loaded, 17 an address, 19 a constant, 20 a result, and 21 an
 -- operand that was moved up.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from Rattle.a64.types use
     CarryOp, FieldOp, Inst, LogicOp, OneOp, PartOp, SelectOp, SumOp, Test, TwoOp
-from Rattle.a64_spell.types use Stance
+from Rattle.a64_spell.types use Piece, Stance
 from Rattle.machine.types use Float, Scale, Size, Width
 from Rattle.x64.specs.Places use imm_val
 from Rattle.x64.types use
     AluOp, BitOp, BitsOp, Coding, Cond, Imm, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, ShiftOp,
-    ThreeOp, UnaryOp, WideOp, Xm, vector-Long as Long, vector-PackedOp as PackedOp,
-    vector-Whole as Whole
+    ThreeOp, UnaryOp, WideOp, Xm, vector-LaneOp as LaneOp, vector-Long as Long,
+    vector-PackedOp as PackedOp, vector-Whole as Whole
 from RattleLemmas.Widths use of_ℤ, w64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, ◌≡◌
 
 -- ## Widths
 
@@ -536,6 +536,168 @@ stores_whole x place before =
 abbrev pub word_in : (at : ℕ) → ℕ
 word_in at = cond (eqb at 0) 16 (cond (eqb at 1) 19 (cond (eqb at 2) 20 23))
 
+-- ## Lane by lane
+
+-- x16 and x19 have the words of the first operand, x20 and x23 those of the second. The result gets
+-- its words in x24 and x25. These may change x17, x21 and x22 too.
+
+abbrev pub lanes_in : Width → ℕ
+lanes_in w = 64 / bits w
+
+-- A lane goes in above those that the register has, which move down.
+abbrev pub puts_lane : Width → (target : ℕ) → Inst
+puts_lane Width.W64 target = Inst.Logic true LogicOp.Orr target 31 17 0
+puts_lane w target = Inst.Joined true target 17 target (bits w)
+
+abbrev pub each_lane : Width → (piece : ℕ → List Inst) (target count at : ℕ) → List Inst
+each_lane w piece target zero at = []
+each_lane w piece target (suc count) at =
+    piece at ++ (puts_lane w target ∷ each_lane w piece target count (at + 1))
+
+-- The register with a lane of the operand whose low word is in `first`.
+abbrev pub word_with : Width → (first at : ℕ) → ℕ
+word_with w first at = cond (ltb at (lanes_in w)) first (first + 3)
+
+abbrev pub takes_lane : (signed : Bool) → Width → (target first at : ℕ) → List Inst
+takes_lane signed w target first at =
+    let from = word_with w first at in
+    let place = bits w * (at % lanes_in w) in
+    cond signed [ Inst.Field true FieldOp.Unsigned target from place 63,
+        Inst.Field true FieldOp.Signed target target 0 (bits w - 1) ]
+      [ Inst.Field true FieldOp.Unsigned target from place (place + (bits w - 1)) ]
+
+-- Both words, from the lanes of a vector.
+abbrev pub both_words : Width → (piece : ℕ → List Inst) → List Inst
+both_words w piece =
+    each_lane w piece 24 (lanes_in w) 0 ++ each_lane w piece 25 (lanes_in w) (lanes_in w)
+
+abbrev pub mask_of : (target from : ℕ) → Inst
+mask_of target from = Inst.Field true FieldOp.Signed target from 63 63
+
+-- The operand of the first list if x17 is less than x21, and that of the second if not.
+abbrev pub lesser : LogicOp → List Inst
+lesser op = [ Inst.Sum true SumOp.Sub 22 17 21 0, mask_of 17 22, Inst.Logic true op 22 22 17 0,
+    Inst.Sum true SumOp.Add 17 21 22 0 ]
+
+-- For lanes in x17 and x21, and whether these are signed.
+abbrev pub acts : LaneOp → Width → Option (Bool × List Inst)
+acts LaneOp.Add _ = some (false, [ Inst.Sum true SumOp.Add 17 17 21 0 ])
+acts LaneOp.Sub _ = some (false, [ Inst.Sum true SumOp.Sub 17 17 21 0 ])
+acts LaneOp.Mul _ = some (false, [ Inst.Product true false 17 17 21 31 ])
+acts LaneOp.Eq _ = some (false, [ Inst.Sum true SumOp.Sub 17 17 21 0, Inst.One true OneOp.Clz 17 17,
+      Inst.Field true FieldOp.Unsigned 17 17 6 63, Inst.Sum true SumOp.Sub 17 31 17 0 ])
+acts _ Width.W64 = none
+acts LaneOp.Gt _ = some (true, [ Inst.Sum true SumOp.Sub 17 21 17 0, mask_of 17 17 ])
+acts LaneOp.MinSigned _ = some (true, lesser LogicOp.And)
+acts LaneOp.MinUnsigned _ = some (false, lesser LogicOp.And)
+acts LaneOp.MaxSigned _ = some (true, lesser LogicOp.Bic)
+acts LaneOp.MaxUnsigned _ = some (false, lesser LogicOp.Bic)
+acts LaneOp.SubClamped _ = some (false,
+    [ Inst.Sum true SumOp.Sub 17 17 21 0, mask_of 21 17, Inst.Logic true LogicOp.Bic 17 17 21 0 ])
+acts LaneOp.AddClamped w = some (false, [ Inst.Sum true SumOp.Add 17 17 21 0,
+      Inst.Field true FieldOp.Unsigned 21 17 (bits w) 63, Inst.Sum true SumOp.Sub 21 31 21 0,
+      Inst.Logic true LogicOp.Orr 17 17 21 0 ])
+acts _ _ = none
+
+abbrev pub on_lanes : (signed : Bool) → Width → List Inst → List Inst
+on_lanes signed w code =
+    both_words w λ i. takes_lane signed w 17 16 i ++ (takes_lane signed w 21 20 i ++ code)
+
+-- What `on_lanes` does for one lane, by what `acts` gives.
+abbrev pub lane_done : Option (Bool × List Inst) → Width → ℕ → List Inst
+lane_done none _ _ = []
+lane_done (some it) w i = takes_lane it.0 w 17 16 i ++ (takes_lane it.0 w 21 20 i ++ it.1)
+
+abbrev pub is_found : {A : Type 0} → Option A → Bool
+is_found none = false
+is_found (some _) = true
+
+abbrev pub code_of : Option (List Inst) → List Inst
+code_of none = []
+code_of (some code) = code
+
+abbrev pub is_signed : Option (Bool × List Inst) → Bool
+is_signed none = false
+is_signed (some it) = it.0
+
+abbrev pub action : Option (Bool × List Inst) → List Inst
+action none = []
+action (some it) = it.1
+
+-- What puts a lane of the result in x17.
+abbrev pub made : Piece → ℕ → List Inst
+made (Piece.Act op w) = lane_done (acts op w) w
+
+abbrev pub can_make : Piece → Bool
+can_make (Piece.Act op w) = is_found (acts op w)
+
+-- Each word by itself.
+abbrev pub on_words : LogicOp → (left right : ℕ) → List Inst
+on_words op left right =
+    [ Inst.Logic true op 24 left right 0, Inst.Logic true op 25 (left + 3) (right + 3) 0 ]
+
+abbrev pub works : Whole → Option (List Inst)
+works (Whole.Packed PackedOp.Andps) = some (on_words LogicOp.And 16 20)
+works (Whole.Packed PackedOp.Orps) = some (on_words LogicOp.Orr 16 20)
+works (Whole.Packed PackedOp.Xorps) = some (on_words LogicOp.Eor 16 20)
+works (Whole.Packed PackedOp.Andnps) = some (on_words LogicOp.Bic 20 16)
+works (Whole.Lanes op w) = elim (acts op w) [ none ↦ none | some it ↦ some (on_lanes it.0 w it.1) ]
+works _ = none
+
+-- The words of the second operand.
+abbrev pub takes_two : Xm → Option (List Inst)
+takes_two (Xm.Xmm y) = some [ Inst.Half false 20 y.n, Inst.Half true 23 y.n ]
+takes_two (Xm.Mem place) =
+    let it = reach Width.W64 place in
+    cond (has_next it)
+      (some (
+        it.code ++ [ Inst.Load Width.W64 20 it.base it.count,
+          Inst.Load Width.W64 23 it.base (it.count + 1) ]))
+      none
+
+abbrev pub takes_four : Xm → Option (List Inst)
+takes_four (Xm.Xmm y) = some [ Inst.Half false 20 y.n, Inst.Half true 23 y.n,
+    Inst.Half false 26 (upper y.n), Inst.Half true 27 (upper y.n) ]
+takes_four (Xm.Mem place) =
+    let it = reach Width.W64 place in
+    cond (has_words it)
+      (some (
+        it.code ++ [ Inst.Load Width.W64 20 it.base it.count,
+          Inst.Load Width.W64 23 it.base (it.count + 1),
+          Inst.Load Width.W64 26 it.base (it.count + 2),
+          Inst.Load Width.W64 27 it.base (it.count + 3) ]))
+      none
+
+abbrev pub on_pair : (code : List Inst) (d x : ℕ) → List Inst
+on_pair code d x = Inst.Half false 16 x ∷ Inst.Half true 19 x ∷ (code ++ pairs d 24 25)
+
+-- The low half of the result, and then the high one.
+abbrev pub on_whole : (code : List Inst) (d x : ℕ) → List Inst
+on_whole code d x =
+    Inst.Half false 16 x
+    ∷ Inst.Half true 19 x
+    ∷ (code
+        ++ (joins d 24 25
+            ++ (copies true 20 26
+                ++ (copies true 23 27
+                    ++ (Inst.Half false 16 (upper x)
+                        ∷ Inst.Half true 19 (upper x)
+                        ∷ (code ++ joins (upper d) 24 25))))))
+
+abbrev pub spelled_two : Option (List Inst) → (d x : ℕ) → Xm → Stance → Option Spelled
+spelled_two none _ _ _ _ = none
+spelled_two (some code) d x from before = elim (takes_two from) [
+  | none ↦ none
+  | some it ↦ quiet before (it ++ on_pair code d x)
+]
+
+abbrev pub spelled_four : Option (List Inst) → (d x : ℕ) → Xm → Stance → Option Spelled
+spelled_four none _ _ _ _ = none
+spelled_four (some code) d x from before = elim (takes_four from) [
+  | none ↦ none
+  | some it ↦ quiet before (it ++ on_whole code d x)
+]
+
 abbrev pub spelled_long : Long → Stance → Option Spelled
 spelled_long (Long.Load d place) before = loads_whole d.n place before
 spelled_long (Long.Store place x) before = stores_whole x.n place before
@@ -551,18 +713,8 @@ spelled_long (Long.Vpermq d x order) before = quiet before (
     gathers x.n (upper x.n)
     ++ scatters d.n (word_in (order % 4)) (word_in (order / 4 % 4)) (word_in (order / 16 % 4))
         (word_in (order / 64 % 4)))
+spelled_long (Long.Vector by d x from) before = spelled_four (works by) d.n x.n from before
 spelled_long _ _ = none
-
--- Each half by itself.
-abbrev pub in_halves : LogicOp → (d x y : ℕ) → List Inst
-in_halves op d x y =
-    Inst.Half false 16 x
-    ∷ Inst.Half false 19 y
-    ∷ Inst.Logic true op 16 16 19 0
-    ∷ Inst.Half true 19 x
-    ∷ Inst.Half true 20 y
-    ∷ Inst.Logic true op 19 19 20 0
-    ∷ pairs d 16 19
 
 -- Whether the result is a vector. Only under VEX does such an operation reach the high halves.
 abbrev pub into_vector : Op → Bool
@@ -716,12 +868,7 @@ spelled (Op.FloatStore t place x) _ before =
     let it = reach (float_width t) place in
     quiet before
       (it.code ++ [ Inst.Half false 16 x.n, Inst.Store (float_width t) 16 it.base it.count ])
-spelled (Op.Vector (Whole.Packed PackedOp.Andps) d x (Xm.Xmm y)) _ before =
-    quiet before (in_halves LogicOp.And d.n x.n y.n)
-spelled (Op.Vector (Whole.Packed PackedOp.Orps) d x (Xm.Xmm y)) _ before =
-    quiet before (in_halves LogicOp.Orr d.n x.n y.n)
-spelled (Op.Vector (Whole.Packed PackedOp.Xorps) d x (Xm.Xmm y)) _ before =
-    quiet before (in_halves LogicOp.Eor d.n x.n y.n)
+spelled (Op.Vector by d x from) _ before = spelled_two (works by) d.n x.n from before
 spelled (Op.Long long) _ before = spelled_long long before
 spelled (Op.Bits BitsOp.Lzcnt s d from) wanted _ =
     let w = of_size s in
@@ -741,6 +888,23 @@ spelled (Op.Bit op s d at) _ _ =
     let wide = is_wide (of_size s) in
     quiet Stance.Taken (tests_bit wide d.n at.n ++ by_bit op wide d.n at.n)
 spelled _ _ _ = none
+
+pub lanes_done : (it : Option (Bool × List Inst)) (w : Width)
+    → is_found it ≡ true
+    → both_words w (lane_done it w)
+      ≡ code_of (elim it [ none ↦ none | some it ↦ some (on_lanes it.0 w it.1) ])
+lanes_done (some _) _ _ = refl
+lanes_done none _ never = absurd (cc only never)
+
+-- One more lane, by its number.
+pub each_lane_next : (w : Width) (piece : ℕ → List Inst) (target count at : ℕ)
+    → 0 < count
+    → each_lane w piece target count at
+      ≡ piece at ++ (puts_lane w target ∷ each_lane w piece target (count - 1) (at + 1))
+each_lane_next w piece target (suc count) at _ =
+    let less : count ≡ suc count - 1 = omega in
+    ap (λ n. piece at ++ (puts_lane w target ∷ each_lane w piece target n (at + 1))) less
+each_lane_next w piece target zero at never = absurd (omega only never)
 
 unfoldable pub spell : Op → (wanted : Bool) → Stance → Option Spelled
 spell = spelled

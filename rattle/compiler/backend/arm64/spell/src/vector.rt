@@ -5,17 +5,17 @@
 ghost { use Rattle.a64_spell.specs.Spelling as spec };
 ghost { from Rattle.a64.types use Inst as Word };
 ghost { from Rattle.a64_spell.types use Stance as Stands };
-ghost { from Rattle.x64.specs.Valid use RealLong, RealMem, Vec };
+ghost { from Rattle.x64.specs.Valid use RealLong, RealMem, RealXm, Vec };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Tests use IsTrue };
 ghost { from std.Option use some };
 
-use crate::Stance;
 use crate::arithmetic::copy;
-use crate::place::{is_wide, load, of_size, put_place};
-use a64::{Inst, LogicOp};
+use crate::place::{bits, is_wide, load, of_size, put_place};
+use crate::{Piece, Stance};
+use a64::{FieldOp, Inst, LogicOp, OneOp, SumOp};
 use machine::{Float, Size, Vreg, Width};
-use x64::{Long, Mem};
+use x64::{LaneOp, Long, Mem, PackedOp, Whole, Xm};
 
 pub fn vector(it: Vreg) -> u8
     requires { Vec it }
@@ -190,19 +190,223 @@ pub fn store_float(f: Float, from: u8, place: Mem, code: &mut Vec<Inst>)
     code.push(Inst::Store { w, from: 16, base: at.base, count: at.count });
 }
 
-/// The operation on each half by itself.
-pub fn by_halves(op: LogicOp, target: u8, x: u8, y: u8, code: &mut Vec<Inst>)
-    requires { target < 16 }
-    ensures { code.new ≡ code.old ++ spec.in_halves op target x y }
+fn lanes_in(w: Width) -> u8
+    ensures { result ≡ spec.lanes_in w }
+{
+    match w {
+        Width::W8 => 8,
+        Width::W16 => 4,
+        Width::W32 => 2,
+        Width::W64 => 1,
+    }
+}
+
+/// A lane goes in above those that `target` has, which move down.
+fn put_lane(w: Width, target: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ [ spec.puts_lane w target ] }
 {
     let wide = true;
-    code.push(Inst::Half { high: false, target: 16, from: x });
-    code.push(Inst::Half { high: false, target: 19, from: y });
-    code.push(Inst::Logic { wide, op, target: 16, left: 16, right: 19, by: 0 });
-    code.push(Inst::Half { high: true, target: 19, from: x });
-    code.push(Inst::Half { high: true, target: 20, from: y });
-    code.push(Inst::Logic { wide, op, target: 19, left: 19, right: 20, by: 0 });
-    pair(target, 16, 19, code);
+    match w {
+        Width::W64 => {
+            code.push(Inst::Logic { wide, op: LogicOp::Orr, target, left: 31, right: 17, by: 0 });
+        }
+        _ => code.push(Inst::Joined { wide, target, high: 17, low: target, from: bits(w) }),
+    }
+}
+
+fn take_lane(signed: bool, w: Width, target: u8, first: u8, at: u8, code: &mut Vec<Inst>)
+    requires { (first < 32) × (at < 16) }
+    ensures { code.new ≡ code.old ++ spec.takes_lane signed w target first at }
+{
+    let count = lanes_in(w);
+    let from = if at < count { first } else { first + 3 };
+    let (wide, size) = (true, bits(w));
+    let place = size * (at % count);
+    if signed {
+        let op = FieldOp::Unsigned;
+        code.push(Inst::Field { wide, op, target, from, first: place, last: 63 });
+        let op = FieldOp::Signed;
+        code.push(Inst::Field { wide, op, target, from: target, first: 0, last: size - 1 });
+    } else {
+        let (op, last) = (FieldOp::Unsigned, place + (size - 1));
+        code.push(Inst::Field { wide, op, target, from, first: place, last });
+    }
+}
+
+/// Ones in all of `target` if the top bit of `from` is set, and else zeros.
+fn mask(target: u8, from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ [ spec.mask_of target from ] }
+{
+    code.push(Inst::Field { wide: true, op: FieldOp::Signed, target, from, first: 63, last: 63 });
+}
+
+fn sum(op: SumOp, target: u8, left: u8, right: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ [ Word.Sum true op target left right 0 ] }
+{
+    code.push(Inst::Sum { wide: true, op, target, left, right, by: 0 });
+}
+
+fn logic(op: LogicOp, target: u8, left: u8, right: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ [ Word.Logic true op target left right 0 ] }
+{
+    code.push(Inst::Logic { wide: true, op, target, left, right, by: 0 });
+}
+
+/// One of the two lanes in x17 and x21, by which is less.
+fn lesser(op: LogicOp, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.lesser op }
+{
+    sum(SumOp::Sub, 22, 17, 21, code);
+    mask(17, 22, code);
+    logic(op, 22, 22, 17, code);
+    sum(SumOp::Add, 17, 21, 22, code);
+}
+
+/// Whether `act` has the operation.
+fn can_act(op: LaneOp, w: Width) -> bool
+    ensures { result ≡ spec.is_found (spec.acts op w) }
+{
+    match op {
+        LaneOp::Add | LaneOp::Sub | LaneOp::Mul | LaneOp::Eq => return true,
+        LaneOp::Gt | LaneOp::MinSigned | LaneOp::MinUnsigned | LaneOp::MaxSigned => {}
+        LaneOp::MaxUnsigned | LaneOp::SubClamped | LaneOp::AddClamped => {}
+        _ => return false,
+    }
+    match w {
+        Width::W64 => false,
+        _ => true,
+    }
+}
+
+fn is_signed(op: LaneOp, w: Width) -> bool
+    ensures { result ≡ spec.is_signed (spec.acts op w) }
+{
+    if let Width::W64 = w {
+        return false;
+    }
+    match op {
+        LaneOp::Gt | LaneOp::MinSigned | LaneOp::MaxSigned => true,
+        _ => false,
+    }
+}
+
+/// The operation on the lanes in x17 and x21. Its result goes to x17.
+fn act(op: LaneOp, w: Width, code: &mut Vec<Inst>)
+    requires { IsTrue (spec.is_found (spec.acts op w)) }
+    ensures { code.new ≡ code.old ++ spec.action (spec.acts op w) }
+{
+    let wide = true;
+    match op {
+        LaneOp::Add => sum(SumOp::Add, 17, 17, 21, code),
+        LaneOp::Sub => sum(SumOp::Sub, 17, 17, 21, code),
+        LaneOp::Mul => {
+            let (left, right) = (17, 21);
+            code.push(Inst::Product { wide, subtracts: false, target: 17, left, right, sum: 31 });
+        }
+        LaneOp::Eq => {
+            sum(SumOp::Sub, 17, 17, 21, code);
+            code.push(Inst::One { wide, op: OneOp::Clz, target: 17, from: 17 });
+            let op = FieldOp::Unsigned;
+            code.push(Inst::Field { wide, op, target: 17, from: 17, first: 6, last: 63 });
+            sum(SumOp::Sub, 17, 31, 17, code);
+        }
+        LaneOp::Gt => {
+            sum(SumOp::Sub, 17, 21, 17, code);
+            mask(17, 17, code);
+        }
+        LaneOp::MinSigned | LaneOp::MinUnsigned => lesser(LogicOp::And, code),
+        LaneOp::MaxSigned | LaneOp::MaxUnsigned => lesser(LogicOp::Bic, code),
+        LaneOp::SubClamped => {
+            sum(SumOp::Sub, 17, 17, 21, code);
+            mask(21, 17, code);
+            logic(LogicOp::Bic, 17, 17, 21, code);
+        }
+        LaneOp::AddClamped => {
+            sum(SumOp::Add, 17, 17, 21, code);
+            let (op, first) = (FieldOp::Unsigned, bits(w));
+            code.push(Inst::Field { wide, op, target: 21, from: 17, first, last: 63 });
+            sum(SumOp::Sub, 21, 31, 21, code);
+            logic(LogicOp::Orr, 17, 17, 21, code);
+        }
+        _ => {}
+    }
+}
+
+fn make(it: Piece, at: u8, code: &mut Vec<Inst>)
+    requires { at < 16 }
+    requires can { IsTrue (spec.can_make it) }
+    ensures { code.new ≡ code.old ++ spec.made it at }
+{
+    match it {
+        Piece::Act { op, w } => {
+            let signed = is_signed(op, w);
+            take_lane(signed, w, 17, 16, at, code);
+            take_lane(signed, w, 21, 20, at, code);
+            act(op, w, code);
+        }
+    }
+}
+
+fn each_lane(w: Width, it: Piece, target: u8, count: u8, at: u8, code: &mut Vec<Inst>)
+    requires { at + count ≤ 16 }
+    requires can { IsTrue (spec.can_make it) }
+    ensures { code.new ≡ code.old ++ spec.each_lane w (spec.made it) target count at }
+{
+    if count == 0 {
+        return;
+    }
+    make(it, at, code);
+    put_lane(w, target, code);
+    each_lane(w, it, target, count - 1, at + 1, code);
+}
+
+fn both_words(w: Width, it: Piece, code: &mut Vec<Inst>)
+    requires can { IsTrue (spec.can_make it) }
+    ensures { code.new ≡ code.old ++ spec.both_words w (spec.made it) }
+{
+    let count = lanes_in(w);
+    each_lane(w, it, 24, count, 0, code);
+    each_lane(w, it, 25, count, count, code);
+}
+
+fn on_words(op: LogicOp, left: u8, right: u8, code: &mut Vec<Inst>)
+    requires { (left < 32) × (right < 32) }
+    ensures { code.new ≡ code.old ++ spec.on_words op left right }
+{
+    logic(op, 24, left, right, code);
+    logic(op, 25, left + 3, right + 3, code);
+}
+
+/// Whether `work` has the operation.
+fn can_work(by: Whole) -> bool
+    ensures { result ≡ spec.is_found (spec.works by) }
+{
+    match by {
+        Whole::Packed { op } => match op {
+            PackedOp::Andps | PackedOp::Orps | PackedOp::Xorps | PackedOp::Andnps => true,
+            _ => false,
+        },
+        Whole::Lanes { op, w } => can_act(op, w),
+        _ => false,
+    }
+}
+
+/// From the words in x16 and x19, and in x20 and x23, to x24 and x25.
+fn work(by: Whole, code: &mut Vec<Inst>)
+    requires { IsTrue (spec.is_found (spec.works by)) }
+    ensures { code.new ≡ code.old ++ spec.code_of (spec.works by) }
+{
+    match by {
+        Whole::Packed { op } => match op {
+            PackedOp::Andps => on_words(LogicOp::And, 16, 20, code),
+            PackedOp::Orps => on_words(LogicOp::Orr, 16, 20, code),
+            PackedOp::Xorps => on_words(LogicOp::Eor, 16, 20, code),
+            PackedOp::Andnps => on_words(LogicOp::Bic, 20, 16, code),
+            _ => {}
+        },
+        Whole::Lanes { op, w } => both_words(w, Piece::Act { op, w }, code),
+        _ => {}
+    }
 }
 
 /// Four words of two vectors, to x16, x19, x20 and x23.
@@ -285,6 +489,116 @@ fn store_whole(from: u8, place: Mem, code: &mut Vec<Inst>) -> bool
     true
 }
 
+/// The words of an operand of 128 bits, to x20 and x23.
+fn take_two(from: Xm, code: &mut Vec<Inst>) -> bool
+    requires { RealXm from }
+    requires is_empty { code.old ≡ [] }
+    ensures { IsTrue result → spec.takes_two from ≡ some code.new }
+{
+    match from {
+        Xm::Xmm { xmm } => {
+            let from = vector(xmm);
+            code.push(Inst::Half { high: false, target: 20, from });
+            code.push(Inst::Half { high: true, target: 23, from });
+        }
+        Xm::Mem { mem } => {
+            let at = put_place(Width::W64, mem, code);
+            if at.count >= 4095 {
+                return false;
+            }
+            let (w, base) = (Width::W64, at.base);
+            code.push(Inst::Load { w, target: 20, base, count: at.count });
+            code.push(Inst::Load { w, target: 23, base, count: at.count + 1 });
+        }
+    }
+    true
+}
+
+/// Those of 256 bits, to x20, x23, x26 and x27.
+fn take_four(from: Xm, code: &mut Vec<Inst>) -> bool
+    requires { RealXm from }
+    requires is_empty { code.old ≡ [] }
+    ensures { IsTrue result → spec.takes_four from ≡ some code.new }
+{
+    match from {
+        Xm::Xmm { xmm } => {
+            let from = vector(xmm);
+            code.push(Inst::Half { high: false, target: 20, from });
+            code.push(Inst::Half { high: true, target: 23, from });
+            code.push(Inst::Half { high: false, target: 26, from: upper(from) });
+            code.push(Inst::Half { high: true, target: 27, from: upper(from) });
+        }
+        Xm::Mem { mem } => {
+            let at = put_place(Width::W64, mem, code);
+            if at.count >= 4093 {
+                return false;
+            }
+            let (w, base) = (Width::W64, at.base);
+            code.push(Inst::Load { w, target: 20, base, count: at.count });
+            code.push(Inst::Load { w, target: 23, base, count: at.count + 1 });
+            code.push(Inst::Load { w, target: 26, base, count: at.count + 2 });
+            code.push(Inst::Load { w, target: 27, base, count: at.count + 3 });
+        }
+    }
+    true
+}
+
+/// The operations on two vectors of 128 bits. Declines the ones that are not here.
+pub fn two(by: Whole, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> bool
+    requires { RealXm from }
+    requires is_empty { code.old ≡ [] }
+    requires is_low { target < 16 }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.spelled_two (spec.works by) target first from before
+          ≡ some (record { code = code.new; stance = before })
+    }
+{
+    if !can_work(by) {
+        return false;
+    }
+    if !take_two(from, code) {
+        return false;
+    }
+    code.push(Inst::Half { high: false, target: 16, from: first });
+    code.push(Inst::Half { high: true, target: 19, from: first });
+    work(by, code);
+    pair(target, 24, 25, code);
+    true
+}
+
+/// The same on each half of 256 bits.
+fn four(by: Whole, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> bool
+    requires { RealXm from }
+    requires is_empty { code.old ≡ [] }
+    requires is_low { (target < 16) × (first < 16) }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.spelled_four (spec.works by) target first from before
+          ≡ some (record { code = code.new; stance = before })
+    }
+{
+    if !can_work(by) {
+        return false;
+    }
+    if !take_four(from, code) {
+        return false;
+    }
+    code.push(Inst::Half { high: false, target: 16, from: first });
+    code.push(Inst::Half { high: true, target: 19, from: first });
+    work(by, code);
+    join(target, 24, 25, code);
+    copy(true, 20, 26, code);
+    copy(true, 23, 27, code);
+    code.push(Inst::Half { high: false, target: 16, from: upper(first) });
+    code.push(Inst::Half { high: true, target: 19, from: upper(first) });
+    work(by, code);
+    join(upper(target), 24, 25, code);
+    true
+}
+
 /// The operations on 256 bits. Declines the ones that are not here.
 pub fn long(op: Long, before: Stance, code: &mut Vec<Inst>) -> Option<Stance>
     requires is_real { RealLong op }
@@ -333,6 +647,12 @@ pub fn long(op: Long, before: Stance, code: &mut Vec<Inst>) -> Option<Stance>
             let (a, b) = (word_in(order % 4), word_in(order / 4 % 4));
             let (c, d) = (word_in(order / 16 % 4), word_in(order / 64 % 4));
             scatter(vector(dst), a, b, c, d, code);
+            return Some(before);
+        }
+        Long::Vector { by, dst, first, src } => {
+            if !four(by, vector(dst), vector(first), src, code) {
+                return None;
+            }
             return Some(before);
         }
         _ => return None,

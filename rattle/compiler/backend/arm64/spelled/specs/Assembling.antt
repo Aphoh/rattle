@@ -1,0 +1,563 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two words that are put together from the lanes of a vector, one after the other.
+
+use AArch64.Ops.{RegWidth-bits, SBFM, UBFM, W64, atWidth, bitfieldMove, evalBitfield}
+use AArch64.Unfold
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64.types use FieldOp, Inst, LogicOp
+from Rattle.a64_spell.specs.Spelling use
+    bits as size_of, both_words, each_lane, lanes_in, puts_lane, takes_lane, word_with
+from Rattle.a64_spelled.specs.Fields use
+    extends_64_16, extends_64_32, extends_64_8, shifts_right, shifts_signed
+from Rattle.a64_spelled.specs.Rules use Put, field_step, joined_step, logic_step, num, num-lt
+from Rattle.a64_spelled.specs.Steady use
+    Keeps, again, and_then, at_first, is_there, then_free, then_keeps, then_target
+from Rattle.a64_spelled.specs.Values use narrow_is
+from Rattle.a64_spelled.specs.Vectors use word-lt
+from Rattle.a64_spelled.specs.Wp use Wp, ends, implies
+from Rattle.a64_steps.specs.Machine use A64, joined, rd
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width as Size
+from RattleLanguage.Options use pair_up
+from RattleLemmas.Digits use of_digits, to_digits
+from RattleLemmas.Lanes use join_lanes, lanes, lanewise, map_lanes
+from RattleLemmas.Widths use Width, bits, bytes, w16, w32, w64, w8
+from RattleLemmas.Words use sign_extend
+from RattleX86Words.Proofs.Words use toNat-and, toNat-append, toNat-shr, toNat-zext
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{◌+++◌, ◌>>>◌}
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_ofNat
+from native.Bits use bit_and-two-pow-sub-one, two-pow-le-two-pow, two-pow-pos, zero-bit_or
+from native.Bool use eqb, leb, ltb
+from native.Nat use
+    add-mod_right, div-add-mod', div-div-eq-div-mul, div-le_self, div-lt_iff_lt-mul, div-one,
+    lt_of_le_of_lt, mod-eq_of_lt, mod-lt, mul-add, mul-add-div_right, mul-add-mod_self_right,
+    mul-le-mul_left, mul-zero, pow-add
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers
+
+-- The values of lanes, from `at` on.
+abbrev pub tab : (count at : ℕ) → (ℕ → ℕ) → List ℕ
+tab zero _ _ = []
+tab (suc count) at f = f at ∷ tab count (at + 1) f
+
+abbrev pushed : (b v old : ℕ) → ℕ
+pushed b v old = (v * 2 ^ 64 + old) / 2 ^ b % 2 ^ 64
+
+abbrev filled : (b : ℕ) (f : ℕ → ℕ) (count at old : ℕ) → ℕ
+filled _ _ zero _ old = old
+filled b f (suc count) at old = filled b f count (at + 1) (pushed b (f at) old)
+
+filled_is : (w : Size) (f : ℕ → ℕ) (at old : ℕ)
+    → old < 2 ^ 64
+    → filled (size_of w) f (lanes_in w) at old ≡ join_lanes (width w) (tab (lanes_in w) at f)
+unfolding join_lanes
+filled_is Size.W8 f at old small = omega only small
+filled_is Size.W16 f at old small = omega only small
+filled_is Size.W32 f at old small = omega only small
+filled_is Size.W64 f at old small = omega only small
+
+-- The lanes of two words are those of the vector.
+pub splits : (w : Size) (f : ℕ → ℕ)
+    → let v = join_lanes (width w) (tab (lanes_in w + lanes_in w) 0 f) in
+      (join_lanes (width w) (tab (lanes_in w) 0 f) ≡ v % 2 ^ 64)
+      × (join_lanes (width w) (tab (lanes_in w) (lanes_in w) f) ≡ v / 2 ^ 64)
+unfolding join_lanes
+splits Size.W8 f = (omega, omega)
+splits Size.W16 f = (omega, omega)
+splits Size.W32 f = (omega, omega)
+splits Size.W64 f = (omega, omega)
+
+abbrev pub lane_of : Size → (v at : ℕ) → ℕ
+lane_of w v at = v / 2 ^ (size_of w * at) % 2 ^ size_of w
+
+digits_tab : (b count at v : ℕ)
+    → to_digits (2 ^ b) count (v / 2 ^ (b * at)) ≡ tab count at λ i. v / 2 ^ (b * i) % 2 ^ b
+digits_tab b zero at v = refl
+digits_tab b (suc count) at v =
+    ap₂ (λ (x : ℕ) (l : List ℕ). x ∷ l) refl
+      (ap (to_digits (2 ^ b) count) (
+          div-div-eq-div-mul v (2 ^ (b * at)) (2 ^ b)
+          ∙ ap (λ p. v / p) (sym (pow-add 2 (b * at) b) ∙ ap (2 ^◌) grind_qf))
+        ∙ digits_tab b count (at + 1) v)
+
+pub lanes_tab :
+    (w : Size) (v : ℕ) → lanes 16 (width w) v ≡ tab (lanes_in w + lanes_in w) 0 (lane_of w v)
+unfolding lanes
+lanes_tab w v = go w
+  where
+    from_none : (b count : ℕ) → to_digits (2 ^ b) count v ≡ tab count 0 λ i. v / 2 ^ (b * i) % 2 ^ b
+    from_none b count =
+        ap (to_digits (2 ^ b) count) (sym (div-one v))
+        ∙ subst
+            (λ e. to_digits (2 ^ b) count (v / 2 ^ e) ≡ tab count 0 λ i. v / 2 ^ (b * i) % 2 ^ b)
+            (mul-zero b) (digits_tab b count 0 v)
+
+    go : (w : Size) → lanes 16 (width w) v ≡ tab (lanes_in w + lanes_in w) 0 (lane_of w v)
+    go Size.W8 = from_none 8 16
+    go Size.W16 = from_none 16 8
+    go Size.W32 = from_none 32 4
+    go Size.W64 = from_none 64 2
+
+pub pair_tab : (f : ℕ → ℕ → ℕ) (count at : ℕ) (g h : ℕ → ℕ)
+    → pair_up f (tab count at g) (tab count at h) ≡ tab count at λ i. f (g i) (h i)
+pair_tab f zero at g h = refl
+pair_tab f (suc count) at g h =
+    ap (λ (l : List ℕ). f (g at) (h at) ∷ l) (pair_tab f count (at + 1) g h)
+
+pub map_tab :
+    (f : ℕ → ℕ) (count at : ℕ) (g : ℕ → ℕ) → map f (tab count at g) ≡ tab count at λ i. f (g i)
+map_tab f zero at g = refl
+map_tab f (suc count) at g = ap (λ (l : List ℕ). f (g at) ∷ l) (map_tab f count (at + 1) g)
+
+-- Only the low bits of a value count.
+low_counts : (w : Size) (u v old : ℕ)
+    → u % 2 ^ size_of w ≡ v % 2 ^ size_of w
+    → old < 2 ^ 64
+    → pushed (size_of w) u old ≡ pushed (size_of w) v old
+low_counts Size.W8 u v old same small = omega only (same, small)
+low_counts Size.W16 u v old same small = omega only (same, small)
+low_counts Size.W32 u v old same small = omega only (same, small)
+low_counts Size.W64 u v old same small = omega only (same, small)
+
+joined_is : (x y : Bits 64) (from : ℕ)
+    → from < 64
+    → Bits.toNat (joined true x y from) ≡ pushed from (Bits.toNat x) (Bits.toNat y)
+unfolding joined
+joined_is x y from few =
+    let same : from % 64 ≡ from = omega only few in
+    rw same
+      (toNat-zext 64 ((x +++ y) >>> from) ∙ rw (toNat-shr (x +++ y) from, toNat-append x y) refl)
+
+pub taken_is : (old x : Bits 64) (first b : ℕ)
+    → 0 < b
+    → first + b ≤ 64
+    → Bits.toNat (evalBitfield W64 UBFM old x first (first + (b - 1)))
+      ≡ Bits.toNat x / 2 ^ first % 2 ^ b
+unfolding evalBitfield atWidth RegWidth-bits bitfieldMove BitVec.toNat
+taken_is old x first b some room = by_test (eqb (first + (b - 1) + 1) 64) refl
+  where
+    last : ℕ
+    last = first + (b - 1)
+
+    n : ℕ
+    n = Bits.toNat x
+
+    small : n < 2 ^ 64
+    small = BitVec.toNat_lt x
+
+    by_test : (whole : Bool)
+        → eqb (last + 1) 64 ≡ whole
+        → Bits.toNat (evalBitfield W64 UBFM old x first last) ≡ n / 2 ^ first % 2 ^ b
+    by_test true is =
+        let all : last ≡ 63 = grind_qf only is in
+        let up : 2 ^ 64 ≡ 2 ^ b * 2 ^ first =
+          let sum : 64 ≡ b + first = omega only (all, some, room) in
+          ap (2 ^◌) sum ∙ pow-add 2 b first in
+        ap (λ l. Bits.toNat (evalBitfield W64 UBFM old x first l)) all
+        ∙ shifts_right old x true first (omega only (some, room))
+        ∙ ap (λ t. t / 2 ^ first) {x = n % 2 ^ 64} (omega only small)
+        ∙ sym (mod-eq_of_lt
+            ((div-lt_iff_lt-mul (two-pow-pos first)).1 (subst (λ t. n < t) up small)))
+    by_test false is =
+        let less : first % 64 ≡ first = omega only (some, room) in
+        let also : last % 64 ≡ last = omega only (some, room) in
+        let below : ltb last first ≡ false = grind_qf in
+        let ordered : leb first last ≡ true = grind_qf in
+        let long : last - first + 1 ≡ b = omega only (some, room) in
+        let mask : (2 ^ b - 1) % 2 ^ 64 ≡ 2 ^ b - 1 =
+          mod-eq_of_lt (omega (two-pow-le-two-pow b 64 (omega only room), two-pow-pos b)) in
+        rw (less, also, is, below, ordered, long, toNat-and, toNat-shr x first,
+            toNat_ofNat 64 (2 ^ b - 1), mask)
+          (bit_and-two-pow-sub-one b (n / 2 ^ first))
+
+pub lane-lt : (w : Size) (v at : ℕ) → v / 2 ^ (size_of w * at) % 2 ^ size_of w < 2 ^ 64
+lane-lt Size.W8 v at = omega
+lane-lt Size.W16 v at = omega
+lane-lt Size.W32 v at = omega
+lane-lt Size.W64 v at = omega
+
+pub lane-below : (w : Size) (v at : ℕ) → lane_of w v at < 2 ^ size_of w
+lane-below w v at = mod-lt _ (two-pow-pos (size_of w))
+
+pub sizes : (w : Size) → (0 < size_of w) × (size_of w * lanes_in w ≡ 64) × (0 < lanes_in w)
+sizes Size.W8 = (omega, refl, omega)
+sizes Size.W16 = (omega, refl, omega)
+sizes Size.W32 = (omega, refl, omega)
+sizes Size.W64 = (omega, refl, omega)
+
+extended : (w : Size) (old x : Bits 64)
+    → Bits.toNat (evalBitfield W64 SBFM old x 0 (size_of w - 1))
+      ≡ sign_extend (width w) w64 (Bits.toNat x % 2 ^ size_of w)
+extended Size.W8 old x = extends_64_8 old x
+extended Size.W16 old x = extends_64_16 old x
+extended Size.W32 old x = extends_64_32 old x
+extended Size.W64 old x = shifts_signed old x true 0 omega ∙ grind_qf
+
+extended_fits : (w : Size) → size_of w - 1 < 64
+extended_fits Size.W8 = omega
+extended_fits Size.W16 = omega
+extended_fits Size.W32 = omega
+extended_fits Size.W64 = omega
+
+-- ## Registers
+
+-- Two words that a vector has.
+abbrev pub Has : (first v : ℕ) (s : A64) → Type 0
+Has first v s = (num s first ≡ v % 2 ^ 64) × (num s (first + 3) ≡ v / 2 ^ 64)
+
+-- The lane as it lies in x17 or x21.
+abbrev pub taken : (signed : Bool) → Size → ℕ → ℕ
+taken signed w v = cond signed (sign_extend (width w) w64 v) v
+
+-- What a lane may not change.
+abbrev pub is_held : ℕ → Bool
+is_held n =
+    ltb n 17
+    || eqb n 19
+    || eqb n 20
+    || eqb n 23
+    || eqb n 24
+    || eqb n 25
+    || eqb n 26
+    || eqb n 27
+    || eqb n 31
+
+pub for_target : {target : ℕ} {s t : A64} → Keeps is_held 17 s t → Keeps is_held target s t
+for_target kept = record {
+  others = λ n _ is. kept.others n (grind_qf only is) is;
+  vec = kept.vec;
+  mem = kept.mem;
+}
+
+-- What the code for a lane leaves in x17. What is above the lane does not matter.
+pub record Lane (b v : ℕ) (s t : A64) : Type 0 where
+  pub is : num t 17 % 2 ^ b ≡ v % 2 ^ b
+  pub kept : Keeps is_held 17 s t
+  pub flags : t.p ≡ s.p
+
+pub record Word (target v : ℕ) (s t : A64) : Type 0 where
+  pub is : num t target ≡ v
+  pub kept : Keeps is_held target s t
+  pub flags : t.p ≡ s.p
+
+mod _ (readable writable : ℕ → Bool) where
+  put_is : (w : Size) (target v : ℕ) {rest : List Inst} {Then : A64 → Type 0} {s : A64}
+      → target < 31
+      → num s 31 ≡ 0
+      → num s 17 % 2 ^ size_of w ≡ v % 2 ^ size_of w
+      → ((t : A64)
+          → Put target (pushed (size_of w) v (num s target)) s t
+          → t.p ≡ s.p
+          → Wp readable writable rest Then t)
+      → Wp readable writable (puts_lane w target ∷ rest) Then s
+  put_is Size.W64 target v {s} low is_zero is after =
+      logic_step readable writable true LogicOp.Orr target 31 17 0 (num s 17)
+        (omega only low, omega, omega, omega) tt (rw is_zero refl) (omega only (num-lt s 17))
+        λ t _ put same _.
+          after t
+            (subst (λ n. Put target n s t)
+              (zero-bit_or (num s 17) ∙ omega only (is, num-lt s 17, num-lt s target)) put)
+            same
+  put_is Size.W32 target v {s} low is_zero is after =
+      joined_step readable writable true target 17 target 32 _
+        (omega only low, omega, omega only low, omega)
+        (joined_is (s.r 17) (s.r target) 32 omega
+          ∙ low_counts Size.W32 (num s 17) v (num s target) is (num-lt s target))
+        omega after
+  put_is Size.W16 target v {s} low is_zero is after =
+      joined_step readable writable true target 17 target 16 _
+        (omega only low, omega, omega only low, omega)
+        (joined_is (s.r 17) (s.r target) 16 omega
+          ∙ low_counts Size.W16 (num s 17) v (num s target) is (num-lt s target))
+        omega after
+  put_is Size.W8 target v {s} low is_zero is after =
+      joined_step readable writable true target 17 target 8 _
+        (omega only low, omega, omega only low, omega)
+        (joined_is (s.r 17) (s.r target) 8 omega
+          ∙ low_counts Size.W8 (num s 17) v (num s target) is (num-lt s target))
+        omega after
+
+  each_is : (w : Size) (piece : ℕ → List Inst) (f : ℕ → ℕ) (target count at : ℕ) (s : A64)
+      → target < 31
+      → is_held target ≡ true
+      → num s 31 ≡ 0
+      → ((i : ℕ) (u : A64)
+          → at ≤ i
+          → i < at + count
+          → Keeps is_held target s u
+          → Wp readable writable (piece i) (Lane (size_of w) (f i) u) u)
+      → Wp readable writable
+          (each_lane w piece target count at)
+          (Word target (filled (size_of w) f count at (num s target)) s)
+          s
+  each_is w piece f target zero at s low held zero_is all =
+      ends readable writable (record { is = refl; kept = at_first; flags = refl })
+  each_is w piece f target (suc count) at s low held zero_is all =
+      and_then (piece at) (all at s omega omega at_first) λ t lane.
+        let kept : Keeps is_held target s t = for_target lane.kept in
+        let same : num t target ≡ num s target =
+          lane.kept.others target (grind_qf only held) held in
+        put_is w target (f at) low (lane.kept.others 31 omega refl ∙ zero_is) lane.is λ u put flags.
+          let now = then_target kept put in
+          implies readable writable _ u
+            (λ v word. record {
+              is =
+                  word.is
+                  ∙ ap (filled (size_of w) f count (at + 1))
+                      (is_there put low ∙ ap (pushed (size_of w) (f at)) same);
+              kept = then_keeps now word.kept;
+              flags = word.flags ∙ flags ∙ lane.flags;
+            })
+            (each_is w piece f target count (at + 1) u low held
+              (put.others 31 omega ∙ lane.kept.others 31 omega refl ∙ zero_is)
+              λ i v from to more. all i v omega omega (then_keeps now more))
+
+  -- ## Taking a lane
+
+  -- The bits of a word that has them are bits of the vector.
+  in_low : (v k b : ℕ) → k + b ≤ 64 → v % 2 ^ 64 / 2 ^ k % 2 ^ b ≡ v / 2 ^ k % 2 ^ b
+  in_low v k b room =
+      let up : 2 ^ 64 ≡ 2 ^ k * 2 ^ (64 - k) =
+        let sum : 64 ≡ k + (64 - k) = omega only room in ap (2 ^◌) sum ∙ pow-add 2 k (64 - k) in
+      let more : 2 ^ (64 - k) ≡ 2 ^ b * 2 ^ (64 - k - b) =
+        let sum : 64 - k ≡ b + (64 - k - b) = omega only room in
+        ap (2 ^◌) sum ∙ pow-add 2 b (64 - k - b) in
+      let q = v / 2 ^ 64 in
+      let r = v % 2 ^ 64 in
+      let whole : v ≡ q * 2 ^ b * 2 ^ (64 - k - b) * 2 ^ k + r =
+        sym (div-add-mod' v (2 ^ 64)) ∙ grind only (up, more) in
+      let cut : v / 2 ^ k ≡ q * 2 ^ (64 - k - b) * 2 ^ b + r / 2 ^ k =
+        ap (λ n. n / 2 ^ k) whole
+        ∙ mul-add-div_right (two-pow-pos k) (q * 2 ^ b * 2 ^ (64 - k - b)) r
+        ∙ grind_qf only in
+      sym (
+        ap (λ n. n % 2 ^ b) cut ∙ mul-add-mod_self_right (q * 2 ^ (64 - k - b)) (2 ^ b) (r / 2 ^ k))
+
+  in_word : (w : Size) (v at x : ℕ)
+      → at < lanes_in w + lanes_in w
+      → x ≡ cond (ltb at (lanes_in w)) (v % 2 ^ 64) (v / 2 ^ 64)
+      → x / 2 ^ (size_of w * (at % lanes_in w)) % 2 ^ size_of w ≡ lane_of w v at
+  in_word w v at x few is = go (ltb at (lanes_in w)) refl is
+    where
+      go : (first : Bool)
+          → ltb at (lanes_in w) ≡ first
+          → x ≡ cond first (v % 2 ^ 64) (v / 2 ^ 64)
+          → x / 2 ^ (size_of w * (at % lanes_in w)) % 2 ^ size_of w ≡ lane_of w v at
+      go true low is =
+          let less : at < lanes_in w = grind_qf only low in
+          let room : size_of w * (at + 1) ≤ size_of w * lanes_in w =
+            mul-le-mul_left (size_of w) (omega only less) in
+          rw (is, mod-eq_of_lt less)
+            (in_low v (size_of w * at) (size_of w)
+              (grind only (room, (sizes w).1, mul-add (size_of w) at 1)))
+      go false high is =
+          let more : lanes_in w ≤ at = grind_qf only high in
+          let left : at % lanes_in w ≡ at - lanes_in w =
+            ap (λ n. n % lanes_in w) (omega only more)
+            ∙ add-mod_right (at - lanes_in w) (lanes_in w)
+            ∙ mod-eq_of_lt (omega only (more, few)) in
+          let sum : 64 + size_of w * (at - lanes_in w) ≡ size_of w * at =
+            ap (λ n. n + size_of w * (at - lanes_in w)) (sym (sizes w).1)
+            ∙ sym (mul-add (size_of w) (lanes_in w) (at - lanes_in w))
+            ∙ ap (size_of w *◌) (omega only more) in
+          rw (is, left, div-div-eq-div-mul v (2 ^ 64) (2 ^ (size_of w * (at - lanes_in w))),
+              ← pow-add 2 64 (size_of w * (at - lanes_in w)), sum)
+            refl
+
+  pub takes_is :
+      (signed : Bool) (w : Size) (target first v at : ℕ) {rest : List Inst} {Then : A64 → Type 0}
+      {s : A64}
+      → target < 31
+      → first < 28
+      → at < lanes_in w + lanes_in w
+      → Has first v s
+      → ((t : A64)
+          → Put target (taken signed w (lane_of w v at)) s t
+          → t.p ≡ s.p
+          → Wp readable writable rest Then t)
+      → Wp readable writable (takes_lane signed w target first at ++ rest) Then s
+  takes_is signed w target first v at {rest} {Then} {s} low first_low few has after =
+      go signed after
+    where
+      from : ℕ
+      from = word_with w first at
+
+      place : ℕ
+      place = size_of w * (at % lanes_in w)
+
+      from_low : from < 32
+      from_low = grind_qf only first_low
+
+      room : place + size_of w ≤ 64
+      room = grind only (mul-le-mul_left (size_of w) (mod-lt at (sizes w).2), (sizes w).1,
+          mul-add (size_of w) (at % lanes_in w) 1)
+
+      is_word : num s from ≡ cond (ltb at (lanes_in w)) (v % 2 ^ 64) (v / 2 ^ 64)
+      is_word = grind_qf only (has.0, has.1)
+
+      value : num s from / 2 ^ place % 2 ^ size_of w ≡ lane_of w v at
+      value = in_word w v at (num s from) few is_word
+
+      go : (signed : Bool)
+          → ((t : A64)
+              → Put target (taken signed w (lane_of w v at)) s t
+              → t.p ≡ s.p
+              → Wp readable writable rest Then t)
+          → Wp readable writable (takes_lane signed w target first at ++ rest) Then s
+      go false after =
+          field_step readable writable true FieldOp.Unsigned target from place
+            (place + (size_of w - 1)) (lane_of w v at) (omega only low, from_low,
+              omega only (room, (sizes w).0), omega only (room, (sizes w).0))
+            (taken_is (rd true target s) (rd true from s) place (size_of w) (sizes w).0 room
+              ∙ rw (narrow_is true (s.r from))
+                  (ap (λ n. n / 2 ^ place % 2 ^ size_of w) (omega only (num-lt s from)) ∙ value))
+            (lane-lt w v at) after
+      go true after =
+          field_step readable writable true FieldOp.Unsigned target from place 63
+            (num s from / 2 ^ place)
+            (omega only low, from_low, omega only (room, (sizes w).0), omega)
+            (shifts_right (rd true target s) (rd true from s) true place
+                (omega only (room, (sizes w).0))
+              ∙ rw (narrow_is true (s.r from))
+                  (ap (λ n. n / 2 ^ place) (omega only (num-lt s from))))
+            (lt_of_le_of_lt (div-le_self (num s from) (2 ^ place)) (num-lt s from))
+            λ t first_put same.
+              let is =
+                extended w (rd true target t) (rd true target t)
+                ∙ rw (narrow_is true (t.r target)) (
+                    ap (λ n. sign_extend (width w) w64 (n % 2 ^ size_of w))
+                      (omega only (num-lt t target) ∙ is_there first_put low)
+                    ∙ ap (sign_extend (width w) w64) value) in
+              field_step readable writable true FieldOp.Signed target target 0 (size_of w - 1)
+                (sign_extend (width w) w64 (lane_of w v at))
+                (omega only low, omega only low, omega, extended_fits w) is
+                (subst (λ n. n < 2 ^ 64) is (word-lt _))
+                λ u put also. after u (again first_put put) (also ∙ same)
+
+-- ## A vector as the result
+
+-- What the work on two words may not change. It is less than for one of them.
+abbrev pub is_saved : ℕ → Bool
+is_saved n = ltb n 17 || eqb n 19 || eqb n 20 || eqb n 23 || eqb n 26 || eqb n 27 || eqb n 31
+
+pub record Result (v : ℕ) (s t : A64) : Type 0 where
+  pub low : num t 24 ≡ v % 2 ^ 64
+  pub high : num t 25 ≡ v / 2 ^ 64
+  pub kept : Keeps is_saved 24 s t
+  pub flags : t.p ≡ s.p
+
+pub for_words : {target : ℕ} {s t : A64}
+    → is_saved target ≡ false
+    → Keeps is_held target s t
+    → Keeps is_saved 24 s t
+for_words free kept = record {
+  others = λ n _ is. kept.others n (grind_qf only (free, is)) (grind_qf only is);
+  vec = kept.vec;
+  mem = kept.mem;
+}
+
+mod _ (readable writable : ℕ → Bool) where
+  -- Two words of each operand, before the work on them.
+  pub record Operands (a b : ℕ) (s : A64) : Type 0 where
+    pub zero : num s 31 ≡ 0
+    pub first : Has 16 a s
+    pub second : Has 20 b s
+
+  pub still : {a b : ℕ} {s t : A64} → Operands a b s → Keeps is_saved 24 s t → Operands a b t
+  still had kept = record {
+    zero = kept.others 31 omega refl ∙ had.zero;
+    first = (kept.others 16 omega refl ∙ had.first.0, kept.others 19 omega refl ∙ had.first.1);
+    second = (kept.others 20 omega refl ∙ had.second.0, kept.others 23 omega refl ∙ had.second.1);
+  }
+
+  abbrev pub Works : List Inst → (ℕ → ℕ → ℕ) → Type 0
+  Works code f =
+      (a b : ℕ) (s : A64)
+      → a < 2 ^ 128
+      → b < 2 ^ 128
+      → Operands a b s
+      → Wp readable writable code (Result (f a b) s) s
+
+  pub by_lanes : (w : Size) (piece : ℕ → List Inst) (f : ℕ → ℕ) (s : A64)
+      → num s 31 ≡ 0
+      → ((i : ℕ) (u : A64)
+          → i < lanes_in w + lanes_in w
+          → Keeps is_saved 24 s u
+          → Wp readable writable (piece i) (Lane (size_of w) (f i) u) u)
+      → Wp readable writable
+          (both_words w piece)
+          (Result (join_lanes (width w) (tab (lanes_in w + lanes_in w) 0 f)) s)
+          s
+  by_lanes w piece f s is_zero all =
+      let n = lanes_in w in
+      and_then (each_lane w piece 24 n 0)
+        (each_is readable writable w piece f 24 n 0 s omega refl is_zero
+          λ i u _ below kept. all i u (omega only below) (for_words refl kept))
+        λ t low.
+          let first = for_words refl low.kept in
+          implies readable writable (each_lane w piece 25 n n) t
+            (λ u high. record {
+              low =
+                  high.kept.others 24 omega refl
+                  ∙ low.is
+                  ∙ filled_is w f 0 (num s 24) (num-lt s 24)
+                  ∙ (splits w f).0;
+              high = high.is ∙ filled_is w f n (num t 25) (num-lt t 25) ∙ (splits w f).1;
+              kept = then_keeps first (for_words refl high.kept);
+              flags = high.flags ∙ low.flags;
+            })
+            (each_is readable writable w piece f 25 n n t omega refl
+              (first.others 31 omega refl ∙ is_zero)
+              λ i u _ below kept. all i u below (then_keeps first (for_words refl kept)))
+
+  -- Code for one lane, on x17 and x21.
+  abbrev pub Acts : (signed : Bool) → Size → List Inst → (ℕ → ℕ → ℕ) → Type 0
+  Acts signed w code f =
+      (x y : ℕ) (s : A64)
+      → x < 2 ^ size_of w
+      → y < 2 ^ size_of w
+      → num s 31 ≡ 0
+      → num s 17 ≡ taken signed w x
+      → num s 21 ≡ taken signed w y
+      → Wp readable writable code (Lane (size_of w) (f x y) s) s
+
+  pub on_lanes : (signed : Bool) (w : Size) (code : List Inst) (f : ℕ → ℕ → ℕ)
+      → Acts signed w code f
+      → Works
+          (both_words w λ i. takes_lane signed w 17 16 i ++ (takes_lane signed w 21 20 i ++ code))
+          (lanewise 16 (width w) f)
+  on_lanes signed w code f acts a b s a-lt b-lt had =
+      let n = lanes_in w in
+      let same : join_lanes (width w) (tab (n + n) 0 λ i. f (lane_of w a i) (lane_of w b i))
+          ≡ lanewise 16 (width w) f a b =
+        ap (join_lanes (width w)) (
+          sym (pair_tab f (n + n) 0 (lane_of w a) (lane_of w b))
+          ∙ ap₂ (pair_up f) (sym (lanes_tab w a)) (sym (lanes_tab w b))) in
+      let piece : ℕ → List Inst =
+        λ i. takes_lane signed w 17 16 i ++ (takes_lane signed w 21 20 i ++ code) in
+      subst (λ v. Wp readable writable (both_words w piece) (Result v s) s) same
+        (by_lanes w piece (λ i. f (lane_of w a i) (lane_of w b i)) s had.zero
+          λ i u few kept.
+            let now = still had kept in
+            takes_is readable writable signed w 17 16 a i omega omega few now.first λ t put same.
+              takes_is readable writable signed w 21 20 b i omega omega few
+                (put.others 20 omega ∙ now.second.0, put.others 23 omega ∙ now.second.1)
+                λ v also_put also.
+                  let before = then_free (then_target at_first put) also_put refl in
+                  implies readable writable code v
+                    (λ z lane. record {
+                      is = lane.is;
+                      kept = then_keeps before lane.kept;
+                      flags = lane.flags ∙ also ∙ same;
+                    })
+                    (acts (lane_of w a i) (lane_of w b i) v (lane-below w a i) (lane-below w b i)
+                      (before.others 31 omega refl ∙ now.zero)
+                      (also_put.others 17 omega ∙ is_there put omega) (is_there also_put omega)))
