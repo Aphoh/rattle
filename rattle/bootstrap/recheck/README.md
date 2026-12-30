@@ -45,6 +45,7 @@ Step 3 takes as long as stage 1. The last step takes about 35 minutes on 16 core
 
 - AnTT, `antt-core`, and the toolchain that builds them.
 - The logic's definitions, the model of x86-64 and Linux, and [the statement of the backend's theorem](../../compiler/backend/refinement/DETAILS.md#reading-order).
+- With `ISA=a64`, also [what AArch64 adds](../../docs/THREAT_MODEL_DETAILS.md#the-machine-for-aarch64).
 - The claim, the specs that it cites, and `types/`. The compiler makes those types from a crate's source, so read them beside it.
 - `Result.antt`, `Meets` in the proof's `Index`, and [what the backend's theorem trusts](../BACKEND.md#what-is-trusted), but for the reference.
 - These scripts, with `../assemble.sh`, `../modules.sh`, `../steps.sh` and `../mounts/generate.sh`. `quote.awk` counts only with a file of MIR.

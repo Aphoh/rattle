@@ -143,7 +143,7 @@ The machine does not have late loads. Arm lets a plain load take its value after
 
 A late load is visible only if another thread uses the same byte at that time. The theorem proves that this does not occur. While a plain access is in progress, no other thread can change the byte. If the access writes, no other thread can read the byte. `IsApart` in [`Runs.antt`](../refinement/threads/src/Runs.antt) states this for each state of the machine.
 
-One step is not a proof. It is that a program without such a race has no more results on Arm than on the machine.
+One step is not a proof. It is that a program without such a race has no more results on Arm than on the machine. [A comparison with the model of Arm](EVIDENCE.md#the-memory-order) tests it.
 
 The theorem assumes these facts for a program with threads:
 

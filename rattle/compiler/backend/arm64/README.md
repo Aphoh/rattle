@@ -3,6 +3,7 @@
 Rattle makes proved executables for AArch64 Linux, also with `-O3`. This folder has what the [backend's proof](../refinement/README.md) needs for this processor, and the AArch64 code of the optimizing generator.
 
 - [DETAILS.md](DETAILS.md) has the design.
+- [EVIDENCE.md](EVIDENCE.md) says how the models of the processor and of Linux are tested.
 - [The threat model](../../../docs/THREAT_MODEL_DETAILS.md#the-machine-for-aarch64) says what a verdict assumes.
 
 ## Compile a program
@@ -16,7 +17,7 @@ Put code that only one processor can use under `#[cfg(target_arch = "aarch64")]`
 - An `asm fn` for AVX-512 runs its ordinary body.
 - With `-O3`, all the passes on MIR run. The optimizing generator then compiles each function. If it has no code for a function, the baseline generator compiles that function, and `--notes` names it.
 
-In a `program_test`, `aarch64_too = True` adds verdict tests for AArch64. It also adds tests that run the program, which run only if you name them.
+In a `program_test`, `aarch64_too = True` adds verdict tests for AArch64. It also adds tests that run the program, which run only if you name them. [EVIDENCE.md](EVIDENCE.md#program-tests) has a command for all program tests.
 
 ### The generators
 
@@ -86,6 +87,8 @@ The theorems include these cases, so they make no assumption about this page:
 - For AArch64, `user_end` of [`Processor.antt`](../refinement/function/src/Processor.antt) is 2^48 + 4096, one page past the end of user space. So a bound such as `end + 4096 ≤ user_end limit` permits memory up to 2^48.
 - The [detailed model of Linux](DETAILS.md#the-detailed-model-of-linux) gives AArch64 2^36 pages (`a64_boot` in [`Platform.antt`](linux/specs/Platform.antt)).
 - [`Addresses48.antt`](linux/tests/lemmas/Addresses48.antt) has a start image with the stack in the last page.
+
+[A test on Linux 6.18](linux/conformance/README.md#the-last-page-and-the-top-of-the-stack) shows what the kernel does with this page.
 
 ## Limits
 

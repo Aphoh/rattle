@@ -40,7 +40,7 @@ For x86-64, we assume an x86-64-v3 processor that our model covers and a kernel 
 
 The list above applies to an executable for AArch64 too. Instead of x86-64-v3, we assume an ARMv8 processor with LSE atomics. We also assume 48-bit addresses and pages of 4 KiB.
 
-For AArch64 too, we assume a kernel that behaves as Linux 6.18 intends. [The details](THREAT_MODEL_DETAILS.md#the-machine-for-aarch64) have the full list, with what we assume of threads.
+For AArch64 too, we assume a kernel that behaves as Linux 6.18 intends. We compared our model with two AArch64 kernels. One was Linux 6.12 with 64 KiB pages on a Grace machine. The other was Linux 6.18 with 4 KiB pages on an emulated processor. [The details](THREAT_MODEL_DETAILS.md#the-machine-for-aarch64) have the full list, with what we assume of threads.
 
 The model is known to miss some rare executions, and our theorems say nothing about those. We test its Lean version and assume that the AnTT version is equivalent. See [the details](THREAT_MODEL_DETAILS.md#the-machine) and `x86-model/x86-user/docs/CLAIM.md` for the rest.
 
@@ -68,4 +68,4 @@ The front end's correctness is best effort, and it [silently miscompiles some pr
 
 ## Testing
 
-We have compared the front end against an independent compiler, fuzzed the backend against the MIR interpreter, and had AI agents [attack and audit](THREAT_MODEL_DETAILS.md#how-it-has-been-tested) nearly all of this folder. The audit, which didn't cover AnTT or the machine model, found no miscompilations in the verified backend for programs without foreign code, but it found dozens of bugs in the front end, foreign code support and contracts. Some are still open and unlisted, and since every search has found something, you should expect more.
+We have compared the front end against an independent compiler, fuzzed the backend against the MIR interpreter, and had AI agents [attack and audit](THREAT_MODEL_DETAILS.md#how-it-has-been-tested) nearly all of this folder. The audit, which didn't cover AnTT or the machine model, found no miscompilations in the verified backend for programs without foreign code, but it found dozens of bugs in the front end, foreign code support and contracts. Some are still open and unlisted, and since every search has found something, you should expect more. The AArch64 backend is newer than these searches, and [its evidence](../compiler/backend/arm64/EVIDENCE.md) is on its own page.

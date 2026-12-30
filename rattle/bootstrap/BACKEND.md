@@ -48,7 +48,7 @@ A function with any of these overflows as it starts, which the theorem allows. `
 ## What is trusted
 
 - The front end, which here is `reference/` and its `stage0.sh`. The theorem says nothing of a program whose MIR can fault, and nothing shows that the reference's can't.
-- The statement, the semantics of MIR and the model of x86-64 and Linux, as for the compiler. `Theorem` adds `AreComputed`, `file_from`, `program_of` and `usual_config`, with the definitions that they use. That configuration has no AVX-512.
+- The statement, the semantics of MIR and the model of x86-64 and Linux, as for the compiler. `Theorem` adds `AreComputed`, `file_from`, `program_of` and `usual_config`, with the definitions that they use. That configuration has no AVX-512. With `ISA=a64`, also [what AArch64 adds](../docs/THREAT_MODEL_DETAILS.md#the-machine-for-aarch64).
 - `mounts/generate.sh`, the model's lock file and the project files, which choose the modules that those names mean.
 - AnTT with its libraries, its evaluator, its cache, and the toolchain that built it. It uses the allocator and memory functions in `image/`.
 - `../bootstrap.sh` and `steps.sh`, with what they run and read. They pick the crates, write the table of system calls, and hash the logic that the compiler will accept.
