@@ -160,9 +160,10 @@ def settle (i : Nat) (r : Answered) (calm : Bool) (entries : List Watch) : Optio
     if after w != w && rest.contains (after w) then rest else after w :: rest
   if fits || r.before.refuses r.result then some (entries.foldr once []) else none
 
-def controls (i target : Nat) (event : List Byte) : FileUse :=
+/-- An event has its data at `place`, and ends 8 bytes later. -/
+def controls (place i target : Nat) (event : List Byte) : FileUse :=
   let new : Watch :=
-    ⟨target, none, none, (u64At event 0).field 0 32, (u64At event 4).toNat, some i, false⟩
+    ⟨target, none, none, (u64At event 0).field 0 32, (u64At event place).toNat, some i, false⟩
   onBody n
     (fun
       | .watches list changes waits => .watches (if event.isEmpty then list else new :: list)
@@ -183,7 +184,7 @@ def reports (x : State) (event : U64 × U64) (w : Watch) : Bool :=
   let allowed := w.events ||| EPOLLERR ||| EPOLLHUP
   w.data == event.2.toNat && event.1.field 0 32 ||| allowed == allowed && w.file.all x.holdsFile
 
-def awaits (apart : Bool) : FileUse :=
+def awaits (place : Nat) (apart : Bool) : FileUse :=
   onBody n
     (fun
       | .watches list changes waits => .watches (prune waits list) changes (waits.begin 1)
@@ -191,8 +192,8 @@ def awaits (apart : Bool) : FileUse :=
     fun r _ f =>
       match f.body with
       | .watches list changes waits =>
-        let part := fun skip => Answered.pieces 12 ((r.output 1).drop skip) r.count
-        admitIf (!apart || ·.all fun y => list.any (reports r.before y)) ((part 0).zip (part 4))
+        let part := fun skip => Answered.pieces (place + 8) ((r.output 1).drop skip) r.count
+        admitIf (!apart || ·.all fun y => list.any (reports r.before y)) ((part 0).zip (part place))
           (.watches list changes (waits.finish 1))
       | other => some other
 
@@ -222,9 +223,14 @@ def fileUses (i : Nat) (asked : Answered) (fixed apart : Bool) : Sysno → List 
   | .close => if asked.before.tasks.length == 1 then [closes (arg 0)] else []
   | .epoll_ctl =>
     let ours := (asked.before.openFiles.names.get (arg 0)).any asked.before.holdsFile
-    [controls (arg 0) i (arg 2) (asked.input 3),
+    [controls (arg 0) 4 i (arg 2) (asked.input 3),
      if ours then atStart (arg 2) fun f => f else lends (arg 2)]
-  | .epoll_wait | .epoll_pwait | .epoll_pwait2 => [awaits (arg 0) apart]
+  | .a64_epoll_ctl =>
+    let ours := (asked.before.openFiles.names.get (arg 0)).any asked.before.holdsFile
+    [controls (arg 0) 8 i (arg 2) (asked.input 3),
+     if ours then atStart (arg 2) fun f => f else lends (arg 2)]
+  | .epoll_wait | .epoll_pwait | .epoll_pwait2 => [awaits (arg 0) 4 apart]
+  | .a64_epoll_pwait | .a64_epoll_pwait2 => [awaits (arg 0) 8 apart]
   | .sendmsg | .sendmmsg => (fdsInControl (asked.input 6) (asked.input 6).length).map shares
   | _ => []
 

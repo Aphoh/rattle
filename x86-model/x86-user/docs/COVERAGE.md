@@ -168,6 +168,7 @@ The list is not complete: where it is silent, `Linux/` decides. No choice left t
 - A waiter for a lock that inherits priorities may lose its place and, after a `wakeOrder`, start its call again. `FUTEX_TRYLOCK_PI` counts as a short wait.
 - `sendmmsg` may stop after any message. A time limit may end any time later, as under an inherited timer slack.
 - Clocks are up to the world: even `CLOCK_MONOTONIC` may go back, and a wait may end before its time.
+- The calls named `a64_`, 400 to 403, are for kernels of AArch64. Linux on x86-64 answers them with ENOSYS, but the model may also carry them out.
 - `epoll_wait` and `semop` may fail with EINTR though no handler ran. Calls whose row does not say how a signal ends them, other than reads and writes of pipes and event descriptors that the model saw made, may give EINTR or ask to start again at any time.
 - The numbers of POSIX timers are up to the world. Others can send what looks like the signal of a timer. The time that a timer has left is free.
 - A barrier made by a process outside the model orders no thread in it.

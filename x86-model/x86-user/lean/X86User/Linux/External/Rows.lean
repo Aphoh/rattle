@@ -64,6 +64,8 @@ def descriptors : List Signature := [
   (opening .creat (made .named O_WRONLY) no [cString, int]).raising [sigxfsz],
   (opening .openat (opened 2) (ifCloexec 2) [dirFd, cString, int, int]).raising [sigxfsz],
   (opening .openat2 (opened 2) (ifCloexec 2) [dirFd, cString, inSized 3, long]).raising [sigxfsz],
+  (opening .a64_openat2 (opened 2) (ifCloexec 2) [dirFd, cString, inSized 3, long]).raising
+    [sigxfsz],
   (lockingAlone .close (cutWith [EINTR] zero) [fd any]).onFds (.closes 0 0),
   (lockingAlone .close_range (noWait zero)
     [int, int, flags CLOSE_RANGE_UNSHARE]).onFds (.closes 0 1),
@@ -347,6 +349,14 @@ def events : List Signature := [
     [fd (ofKind .epoll), outCounted 2 12, eventCount, int, null]).onFds .uses,
   (locking .epoll_pwait2 (cutWith [EINTR] (failsWith [EBADF, EINVAL] wide))
     [fd (ofKind .epoll), outCounted 2 12, eventCount, optional (checked timespec (inStruct 16)),
+     null]).onFds .uses,
+  -- Those of AArch64 may fail in any way, as x86-64 lacks them.
+  (locking .a64_epoll_ctl (prompt zero) [fd file, const EPOLL_CTL_DEL, fd file]).onFds .uses,
+  (locking .a64_epoll_ctl (prompt zero) [fd file, int, fd file, inStruct 16]).onFds .uses,
+  (locking .a64_epoll_pwait (cutWith [EINTR] wide)
+    [fd (ofKind .epoll), outCounted 2 16, eventCount, int, null]).onFds .uses,
+  (locking .a64_epoll_pwait2 (cutWith [EINTR] wide)
+    [fd (ofKind .epoll), outCounted 2 16, eventCount, optional (checked timespec (inStruct 16)),
      null]).onFds .uses,
   making .inotify_init (made .inotify O_RDONLY) no [],
   making .inotify_init1 (made .inotify O_RDONLY) (ifCloexec 0) [int],

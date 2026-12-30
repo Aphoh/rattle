@@ -108,7 +108,7 @@ def selected : Bool :=
   else ready.length == r.count && ready.all (· <ᵇ r.number 0)
     && skipped.all fun n => NR_OPEN_DEFAULT ≤ᵇ n && r.before.fds.all (·.slots.get n != .live)
 
-def eventsFound : Bool := (pieces 12 (r.output 1) r.count).all (·.field 0 32 != 0)
+def eventsFound (size : Nat) : Bool := (pieces size (r.output 1) r.count).all (·.field 0 32 != 0)
 
 /-! ## Sockets -/
 
@@ -166,8 +166,10 @@ def replyRule : Sysno → Option (Answered → Bool)
   | .ppoll => some fun r => r.polled && r.timeLeft 2 (10 ^ 9)
   | .select => some fun r => r.flag 5 1 || (r.selected && r.timeLeft 4 (10 ^ 6))
   | .pselect6 => some fun r => r.selected && r.timeLeft 4 (10 ^ 9)
-  | .epoll_wait | .epoll_pwait => some fun r => r.eventsFound && r.timesOut 3
-  | .epoll_pwait2 => some fun r => r.eventsFound && r.timeLeft 3 (10 ^ 9)
+  | .epoll_wait | .epoll_pwait => some fun r => r.eventsFound 12 && r.timesOut 3
+  | .epoll_pwait2 => some fun r => r.eventsFound 12 && r.timeLeft 3 (10 ^ 9)
+  | .a64_epoll_pwait => some fun r => r.eventsFound 16 && r.timesOut 3
+  | .a64_epoll_pwait2 => some fun r => r.eventsFound 16 && r.timeLeft 3 (10 ^ 9)
   | .accept | .accept4 | .getsockname | .getpeername => some (·.address 1)
   | .recvfrom => some (·.address 4)
   | .recvmsg | .recvmmsg => some received
