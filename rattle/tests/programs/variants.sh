@@ -75,9 +75,10 @@ outputs() {
     for name in "${@:3}"; do echo $2 "$out/$name.$1"; done
 }
 
-# antt_files FOLDER OPTION
+# antt_files FOLDER OPTION: those of a build for x86-64.
 antt_files() {
-    [[ ! -d $here/$1 ]] || find "$here/$1" -name '*.antt' -printf "$2 %P=%p\n" | sort
+    [[ ! -d $here/$1 ]] || find "$here/$1" -name '*.antt' ! -name '*.aarch64.antt' -printf "$2 %P=%p\n" |
+        sed 's/\.x86_64\.antt=/.antt=/' | sort
 }
 
 # step STEP FOLDER ARGUMENT...

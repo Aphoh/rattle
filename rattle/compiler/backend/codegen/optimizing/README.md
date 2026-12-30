@@ -1,6 +1,6 @@
 # O3
 
-O3 compiles one function at a time from MIR to x86-64, through two IRs called Mid and Low.
+O3 compiles one function at a time from MIR to x86-64, through two IRs called Mid and Low. For AArch64, [a last part](../../arm64/DETAILS.md#the-optimizing-generator) writes other instructions.
 `../../passes/optimize` specializes and inlines first, and `../../build` builds the executable. `rattle build -O3` calls that, and so does a verdict with `-O3`. The code has the same ABI as the baseline generator's.
 
 | Folder | What it has |
@@ -27,7 +27,7 @@ O3 compiles one function at a time from MIR to x86-64, through two IRs called Mi
 - **A call just before a return may be a jump,** if the caller needs nothing in its frame anymore. It needs no check of the stack, and the caller is then gone from it. So an endless recursion may spin at O3 where it aborts at O0.
 - **A frame is set aside whole,** with room for every branch, where a way through the function first needs it. A function checks the stack as it starts, or before its calls if its frame is small. So a program may overflow the stack at O3 and not with the baseline generator.
 - **The theorem is about a linked function** (`IsLinkedFor`) and a direct call. A call through a pointer goes by the baseline generator's thunk.
-- **The processor is the x86 model,** at the version that the build takes, with the features of x86-64-v3.
+- **For x86-64, the processor is the x86 model,** at the version that the build takes, with the features of x86-64-v3.
 
 ## What it leaves to the baseline generator
 

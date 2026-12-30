@@ -3,9 +3,12 @@
 
 """Rules for testing the compiler on whole programs."""
 
+load("@aarch64_tests//:setting.bzl", "ALL_AARCH64")
 load("//bazel:limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load("//bazel:proofs.bzl", "ProofInfo")
 load("//bazel:rules.bzl", "CrateInfo", "rattle_binary", "rattle_join")
+load("//bazel:target.bzl", "TARGET_ATTRIBUTES", "for_any", "for_program", "target_words")
+load("//tests:aarch64_failures.bzl", "FAILING_UNDER_QEMU", "UNBUILT")
 
 # The statuses that a shell reports for a program that dies of SIGILL and of SIGTRAP.
 PANICKED = 132
@@ -21,29 +24,49 @@ while [ ! -s $TEST_TMPDIR/output ] && kill -0 $!; do sleep 0.01; done
 kill -{} $!
 wait $!"""
 
+# For a known failure under the emulator: with one, the test passes only while the run fails.
+_EXPECT_FAILURE = """run() (
+{run})
+if [ -n "$RATTLE_EMULATOR" ]; then
+    run || {{ echo {reason}; exit 0; }}
+    echo 'it passed, so remove it from tests/aarch64_failures.bzl'
+    exit 1
+fi
+run
+"""
+
+def _quoted(text):
+    return "'%s'" % text.replace("'", "'\\''")
+
 def _run_test_impl(ctx):
     program = ctx.executable.program
-    text = """
-{limits}{variables}{program} {arguments} < {input} > $TEST_TMPDIR/output{signal}
+    run = """{variables}{program} {arguments} < {input} > $TEST_TMPDIR/output{signal}
 status=$?
 echo "exited with $status"
 [ $status = {status} ] && cmp {output} $TEST_TMPDIR/output
 """.format(
-        limits = "".join(["ulimit %s || exit\n" % limit for limit in ctx.attr.ulimits]),
         variables = "".join(["%s='%s' " % it for it in ctx.attr.variables.items()]),
-        program = program.short_path,
+        # The machine runs a program for AArch64, or the emulator that `--test_env=RATTLE_EMULATOR=...` names.
+        program = ("$RATTLE_EMULATOR " if ".aarch64" in ctx.attr.program.label.name else "") + program.short_path,
         arguments = " ".join(["'%s'" % word for word in ctx.attr.arguments]) or "$TEST_TMPDIR",
         input = ctx.file.input.short_path if ctx.file.input else "/dev/null",
         output = ctx.file.output.short_path if ctx.file.output else "/dev/null",
         signal = _SIGNAL.format(ctx.attr.signal) if ctx.attr.signal else "",
         status = ctx.attr.status,
     )
-    return _script(ctx, text, [program] + ctx.files.input + ctx.files.output)
+    if ctx.attr.failure:
+        run = _EXPECT_FAILURE.format(
+            run = run,
+            reason = _quoted("known failure: " + ctx.attr.failure),
+        )
+    limits = "".join(["ulimit %s || exit\n" % limit for limit in ctx.attr.ulimits])
+    return _script(ctx, "\n" + limits + run, [program] + ctx.files.input + ctx.files.output)
 
 _run_test = rule(
     implementation = _run_test_impl,
     attrs = {
         "arguments": attr.string_list(),
+        "failure": attr.string(doc = "Why the run is a known failure."),
         "input": attr.label(allow_single_file = True),
         "output": attr.label(allow_single_file = True),
         "program": attr.label(executable = True, cfg = "target"),
@@ -114,7 +137,7 @@ def verdict_test(name, program, tags = [], **kwargs):
         fail("%s isn't proved" % program)
     _verdict_test(name = name, program = program, size = "small", tags = tags, **kwargs)
 
-def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, **kwargs):
+def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, aarch64_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, **kwargs):
     """Builds the program NAME. NAME_test runs it on these arguments, or else on a scratch directory, with
     these `ulimit` options and environment variables, and checks its status and output.
 
@@ -122,6 +145,10 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
     NAME.baseline is the same program from the baseline generator, and it has a test too.
     A program with `o3` or `baseline` has no such twin.
     With `optimize_too`, NAME.o3 and NAME.o3_crates are built at O3, as one program and crate by crate.
+    With `aarch64_too`, NAME.aarch64 and NAME.aarch64_o3 are for AArch64 Linux. NAME.aarch64_verdict_test and its twin get
+    their verdicts. The tests that run them need such a machine, or an emulator, so they run only when named.
+    With `--repo_env=RATTLE_AARCH64_TESTS=1`, each proved program without foreign code has these twins too.
+    `aarch64_failures.bzl` has the twins that are known to fail.
     A verdict, or a build at O3, fails if its first try does.
     With `loopback`, its tests need a network of their own, so they run only when named.
     So do those of a program that names a `processor`, which the machine may lack.
@@ -137,7 +164,18 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
         for suffix, is_whole in [(".o3", True), (".o3_crates", False)]:
             rattle_binary(name = name + suffix, **(kwargs | {"fallback": False, "o3": True, "whole_program": is_whole}))
             programs.append(name + suffix)
+    plain = kwargs.get("proved", True) and kwargs.get("cc_deps") == None and kwargs.get("rust_deps") == None
+    plain = plain and not (loopback or any([kwargs.get(it) for it in ["o3", "baseline", "processor", "target"]]))
+    if aarch64_too or (ALL_AARCH64 and plain):
+        for suffix, at_o3 in [(".aarch64", False), (".aarch64_o3", True)]:
+            rattle_binary(name = name + suffix, target = "aarch64-linux", **(kwargs | {"fallback": False, "o3": at_o3, "whole_program": at_o3}))
+            unbuilt = "//%s:%s%s" % (native.package_name(), name, suffix) in UNBUILT
+            verdict_test(name = name + suffix + "_verdict_test", program = name + suffix, tags = ["does_not_build"] if unbuilt else [])
+            programs.append(name + suffix)
     for program in programs:
+        label = "//%s:%s" % (native.package_name(), program)
+        failure = FAILING_UNDER_QEMU.get(label, "")
+        listed = ["does_not_build"] if label in UNBUILT else ["known_failure"] if failure else []
         _run_test(
             name = program + "_test",
             program = program,
@@ -148,8 +186,9 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
             arguments = arguments,
             variables = variables,
             signal = signal,
+            failure = failure,
             size = "small",
-            tags = ["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") else kwargs.get("tags", []) + ["runs_program"],
+            tags = listed + (["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") or ".aarch64" in program else kwargs.get("tags", []) + ["runs_program"]),
         )
     if interpret and not input:
         interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output)
@@ -188,7 +227,7 @@ def _errors_test_impl(ctx):
     rattle, source, expected = ctx.executable._rattle, ctx.file.src, ctx.file.expected
 
     step = "object --baseline" if ctx.attr.const_eval else "interface"
-    words = ["$root/" + rattle.short_path, step, "--crate-name app", "--output /dev/null"]
+    words = ["$root/" + rattle.short_path, step, "--crate-name app", "--output /dev/null"] + target_words(ctx)
     words += [] if interfaces else ["--library-crates app"]
     words += ["--interface $root/" + interface.short_path for interface in interfaces]
     words += ["--codegen-interface $root/" + file.short_path for file in layouts]
@@ -202,12 +241,14 @@ cd "$(dirname {source})"
 
 _errors_test = rule(
     implementation = _errors_test_impl,
-    attrs = {
+    cfg = for_program,
+    attrs = TARGET_ATTRIBUTES | {
+        "target": attr.string(doc = "The machine that it and its `deps` are for."),
         "const_eval": attr.bool(default = True),
         "deps": attr.label_list(providers = [CrateInfo]),
         "expected": attr.label(allow_single_file = True),
         "src": attr.label(allow_single_file = [".rs", ".rt"]),
-        "_rattle": attr.label(default = "//bazel:rattle", executable = True, cfg = "target"),
+        "_rattle": attr.label(default = "//bazel:rattle", executable = True, cfg = for_any),
     },
     test = True,
 )

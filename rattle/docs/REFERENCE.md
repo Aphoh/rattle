@@ -41,7 +41,9 @@ Such a library can't share a name with one that our logic uses, which [`bazel/BU
 
 A build proves a crate afresh after any edit. While you work on a large one, `bazel run //PACKAGE:NAME.dev` rechecks only what changed. It gives no verdict. Add `-- --only PREFIX` to check just some functions, and run `NAME.tests.dev` for its tests.
 
-A crate's root may list the targets that it supports, as in `#![targets("x86_64-linux")]`, and each of its dependencies has to support those too. That is the only target so far. Without the line a crate still builds for it, but its goals have to hold for a 32-bit `usize` too.
+A crate's root may list the targets that it supports, as in `#![targets("x86_64-linux")]`, and each of its dependencies has to support those too. The other target is `aarch64-linux`. Without the line a crate has both, but for those that a dependency lacks, and its goals have to hold for a 32-bit `usize` too.
+
+A program is for x86-64 unless its rule has `target = "aarch64-linux"`, and then each crate below it is compiled and proved for AArch64. For a whole build, give `--//bazel:target=aarch64-linux`. An item under `#[cfg(target_arch = "x86_64")]` or `"aarch64"` is only in a build for that processor, also in a `.rt` file. Use `not`, `any` and `all` as in Rust. A specs or proofs file about such items ends with `.x86_64.antt` or `.aarch64.antt`, so `Old.x86_64.antt` is the module `Old` there. AArch64 lacks some calls, such as `poll` and `select`, so `std::os::linux` doesn't have them there.
 
 A constant or a static that calls the library, such as `AtomicUsize::new(0)` or `size_of`, needs `const_eval = True` in its crate's rule. So does a `thread_local!`.
 

@@ -21,7 +21,7 @@ We make no claims about time, memory usage or side channels, and a contract abou
 - **AnTT**: We trust AnTT's kernel, elaborator and cache, along with our interface to them. Its kernel and elaborator are new, and no person has read the kernel line by line.
 - **The front end**: Proofs are about MIR, so a bug in lowering source to MIR or in reading a contract means that we verify the wrong program or statement.
 - **The definitions**: We trust the semantics of MIR, the program logic's definitions and the statements of our theorems, including [the backend's](../compiler/backend/refinement/README.md). We also trust the standard library's contracts, which are what rule out heap overflows, use after free, and double frees.
-- **The machine model**: We trust our models of x86 and Linux, whose Lean version is tested (often on an emulated processor) but not proven to match real systems.
+- **The machine model**: We trust our models of x86 and Linux, whose Lean version is tested (often on an emulated processor) but not proven to match real systems. For AArch64, we trust a translation of DeepMind's A64 model, our own machine for the memory order between threads, and the same model of Linux.
 - **The driver**: We trust the code that invokes AnTT, acts on its answer and writes the executable.
 - **The** `rattle` **executable**: The backend's source is verified, but the executable that you run is not, so we also trust [its bootstrap](../bootstrap/README.md) and the AnTT and musl libraries it links.
 - **The build**: We trust Bazel, our build rules, their caches and SHA-256. If you tell Bazel to take prechecked proofs, you also trust whatever produced them.
@@ -30,13 +30,17 @@ The borrow checker and proof generator are not trusted, since AnTT checks their 
 
 ### The machine
 
-We assume an x86-64-v3 processor that our model covers and a kernel that behaves as Linux 6.18 intends. Nothing checks these assumptions at run time, and a program can break some of them itself. The main ones are:
+For x86-64, we assume an x86-64-v3 processor that our model covers and a kernel that behaves as Linux 6.18 intends. Nothing checks these assumptions at run time, and a program can break some of them itself. The main ones are:
 
 - No debugger is attached, and no other process modifies the program's memory, registers or executable.
 - The program never opens a special file, such as its own memory in `/proc`, even through a symlink.
 - File descriptors 0, 1 and 2 are open at startup.
 - Resource limits leave enough room to start, and no seccomp filter blocks a call that the runtime needs.
 - The process only receives certain signals, such as `SIGKILL` and the ones that it subscribes to.
+
+The list above applies to an executable for AArch64 too. Instead of x86-64-v3, we assume an ARMv8 processor with LSE atomics. We also assume 48-bit addresses and pages of 4 KiB.
+
+For AArch64 too, we assume a kernel that behaves as Linux 6.18 intends. [The details](THREAT_MODEL_DETAILS.md#the-machine-for-aarch64) have the full list, with what we assume of threads.
 
 The model is known to miss some rare executions, and our theorems say nothing about those. We test its Lean version and assume that the AnTT version is equivalent. See [the details](THREAT_MODEL_DETAILS.md#the-machine) and `x86-model/x86-user/docs/CLAIM.md` for the rest.
 

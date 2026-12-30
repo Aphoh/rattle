@@ -9,7 +9,7 @@ It is a trial, so it doesn't link the proofs, check the starts of statics or ass
 Its arguments go to the theorem step, such as `--only PREFIX`.
 """
 
-load(":proofs.bzl", "ProofInfo", "antt_name", "axiom_words", "contracts_below", "crate_name", "crate_words", "limits_for", "logic_for", "read_by_contracts", "selection")
+load(":proofs.bzl", "ProofInfo", "antt_name", "axiom_words", "contracts_below", "crate_name", "crate_words", "limits_for", "logic_for", "read_by_contracts", "read_by_theorem", "selection")
 
 # The state lies beside the script, so `bazel clean` removes it. Only one check may use a cache at a time.
 _SCRIPT = """#!/bin/bash
@@ -57,7 +57,7 @@ def dev_script(ctx, interfaces, codegen_interfaces):
         common = _quoted(common),
         hashes = _quoted([logic.hashes.short_path]),
         name = crate_name(ctx),
-        proofs = _quoted(selection(ctx)) + " " + _antt_files(ctx, "--antt", "proofs", ctx.files.proofs),
+        proofs = _quoted(selection(ctx)) + " " + _antt_files(ctx, "--antt", "proofs", read_by_theorem(ctx)),
         rattle = ctx.executable._rattle.short_path,
         root = _quoted([ctx.file.root.short_path]),
         specs = _antt_files(ctx, "--spec", "specs", read_by_contracts(ctx)),

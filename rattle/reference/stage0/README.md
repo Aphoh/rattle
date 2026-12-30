@@ -1,6 +1,6 @@
 # Compiling from source with AnTT
 
-`stage0.sh` takes Rattle source to an x86-64 Linux executable, using only AnTT, Bash and the GNU utilities. The grammar's spec parses, the reference resolves, types and elaborates, the typed body's spec lowers to MIR, and [the backend](../../bootstrap/README.md) writes the machine code.
+`stage0.sh` takes Rattle source to a Linux executable, using only AnTT, Bash and the GNU utilities. The executable is for x86-64, or with `ISA=a64` for AArch64. The grammar's spec parses, the reference resolves, types and elaborates, the typed body's spec lowers to MIR, and [the backend](../../bootstrap/README.md) writes the machine code.
 
 ```sh
 cat > crates <<END
@@ -28,7 +28,7 @@ Each line of `crates` has a crate's name, its root file relative to that list, a
 | `SKIPPED`, `UNCOMPILED` | Files that list the items which may be skipped, but for functions' bodies, and the functions which may be left uncompiled | Any may |
 | `WORK` | A folder for the steps' results. A run goes on from what is there, so empty it when the source changes. | A new one |
 
-A function, constant or static that the reference refuses is skipped with a note, and is an error only if the program needs it. The program has every static that isn't skipped, so it needs all that those name. So is a function, or any item outside the dialect, whose header is refused. So is an impl, but a function that calls through that overflows as it starts. A look-up passes over a refused header, which can be wrong code with only that note, so give `SKIPPED` where it matters.
+The target is x86-64, so it refuses an item under any `cfg` but `target_arch = "x86_64"`. With `ISA=a64` the MIR is the same, and the backend writes AArch64 code. A function, constant or static that the reference refuses is skipped with a note, and is an error only if the program needs it. The program has every static that isn't skipped, so it needs all that those name. So is a function, or any item outside the dialect, whose header is refused. So is an impl, but a function that calls through that overflows as it starts. A look-up passes over a refused header, which can be wrong code with only that note, so give `SKIPPED` where it matters.
 
 A function with over 500 variables isn't checked after elaboration, so a bug of the reference that is an error in a short function can be wrong code in a long one.
 
