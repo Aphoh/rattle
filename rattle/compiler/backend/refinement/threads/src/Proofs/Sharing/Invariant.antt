@@ -5,11 +5,12 @@
 
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_real, is_visible
+from RattleFunction.Cache use Updates
 from RattleFunction.Processor use Processor, in_cache
 from RattleFunction.Proofs.Blocks use by_equality
 from RattleFunction.Simulation use HoldsTables, TablesGrow
 from RattleLanguage.Bytes use in_range
-from RattleLanguage.Options use all, any
+from RattleLanguage.Options use all, any, is_some
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Value use BlockId
 from RattleMachine.History use Access, History
@@ -45,10 +46,12 @@ pub record HasBytes (real : Buffered) : Type 0 where
   pub in_buffers : (id : ThreadId) (address : ℕ)
       → all (λ (it : Store). ltb (patched it.patch (λ _. 0) address) 256) (real.buffers id) ≡ true
 
-pub record Ghost : Type 0 where
+pub record Ghost (processor : Processor) : Type 0 where
   pub flat : (address : ℕ) → ℕ  -- what memory will hold once every store has landed
   pub chart : Map
   pub held : ThreadId → List Access  -- what each thread has touched
+  -- The tables that each thread knew when it last synchronized, or updated them itself.
+  pub seen : ThreadId → processor.Tables
 
 -- Everything but the threads' pictures.
 pub record Global (processor : Processor) : Type 0 where
@@ -63,8 +66,10 @@ pub record Global (processor : Processor) : Type 0 where
   pub flat : (address : ℕ) → ℕ
   pub chart : Map
   pub held : ThreadId → List Access
+  pub seen : ThreadId → processor.Tables
 
-abbrev pub global_of : {processor : Processor} → Whole processor → Ghost → Global processor
+abbrev pub global_of :
+    {processor : Processor} → Whole processor → Ghost processor → Global processor
 global_of whole ghost = record {
   memory = whole.world.memory;
   history = whole.world.history;
@@ -77,10 +82,35 @@ global_of whole ghost = record {
   flat = ghost.flat;
   chart = ghost.chart;
   held = ghost.held;
+  seen = ghost.seen;
 }
 
-abbrev pub ghost_of : {processor : Processor} → Global processor → Ghost
-ghost_of g = record { flat = g.flat; chart = g.chart; held = g.held }
+abbrev pub ghost_of : {processor : Processor} → Global processor → Ghost processor
+ghost_of g = record { flat = g.flat; chart = g.chart; held = g.held; seen = g.seen }
+
+mod _ {processor : Processor} (build : Build processor) (memory : Memory) (history : History)
+    (regions : ThreadId → Option Region) (touched : List Access) where
+  -- The thread may not read this byte: another thread wrote it, and this one hasn't synchronized
+  -- since.
+  pub record IsForgotten (id : ThreadId) (address : ℕ) : Type 0 where
+    pub in_block : (block : BlockId)
+        → has_byte address (block_at memory block) ≡ true
+        → ((block_at memory block).writable ≡ true)
+          × Misses history id block address
+          × (touches touched block address ≡ false)
+    pub off_stack : (region : Region)
+        → regions id ≡ some region
+        → in_range region.stack address ≡ true
+        → (block : BlockId) × (has_byte address (block_at memory block) ≡ true)
+    -- MIR notes no write when it makes a thread local, so that can't be what hides the byte.
+    pub in_locals : (other : ThreadId) (region : Region)
+        → regions other ≡ some region
+        → in_range (locals_in build region) address ≡ true
+        → (block : BlockId) × (item : StaticId) × ((block_at memory block).kind
+            ≡ thread_local item other)
+          × (in_range (block_at memory block).addresses address ≡ true)
+    -- It can be in the cache, where only locked instructions write.
+    pub is_inside : is_some (build.host.image.bytes address) ≡ false
 
 mod _ {processor : Processor} (build : Build processor) (g : Global processor) where
   abbrev pub ledger_of : Ledger
@@ -91,6 +121,34 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) w
     Held = λ id it. (index : ℕ) × (get_elem? (g.held id) index ≡ some it);
     Means = Encodes ((cache_of build).Describes g.tables) g.memory;
   }
+
+  abbrev pub Forgets : ThreadId → (address : ℕ) → Type 0
+  Forgets id address = IsForgotten build g.memory g.history g.chart.regions (g.held id) id address
+
+  -- What a thread can know of the tables if it learned these.
+  pub record Knows (id : ThreadId) (tables : processor.Tables) : Type 0 where
+    pub grows : Updates (cache_of build) (λ _. true) tables g.tables
+    pub are_bytes : (address : ℕ)
+        → in_cache build.host.image address ≡ true
+        → (cache_of build).bytes tables address < 256
+    -- The thread has no way to find a byte that needs newer tables.
+    pub known : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → (Misses g.history id block address × ((block_at g.memory block).writable ≡ true))
+          ⊎ (writes_to (g.held id) block address ≡ true)
+          ⊎ Encodes
+              ((cache_of build).Describes tables)
+              g.memory
+              ((block_at g.memory block).contents address)
+              (g.flat address)
+
+  -- A thread reads what these tables fix with plain loads, so it must have no older value.
+  abbrev pub NoneOlder : ThreadId → processor.Tables → Type 0
+  NoneOlder id tables =
+      (address value : ℕ)
+      → in_cache build.host.image address ≡ true
+      → (cache_of build).is_fixed tables address ≡ true
+      → g.real.older id address value ≡ false
 
   pub record Core : Type 0 where
     pub space : Space build g.memory g.chart g.mapped g.count
@@ -120,6 +178,12 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) w
         → writes_to (g.held id) block address ≡ true
         → (block_at g.memory block).writable ≡ true
     pub unborn : (id : ThreadId) → g.count ≤ id → g.held id ≡ []
+    pub forgotten : (id : ThreadId) (address value : ℕ)
+        → id < g.count
+        → g.real.older id address value ≡ true
+        → Forgets id address
+    pub knows : (id : ThreadId) → id < g.count → Knows id (g.seen id)
+    pub none_older : (id : ThreadId) → id < g.count → NoneOlder id (g.seen id)
 
   -- The thread is running in these regions, and its thread locals are live or yet to be made.
   pub record Settled (id : ThreadId) (region : Region) (spare : Option Reserve) : Type 0 where
@@ -142,6 +206,7 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) w
   pub record Present (id : ThreadId) (own : Local processor) : Type 0 where
     pub settled : Settled id own.region own.spare
     pub has_held : g.held id ≡ own.touched
+    pub has_seen : g.seen id ≡ own.tables
     pub well_formed : IsWellFormed (setting_of build own.region) own.memory own.bytes
     pub holds_tables : HoldsTables processor (setting_of build own.region) own.tables own.bytes
     pub others_update : TablesGrow processor (setting_of build own.region) own.tables g.tables
@@ -186,15 +251,15 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) w
 
 pub record Shared {processor : Processor} (build : Build processor) (whole : Whole processor)
     : Type 0 where
-  pub ghost : Ghost
+  pub ghost : Ghost processor
   pub core : Core build (global_of whole ghost)
   pub present : (id : ThreadId) (own : Local processor)
       → whole.locals id ≡ some own
       → Present build (global_of whole ghost) id own
 
 pub shared_with :
-    {processor : Processor} (build : Build processor) (whole : Whole processor) (ghost : Ghost)
-    (id : ThreadId) (own : Local processor)
+    {processor : Processor} (build : Build processor) (whole : Whole processor)
+    (ghost : Ghost processor) (id : ThreadId) (own : Local processor)
     → Core build (global_of whole ghost)
     → Others build (global_of whole ghost) whole.locals id
     → Present build (global_of whole ghost) id own

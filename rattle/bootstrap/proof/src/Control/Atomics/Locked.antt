@@ -8,7 +8,7 @@ from Rattle.assembler.specs.Follows use Allows, Suits, range_of
 from Rattle.assembler.specs.Instructions use
     Bits8, Instruction, LoadAcquire, Locked, LockedOp, Rax, Rcx, Rdx, Register, Width
 from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
-from Rattle.assembler.specs.Lemmas.Running use From, Goal, same_address
+from Rattle.assembler.specs.Lemmas.Running use From, Goal, makes_itself, same_address
 from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
 from Rattle.assembler.specs.Machine use
     CanExecute, Core, MayGive, access_of, byte_count, destination, effective, execute, load, stored
@@ -21,7 +21,7 @@ from RattleDenotation.Operations use
     update_if
 from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_outside_mir
 from RattleFunction.Operations use IsAtomic, IsShared, at_builtin, atomic_access
-from RattleFunction.Processor use Access, Encoding, Rights, Setting
+from RattleFunction.Processor use Access, Encoding, Rights, Setting, compares
 from RattleFunction.Proofs.Blocks use any_at, by_test
 from RattleFunction.Proofs.Frame use
     Grows, grows_reflexive, grows_transitive, stays_encoded, stays_public
@@ -107,14 +107,31 @@ keeps_saved _ _ _ _ _ _ _ = refl
 
 suits_all :
     can_synchronize ≡ true
-    → (access : Access) (o : AtomicOp) (w : Width)
-    → Suits (Rights.atomic access) isa (atomic_instruction o w)
-suits_all works access atomic_load w = suits_load works access Rax w (above Rcx 0)
-suits_all works access (AtomicOp.update _) w =
-    suits_locked works access LockedOp.Add w (above Rcx 0) Rax
-suits_all works access (compare_exchange _ _) w =
-    suits_locked works access LockedOp.CompareSwap w (above Rcx 0) Rdx
-suits_all works access _ w = suits_locked works access LockedOp.Swap w (above Rcx 0) Rax
+    → (setting : Setting) (order : Ordering) (part : Range) (o : AtomicOp) (w : Width)
+    → Suits (Rights.atomic (atomic_access setting order o true part)) isa (atomic_instruction o w)
+suits_all works setting order part atomic_load w =
+    suits_load works (atomic_access setting order atomic_load true part) Rax w (above Rcx 0)
+suits_all works setting order part (AtomicOp.update change) w =
+    suits_locked works (atomic_access setting order (AtomicOp.update change) true part) LockedOp.Add
+      w (above Rcx 0) Rax tt
+suits_all works _ _ part (compare_exchange expected _) w =
+    suits_locked works (compares part expected) LockedOp.CompareSwap w (above Rcx 0) Rdx tt
+suits_all works setting order part o w =
+    suits_locked works (atomic_access setting order o true part) LockedOp.Swap w (above Rcx 0) Rax
+      tt
+
+-- What a compare-exchange compares with is in `Rax`. No code here has the other kind.
+abbrev HasExpected : (size : ℕ) → (Register → ℕ) → AtomicOp → Type 0
+HasExpected size register (compare_exchange expected _) = register Rax % 256 ^ size ≡ expected
+HasExpected _ _ (update_if _ _) = ⊥
+HasExpected _ _ _ = Unit
+
+has_expected : (Stands : Encoding) (size : ℕ) (register : Register → ℕ) (o : AtomicOp)
+    → HasOperands Stands size register o
+    → HasExpected size register o
+has_expected _ _ _ (compare_exchange _ _) operands = operands.0
+has_expected _ _ _ (update_if _ _) never = never
+has_expected _ _ _ _ _ = tt
 
 mod _ (setting : Setting) (order : Ordering) (o : AtomicOp) (w : Width) (to : ℕ) (s : Core) where
   record Does (address : ℕ) : Type 0 where
@@ -146,8 +163,9 @@ mod _ (setting : Setting) (order : Ordering) (o : AtomicOp) (w : Width) (to : �
               ≡ load (byte_count w) address s.bytes)
 
 does : (setting : Setting) (order : Ordering) (o : AtomicOp) (w : Width) (to : ℕ) (s : Core)
+    → HasExpected (byte_count w) s.register o
     → Does setting order o w to s (effective (above Rcx 0) s)
-does _ acquire_release atomic_load w to s = record {
+does _ acquire_release atomic_load w to s _ = record {
   can_execute = λ is_aligned. is_aligned;
   access = refl;
   has_range = refl;
@@ -156,7 +174,7 @@ does _ acquire_release atomic_load w to s = record {
   bytes = λ _. refl;
   answer = λ _ _ _. inl refl;
 }
-does _ seq_cst atomic_load w to s = record {
+does _ seq_cst atomic_load w to s _ = record {
   can_execute = λ is_aligned. is_aligned;
   access = refl;
   has_range = refl;
@@ -165,7 +183,18 @@ does _ seq_cst atomic_load w to s = record {
   bytes = λ _. refl;
   answer = λ _ _ _. inl refl;
 }
-does _ _ o w to s = record {
+does _ _ (update_if _ _) _ _ _ never = absurd never
+does _ _ (compare_exchange expected new) w to s is_expected = record {
+  can_execute = λ _. tt;
+  access =
+      ap (λ n. some (compares (range (effective (above Rcx 0) s) (byte_count w)) n)) is_expected;
+  has_range = refl;
+  goes_on = refl;
+  keeps = λ result. keeps_saved (compare_exchange expected new) w to result s;
+  bytes = λ _. refl;
+  answer = λ _ _ gives. inr gives;
+}
+does _ _ o w to s _ = record {
   can_execute = λ _. tt;
   access = refl;
   has_range = refl;
@@ -359,8 +388,7 @@ mod _ (works : can_synchronize ≡ true) {linked : Linked} {this : Activation li
         has_size
         (go_atomic h {s = s} ready.frame code _
           (atomic_access this.host.setting order o true (range pointer.address count))
-          (suits_all works
-            (atomic_access this.host.setting order o true (range pointer.address count)) o w)
+          (suits_all works this.host.setting order (range pointer.address count) o w)
           (IsAtomic.is_atomic (public_is_shared (Described this) h.memory pointer has_pointer.2)
             (has_word_size w).0 true)
           refl
@@ -391,9 +419,10 @@ mod _ (works : can_synchronize ≡ true) {linked : Linked} {this : Activation li
             let t = record s { bytes = bytes } in
             let is_address : effective (above Rcx 0) t ≡ pointer.address =
               omega only (has_pointer.0, has_pointer.1) in
-            let it =
-              subst (Does this.host.setting order o w to t) is_address
-                (does this.host.setting order o w to t) in
+            let it = subst (Does this.host.setting order o w to t) is_address (
+              does this.host.setting order o w to t (
+                has_expected (Encodes (Described this) before) count s.register o
+                  (has_operands before advances))) in
             subst
               (λ (pair : Thread × Memory).
                 MatchesAtomic goal scope locals (atomic_instruction o w) to
@@ -407,7 +436,7 @@ mod _ (works : can_synchronize ≡ true) {linked : Linked} {this : Activation li
                       (Allows (Rights.atomic (
                           atomic_access this.host.setting order o true
                             (range pointer.address count))))
-                      it.access (refl,
+                      it.access (makes_itself _,
                         subst⁻¹ (λ (part : Range). part.start % part.size ≡ 0) it.has_range
                           is_aligned,
                         subst⁻¹ (λ part. IsUserAddress (end_of part)) it.has_range is_low);
