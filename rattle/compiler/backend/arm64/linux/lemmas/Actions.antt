@@ -1,0 +1,319 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one step of a thread does to memory, on both machines: the bytes, one action, what a late
+-- load may find, and the step of the thread machine.
+
+from Prim.Native.Nat use ℕ
+from Rattle.a64_chip.specs.Processor use Abi, Registers, aarch64
+use Rattle.a64_linux.specs.Machine
+from Rattle.a64_linux.specs.Machine use
+    IsPlaced, Performs, by_acquire, by_load, by_store, by_update, kind_of
+from Rattle.linux.specs.Lemmas.Follows.Frame use by_number
+from Rattle.x86_processor.specs.Lemmas.User.Landing use
+    Replaces, nothing_is_queued, replaces_nothing, replaces_these, then_replaces
+from Rattle.x86_processor.specs.Lemmas.User.Matches use
+    HasPages, IsPatchFor, IsStoreFor, MemoryMatches, Pages, has_right, place_of
+from Rattle.x86_processor.specs.Lemmas.User.Memory use
+    any_older_matches, assigned_other, assigned_own, patch_has_bytes, patch_is_held, served_update,
+    store_matches, view_matches
+from Rattle.x86_processor.specs.Lemmas.User.Thread use Advancing
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Holds, IsWithin, MayRecall, Patch, Store, acquires, after_action,
+    assigned, loads, locks, read_by, seen_by, stores, synchronized, written_by
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    Host, Label, Process, ProcessStep, Task, executing, ready, with_action, with_task
+from RattleThreads.Runs use MayWrite, stays, then_steps
+from X86.Base.Address use Bytes, Bytes-loc, Contents-holds, byteAfter, newBytes, oldBytes
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Init use ◌∈◌
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, BufferEntry-isWrite, Memory, StoreKind
+from X86.Proofs.Bytes use drained_empty, seenBy_drained
+from X86.State.Translation use AccessKind
+from X86User.Machine.AddressSpace use AddressSpace, lookup
+from X86User.Machine.UserConfig use UserConfig
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes by either address
+
+mod _ {space : AddressSpace} {pages : Pages} (has : HasPages space pages) where
+  -- The bytes that an access finds by the kernel's page table are those of the thread machine.
+  pub placed_is_patch : (kind : AccessKind) {patch : Patch} {bytes : Bytes}
+      → IsPlaced space kind patch bytes
+      → IsWithin patch (has_right pages kind)
+      → IsWithin patch pages.is_present
+      → IsPatchFor pages bytes patch
+  placed_is_patch kind {patch} {bytes} placed right present =
+      let same : (address place : ℕ)
+          → is_some (patch address) ≡ true
+          → lookup space kind address ≡ some place
+          → place_of pages address ≡ place =
+        λ address place written found.
+          some-injective _ place
+            (sym (has.looks_up kind address (right address written)) ∙ found) in
+      record {
+        is_present = present;
+        has_all = λ place listed.
+            let (address, found, written) = placed.has_all place listed in
+            (address, same address place written found, written);
+        has_only = λ address n written.
+            let (place, found, listed, is_byte) = placed.has_only address n written in
+            let at = sym (same address place (ap is_some written) found) in
+            subst
+              (λ (it : ℕ).
+                it ∈ Bytes-loc bytes × ((old : Byte) → toNat (byteAfter it old bytes) ≡ n))
+              at (listed, is_byte);
+      }
+
+store_is_right : {pages : Pages} (it : Store) (bytes : Bytes)
+    → IsPatchFor pages bytes it.patch
+    → IsWithin it.patch pages.is_writable
+    → IsStoreFor pages (BufferEntry.write (kind_of it) bytes) it
+unfolding BufferEntry-isWrite BufferEntry-bytes
+store_is_right it bytes patch writable = record {
+  patch = patch;
+  is_writable = writable;
+  is_ordered = ordered it.is_unordered;
+  is_unordered = loose it.is_unordered;
+}
+  where
+    ordered : (is_unordered : Bool)
+        → BufferEntry-isWrite StoreKind.nonTemporal
+            (BufferEntry.write (cond is_unordered StoreKind.string StoreKind.plain) bytes)
+          ≡ false
+    ordered true = refl
+    ordered false = refl
+
+    loose : (is_unordered : Bool)
+        → BufferEntry-isWrite StoreKind.string
+            (BufferEntry.write (cond is_unordered StoreKind.string StoreKind.plain) bytes)
+          ≡ true
+        → is_unordered ≡ true
+    loose true _ = refl
+    loose false never = never
+
+-- ## One action
+
+mod _ {pages : Pages} {space : AddressSpace} (has : HasPages space pages) {config : UserConfig}
+    {seats : ℕ → Option ThreadId} {real : Memory ℕ} {middle : Buffered}
+    (matches : MemoryMatches pages seats real middle) (slot : ℕ) (id : ThreadId)
+    (seated : seats slot ≡ some id) where
+  abbrev IsRight : Action → Memory ℕ → Type 0
+  IsRight action after =
+      CanAct middle id action × MemoryMatches pages seats after (after_action middle id action)
+
+  finds_old : {old : Patch} {bytes : Bytes}
+      → IsPatchFor pages bytes old
+      → Contents-holds (Memory.view real (Agent.processor slot)) bytes ≡ true
+      → Holds (seen_by middle id) old
+  finds_old {old} {bytes} patch held address n found =
+      sym (
+        view_matches has.are_valid matches slot id seated address
+          (patch.is_present address (ap is_some found)))
+      ∙ patch_is_held has.are_valid bytes old patch _ held address n found
+
+  pub performs : {action : Action} {after : Memory ℕ}
+      → Performs config space real slot action after
+      → IsWithin (read_by action) pages.is_present
+      → IsWithin (written_by action) pages.is_writable
+      → IsRight action after
+  performs (by_load bytes placed held) reads _ =
+      (record {
+        finds = finds_old (placed_is_patch has AccessKind.read placed reads reads) held;
+        writes_bytes = λ _ n never. absurd (none-ne-some n never);
+        is_drained = λ never. absurd never;
+      },
+        matches)
+  performs (by_acquire bytes placed held) reads _ =
+      (record {
+        finds = finds_old (placed_is_patch has AccessKind.read placed reads reads) held;
+        writes_bytes = λ _ n never. absurd (none-ne-some n never);
+        is_drained = λ never. absurd never;
+      },
+        any_older_matches has.are_valid matches _)
+  performs (by_store {it} bytes placed served) _ writes =
+      let present = λ (address : ℕ) (written : is_some (it.patch address) ≡ true).
+        has.are_valid.writable_is_present address (writes address written) in
+      let patch = placed_is_patch has AccessKind.write placed writes present in
+      (record {
+        finds = λ _ n never. absurd (none-ne-some n never);
+        writes_bytes = patch_has_bytes has.are_valid bytes it.patch patch;
+        is_drained = λ never. absurd never;
+      },
+        store_matches has.are_valid matches slot id seated served it
+          (store_is_right it bytes patch writes))
+  performs (by_update {old} {new} changes was placed served) reads writes =
+      let present = λ (address : ℕ) (written : is_some (new address) ≡ true).
+        has.are_valid.writable_is_present address (writes address written) in
+      let patch = placed_is_patch has AccessKind.write placed writes present in
+      let facts = served_update has.are_valid matches slot id seated served old new patch writes in
+      (record {
+        finds = finds_old (placed_is_patch has AccessKind.read was reads reads) (
+            ap (λ contents. Contents-holds contents (oldBytes changes))
+              (seenBy_drained real (Agent.processor slot) facts.0)
+            ∙ facts.1);
+        writes_bytes = patch_has_bytes has.are_valid (newBytes changes) new patch;
+        is_drained = λ _. matches.drained slot id seated (drained_empty real _ facts.0);
+      },
+        facts.2)
+
+-- ## What a late load may find
+
+-- The thread machine lets a late load find all that the detailed one does.
+abbrev pub KnowsOlder : Pages → (seats : ℕ → Option ThreadId) → Buffered → Machine.Older → Type 0
+KnowsOlder pages seats middle older =
+    (slot : ℕ) (id : ThreadId)
+    → seats slot ≡ some id
+    → (address value : ℕ) → pages.is_present address ≡ true
+    → older slot (place_of pages address) value ≡ true
+    → middle.older id address value ≡ true
+
+abbrev Later : Action → ℕ → Type 0
+Later action _ = Machine.is_sync action ≡ false
+
+syncs : (memory : Buffered) (id : ThreadId)
+    → Replaces id (λ _. true ≡ false) memory (synchronized id memory)
+syncs memory id = record {
+  others = λ other apart address value it.
+      let differs : eqb other id ≡ false = grind_qf only apart in rw (differs, it) refl;
+  replaced = λ _ _ _ never. absurd (never refl);
+  own = λ _ _ never _. absurd (true≢false never);
+}
+
+pub action_replaces : (memory : Buffered) (id : ThreadId) (action : Action)
+    → Replaces id (Later action) memory (after_action memory id action)
+action_replaces memory _ (loads _) = replaces_nothing memory
+action_replaces memory id (acquires _) = syncs memory id
+action_replaces _ _ (stores _) = record {
+  others = λ _ _ _ _ it. it;
+  replaced = λ _ _ _ never. absurd (never refl);
+  own = λ _ _ _ it. it;
+}
+action_replaces memory id (locks _ new) =
+    then_replaces
+      (replaces_these memory.ram memory.older new memory.buffers memory.buffers
+        λ _ never. absurd (true≢false never))
+      (syncs _ id)
+
+mod _ {pages : Pages} {seats : ℕ → Option ThreadId} {real after : Memory ℕ} {middle new : Buffered}
+    (matches : MemoryMatches pages seats real middle) (still : MemoryMatches pages seats after new)
+    (slot : ℕ) (id : ThreadId) (seated : seats slot ≡ some id) {Stays : ℕ → Type 0}
+    (replaces : Replaces id Stays middle new) (own : (place value : ℕ) → Bool)
+    {older : Machine.Older} (knows : KnowsOlder pages seats middle older)
+    (own_stays : (address value : ℕ)
+      → pages.is_present address ≡ true
+      → own (place_of pages address) value ≡ true
+      → Stays address × (older slot (place_of pages address) value ≡ true)) where
+  pub still_knows_older :
+      KnowsOlder pages seats new (Machine.with_replaced real after slot own older)
+  still_knows_older other who found address value present it =
+      by_number other slot
+        (λ same.
+          let is_own : own (place_of pages address) value ≡ true = grind_qf only (it, same) in
+          let (left, was) = own_stays address value present is_own in
+          let is_it : id ≡ who = some-injective id who (sym seated ∙ ap seats (sym same) ∙ found) in
+          subst (λ it. new.older it address value ≡ true) is_it
+            (replaces.own address value left (knows slot id seated address value present was)))
+        λ differ.
+          let apart : who ≢ id =
+            λ same. differ (matches.one_seat other slot who found (seated ∙ ap some (sym same))) in
+          by_test (older other (place_of pages address) value)
+            (λ was.
+              replaces.others who apart address value
+                (knows other who found address value present was))
+            λ is_new.
+              let was = matches.ram address present in
+              let now = still.ram address present in
+              let same : value ≡ middle.ram address = grind_qf only (it, differ, is_new, was) in
+              let changed : new.ram address ≢ middle.ram address =
+                grind_qf only (it, differ, is_new, was, now) in
+              subst (λ it. new.older who address it ≡ true) (sym same)
+                (replaces.replaced who apart address changed)
+
+mod _ {pages : Pages} {space : AddressSpace} (has : HasPages space pages)
+    {seats : ℕ → Option ThreadId} {real : Memory ℕ} {middle : Buffered}
+    (matches : MemoryMatches pages seats real middle) (slot : ℕ) (id : ThreadId)
+    (seated : seats slot ≡ some id) {older : Machine.Older}
+    (knows : KnowsOlder pages seats middle older) where
+  pub recalls_there : {old : Patch}
+      → Machine.MayRecall space real slot older old
+      → IsWithin old pages.is_present
+      → MayRecall middle id old
+  recalls_there may present address n found =
+      let here = present address (ap is_some found) in
+      let (place, at, why) = may address n found in
+      let same : place ≡ place_of pages address =
+        some-injective place _ (sym at ∙ has.looks_up AccessKind.read address here) in
+      elim why [
+        | inl is_there ↦ inl (
+            sym (view_matches has.are_valid matches slot id seated address here)
+            ∙ ap (λ it. toNat (Table.get (Memory.view real (Agent.processor slot)) it)) (sym same)
+            ∙ is_there)
+        | inr (was, apart) ↦
+            inr (knows slot id seated address n here (ap (λ it. older slot it n) (sym same) ∙ was),
+              nothing_is_queued has.are_valid address (matches.buffers slot id seated)
+                λ entry listed inside.
+                  apart entry listed
+                    (subst (λ it. it ∈ Bytes-loc (BufferEntry-bytes entry)) (sym same) inside))
+      ]
+
+-- ## One step of the thread machine
+
+mod _ {abi : Abi} (host : Host (aarch64 abi)) (now : Process (aarch64 abi)) (id : ThreadId)
+    (goes_on : now.ended ≡ none) where
+  abbrev pub ChangesCalmly : Action → Type 0
+  ChangesCalmly action =
+      (address : ℕ)
+      → ((after_action now.memory id action).ram address ≡ now.memory.ram address)
+        ⊎ MayWrite host now id address
+
+  leaves_other_buffers : (action : Action) (other : ThreadId)
+      → other ≢ id
+      → (after_action now.memory id action).buffers other ≡ now.memory.buffers other
+  leaves_other_buffers (stores _) other differs =
+      assigned_other now.memory.buffers id _ other differs
+  leaves_other_buffers _ _ _ = refl
+
+  pub takes_step :
+      {old : Task (aarch64 abi)} (label : Label) (action : Action) (task : Task (aarch64 abi))
+      → now.tasks id ≡ old
+      → Middle.UserStep host now id old label (with_task (with_action now id action) id task)
+      → ChangesCalmly action
+      → Advancing host id now [ label ] task (now.stable id) (after_action now.memory id action)
+  takes_step label action task is_task step calm = record {
+    tasks = assigned now.tasks id task;
+    all_stable = now.stable;
+    steps = then_steps id goes_on (ProcessStep.by_user is_task step) stays;
+    other_buffers = leaves_other_buffers action;
+    ram = calm;
+    own = (assigned_own now.tasks id task, refl);
+    others = λ other differs. (assigned_other now.tasks id task other differs, refl);
+  }
+
+  pub starts : {start : Registers}
+      → now.tasks id ≡ ready start
+      → host.kernel.service_at start ≡ none
+      → Advancing host id now [ Label.other_step ] (executing start []) now.mapped now.memory
+  starts {start} is_task no_service = record {
+    tasks = assigned now.tasks id (executing start []);
+    all_stable = assigned now.stable id now.mapped;
+    steps =
+        then_steps id goes_on (ProcessStep.by_user is_task (Middle.UserStep.begins no_service))
+          stays;
+    other_buffers = λ _ _. refl;
+    ram = λ _. inl refl;
+    own = (assigned_own now.tasks id _, assigned_own now.stable id now.mapped);
+    others = λ other differs.
+        (assigned_other now.tasks id _ other differs, assigned_other now.stable id _ other differs);
+  }

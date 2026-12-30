@@ -1,0 +1,186 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `RunsAs` of x86-64 Linux has besides `is_explained`, for the detailed machine of
+-- `Machine.antt`. Each result is about a `Stage`, so about each state that the process reaches.
+--
+-- * `follows_table`: the trace follows the table of descriptors.
+-- * `can_run`: the instruction of a thread could be running
+--   alone. So `UserStep` never permits everything, nor nothing, for want of a `MayBeAlone`.
+-- * `code_is_unchanged`: memory holds the image's code, so no fetch is needed.
+
+from Prim.Native.Nat use ℕ
+from Rattle.a64_chip.specs.Processor use Registers, aarch64, is_code, is_request_at
+from Rattle.a64_linux.specs.Lemmas.Actions use starts
+from Rattle.a64_linux.specs.Lemmas.Cpu use
+    IsInUserMode, before_instruction, before_retry, is_between, is_running
+from Rattle.a64_linux.specs.Lemmas.Setup use A64Setup, nothing_at, on_a64
+from Rattle.a64_linux.specs.Lemmas.Steps use with_granted
+use Rattle.a64_linux.specs.Machine
+from Rattle.a64_linux.specs.Machine use User, paused, returned, running, stopped
+from Rattle.a64_linux.specs.Runs use CanRun
+from Rattle.linux.specs.Executable use Process as LinuxProcess, snapshot
+from Rattle.linux.specs.Lemmas.Follows.Buffers use user_task_facts
+from Rattle.linux.specs.Lemmas.Follows.Frame use all_sound, real_of, sees_itself, space_has_pages
+from Rattle.linux.specs.Lemmas.Follows.Relation use IsThread, StaysSound, Tied
+from Rattle.linux.specs.Lemmas.Follows.Rules use own_task
+from Rattle.linux.specs.Lemmas.Follows.Scene use Scene, host_of, linux_of, pages_in
+from Rattle.linux.specs.Lemmas.Follows.Stages use
+    HasUsers, RealMachine, Stage, is_absent, is_gone, live, over, stage_follows_table
+from Rattle.linux.specs.Lemmas.Follows.UserMoves use sees
+from Rattle.linux.specs.Lemmas.Modes use is_user_task
+from Rattle.linux.specs.Observe use LinuxEvent
+from Rattle.x86_processor.specs.Lemmas.User.Alone use has_code_byte
+from Rattle.x86_processor.specs.Lemmas.User.Matches use HasPages, place_of
+from Rattle.x86_processor.specs.Lemmas.User.Memory use view_has_image
+from RattleFunction.Processor use Rights
+from RattleLanguage.Options use is_some
+from RattleLinuxDescriptors.Table use IsRunFrom
+from RattleLists.Cases use by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Log
+from RattleThreads.Machine use Task, code_bytes, executing, ready
+from X86.Base.Bits use toNat
+use X86.Base.Table
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent
+from X86.State.Regs use UserRegs
+from X86.State.Translation use AccessKind
+from X86User.Machine.AddressSpace use AddressSpace, lookup
+from X86User.Machine.UserMachine use Thread, Threads-get, seenBy
+from std.Bool use Bool, true, true≢false
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {base : A64Setup} where
+  -- The pages that the kernel grants to the thread in this slot.
+  abbrev pub space_seen : RealMachine → (slot : ℕ) → AddressSpace
+  space_seen real slot =
+      (linux_of (on_a64 base)).space (seenBy (linux_of (on_a64 base)) real slot).kernel
+
+  -- `UserStep` asks this of an instruction.
+  abbrev pub IsAloneAt : RealMachine → (slot : ℕ) → Registers → Log → Rights → (ℕ → ℕ) → Type 0
+  IsAloneAt real slot = Machine.MayBeAlone base.loading.image (space_seen real slot)
+
+  mod _ {real : RealMachine} {events : List LinuxEvent} where
+    -- A process that has ended has no thread in user mode.
+    in_user_mode : (stage : Stage (on_a64 base) real events) (slot : ℕ) (context : UserRegs)
+        → Threads-get real.threads slot ≡ Thread.ready context
+        → (now : Scene (on_a64 base)) × (retired : ℕ → Bool) × Tied real.threads real.mem now
+            retired
+          × StaysSound now
+          × HasPages (space_seen real slot) (pages_in now)
+          × ((users : (slot : ℕ) → User) → HasUsers stage users → now.users ≡ users)
+    in_user_mode (live now retired is_real _ tied safe _) slot _ _ =
+        let same : seenBy (linux_of (on_a64 base)) real slot ≡ real_of real.threads real.mem now =
+          ap (λ it. seenBy (linux_of (on_a64 base)) it slot) is_real
+          ∙ sees_itself real.threads real.mem tied.scene slot in
+        let has_pages : HasPages (space_seen real slot) (pages_in now) =
+          subst
+            (λ (it : RealMachine).
+              HasPages ((linux_of (on_a64 base)).space it.kernel) (pages_in now))
+            (sym same) (space_has_pages tied.scene) in
+        (now, retired, tied, safe, has_pages, λ _ shares. shares)
+    in_user_mode (over _ ended) slot _ is_here =
+        absurd (true≢false (ap is_absent (sym (is_gone ended slot) ∙ is_here)))
+
+  -- ## The table of descriptors
+
+  pub follows_table : {now : LinuxProcess}
+      → Stage (on_a64 base) now.machine now.trace
+      → IsRunFrom base.inherited (snapshot now).trace
+  follows_table stage = stage_follows_table stage
+
+  -- ## What is known of a thread in user mode
+
+  abbrev IsWithin : Scene (on_a64 base) → ThreadId → Type 0
+  IsWithin now id =
+      (address : ℕ) → now.process.stable id address ≡ true → now.process.mapped address ≡ true
+
+  abbrev IsPlacedAt :
+      User → UserRegs → Task (aarch64 base.abi) → Scene (on_a64 base) → ThreadId → Type 0
+  IsPlacedAt (stopped own) context task _ _ = task ≡ ready (returned own context)
+  IsPlacedAt (running start log) _ task now id = IsWithin now id × (task ≡ executing start log)
+  IsPlacedAt (paused start log) _ task now id = IsWithin now id × (task ≡ executing start log)
+
+  placed :
+      {now : Scene (on_a64 base)} {id : ThreadId} {frame_of : ℕ → ℕ} {user : User}
+      {context : UserRegs} {task : Task (aarch64 base.abi)} {has_retired : Bool}
+      → IsInUserMode base.abi
+          (host_of (on_a64 base))
+          frame_of now.process.mapped
+          (now.process.stable id)
+          user
+          (Thread.ready context)
+          task has_retired
+      → IsPlacedAt user context task now id
+  placed (is_between (before_instruction _)) = refl
+  placed (is_between (before_retry _ within)) = (within, refl)
+  placed (is_running _ within) = (within, refl)
+
+  -- ## The results
+
+  mod _ {real : RealMachine} {events : List LinuxEvent} (stage : Stage (on_a64 base) real events)
+      (slot : ℕ) (context : UserRegs)
+      (is_here : Threads-get real.threads slot ≡ Thread.ready context) where
+    -- The thread is at a request, or at an instruction that could be running alone.
+    pub can_run : {users : (slot : ℕ) → User}
+        → HasUsers stage users
+        → CanRun base.loading.image (space_seen real slot) context (users slot)
+    can_run {users} shares =
+        let (now, retired, tied, safe, has, same_users) = in_user_mode stage slot context is_here in
+        let (id, task, knows, mode) =
+          subst (λ it. IsThread now slot it (retired slot)) is_here (tied.each slot) in
+        let is_task : is_user_task task ≡ true → now.process.tasks id ≡ task = λ is_user.
+          own_task (sees tied safe slot id task knows) (user_task_facts task is_user).0 in
+        let inside : (start : Registers) (log : Log)
+            → IsWithin now id × (task ≡ executing start log)
+            → (rights : Rights) × (bytes : ℕ → ℕ) × IsAloneAt real slot start log rights bytes =
+          λ start log (within, same).
+            let it =
+              (all_sound tied.scene safe id).instruction start log
+                (is_task (ap is_user_task same) ∙ same) in
+            (it.0, it.1, with_granted {now = now} has within it.2) in
+        let at : (user : User)
+            → IsPlacedAt user context task now id
+            → CanRun base.loading.image (space_seen real slot) context user =
+          elim [
+            | stopped own ↦ λ same.
+                let start = returned own context in
+                by_test (is_request_at base.loading.image (toNat start.pc)) inl λ free.
+                  let moved =
+                    starts (host_of (on_a64 base)) now.process id tied.scene.is_running
+                      (is_task (ap is_user_task same) ∙ same)
+                      (nothing_at base.loading.image start free) in
+                  let it =
+                    ((safe _ _ moved.steps tied.scene.is_running).0 id).instruction start []
+                      moved.own.0 in
+                  let within : (address : ℕ)
+                      → moved.all_stable id address ≡ true
+                      → now.process.mapped address ≡ true =
+                    λ address kept. sym (ap (λ stable. stable address) moved.own.1) ∙ kept in
+                  inr (it.0, it.1, with_granted {now = now} has within it.2)
+            | running start log ↦ inside start log
+            | paused start log ↦ inside start log
+          ] in
+        subst (λ it. CanRun base.loading.image (space_seen real slot) context (it slot))
+          (same_users users shares) (at (now.users slot) (placed {now = now} mode))
+
+    -- Each byte of the code is in memory, at the place that the kernel maps for a fetch and for a
+    -- read, and each processor sees it there.
+    pub code_is_unchanged : (address n : ℕ)
+        → code_bytes base.loading.image address ≡ some n
+        → (place : ℕ) × (lookup (space_seen real slot) AccessKind.execute address ≡ some place)
+          × (lookup (space_seen real slot) AccessKind.read address ≡ some place)
+          × (toNat (Table.get real.mem.contents place) ≡ n)
+          × ((agent : Agent ℕ) → toNat (Table.get (Memory.view real.mem agent) place) ≡ n)
+    code_is_unchanged address n found =
+        let (now, _, tied, _, has, _) = in_user_mode stage slot context is_here in
+        let constant = has.are_valid.image_is_constant address (ap is_some found) in
+        let runs : is_code base.loading.image address ≡ true =
+          sym (has_code_byte base.loading.image address) ∙ ap is_some found in
+        (place_of (pages_in now) address, has.looks_up AccessKind.execute address runs,
+          has.looks_up AccessKind.read address constant.0,
+          tied.matches.ram address constant.0 ∙ tied.matches.has_image address n found,
+          λ agent. view_has_image has.are_valid tied.matches agent address n found)

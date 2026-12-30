@@ -1,0 +1,843 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The thread machine follows each step of a thread in user mode, `UserStep` of `Machine.antt`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.a64_chip.specs.Processor use
+    Registers, aarch64, brk_0, has_bytes, is_request_at, svc_0, udf_1
+from Rattle.a64_linux.specs.Kernel use service_at, service_of_call
+from Rattle.a64_linux.specs.Lemmas.Actions use
+    ChangesCalmly, KnowsOlder, action_replaces, performs, recalls_there, starts, still_knows_older,
+    takes_step
+from Rattle.a64_linux.specs.Lemmas.Cpu use
+    IsBetween, IsInUserMode, IsNeeded, before_instruction, before_retry, by_instruction, is_between,
+    is_running, never_at_clock
+from Rattle.a64_linux.specs.Lemmas.Setup use
+    A64Setup, call_at, call_is_checked, nothing_at, on_a64, ordinary_at, ordinary_calling,
+    overflow_at, panic_at, stopped_stays
+from Rattle.a64_linux.specs.Lemmas.View use same_service_on_x86
+use Rattle.a64_linux.specs.Machine
+from Rattle.a64_linux.specs.Machine use
+    Performs, TRAP_BRKPT, User, calling_with, paused, returned, running, stopped, stopped_at,
+    user_access, view
+from Rattle.linux.specs.Lemmas.Clock use is_at_clock
+from Rattle.linux.specs.Lemmas.Follows.Buffers use user_task_facts
+from Rattle.linux.specs.Lemmas.Follows.Calls use Never, Resumed, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Wp
+from Rattle.linux.specs.Lemmas.Follows.Frame use Continues, all_sound, real_of, space_has_pages
+from Rattle.linux.specs.Lemmas.Follows.Relation use
+    InKernel, InUser, RealThread, StaysSound, Tied, calling, working
+from Rattle.linux.specs.Lemmas.Follows.Rules use own_task
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    Knows, Scene, Sees, host_of, linux_of, pages_in, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Trap use wp_trap_with
+from Rattle.linux.specs.Lemmas.Follows.Stages use committer
+from Rattle.linux.specs.Lemmas.Follows.UserMoves use
+    AllFollow, LeavesAlone, by_moving, by_signaling, entered_with, just_entered, on_interruption,
+    on_page_fault, scene_after_moving, sees, stays_put
+from Rattle.linux.specs.Lemmas.Follows.UserSteps use entered_is_awake
+from Rattle.linux.specs.Lemmas.Modes use is_user_task
+from Rattle.x86_processor.specs.Instruction use IsOrdinary
+from Rattle.x86_processor.specs.Lemmas.User.Landing use replaces_nothing
+from Rattle.x86_processor.specs.Lemmas.User.Matches use HasPages, MemoryMatches, place_of
+from Rattle.x86_processor.specs.Lemmas.User.Memory use assigned_own
+from Rattle.x86_processor.specs.Lemmas.User.Modeled use patched_in_vain
+from Rattle.x86_processor.specs.Lemmas.User.Thread use Advancing, IsContext
+from RattleBehavior.Behavior use overflowed, panicked
+from RattleFunction.Processor use Rights, atomic, plain
+from RattleLanguage.Options use any, is_some
+from RattleLemmas.Proofs.Tests use by_equality, eqb_self
+from RattleLists.Cases use by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, IsPlain, Log, Patch, Permits, Replays, acquires, after_action,
+    assigned, lets_write, loads, locks, no_patch, patched, replayed, seen_by, stores, written_by
+from RattleThreads.Kernel use Service, ends_process, found_in
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    Host, Label, MayRetire, Task, code_bytes, entered, executing, in_kernel, ready
+from RattleThreads.Proofs.Solo.Systems use by_option
+from RattleThreads.Proofs.Steps.Unveil use permits_within
+from RattleThreads.Runs use IsSound, MayWrite, is_advance_of, is_update
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+from X86.Init use ◌#◌
+from X86.Machine.Memory use Memory
+from X86.State.Interrupt use Exception
+from X86.State.Regs use UserRegs
+from X86.State.Translation use AccessKind, PageFaultCause
+from X86.Std.BitVec use toNat_ofNat
+from X86User.Abi.Signal use ILL_ILLOPC, SIGILL, SIGTRAP
+from X86User.Linux.Monad use M
+from X86User.Linux.Signal.Fault use signalFault
+from X86User.Machine.AddressSpace use AddressSpace
+from X86User.Machine.Interface use U64
+from X86User.Machine.Kernel use KernelEntry
+from X86User.Machine.Step use Activity
+from X86User.Machine.UserMachine use Pins-empty, Thread, Threads-set
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ## Alone in the thread machine, so alone here
+
+mod _ {base : A64Setup} {now : Scene (on_a64 base)} {space : AddressSpace}
+    (has : HasPages space (pages_in now)) {stable : ℕ → Bool}
+    (within : (address : ℕ) → stable address ≡ true → now.process.mapped address ≡ true)
+    {start : Registers} {log : Log} {rights : Rights} {bytes : ℕ → ℕ}
+    (alone : Middle.MayBeAlone (host_of (on_a64 base)) stable start log rights bytes) where
+  keeps_code : (address : ℕ)
+      → is_some (code_bytes base.loading.image address) ≡ true
+      → lets_write rights address ≡ false
+  keeps_code address in_code =
+      let constant = has.are_valid.image_is_constant address in_code in
+      by_test (lets_write rights address)
+        (λ may. absurd (false≢true
+            (grind_qf only (constant.1, alone.can_write address may, within address))))
+        λ kept. kept
+
+  pub with_granted : Machine.MayBeAlone base.loading.image space start log rights bytes
+  with_granted = record {
+    may_run = alone.may_run;
+    can_read = λ address may. ap is_some (
+        has.looks_up AccessKind.read address
+          (grind_qf only (alone.can_read address may, within address)));
+    can_write = λ address may. ap is_some (
+        has.looks_up AccessKind.write address
+          (grind_qf only (alone.can_write address may, within address)));
+    reads_enough = alone.reads_enough;
+    has_bytes = alone.has_bytes;
+    has_image = alone.has_image;
+    keeps_code = keeps_code;
+    replays = alone.replays;
+  }
+
+mod _ {base : A64Setup} {threads : List RealThread} {memory : Memory ℕ} {now : Scene (on_a64 base)}
+    {retired : ℕ → Bool} (tied : Tied threads memory now retired) (safe : StaysSound now) (slot : ℕ)
+    (id : ThreadId) where
+  abbrev host : Host (aarch64 base.abi)
+  host = host_of (on_a64 base)
+
+  abbrev the_space : AddressSpace
+  the_space = (linux_of (on_a64 base)).space now.kernel
+
+  abbrev pub Mode : (stable : ℕ → Bool) → User → UserRegs → Task (aarch64 base.abi) → Bool → Type 0
+  Mode stable user context =
+      IsInUserMode base.abi host (pages_in now).frame_of now.process.mapped stable user
+        (Thread.ready context)
+
+  abbrev pub Keeps : List Label → User → RealThread → Memory ℕ → Buffered → Type 0
+  Keeps labels next thread after middle =
+      (goes : Continues now labels (assigned retired slot false)
+        (real_of (Threads-set threads slot thread) after now) now.events)
+      × (goes.later.users ≡ assigned now.users slot next)
+      × LeavesAlone now goes.later middle
+
+  -- An instruction that ends here ends there too.
+  abbrev pub KeepsUp : Machine.Older → Activity → User → RealThread → Memory ℕ → Bool → Type 0
+  KeepsUp older activity next thread after syncs =
+      (labels : List Label) × (middle : Buffered) × Keeps labels next thread after middle
+      × (activity ≡ Activity.commit slot → any (is_advance_of id) labels ≡ true)
+      × KnowsOlder (pages_in now) now.seats middle
+          (Machine.with_replaced memory after slot (cond syncs (λ _ _. false) (older slot)) older)
+
+  has_pages : HasPages the_space (pages_in now)
+  has_pages = space_has_pages tied.scene
+
+  is_sound : IsSound host now.process id
+  is_sound = all_sound tied.scene safe id
+
+  is_low : (address : ℕ)
+      → is_some (code_bytes base.loading.image address) ≡ true
+      → address < 2 ^ 48 + 4096
+  is_low address in_code =
+      omega only
+        (has_pages.are_valid.in_user_space address
+          (has_pages.are_valid.image_is_constant address in_code).0).1
+
+  -- What could be alone in the thread machine could be alone with the pages that the kernel grants.
+  pub alone_there : {start : Registers} {log : Log} {rights : Rights} {bytes : ℕ → ℕ}
+      → ((address : ℕ) → now.process.stable id address ≡ true → now.process.mapped address ≡ true)
+      → Middle.MayBeAlone host (now.process.stable id) start log rights bytes
+      → Machine.MayBeAlone base.loading.image the_space start log rights bytes
+  alone_there within alone = with_granted {now = now} has_pages within alone
+
+  mod _ {task : Task (aarch64 base.abi)}
+      (knows : Knows slot (entering (on_a64 base) id task).local now)
+      (is_user : is_user_task task ≡ true) where
+    is_task : now.process.tasks id ≡ task
+    is_task = own_task (sees tied safe slot id task knows) (user_task_facts task is_user).0
+
+    was_user : is_user_task (now.process.tasks id) ≡ true
+    was_user = ap is_user_task is_task ∙ is_user
+
+    stays_here : Advancing host id now.process [] task (now.process.stable id) now.process.memory
+    stays_here =
+        subst (λ it. Advancing host id now.process [] it (now.process.stable id) now.process.memory)
+          is_task (stays_put host id now.process)
+
+    mod _ {labels : List Label} {new_task : Task (aarch64 base.abi)} {stable : ℕ → Bool}
+        {middle : Buffered} (moved : Advancing host id now.process labels new_task stable middle)
+        (next : User) where
+      abbrev later : Scene (on_a64 base)
+      later = scene_after_moving tied safe slot id task knows was_user moved next
+
+      stays_in_user_mode : {after : Memory ℕ} (context : UserRegs)
+          → MemoryMatches (pages_in now) now.seats after middle
+          → is_user_task new_task ≡ true
+          → Mode stable next context new_task false
+          → Keeps labels next (Thread.ready context) after middle
+      stays_in_user_mode context matches still_user mode =
+          let own : InUser later slot id (Thread.ready context) new_task false =
+            subst (λ user. Mode (moved.all_stable id) user context new_task false)
+              (sym (assigned_own now.users slot next))
+              (subst (λ it. Mode it next context new_task false) (sym moved.own.1) mode) in
+          let moves =
+            by_moving tied safe slot id task knows was_user moved next (Thread.ready context) false
+              matches (user_task_facts new_task still_user).0
+              λ seeing. (id, new_task, seeing.knows, own) in
+          (moves.0, moves.1, moves.2)
+
+      enters_the_kernel : {rest : M UserRegs}
+          → middle ≡ now.process.memory
+          → sleeps_on new_task ≡ none
+          → (Sees slot (entering (on_a64 base) id new_task).local later
+              → later.users slot ≡ next
+              → later.process.stable id ≡ stable
+              → InKernel later slot Pins-empty rest)
+          → Keeps labels next (Thread.inKernel Pins-empty rest) memory middle
+      enters_the_kernel {rest} same awake own =
+          let moves =
+            by_moving tied safe slot id task knows was_user moved next
+              (Thread.inKernel Pins-empty rest) false
+              (subst (MemoryMatches (pages_in now) now.seats memory) (sym same) tied.matches) awake
+              λ seeing. (refl, own seeing (assigned_own now.users slot next) moved.own.1) in
+          (moves.0, moves.1, moves.2)
+
+    mod _ {start : Registers} {log : Log} (is_running_it : task ≡ executing start log)
+        (within : (address : ℕ)
+          → now.process.stable id address ≡ true
+          → now.process.mapped address ≡ true) where
+      pub is_executing : now.process.tasks id ≡ executing start log
+      is_executing = is_task ∙ is_running_it
+
+      abbrev Alone : Rights → (ℕ → ℕ) → Type 0
+      Alone = Middle.MayBeAlone host (now.process.stable id) start log
+
+      witness :
+          (rights : Rights) × (bytes : ℕ → ℕ) × Alone rights bytes
+          × ((address : ℕ)
+              → lets_write rights address ≡ true
+              → is_update rights ≡ false
+              → MayWrite host now.process id address)
+      witness = let it = is_sound.instruction start log is_executing in (it.0, it.1, it.2, it.4)
+
+      mod _ {action : Action} {after : Memory ℕ}
+          (does : Performs base.config the_space memory slot action after)
+          (permits : Permits witness.0 action) where
+        acts_there :
+            CanAct now.process.memory id action
+            × MemoryMatches
+                (pages_in now)
+                now.seats after
+                (after_action now.process.memory id action)
+        acts_there =
+            let fits = permits_within witness.0 action permits in
+            performs has_pages tied.matches slot id knows.seat does
+              (λ address read.
+                let may = fits.0 address read in
+                grind_qf only (witness.2.can_read address may, within address))
+              λ address written.
+                let may = fits.1 address written in
+                grind_qf only (witness.2.can_write address may, within address)
+
+    -- An instruction changes nothing that the kernel reads or writes for another thread.
+    calmly : (action : Action)
+        → ((old new : Patch)
+            → action ≡ locks old new
+            → (address : ℕ) → is_some (new address) ≡ true
+            → patched new now.process.memory.ram address ≢ now.process.memory.ram address
+            → MayWrite host now.process id address)
+        → ChangesCalmly host now.process id tied.scene.is_running action
+    calmly (loads _) _ _ = inl refl
+    calmly (acquires _) _ _ = inl refl
+    calmly (stores _) _ _ = inl refl
+    calmly (locks old new) may address =
+        by_equality (patched new now.process.memory.ram address) (now.process.memory.ram address)
+          inl λ differs. inr (may old new refl address (grind_qf only differs) differs)
+
+plain_is_no_update : (rights : Rights) → IsPlain rights → is_update rights ≡ false
+plain_is_no_update (plain _ _) _ = refl
+plain_is_no_update (atomic _) never = absurd never
+
+mod _ {base : A64Setup} {threads : List RealThread} {memory : Memory ℕ} {now : Scene (on_a64 base)}
+    {retired : ℕ → Bool} (tied : Tied threads memory now retired) (safe : StaysSound now)
+    (code : AllFollow (on_a64 base)) (slot : ℕ) (id : ThreadId) where
+  abbrev its : Host (aarch64 base.abi)
+  its = host_of (on_a64 base)
+
+  abbrev space_now : AddressSpace
+  space_now = (linux_of (on_a64 base)).space now.kernel
+
+  abbrev Within : Type 0
+  Within = (address : ℕ) → now.process.stable id address ≡ true → now.process.mapped address ≡ true
+
+  abbrev IsAloneNow : Registers → Log → Rights → (ℕ → ℕ) → Type 0
+  IsAloneNow = Machine.MayBeAlone base.loading.image space_now
+
+  abbrev KnowsOf : Task (aarch64 base.abi) → Type 0
+  KnowsOf task = Knows slot (entering (on_a64 base) id task).local now
+
+  abbrev Follows : List Label → User → RealThread → Memory ℕ → Buffered → Type 0
+  Follows = Keeps tied safe slot id
+
+  by_beginning : (own : Registers) (context : UserRegs)
+      → KnowsOf (ready own)
+      → IsOrdinary context
+      → is_request_at base.loading.image (toNat own.pc) ≡ false
+      → Follows
+          [ Label.other_step ]
+          (running own [])
+          (Thread.ready context)
+          memory now.process.memory
+  by_beginning own context knows ordinary free =
+      stays_in_user_mode tied safe slot id knows refl
+        (starts its now.process id tied.scene.is_running (is_task tied safe slot id knows refl)
+          (nothing_at base.loading.image own free))
+        (running own []) context tied.matches refl (is_running ordinary λ _ it. it)
+
+  by_trying_again : (start : Registers) (log : Log) (context : UserRegs)
+      → KnowsOf (executing start log)
+      → IsOrdinary context
+      → Within
+      → Follows [] (running start log) (Thread.ready context) memory now.process.memory
+  by_trying_again start log context knows ordinary within =
+      stays_in_user_mode tied safe slot id knows refl (stays_here tied safe slot id knows refl)
+        (running start log) context tied.matches refl (is_running ordinary within)
+
+  mod _ (start : Registers) (log : Log) (context : UserRegs) (knows : KnowsOf (executing start log))
+      (ordinary : IsOrdinary context) (within : Within) where
+    abbrev rights : Rights
+    rights = (witness tied safe slot id knows refl refl within).0
+
+    abbrev bytes : ℕ → ℕ
+    bytes = (witness tied safe slot id knows refl refl within).1
+
+    by_acting : (action : Action) {after : Memory ℕ}
+        → Performs base.config space_now memory slot action after
+        → ((rights : Rights) (bytes : ℕ → ℕ)
+            → IsAloneNow start log rights bytes
+            → IsPlain rights × Permits rights action)
+        → Follows
+            [ Label.other_step ]
+            (running start (action ∷ log))
+            (Thread.ready context)
+            after
+            (after_action now.process.memory id action)
+    by_acting action does permitted =
+        let seen = witness tied safe slot id knows refl refl within in
+        let permits : (rights : Rights) (bytes : ℕ → ℕ)
+            → Middle.MayBeAlone its (now.process.stable id) start log rights bytes
+            → IsPlain rights × Permits rights action =
+          λ rights bytes alone.
+            permitted rights bytes (alone_there tied safe slot id within alone) in
+        let own = permits seen.0 seen.1 seen.2 in
+        let (can, matches) = acts_there tied safe slot id knows refl refl within does own.1 in
+        stays_in_user_mode tied safe slot id knows refl
+          (takes_step its now.process id tied.scene.is_running Label.other_step action
+            (executing start (action ∷ log)) (is_task tied safe slot id knows refl)
+            (Middle.UserStep.acts action can permits)
+            (calmly tied safe slot id knows refl action λ _ new same address written _.
+              seen.3 address
+                ((permits_within seen.0 action own.1).1 address
+                  (ap (λ it. is_some (written_by it address)) same ∙ written))
+                (plain_is_no_update seen.0 own.0)))
+          (running start (action ∷ log)) context matches refl (is_running ordinary within)
+
+    by_recalling : {older : Machine.Older} (old : Patch)
+        → KnowsOlder (pages_in now) now.seats now.process.memory older
+        → Machine.MayRecall space_now memory slot older old
+        → ((rights : Rights) (bytes : ℕ → ℕ)
+            → IsAloneNow start log rights bytes
+            → IsPlain rights × Permits rights (loads old))
+        → Follows
+            [ Label.other_step ]
+            (running start (loads old ∷ log))
+            (Thread.ready context)
+            memory now.process.memory
+    by_recalling {older} old knows_older may permitted =
+        let seen = witness tied safe slot id knows refl refl within in
+        let permits : (rights : Rights) (bytes : ℕ → ℕ)
+            → Middle.MayBeAlone its (now.process.stable id) start log rights bytes
+            → IsPlain rights × Permits rights (loads old) =
+          λ rights bytes alone.
+            permitted rights bytes (alone_there tied safe slot id within alone) in
+        let reads = (permits_within seen.0 (loads old) (permits seen.0 seen.1 seen.2).1).0 in
+        let finds =
+          recalls_there (has_pages tied safe slot id) tied.matches slot id knows.seat
+            {older = older} knows_older may
+            λ address read.
+              let mapped = reads address read in
+              grind_qf only (seen.2.can_read address mapped, within address) in
+        stays_in_user_mode tied safe slot id knows refl
+          (takes_step its now.process id tied.scene.is_running Label.other_step (loads old)
+            (executing start (loads old ∷ log)) (is_task tied safe slot id knows refl)
+            (Middle.UserStep.recalls old finds permits) λ _. inl refl)
+          (running start (loads old ∷ log)) context tied.matches refl (is_running ordinary within)
+
+    by_retiring : (last : Action) (registers : Registers) {after : Memory ℕ}
+        → Performs base.config space_now memory slot last after
+        → ((rights : Rights) (bytes : ℕ → ℕ)
+            → IsAloneNow start log rights bytes
+            → Permits rights last
+              × (Replays (last ∷ log) bytes
+                  → (aarch64 base.abi).Step base.loading.image rights
+                      (record { registers = start; bytes = bytes })
+                      (record { registers = registers; bytes = replayed (last ∷ log) bytes })))
+        → Follows
+            [ Label.advancing id ]
+            (stopped registers)
+            (Thread.ready (stopped_at registers context))
+            after
+            (after_action now.process.memory id last)
+    by_retiring last registers does permitted =
+        let seen = witness tied safe slot id knows refl refl within in
+        let retires : MayRetire its (now.process.stable id) start log last registers =
+          λ rights bytes alone.
+            permitted rights bytes (alone_there tied safe slot id within alone) in
+        let own = (retires seen.0 seen.1 seen.2).0 in
+        let (can, matches) = acts_there tied safe slot id knows refl refl within does own in
+        let is_it = is_executing tied safe slot id knows refl refl within in
+        let fits = (permits_within seen.0 last own).1 in
+        stays_in_user_mode tied safe slot id knows refl
+          (takes_step its now.process id tied.scene.is_running (Label.advancing id) last
+            (ready registers) (is_task tied safe slot id knows refl)
+            (Middle.UserStep.retires last registers can retires)
+            (calmly tied safe slot id knows refl last λ old new same address written differs.
+              let may = fits address (ap (λ it. is_some (written_by it address)) same ∙ written) in
+              by_test (is_update seen.0)
+                (λ _. record {
+                  is_mapped = grind_qf only (seen.2.can_write address may, within address);
+                  no_race = λ other pinned.
+                      elim ((is_sound tied safe slot id).update start registers log old new is_it
+                        (subst (CanAct now.process.memory id) same can)
+                        (subst (λ it. MayRetire its (now.process.stable id) start log it registers)
+                          same retires)
+                        other address (rw (written, pinned) refl)) [
+                          | inl it ↦ it
+                          | inr holds ↦ absurd (differs
+                                (patched_in_vain new now.process.memory.ram holds address))
+                        ];
+                })
+                (seen.3 address may)))
+          (stopped registers) (stopped_at registers context) matches refl
+          (is_between (
+            subst
+              (λ it.
+                IsBetween base.abi its (pages_in now).frame_of now.process.mapped
+                  (now.process.stable id) (stopped registers) (stopped_at registers context)
+                  (ready it))
+              (stopped_stays registers context)
+              (before_instruction (ordinary_at registers ordinary))))
+
+  -- ## Into the kernel
+
+  abbrev Between : User → UserRegs → Task (aarch64 base.abi) → Type 0
+  Between =
+      IsBetween base.abi its (pages_in now).frame_of now.process.mapped (now.process.stable id)
+
+  stopped_before : (own : Registers) (context : UserRegs)
+      → IsOrdinary context
+      → Between (stopped own) (stopped_at own context) (ready own)
+  stopped_before own context ordinary =
+      subst (λ it. Between (stopped own) (stopped_at own context) (ready it))
+        (stopped_stays own context) (before_instruction (ordinary_at own ordinary))
+
+  paused_inside : (start : Registers) (log : Log) (context : UserRegs)
+      → IsOrdinary context
+      → Within
+      → Between (paused start log) (stopped_at start context) (executing start log)
+  paused_inside start log context ordinary within = before_retry (ordinary_at start ordinary) within
+
+  mod _ {task : Task (aarch64 base.abi)} (knows : KnowsOf task) (user : User) (context : UserRegs)
+      (between : Between user context task) where
+    is_user : is_user_task task ≡ true
+    is_user = (on_a64 base).cpu.mode.between_is_user between
+
+    abbrev stays_same :
+        Advancing its id now.process [] task (now.process.stable id) now.process.memory
+    stays_same = stays_here tied safe slot id knows is_user
+
+    -- The same, after a step that changes neither machine's pages.
+    still : {there : Scene (on_a64 base)}
+        → there.process.mapped ≡ now.process.mapped
+        → there.users slot ≡ user
+        → there.process.stable id ≡ now.process.stable id
+        → IsBetween base.abi its
+            (pages_in now).frame_of
+            there.process.mapped
+            (there.process.stable id)
+            (there.users slot)
+            context task
+    still {there} same_mapped same_user same_stable =
+        subst
+          (λ (it : User).
+            IsBetween base.abi its (pages_in now).frame_of there.process.mapped
+              (there.process.stable id) it context task)
+          (sym same_user)
+          (subst
+            (λ stable.
+              IsBetween base.abi its (pages_in now).frame_of there.process.mapped stable user
+                context task)
+            (sym same_stable)
+            (subst
+              (λ mapped.
+                IsBetween base.abi its (pages_in now).frame_of mapped (now.process.stable id) user
+                  context task)
+              (sym same_mapped) between))
+
+    by_interruption :
+        Follows [] user
+          (Thread.inKernel Pins-empty
+            ((linux_of (on_a64 base)).enter slot context KernelEntry.interrupt))
+          memory now.process.memory
+    by_interruption =
+        enters_the_kernel tied safe slot id knows is_user stays_same user refl
+          (user_task_facts task is_user).0
+          λ seeing same_user same_stable. on_interruption (code slot id context) seeing.knows (
+            still {there = later tied safe slot id knows is_user stays_same user} refl same_user
+              same_stable)
+
+    by_faulting : (address : U64) (kind : AccessKind)
+        → IsNeeded base.abi its (now.process.stable id) kind (toNat address) task
+        → Follows [] user
+            (Thread.inKernel Pins-empty (
+              (linux_of (on_a64 base)).enter slot context (
+                KernelEntry.fault
+                  (Exception.pageFault address (user_access kind) PageFaultCause.notPresent))))
+            memory now.process.memory
+    by_faulting address kind needs =
+        enters_the_kernel tied safe slot id knows is_user stays_same user refl
+          (user_task_facts task is_user).0
+          λ seeing same_user same_stable.
+            on_page_fault (code slot id context) seeing.knows
+              (still {there = later tied safe slot id knows is_user stays_same user} refl same_user
+                same_stable)
+              address (user_access kind) PageFaultCause.notPresent
+              (subst (λ stable. IsNeeded base.abi its stable kind (toNat address) task)
+                (sym same_stable) needs)
+
+    by_signal :
+        (linux_of (on_a64 base)).signalPending now.kernel slot ≡ true
+        → Follows [] user
+            (Thread.inKernel Pins-empty
+              ((linux_of (on_a64 base)).enter slot context KernelEntry.signal))
+            memory now.process.memory
+    by_signal due =
+        let goes = by_signaling tied safe slot id task knows code context user due between in
+        (goes.0, goes.1, goes.2)
+
+  mod _ (own : Registers) (knows : KnowsOf (ready own)) where
+    -- What isn't a request is an instruction that runs.
+    free_to_run :
+        service_at base.loading.image own ≡ none
+        → is_request_at base.loading.image (toNat own.pc) ≡ false
+    free_to_run none_here =
+        let moved =
+          starts its now.process id tied.scene.is_running (is_task tied safe slot id knows refl)
+            none_here in
+        (((safe _ _ moved.steps tied.scene.is_running).0 id).instruction own []
+          moved.own.0).2.may_run.0
+
+    mod _ (service : Service) (found : service_at base.loading.image own ≡ some service) where
+      abbrev asked : Task (aarch64 base.abi)
+      asked = in_kernel own (found_in (seen_by now.process.memory id) service) entered
+
+      asks :
+          Advancing its id now.process
+            [ Label.advancing id ]
+            asked
+            (now.process.stable id)
+            now.process.memory
+      asks =
+          takes_step its now.process id tied.scene.is_running (Label.advancing id) (loads no_patch)
+            asked (is_task tied safe slot id knows refl) (Middle.UserStep.enters found)
+            λ _. inl refl
+
+      by_asking : {rest : M UserRegs}
+          → Wp slot (Resumed slot own) Never rest (entering (on_a64 base) id asked)
+          → Follows
+              [ Label.advancing id ]
+              (stopped own)
+              (Thread.inKernel Pins-empty rest)
+              memory now.process.memory
+      by_asking follows =
+          enters_the_kernel tied safe slot id knows refl asks (stopped own) refl
+            (entered_is_awake (aarch64 base.abi) own
+              (found_in (seen_by now.process.memory id) service))
+            λ seeing same_user _.
+              working (calling own) _
+                (just_entered (calling own) seeing.knows same_user
+                  (entered_with {setup = on_a64 base} own
+                    (found_in (seen_by now.process.memory id) service))
+                  tt)
+                follows
+
+    is_called : (context : UserRegs)
+        → IsOrdinary context
+        → has_bytes base.loading.image (toNat own.pc) svc_0 ≡ true
+        → IsContext (view own) (calling_with own context)
+    is_called context ordinary is_svc =
+        let low : toNat own.pc < 2 ^ 48 + 4096 =
+          is_low tied safe slot id (toNat own.pc) (grind_qf only is_svc) in
+        let room : ltb (toNat own.pc + 4) (2 ^ 64) ≡ true = grind_qf only low in
+        record {
+          is_ordinary = ordinary_calling own ordinary;
+          is_next =
+              toNat_ofNat 64 (toNat own.pc + 2)
+              ∙ omega only low
+              ∙ sym (ap (λ test. toNat (cond test own.pc (Bits.ofNat 64 (2 ^ 64 - 1))) + 2) room);
+          same_gpr = λ _ _ _. refl;
+          same_vectors = (refl, refl);
+        }
+
+    by_calling : (context : UserRegs)
+        → IsOrdinary context
+        → has_bytes base.loading.image (toNat own.pc) svc_0 ≡ true
+        → Follows
+            [ Label.advancing id ]
+            (stopped own)
+            (Thread.inKernel Pins-empty
+              ((linux_of (on_a64 base)).enter slot (calling_with own context) KernelEntry.syscall))
+            memory now.process.memory
+    by_calling context ordinary is_svc =
+        by_option (service_at base.loading.image own)
+          (λ none_here. absurd (false≢true (sym (free_to_run none_here) ∙ grind_qf only is_svc)))
+          λ service found.
+            let (named, is_set) =
+              call_is_checked base.loading.image service (service_of_call own)
+                (sym (call_at base.loading.image own is_svc) ∙ found) in
+            by_asking service found (
+              (code slot id (calling_with own context)).on_call own service
+                (seen_by now.process.memory id) (is_called context ordinary is_svc)
+                (same_service_on_x86 own service named) is_set
+                (by_test (is_at_clock base.loading.clock base.loading.image (view own))
+                  (λ is_at. absurd (
+                    never_at_clock base.abi base.loading.clock base.loading.image own found
+                      (is_low tied safe slot id) is_at))
+                  λ isn't. isn't)
+                found)
+
+    by_panicking : (context : UserRegs)
+        → has_bytes base.loading.image (toNat own.pc) udf_1 ≡ true
+        → Follows
+            [ Label.advancing id ]
+            (stopped own)
+            (Thread.inKernel Pins-empty
+              (signalFault slot (stopped_at own context) (6 # 8) [] SIGILL ILL_ILLOPC own.pc))
+            memory now.process.memory
+    unfolding Bits.slt Bits.toInt X86.Std.BitVec.toInt X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+    by_panicking context is_udf =
+        by_asking (ends_process panicked) (panic_at base.loading.image own is_udf)
+          (wp_trap_with true ILL_ILLOPC refl (stopped_at own context) (6 # 8) own.pc refl refl refl)
+
+    by_overflowing : (context : UserRegs)
+        → has_bytes base.loading.image (toNat own.pc) brk_0 ≡ true
+        → Follows
+            [ Label.advancing id ]
+            (stopped own)
+            (Thread.inKernel Pins-empty
+              (signalFault slot (stopped_at own context) (3 # 8) [] SIGTRAP TRAP_BRKPT own.pc))
+            memory now.process.memory
+    unfolding Bits.slt Bits.toInt X86.Std.BitVec.toInt X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+    by_overflowing context is_brk =
+        by_asking (ends_process overflowed) (overflow_at base.loading.image own is_brk) (
+          wp_trap_with false TRAP_BRKPT refl (stopped_at own context) (3 # 8) own.pc refl refl refl)
+
+  -- ## Any step
+
+  -- What a thread in user mode is at.
+  abbrev pub IsAt : User → UserRegs → Task (aarch64 base.abi) → Type 0
+  IsAt (stopped own) context task = IsOrdinary context × (task ≡ ready (returned own context))
+  IsAt (running start log) context task = IsOrdinary context × Within × (task ≡ executing start log)
+  IsAt (paused start log) context task = IsOrdinary context × Within × (task ≡ executing start log)
+
+  pub is_at :
+      {context : UserRegs} {task : Task (aarch64 base.abi)} {user : User} {has_retired : Bool}
+      → IsInUserMode base.abi its
+          (pages_in now).frame_of
+          now.process.mapped
+          (now.process.stable id)
+          user
+          (Thread.ready context)
+          task has_retired
+      → IsAt user context task
+  is_at (is_between (before_instruction ordinary)) = (ordinary, refl)
+  is_at (is_between (before_retry ordinary within)) = (ordinary, within, refl)
+  is_at (is_running ordinary within) = (ordinary, within, refl)
+
+  mod _ (older : Machine.Older)
+      (knows_older : KnowsOlder (pages_in now) now.seats now.process.memory older)
+      (seated : now.seats slot ≡ some id) where
+    abbrev FollowsUp : Activity → User → RealThread → Memory ℕ → Bool → Type 0
+    FollowsUp = KeepsUp tied safe slot id older
+
+    same_older :
+        KnowsOlder
+          (pages_in now)
+          now.seats now.process.memory
+          (Machine.with_replaced memory memory slot (older slot) older)
+    same_older =
+        still_knows_older tied.matches tied.matches slot id seated {Stays = λ _. Unit}
+          (replaces_nothing now.process.memory) (older slot) {older = older} knows_older
+          λ _ _ _ it. (tt, it)
+
+    quietly : {labels : List Label} {activity : Activity} {next : User} {thread : RealThread}
+        → committer activity ≡ none
+        → Follows labels next thread memory now.process.memory
+        → FollowsUp activity next thread memory false
+    quietly {labels} no_commit goes = (labels, _, goes,
+        λ commits. absurd (none-ne-some slot (sym no_commit ∙ ap committer commits)), same_older)
+
+    moving : {activity : Activity} {next : User} {thread : RealThread}
+        → Follows [ Label.advancing id ] next thread memory now.process.memory
+        → FollowsUp activity next thread memory false
+    moving goes = ([ Label.advancing id ], _, goes, λ _. grind_qf only (eqb_self id), same_older)
+
+    after_acting : (action : Action) {after : Memory ℕ}
+        → MemoryMatches (pages_in now) now.seats after (after_action now.process.memory id action)
+        → KnowsOlder (pages_in now) now.seats (after_action now.process.memory id action) (
+            Machine.with_replaced memory after slot
+              (cond (Machine.is_sync action) (λ _ _. false) (older slot))
+              older)
+    after_acting action matches =
+        still_knows_older tied.matches matches slot id seated
+          (action_replaces now.process.memory id action)
+          (cond (Machine.is_sync action) (λ _ _. false) (older slot)) {older = older} knows_older
+          λ address value _ it.
+            by_test (Machine.is_sync action)
+              (λ is. absurd (false≢true (
+                  sym (
+                    ap
+                      (λ test.
+                        cond test (λ _ _. false) (older slot) (place_of (pages_in now) address)
+                          value)
+                      is)
+                  ∙ it)))
+              λ isn't. (isn't,
+                sym (
+                    ap
+                      (λ test.
+                        cond test (λ _ _. false) (older slot) (place_of (pages_in now) address)
+                          value)
+                      isn't)
+                  ∙ it)
+
+    matches_after :
+        {labels : List Label} {next : User} {thread : RealThread} {after : Memory ℕ}
+        {middle : Buffered}
+        → Follows labels next thread after middle
+        → MemoryMatches (pages_in now) now.seats after middle
+    matches_after {after} {middle} (goes, _, (same_memory, same_seats, same_pages)) =
+        transport (λ i. MemoryMatches (same_pages i) (same_seats i) after (same_memory i))
+          goes.tied.matches
+
+    acting :
+        {labels : List Label} {activity : Activity} {next : User} {thread : RealThread}
+        {after : Memory ℕ} (action : Action)
+        → (activity ≡ Activity.commit slot → any (is_advance_of id) labels ≡ true)
+        → Follows labels next thread after (after_action now.process.memory id action)
+        → FollowsUp activity next thread after (Machine.is_sync action)
+    acting {labels} action commits goes =
+        (labels, _, goes, commits, after_acting action (matches_after goes))
+
+  pub user_step_keeps :
+      {context : UserRegs} {task : Task (aarch64 base.abi)} {user : User} {activity : Activity}
+      {next : User} {thread : RealThread} {after : Memory ℕ} {syncs has_retired : Bool}
+      {older : Machine.Older}
+      → KnowsOlder (pages_in now) now.seats now.process.memory older
+      → Knows slot (entering (on_a64 base) id task).local now
+      → Machine.UserStep base.config
+          (linux_of (on_a64 base))
+          base.loading.image
+          (real_of threads memory now)
+          older slot context user activity next thread after syncs
+      → IsInUserMode base.abi
+          (host_of (on_a64 base))
+          (pages_in now).frame_of
+          now.process.mapped
+          (now.process.stable id)
+          user
+          (Thread.ready context)
+          task has_retired
+      → KeepsUp tied safe slot id older activity next thread after syncs
+  user_step_keeps {context} {older} known knows (Machine.UserStep.begins {own} free) mode =
+      let (ordinary, same) = is_at mode in
+      quietly older known knows.seat refl
+        (by_beginning (returned own context) context (subst KnowsOf same knows) ordinary free)
+  user_step_keeps {context} {older} known knows
+        (Machine.UserStep.acts {start} {log} action does permitted) mode =
+      let (ordinary, within, same) = is_at mode in
+      acting older known knows.seat action (λ never. absurd (cc never))
+        (by_acting start log context (subst KnowsOf same knows) ordinary within action does
+          permitted)
+  user_step_keeps {context} {older} known knows
+        (Machine.UserStep.recalls {start} {log} old may permitted) mode =
+      let (ordinary, within, same) = is_at mode in
+      quietly older known knows.seat refl (
+        by_recalling start log context (subst KnowsOf same knows) ordinary within {older = older}
+          old known may permitted)
+  user_step_keeps {context} {older} known knows
+        (Machine.UserStep.retires {start} {log} last registers does permitted) mode =
+      let (ordinary, within, same) = is_at mode in
+      acting older known knows.seat last (λ _. grind_qf only (eqb_self id))
+        (by_retiring start log context (subst KnowsOf same knows) ordinary within last registers
+          does permitted)
+  user_step_keeps {context} {older} known knows
+        (Machine.UserStep.faults {start} {log} kind address may) mode =
+      let (ordinary, within, same) = is_at mode in
+      quietly older known knows.seat refl (
+        by_faulting (subst KnowsOf same knows) (paused start log) (stopped_at start context)
+          (paused_inside start log context ordinary within) address kind
+          (by_instruction
+            λ rights bytes alone. may rights bytes (alone_there tied safe slot id within alone)))
+  user_step_keeps {context} {older} known knows (Machine.UserStep.breaks_off {start} {log}) mode =
+      let (ordinary, within, same) = is_at mode in
+      quietly older known knows.seat refl (
+        by_interruption (subst KnowsOf same knows) (paused start log) (stopped_at start context)
+          (paused_inside start log context ordinary within))
+  user_step_keeps {context} {older} known knows (Machine.UserStep.tries_again {start} {log}) mode =
+      let (ordinary, within, same) = is_at mode in
+      quietly older known knows.seat refl
+        (by_trying_again start log context (subst KnowsOf same knows) ordinary within)
+  user_step_keeps {context} {older} known knows (Machine.UserStep.calls {own} is_svc) mode =
+      let (ordinary, same) = is_at mode in
+      moving older known knows.seat
+        (by_calling (returned own context) (subst KnowsOf same knows) context ordinary is_svc)
+  user_step_keeps {context} {older} known knows (Machine.UserStep.panics {own} is_udf) mode =
+      moving older known knows.seat
+        (by_panicking (returned own context) (subst KnowsOf (is_at mode).1 knows) context is_udf)
+  user_step_keeps {context} {older} known knows (Machine.UserStep.overflows {own} is_brk) mode =
+      moving older known knows.seat
+        (by_overflowing (returned own context) (subst KnowsOf (is_at mode).1 knows) context is_brk)
+  user_step_keeps {context} {older} known knows (Machine.UserStep.interrupted {own}) mode =
+      let (ordinary, same) = is_at mode in
+      let own = returned own context in
+      quietly older known knows.seat refl (
+        by_interruption (subst KnowsOf same knows) (stopped own) (stopped_at own context)
+          (stopped_before own context ordinary))
+  user_step_keeps {context} {older} known knows (Machine.UserStep.signaled {own} due) mode =
+      let (ordinary, same) = is_at mode in
+      let own = returned own context in
+      quietly older known knows.seat refl (
+        by_signal (subst KnowsOf same knows) (stopped own) (stopped_at own context)
+          (stopped_before own context ordinary) due)
+  user_step_keeps {context} {older} known knows (Machine.UserStep.signaled_inside {start} {log} due)
+        mode =
+      let (ordinary, within, same) = is_at mode in
+      quietly older known knows.seat refl (
+        by_signal (subst KnowsOf same knows) (paused start log) (stopped_at start context)
+          (paused_inside start log context ordinary within) due)
