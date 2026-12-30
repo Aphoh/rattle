@@ -5,18 +5,17 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.linux.specs.Lemmas.Follows.Calls use Never, Resumed, Undisturbed, entering
-from Rattle.linux.specs.Lemmas.Follows.Follows use Guards, Stay, Wp, is_steady
+from Rattle.linux.specs.Lemmas.Follows.Follows use Guards, Stay, Wp, is_steady, own_of
 from Rattle.linux.specs.Lemmas.Follows.Scene use
-    IsScene, IsUnfiltered, Knows, Local, Scene, Setup, allocator_of, host_of, pages_in, processor_of
+    IsScene, IsUnfiltered, Knows, Local, Own, Scene, Setup, allocator_of, host_of, pages_in,
+    processor_of
 from Rattle.linux.specs.Lemmas.Follows.Signals.Subscribed use IsSubscribed
 from Rattle.linux.specs.Lemmas.Follows.Space use layout_has_pages
 from Rattle.linux.specs.Lemmas.Follows.Table use Duty, HasDuty, IsBalanced
 from Rattle.linux.specs.Lemmas.Follows.Waiters use ShowsWaiters
-from Rattle.x86_processor.specs.Lemmas.User.Keep use still_between, still_in_user_mode, still_needs
 from Rattle.x86_processor.specs.Lemmas.User.Kernel use Throughout, places
 from Rattle.x86_processor.specs.Lemmas.User.Matches use
     AreValid, HasPages, MemoryMatches, Pages, has_right, place_of
-from Rattle.x86_processor.specs.Lemmas.User.Thread use InUserMode, IsBetween, Needs
 from RattleFunction.Processor use Processor
 from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use is_some
@@ -43,7 +42,7 @@ from X86User.Machine.Interface use U64
 from X86User.Machine.UserMachine use Pin, Pins, Thread, Threads-get
 from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌≢◌
 from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -52,7 +51,7 @@ RealThread = Thread interface State
 
 -- Why a thread is in the kernel.
 pub data Purpose (setup : Setup) : Type 0 where
-  calling : Purpose setup
+  calling : Own setup → Purpose setup
   pausing : ThreadId → UserRegs → Task (processor_of setup) → Purpose setup
 
 mod _ {setup : Setup} where
@@ -77,31 +76,48 @@ mod _ {setup : Setup} where
     pub uncontested : pins.contested ≡ []
     pub is_first : stay.may_have_stored ≡ false → pins.written ≡ []
 
-  abbrev pub Between : Scene setup → ThreadId → UserRegs → Task (processor_of setup) → Type 0
-  Between now id =
-      IsBetween setup.chip setup.abi (host_of setup) (pages_in now).frame_of now.process.mapped
-        (now.process.stable id)
+  abbrev pub Between :
+      Scene setup → (slot : ℕ) → ThreadId → UserRegs → Task (processor_of setup) → Type 0
+  Between now slot id =
+      setup.cpu.mode.Between (host_of setup) (pages_in now).frame_of now.process.mapped
+        (now.process.stable id) (now.users slot)
 
   abbrev pub InUser :
-      Scene setup → ThreadId → RealThread → Task (processor_of setup) → Bool → Type 0
-  InUser now id =
-      InUserMode setup.chip setup.abi (host_of setup) (pages_in now).frame_of now.process.mapped
-        (now.process.stable id)
+      Scene setup
+      → (slot : ℕ) → ThreadId → RealThread → Task (processor_of setup) → Bool
+      → Type 0
+  InUser now slot id =
+      setup.cpu.mode.InUser (host_of setup) (pages_in now).frame_of now.process.mapped
+        (now.process.stable id) (now.users slot)
 
   abbrev pub Returning : (slot : ℕ) → Purpose setup → UserRegs → Stay setup → Type 0
-  Returning slot calling = Resumed slot
+  Returning slot (calling registers) = Resumed slot registers
   Returning slot (pausing id context task) = Undisturbed slot context (entering setup id task)
 
   abbrev pub HasPurpose : Scene setup → (slot : ℕ) → Purpose setup → Type 0
-  HasPurpose _ _ calling = Unit
+  HasPurpose now slot (calling registers) = setup.cpu.mode.IsFrom (now.users slot) registers
   HasPurpose now slot (pausing id context task) =
-      (now.seats slot ≡ some id) × Between now id context task
+      (now.seats slot ≡ some id) × Between now slot id context task
+
+  -- Until it is back, a call keeps the registers it came with.
+  abbrev pub KeepsOwn : Purpose setup → Task (processor_of setup) → Type 0
+  KeepsOwn (calling registers) task =
+      (kept : Own setup) → own_of task ≡ some kept → kept ≡ registers
+  KeepsOwn (pausing _ _ _) task = (kept : Own setup) → own_of task ≢ some kept
+
+  pub still_own : (purpose : Purpose setup) {old new : Task (processor_of setup)}
+      → ((registers : Own setup) → own_of new ≡ some registers → own_of old ≡ some registers)
+      → KeepsOwn purpose old
+      → KeepsOwn purpose new
+  still_own (calling _) back it = λ kept same. it kept (back kept same)
+  still_own (pausing _ _ _) back it = λ kept same. it kept (back kept same)
 
   pub record IsInside (now : Scene setup) (slot : ℕ) (purpose : Purpose setup) (stay : Stay setup)
       (pins : Pins) : Type 0 where
     pub knows : Knows slot stay.local now
     pub has_pins : HasPins (pages_in now) stay pins
     pub has_purpose : HasPurpose now slot purpose
+    pub keeps_own : KeepsOwn purpose stay.local.task
     pub has_duty : HasDuty slot now.duties stay.local.duty
     pub stays_on : stay.is_returning ≡ false
 
@@ -115,7 +131,7 @@ mod _ {setup : Setup} where
         (id : ThreadId) (context : UserRegs) (task : Task (processor_of setup)) (address : U64)
         (access : Access)
         → IsInside now slot (pausing id context task) (entering setup id task) pins
-        → Needs setup.chip setup.abi
+        → setup.cpu.mode.Needs
             (host_of setup)
             (now.process.stable id)
             access.kind
@@ -130,7 +146,7 @@ mod _ {setup : Setup} where
   IsUser now slot thread has_retired =
       (id : ThreadId) × (task : Task (processor_of setup)) × Knows slot
         (entering setup id task).local now
-      × InUser now id thread task has_retired
+      × InUser now slot id thread task has_retired
 
   abbrev pub IsThread : Scene setup → (slot : ℕ) → RealThread → (has_retired : Bool) → Type 0
   IsThread now slot Thread.absent has_retired = (has_retired ≡ false) × (now.seats slot ≡ none)
@@ -154,6 +170,7 @@ mod _ {setup : Setup} where
     pub are_valid : AreValid (pages_in now) × AreValid (pages_in later)
     pub are_sound : AllSound now × AllSound later
     pub seat : later.seats slot ≡ now.seats slot
+    pub same_user : later.users slot ≡ now.users slot
     pub less_stable : (id : ThreadId)
         → now.seats slot ≡ some id
         → (address : ℕ) → later.process.stable id address ≡ true
@@ -270,11 +287,15 @@ mod _ {setup : Setup} {slot : ℕ} {now later : Scene setup} (shifts : Shifts sl
 
   pub purpose_stays :
       (purpose : Purpose setup) → HasPurpose now slot purpose → HasPurpose later slot purpose
-  purpose_stays calling _ = tt
-  purpose_stays (pausing id _ _) it = (shifts.seat ∙ it.0,
-      still_between setup.chip setup.abi (host_of setup) (later.process.stable id)
-        (shifts.less_stable id it.0) (pages_in later).frame_of later.process.mapped
-        (shifts.keeps_stable id) it.1)
+  purpose_stays (calling registers) it =
+      subst (λ user. setup.cpu.mode.IsFrom user registers) (sym shifts.same_user) it
+  purpose_stays (pausing id context task) it = (shifts.seat ∙ it.0,
+      subst
+        (λ user.
+          setup.cpu.mode.Between (host_of setup) (pages_in later).frame_of later.process.mapped
+            (later.process.stable id) user context task)
+        (sym shifts.same_user)
+        (setup.cpu.mode.still_between (shifts.less_stable id it.0) (shifts.keeps_stable id) it.1))
 
   pub inside_stays :
       {purpose : Purpose setup} {stay : Stay setup} {pins : Pins} (local : Local setup)
@@ -284,9 +305,12 @@ mod _ {setup : Setup} {slot : ℕ} {now later : Scene setup} (shifts : Shifts sl
           → buffer ∈ stay.pins
           → Guards setup stay.local.task buffer
           → Guards setup local.task buffer)
+      → ((registers : Own setup)
+          → own_of local.task ≡ some registers
+          → own_of stay.local.task ≡ some registers)
       → IsInside now slot purpose stay pins
       → IsInside later slot purpose (record stay { local = local }) pins
-  inside_stays {purpose} local knows has_duty guards inside = record {
+  inside_stays {purpose} local knows has_duty guards own inside = record {
     knows = knows;
     has_duty = has_duty;
     stays_on = inside.stays_on;
@@ -309,6 +333,7 @@ mod _ {setup : Setup} {slot : ℕ} {now later : Scene setup} (shifts : Shifts sl
       is_first = inside.has_pins.is_first;
     };
     has_purpose = purpose_stays purpose inside.has_purpose;
+    keeps_own = still_own purpose own inside.keeps_own;
   }
 
   mod _ (duties : (duty : Duty) → HasDuty slot now.duties duty → HasDuty slot later.duties duty)
@@ -316,11 +341,15 @@ mod _ {setup : Setup} {slot : ℕ} {now later : Scene setup} (shifts : Shifts sl
     user_stays : (thread : RealThread) (has_retired : Bool)
         → IsUser now slot thread has_retired
         → IsUser later slot thread has_retired
-    user_stays _ _ (id, task, knows, mode) = (id, task, keeps _ knows,
-        still_in_user_mode setup.chip setup.abi (host_of setup) (later.process.stable id)
-          (shifts.less_stable id knows.seat) (pages_in later).frame_of later.process.mapped
-          (shifts.keeps_stable id) (pages_in now).is_spare shifts.are_valid.0
-          (pages_in later).is_spare shifts.are_valid.1 same_place mode)
+    user_stays thread has_retired (id, task, knows, mode) = (id, task, keeps _ knows,
+        subst
+          (λ user.
+            setup.cpu.mode.InUser (host_of setup) (pages_in later).frame_of later.process.mapped
+              (later.process.stable id) user thread task has_retired)
+          (sym shifts.same_user)
+          (setup.cpu.mode.still_in_user_mode (pages_in now).is_spare (pages_in later).is_spare
+            (shifts.less_stable id knows.seat) (shifts.keeps_stable id) shifts.are_valid.0
+            shifts.are_valid.1 same_place mode))
 
     kernel_stays : {pins : Pins} {rest : M UserRegs}
         → InKernel now slot pins rest
@@ -328,13 +357,12 @@ mod _ {setup : Setup} {slot : ℕ} {now later : Scene setup} (shifts : Shifts sl
     kernel_stays (working purpose stay inside follows) =
         working purpose stay
           (inside_stays stay.local (keeps _ inside.knows) (duties stay.local.duty inside.has_duty)
-            (λ _ _ it. it) inside)
+            (λ _ _ it. it) (λ _ it. it) inside)
           follows
     kernel_stays (paging id context task address access inside needs same) =
         paging id context task address access
-          (inside_stays _ (keeps _ inside.knows) tt (λ _ _ it. it) inside)
-          (still_needs setup.chip setup.abi (host_of setup) (later.process.stable id)
-            (shifts.less_stable id inside.knows.seat) needs)
+          (inside_stays _ (keeps _ inside.knows) tt (λ _ _ it. it) (λ _ it. it) inside)
+          (setup.cpu.mode.still_needs (shifts.less_stable id inside.knows.seat) needs)
           same
 
     pub thread_stays : (thread : RealThread) (has_retired : Bool)

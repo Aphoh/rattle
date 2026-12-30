@@ -21,7 +21,7 @@ from X86.Machine.Memory use
     Prefetched-miss, Prefetched-note, StoreKind, eqAgent
 from X86.Proofs.Basics use beq_false_of_ne, beq_self, get_set_other, get_set_same
 from X86.Proofs.Bytes use
-    Contents-get_write, get_missing, land_prefetched, seenBy_eq, written_outside
+    Unqueued, Contents-get_write, get_missing, land_prefetched, seenBy_eq, written_outside
 use X86.Std.List
 from X86User.Abi.Sysno use eqSysno
 from X86User.Linux.External.Rows use memory
@@ -36,7 +36,7 @@ from X86User.Proofs.Basics use
     by_eq, by_mem, forall_mem_cons, forall_mem_map, mem_cons, mem_left, mem_middle, mem_right,
     not_contains
 from X86User.Proofs.Lent use fills_at, overlap_eq_false
-from std.Path use ap, fun_ext, sym, ◌∙◌
+from std.Path use ap, fun_ext, subst⁻¹, sym, ◌∙◌
 
 -- ## One store
 
@@ -71,6 +71,23 @@ passes_apart _ newer older passes =
     (overlap_eq_false (Bytes-loc (BufferEntry-bytes newer)) (Bytes-loc (BufferEntry-bytes older))).0
       (grind_qf only passes)
 
+-- It writes none of the bytes that these do.
+abbrev pub AvoidsAll : BufferEntry → List BufferEntry → Type 0
+AvoidsAll entry older =
+    (it : BufferEntry)
+    → it ∈ older
+    → (address : PAddr) → address ∈ Bytes-loc (BufferEntry-bytes entry)
+    → ¬ (address ∈ Bytes-loc (BufferEntry-bytes it))
+
+pub passes_avoid : (profile : Profile) (entry : BufferEntry) (older : List BufferEntry)
+    → List.all older (BufferEntry-passes profile entry) ≡ true
+    → AvoidsAll entry older
+passes_avoid _ _ [] _ _ listed = elim listed [ ]
+passes_avoid profile entry (first ∷ _) passes _ List.head =
+    passes_apart profile entry first (grind_qf only passes)
+passes_avoid profile entry (_ ∷ rest) passes it (List.tail listed) =
+    passes_avoid profile entry rest (grind_qf only passes) it listed
+
 -- ## One byte, through a buffer
 
 mod _ (address : PAddr) where
@@ -85,25 +102,25 @@ mod _ (address : PAddr) where
       by_mem address (Bytes-loc (BufferEntry-bytes entry))
         (λ written. byteAfter_written _ address written _ old) (byteAfter_unwritten _ address _)
 
-  after_commutes : (profile : Profile) (newer older : BufferEntry) (old : Byte)
-      → BufferEntry-passes profile newer older ≡ true
+  after_commutes : (newer older : BufferEntry) (old : Byte)
+      → (address ∈ Bytes-loc (BufferEntry-bytes newer)
+          → ¬ (address ∈ Bytes-loc (BufferEntry-bytes older)))
       → after older (after newer old) ≡ after newer (after older old)
-  after_commutes profile newer older _ passes =
+  after_commutes newer older _ apart =
       by_mem address (Bytes-loc (BufferEntry-bytes newer))
         (λ written. simp λ (byte : Byte).
-          byteAfter_unwritten _ address byte
-            (passes_apart profile newer older passes address written))
+          byteAfter_unwritten _ address byte (apart written))
         λ missed. simp λ (byte : Byte). byteAfter_unwritten _ address byte missed
 
   -- An entry that passes the older ones may as well come before them.
-  overtakes : (profile : Profile) (entry : BufferEntry) (left was older : List BufferEntry)
+  overtakes : (entry : BufferEntry) (left was older : List BufferEntry)
       → ((old : Byte) → after_all left (after entry old) ≡ after_all was old)
-      → List.all older (BufferEntry-passes profile entry) ≡ true
+      → AvoidsAll entry older
       → (old : Byte) → after_all (older ++ left) (after entry old) ≡ after_all (older ++ was) old
-  overtakes _ _ _ _ [] same _ = same
-  overtakes profile entry left was (first ∷ rest) same passes = λ old.
-      ap (after_all (rest ++ left)) (after_commutes profile entry first old (grind_qf only passes))
-      ∙ overtakes profile entry left was rest same (grind_qf only passes) (after first old)
+  overtakes _ _ _ [] same _ = same
+  overtakes entry left was (first ∷ rest) same avoids = λ old.
+      ap (after_all (rest ++ left)) (after_commutes entry first old (avoids first List.head address))
+      ∙ overtakes entry left was rest same (λ it listed. avoids it (List.tail listed)) (after first old)
 
   after_all_unwritten : (entries : List BufferEntry) (old : Byte)
       → ((entry : BufferEntry)
@@ -185,12 +202,14 @@ mod _ {profile : Profile} {before : Memory ℕ} {agent : Agent ℕ} where
   Internal_keeps_view (Memory.propagate older entry newer held passes) = ap Table.ofFn (
       fun_ext λ address.
         rw (get_set_same before.buffer agent, held, Contents-get_write)
-          (overtakes address profile entry newer (entry ∷ newer) older (λ _. refl) passes _))
+          (overtakes address entry newer (entry ∷ newer) older (λ _. refl)
+            (passes_avoid profile entry older passes) _))
   Internal_keeps_view (Memory.repeatStore older entry newer held passes _ _) = ap Table.ofFn (
       fun_ext λ address.
         rw (held, Contents-get_write)
-          (overtakes address profile entry (entry ∷ newer) (entry ∷ newer) older
-            (λ old. ap (after_all address newer) (after_twice address entry old)) passes _))
+          (overtakes address entry (entry ∷ newer) (entry ∷ newer) older
+            (λ old. ap (after_all address newer) (after_twice address entry old))
+            (passes_avoid profile entry older passes) _))
 
   pub Internal_keeps_others : {now : Memory ℕ}
       → Memory.Internal profile before agent now
@@ -214,6 +233,75 @@ mod _ {profile : Profile} {before : Memory ℕ} {agent : Agent ℕ} where
           rw (get_set_other before.buffer agent other _ (beq_false_of_ne other agent differs)) at
             left
   Internal_adds_nothing _ _ _ left = left
+
+-- What a store that leaves the buffer of `agent` does to memory.
+pub record Leaves (before : Memory ℕ) (agent : Agent ℕ) (now : Memory ℕ) : Type 0 where
+  pub keeps_view : Memory.view now agent ≡ Memory.view before agent
+  pub keeps_others :
+      (other : Agent ℕ) → other ≢ agent → Table.get now.buffer other ≡ Table.get before.buffer other
+  pub adds_nothing : (other : Agent ℕ) (entry : BufferEntry)
+      → entry ∈ Table.get now.buffer other
+      → entry ∈ Table.get before.buffer other
+  pub keeps_unqueued : (it : PAddr)
+      → Unqueued before agent it
+      → Table.get now.contents it ≡ Table.get before.contents it
+
+Internal_keeps_unqueued :
+    {profile : Profile} {before : Memory ℕ} {agent : Agent ℕ} {now : Memory ℕ}
+    → Memory.Internal profile before agent now
+    → (it : PAddr) → Unqueued before agent it
+    → Table.get now.contents it ≡ Table.get before.contents it
+unfolding Memory.setBuffer Memory.land Memory.overwrite
+Internal_keeps_unqueued (Memory.propagate older entry _ held _) it unqueued =
+    get-write_unwritten _ _ it
+      (unqueued entry
+        (subst⁻¹ (λ (list : List BufferEntry). entry ∈ list) held (mem_right older List.head)))
+Internal_keeps_unqueued (Memory.repeatStore older entry _ held _ _ _) it unqueued =
+    get-write_unwritten _ _ it
+      (unqueued entry
+        (subst⁻¹ (λ (list : List BufferEntry). entry ∈ list) held (mem_right older List.head)))
+
+pub Internal_leaves : {profile : Profile} {before : Memory ℕ} {agent : Agent ℕ} {now : Memory ℕ}
+    → Memory.Internal profile before agent now
+    → Leaves before agent now
+Internal_leaves step = record {
+  keeps_view = Internal_keeps_view step;
+  keeps_others = Internal_keeps_others step;
+  adds_nothing = Internal_adds_nothing step;
+  keeps_unqueued = Internal_keeps_unqueued step;
+}
+
+-- A store that writes none of the bytes of the older ones may leave before them.
+pub one_leaves :
+    (before : Memory ℕ) (agent : Agent ℕ) (noticed : Bool) (older : List BufferEntry)
+    (entry : BufferEntry) (newer : List BufferEntry)
+    → Table.get before.buffer agent ≡ older ++ entry ∷ newer
+    → AvoidsAll entry older
+    → Leaves before agent
+        (Memory.setBuffer
+          (Memory.land before noticed (BufferEntry-bytes entry))
+          agent (older ++ newer))
+unfolding Memory.view Memory.pending Memory.setBuffer Memory.land Memory.overwrite
+one_leaves before agent _ older entry newer held avoids = record {
+  keeps_view = ap Table.ofFn (
+      fun_ext λ address.
+        rw (get_set_same before.buffer agent, held, Contents-get_write)
+          (overtakes address entry newer (entry ∷ newer) older (λ _. refl) avoids _));
+  keeps_others = λ other differs.
+      get_set_other before.buffer agent other _ (beq_false_of_ne other agent differs);
+  adds_nothing = λ other it left.
+      by_eq other agent
+        (λ same.
+          rw (same, held)
+            ((mem_middle older entry newer it).1
+              (List.tail (rw (same, get_set_same before.buffer agent) at left))))
+        λ differs.
+          rw (get_set_other before.buffer agent other _ (beq_false_of_ne other agent differs)) at
+            left;
+  keeps_unqueued = λ it unqueued.
+      get-write_unwritten _ _ it
+        (unqueued entry (subst⁻¹ (λ (list : List BufferEntry). entry ∈ list) held (mem_right older List.head)));
+}
 
 pub not-drained_of_Internal :
     (before : Memory ℕ) (agent : Agent ℕ) {profile : Profile} {now : Memory ℕ}
