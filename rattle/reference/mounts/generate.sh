@@ -8,7 +8,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 cd "$(dirname "$0")"
 mode=${1:-} limits=../../compiler/limits/src syntax=../../compiler/syntax/src
-instruction=../../compiler/backend/x86/assembler/src/instruction.rt
+instruction=../../compiler/backend/assembler/src/instruction.rt
 
 # module FILE COMMAND...: the file has what the command prints, after any license header.
 module() {

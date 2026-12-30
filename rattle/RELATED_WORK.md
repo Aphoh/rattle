@@ -137,7 +137,7 @@ Each entry names a work, and the idea that we take from it. `NOTICE` has the att
 - Rust 2024's scopes of temporaries, and Rust 2021's closure captures.
 - rustc's derived `Clone`: it only copies a type that has no parameters and derives `Copy`.
 
-## compiler/backend/x86/assembler and compiler/backend/codegen/baseline
+## compiler/backend/assembler and compiler/backend/codegen/baseline
 
 - The x86-64 instruction encodings, and the System V x86-64 psABI's argument registers.
 - The instruction sequences that GCC and LLVM emit to convert between `u64` and floats, and to round ties away from zero.
