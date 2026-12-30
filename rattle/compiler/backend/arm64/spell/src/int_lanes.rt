@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lanes of integers, one at a time, in x17 and x21.
+
+ghost { use Rattle.a64_spell.specs.Spelling as spec };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::arithmetic::copy;
+use crate::instructions::{field, halves, logic, mask, product, sum, two_words};
+use crate::float_lanes::less_wide;
+use crate::place::{bits, is_wide, put_constant};
+use crate::vector::upper;
+use crate::{Both, Pick, Then};
+use a64::{FieldOp, Inst, LogicOp, OneOp, SumOp, TwoOp};
+use machine::Width;
+use x64::{LaneOp, ShiftOp};
+
+pub fn lanes_in(w: Width) -> u8
+    ensures { result ≡ spec.lanes_in w }
+{
+    match w {
+        Width::W8 => 8,
+        Width::W16 => 4,
+        Width::W32 => 2,
+        Width::W64 => 1,
+    }
+}
+
+/// A lane goes in above those that `target` has, which move down.
+pub fn put_lane(w: Width, target: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ [ spec.puts_lane w target ] }
+{
+    match w {
+        Width::W64 => logic(LogicOp::Orr, target, 31, 17, code),
+        _ => code.push(Inst::Joined {
+            wide: true,
+            target,
+            high: 17,
+            low: target,
+            from: bits(w),
+        }),
+    }
+}
+
+pub fn take_lane(signed: bool, w: Width, target: u8, first: u8, at: u8, code: &mut Vec<Inst>)
+    requires { first < 32 }
+    ensures { code.new ≡ code.old ++ spec.takes_lane signed w target first at }
+{
+    cut_lane(
+        signed,
+        w,
+        target,
+        if at < lanes_in(w) { first } else { first + 3 },
+        at,
+        code,
+    );
+}
+
+/// The lane at `at` of a vector, from the word that has it.
+fn cut_lane(signed: bool, w: Width, target: u8, from: u8, at: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.cuts_lane signed w target from at }
+{
+    let size = bits(w);
+    let place = size * (at % lanes_in(w));
+    if signed {
+        field(FieldOp::Unsigned, target, from, place, 63, code);
+        field(FieldOp::Signed, target, target, 0, size - 1, code);
+    } else {
+        field(
+            FieldOp::Unsigned,
+            target,
+            from,
+            place,
+            place + (size - 1),
+            code,
+        );
+    }
+}
+
+/// The same from the vector register `from`.
+pub fn read_lane(signed: bool, w: Width, target: u8, from: u8, at: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.reads_lane signed w target from at }
+{
+    code.push(Inst::Half {
+        high: at >= lanes_in(w),
+        target,
+        from,
+    });
+    cut_lane(signed, w, target, target, at, code);
+}
+
+/// One of the two lanes in x17 and x21, by which is less.
+fn lesser(op: LogicOp, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.lesser op }
+{
+    sum(SumOp::Sub, 22, 17, 21, code);
+    mask(17, 22, code);
+    logic(op, 22, 22, 17, code);
+    sum(SumOp::Add, 17, 21, 22, code);
+}
+
+/// The number in x17, or the end of the range that is nearer.
+fn clamp(signed: bool, w: Width, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.clamps signed w }
+{
+    let (highest, lowest) = match w {
+        Width::W8 => if signed {
+            (0x7F, 0xFFFF_FFFF_FFFF_FF80)
+        } else {
+            (0xFF, 0)
+        },
+        Width::W16 => if signed {
+            (0x7FFF, 0xFFFF_FFFF_FFFF_8000)
+        } else {
+            (0xFFFF, 0)
+        },
+        Width::W32 => if signed {
+            (0x7FFF_FFFF, 0xFFFF_FFFF_8000_0000)
+        } else {
+            (0xFFFF_FFFF, 0)
+        },
+        Width::W64 => if signed {
+            (0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000)
+        } else {
+            (0xFFFF_FFFF_FFFF_FFFF, 0)
+        },
+    };
+    put_constant(21, highest, code);
+    lesser(LogicOp::And, code);
+    put_constant(21, lowest, code);
+    lesser(LogicOp::Bic, code);
+}
+
+/// Whether `act` has the operation.
+pub fn can_act(op: LaneOp, w: Width) -> bool
+    ensures { result ≡ spec.is_found (spec.acts op w) }
+{
+    match op {
+        LaneOp::Add | LaneOp::Sub | LaneOp::Mul | LaneOp::Eq => return true,
+        LaneOp::Gt => return true,
+        LaneOp::MinSigned | LaneOp::MinUnsigned | LaneOp::MaxSigned => {}
+        LaneOp::MaxUnsigned | LaneOp::SubClamped | LaneOp::AddClamped => {}
+        LaneOp::AddClampedSigned | LaneOp::SubClampedSigned => {}
+        _ => return false,
+    }
+    match w {
+        Width::W64 => false,
+        _ => true,
+    }
+}
+
+pub fn is_signed(op: LaneOp, w: Width) -> bool
+    ensures { result ≡ spec.is_signed (spec.acts op w) }
+{
+    if let Width::W64 = w {
+        return false;
+    }
+    match op {
+        LaneOp::Gt | LaneOp::MinSigned | LaneOp::MaxSigned => true,
+        LaneOp::AddClampedSigned | LaneOp::SubClampedSigned => true,
+        _ => false,
+    }
+}
+
+/// The operation on the lanes in x17 and x21. Its result goes to x17.
+pub fn act(op: LaneOp, w: Width, code: &mut Vec<Inst>)
+    requires { IsTrue (spec.is_found (spec.acts op w)) }
+    ensures { code.new ≡ code.old ++ spec.action (spec.acts op w) }
+{
+    match op {
+        LaneOp::Add => sum(SumOp::Add, 17, 17, 21, code),
+        LaneOp::Sub => sum(SumOp::Sub, 17, 17, 21, code),
+        LaneOp::Mul => product(17, 17, 21, code),
+        LaneOp::Eq => {
+            sum(SumOp::Sub, 17, 17, 21, code);
+            code.push(Inst::One {
+                wide: true,
+                op: OneOp::Clz,
+                target: 17,
+                from: 17,
+            });
+            field(FieldOp::Unsigned, 17, 17, 6, 63, code);
+            sum(SumOp::Sub, 17, 31, 17, code);
+        }
+        LaneOp::Gt => {
+            if is_wide(w) {
+                less_wide(17, 21, 17, code);
+                return;
+            }
+            sum(SumOp::Sub, 17, 21, 17, code);
+            mask(17, 17, code);
+        }
+        LaneOp::MinSigned | LaneOp::MinUnsigned => lesser(LogicOp::And, code),
+        LaneOp::MaxSigned | LaneOp::MaxUnsigned => lesser(LogicOp::Bic, code),
+        LaneOp::SubClamped => {
+            sum(SumOp::Sub, 17, 17, 21, code);
+            mask(21, 17, code);
+            logic(LogicOp::Bic, 17, 17, 21, code);
+        }
+        LaneOp::AddClamped => {
+            sum(SumOp::Add, 17, 17, 21, code);
+            field(FieldOp::Unsigned, 21, 17, bits(w), 63, code);
+            sum(SumOp::Sub, 21, 31, 21, code);
+            logic(LogicOp::Orr, 17, 17, 21, code);
+        }
+        LaneOp::AddClampedSigned => {
+            sum(SumOp::Add, 17, 17, 21, code);
+            clamp(true, w, code);
+        }
+        LaneOp::SubClampedSigned => {
+            sum(SumOp::Sub, 17, 17, 21, code);
+            clamp(true, w, code);
+        }
+        _ => {}
+    }
+}
+
+/// Whether the lane for this place is one of the first operand, and its number.
+pub fn pick(from: Pick, at: u8) -> (bool, u8)
+    requires { at < 16 }
+    requires is_picked { spec.IsPicked from }
+    ensures first { result.0 ≡ (spec.picked from at).0 }
+    ensures lane { result.1 ≡ (spec.picked from at).1 }
+{
+    match from {
+        Pick::From { start } => (false, start.wrapping_add(at)),
+        Pick::Zip { start } => (at % 2 == 0, start.wrapping_add(at / 2)),
+        Pick::Lowest => (false, 0),
+        Pick::Order { order } => {
+            let by = if at == 0 {
+                1
+            } else if at == 1 {
+                4
+            } else if at == 2 {
+                16
+            } else {
+                64
+            };
+            (false, order / by % 4)
+        }
+        Pick::Halves { half } => (at < half, at % half),
+    }
+}
+
+fn shift_lane(op: ShiftOp, count: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.shifts_lane op count }
+{
+    match op {
+        ShiftOp::Shl => {
+            if count == 0 {
+                return;
+            }
+            if count < 64 {
+                field(FieldOp::Unsigned, 17, 17, 64 - count, 63 - count, code);
+            } else {
+                logic(LogicOp::Orr, 17, 31, 31, code);
+            }
+        }
+        ShiftOp::Shr => {
+            if count < 64 {
+                field(FieldOp::Unsigned, 17, 17, count, 63, code);
+            } else {
+                logic(LogicOp::Orr, 17, 31, 31, code);
+            }
+        }
+        ShiftOp::Sar => {
+            field(
+                FieldOp::Signed,
+                17,
+                17,
+                if count < 64 { count } else { 63 },
+                63,
+                code,
+            );
+        }
+        ShiftOp::Rol => {}
+    }
+}
+
+pub fn finish(it: Then, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.done it }
+{
+    match it {
+        Then::Nothing => {}
+        Then::Magnitude => {
+            mask(21, 17, code);
+            logic(LogicOp::Eor, 17, 17, 21, code);
+            sum(SumOp::Sub, 17, 17, 21, code);
+        }
+        Then::Shift { op, count } => shift_lane(op, count, code),
+        Then::Clamp { signed, w } => clamp(signed, w, code),
+    }
+}
+
+/// All ones in x22 if the count in x21 is 64 or more.
+fn find_far(code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.finds_far }
+{
+    field(FieldOp::Unsigned, 22, 21, 6, 63, code);
+    sum(SumOp::Sub, 22, 31, 22, code);
+    mask(22, 22, code);
+}
+
+/// A shift of the lane in x17 by the count in x21, which is not masked.
+pub fn shift_far(op: ShiftOp, w: Width, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.shifts_far op w }
+{
+    match op {
+        ShiftOp::Shl => {
+            find_far(code);
+            two_words(TwoOp::Lsl, 17, 17, 21, code);
+            logic(LogicOp::Bic, 17, 17, 22, code);
+        }
+        ShiftOp::Shr => {
+            find_far(code);
+            two_words(TwoOp::Lsr, 17, 17, 21, code);
+            logic(LogicOp::Bic, 17, 17, 22, code);
+        }
+        ShiftOp::Sar => {
+            field(FieldOp::Signed, 17, 17, 0, bits(w) - 1, code);
+            find_far(code);
+            logic(LogicOp::Orr, 21, 21, 22, code);
+            two_words(TwoOp::Asr, 17, 17, 21, code);
+        }
+        ShiftOp::Rol => {}
+    }
+}
+
+pub fn on_both(it: Both, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.on_both it }
+{
+    match it {
+        Both::High => {
+            product(17, 17, 21, code);
+            field(FieldOp::Unsigned, 17, 17, 16, 63, code);
+        }
+        Both::Long { signed } => {
+            let op = if signed {
+                FieldOp::Signed
+            } else {
+                FieldOp::Unsigned
+            };
+            field(op, 17, 17, 0, 31, code);
+            field(op, 21, 21, 0, 31, code);
+            product(17, 17, 21, code);
+        }
+        Both::Shift { op, w } => shift_far(op, w, code),
+    }
+}
+
+/// The sum of the products of the lanes at `at` and after it.
+pub fn sum_products(signed: bool, w: Width, at: u8, code: &mut Vec<Inst>)
+    requires { at < 32 }
+    ensures { code.new ≡ code.old ++ spec.sums_products signed w at }
+{
+    take_lane(signed, w, 17, 16, at, code);
+    take_lane(true, w, 21, 20, at, code);
+    product(22, 17, 21, code);
+    take_lane(signed, w, 17, 16, at + 1, code);
+    take_lane(true, w, 21, 20, at + 1, code);
+    product(17, 17, 21, code);
+    sum(SumOp::Add, 17, 22, 17, code);
+}
+
+pub fn each_distance(count: u8, at: u8, code: &mut Vec<Inst>)
+    requires { at + count < 256 }
+    ensures { code.new ≡ code.old ++ spec.each_distance count at }
+{
+    if count == 0 {
+        return;
+    }
+    take_lane(false, Width::W8, 17, 16, at, code);
+    take_lane(false, Width::W8, 21, 20, at, code);
+    sum(SumOp::Sub, 17, 17, 21, code);
+    mask(21, 17, code);
+    logic(LogicOp::Eor, 17, 17, 21, code);
+    sum(SumOp::Sub, 17, 17, 21, code);
+    sum(SumOp::Add, 22, 22, 17, code);
+    each_distance(count - 1, at + 1, code);
+}
+
+/// One of the two words, by bit 3 of the byte, and then the byte in it. Bit 7 asks for zero.
+pub fn look_up(at: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.looks_up at }
+{
+    take_lane(false, Width::W8, 21, 20, at, code);
+    sum(SumOp::Sub, 17, 19, 16, code);
+    field(FieldOp::Unsigned, 22, 21, 4, 3, code);
+    mask(22, 22, code);
+    logic(LogicOp::And, 17, 17, 22, code);
+    sum(SumOp::Add, 17, 17, 16, code);
+    field(FieldOp::Unsigned, 22, 21, 61, 60, code);
+    two_words(TwoOp::Lsr, 17, 17, 22, code);
+    field(FieldOp::Unsigned, 22, 21, 8, 7, code);
+    mask(22, 22, code);
+    logic(LogicOp::Bic, 17, 17, 22, code);
+}
+
+/// The top bits of lanes go into x24 from above.
+fn each_sign(w: Width, count: u8, at: u8, code: &mut Vec<Inst>)
+    requires { at + count ≤ 16 }
+    ensures { code.new ≡ code.old ++ spec.each_sign w count at }
+{
+    if count == 0 {
+        return;
+    }
+    let from = if at < lanes_in(w) { 20 } else { 23 };
+    let size = bits(w);
+    let place = size * (at % lanes_in(w)) + (size - 1);
+    field(FieldOp::Unsigned, 17, from, place, place, code);
+    code.push(Inst::Joined {
+        wide: true,
+        target: 24,
+        high: 17,
+        low: 24,
+        from: 1,
+    });
+    each_sign(w, count - 1, at + 1, code);
+}
+
+pub fn take_signs_two(w: Width, target: u8, from: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.takes_signs_two w target from }
+{
+    let count = lanes_in(w) + lanes_in(w);
+    halves(20, 23, from, code);
+    each_sign(w, count, 0, code);
+    field(FieldOp::Unsigned, target, 24, 64 - count, 63, code);
+}
+
+pub fn take_signs_four(w: Width, target: u8, from: u8, code: &mut Vec<Inst>)
+    requires { from < 16 }
+    ensures { code.new ≡ code.old ++ spec.takes_signs_four w target from }
+{
+    let count = lanes_in(w) + lanes_in(w);
+    halves(20, 23, from, code);
+    halves(26, 27, upper(from), code);
+    each_sign(w, count, 0, code);
+    copy(true, 20, 26, code);
+    copy(true, 23, 27, code);
+    each_sign(w, count, 0, code);
+    field(
+        FieldOp::Unsigned,
+        target,
+        24,
+        64 - (count + count),
+        63,
+        code,
+    );
+}

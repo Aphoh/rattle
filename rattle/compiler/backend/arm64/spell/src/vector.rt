@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Vectors of 128 bits, in halves that go through the general registers.
+
+ghost { use Rattle.a64_spell.specs.Spelling as spec };
+ghost { from Rattle.a64.types use Inst as Word };
+ghost { from Rattle.machine.types use Width as Widths };
+ghost { from Rattle.a64_spell.types use Stance as Stands };
+ghost { from Rattle.x64.specs.Valid use RealMem, Vec };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.Option use some };
+
+use crate::arithmetic::copy;
+use crate::instructions::halves;
+use crate::place::{Base, is_wide, load, of_size, put_place};
+use a64::Inst;
+use machine::{Float, Size, Vreg, Width};
+use x64::Mem;
+
+pub fn vector(it: Vreg) -> u8
+    requires { Vec it }
+    ensures { (result ≡ it.n) × (result < 16) }
+{
+    it.n as u8
+}
+
+pub fn float_width(f: Float) -> Width
+    ensures { result ≡ spec.float_width f }
+{
+    match f {
+        Float::F32 => Width::W32,
+        Float::F64 => Width::W64,
+    }
+}
+
+pub fn upper(vector: u8) -> u8
+    requires { vector < 16 }
+    ensures { result ≡ spec.upper vector }
+{
+    16 + vector
+}
+
+pub fn join(target: u8, low: u8, high: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.joins target low high }
+{
+    code.push(Inst::Twice { target, from: low });
+    code.push(Inst::PutHigh { target, from: high });
+}
+
+/// With zeros in the high half, as an operation on 128 bits leaves them.
+pub fn pair(target: u8, low: u8, high: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ spec.pairs target low high }
+{
+    join(target, low, high, code);
+    code.push(Inst::Twice {
+        target: upper(target),
+        from: 31,
+    });
+}
+
+/// Puts zeros in the high halves of the first `count` vectors, from the last one down.
+fn clear_below(count: u8, code: &mut Vec<Inst>)
+    requires { count ≤ 16 }
+    ensures { code.new ≡ code.old ++ spec.clears count }
+{
+    if count == 0 {
+        return;
+    }
+    code.push(Inst::Twice {
+        target: upper(count - 1),
+        from: 31,
+    });
+    clear_below(count - 1, code);
+}
+
+/// Puts zeros in all of the high halves.
+pub fn clear_high_halves(code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.clears 16 }
+{
+    clear_below(16, code);
+}
+
+/// Two words of memory, from the address and the word after it.
+pub fn load_words(first: u8, second: u8, at: Base, code: &mut Vec<Inst>)
+    requires { at.count < 4095 }
+    ensures {
+        code.new
+        ≡ code.old
+          ++ [
+            Word.Load Widths.W64 first at.base at.count,
+            Word.Load Widths.W64 second at.base (at.count + 1)
+          ]
+    }
+{
+    let (w, base) = (Width::W64, at.base);
+    code.push(Inst::Load {
+        w,
+        target: first,
+        base,
+        count: at.count,
+    });
+    code.push(Inst::Load {
+        w,
+        target: second,
+        base,
+        count: at.count + 1,
+    });
+}
+
+/// The same to memory, the second word first.
+pub fn store_words(first: u8, second: u8, at: Base, code: &mut Vec<Inst>)
+    requires { at.count < 4095 }
+    ensures {
+        code.new
+        ≡ code.old
+          ++ [
+            Word.Store Widths.W64 second at.base (at.count + 1),
+            Word.Store Widths.W64 first at.base at.count
+          ]
+    }
+{
+    let (w, base) = (Width::W64, at.base);
+    code.push(Inst::Store {
+        w,
+        from: second,
+        base,
+        count: at.count + 1,
+    });
+    code.push(Inst::Store {
+        w,
+        from: first,
+        base,
+        count: at.count,
+    });
+}
+
+/// Declines where the second half is too far for its field.
+pub fn load_pair(target: u8, place: Mem, code: &mut Vec<Inst>) -> bool
+    requires { RealMem place }
+    requires is_empty { code.old ≡ [] }
+    requires is_low { target < 16 }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.loads_pair target place before ≡ some (record { code = code.new; stance = before })
+    }
+{
+    let at = put_place(Width::W64, place, code);
+    if at.count >= 4095 {
+        return false;
+    }
+    load_words(16, 19, at, code);
+    pair(target, 16, 19, code);
+    true
+}
+
+pub fn store_pair(from: u8, place: Mem, code: &mut Vec<Inst>) -> bool
+    requires { RealMem place }
+    requires is_empty { code.old ≡ [] }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.stores_pair from place before ≡ some (record { code = code.new; stance = before })
+    }
+{
+    let at = put_place(Width::W64, place, code);
+    if at.count >= 4095 {
+        return false;
+    }
+    halves(16, 20, from, code);
+    store_words(16, 20, at, code);
+    true
+}
+
+pub fn copy_vector(target: u8, from: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures {
+        code.new
+        ≡ code.old ++ (Word.Half false 16 from ∷ Word.Half true 19 from ∷ spec.pairs target 16 19)
+    }
+{
+    halves(16, 19, from, code);
+    pair(target, 16, 19, code);
+}
+
+pub fn to_vector(s: Size, target: u8, from: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures {
+        code.new
+        ≡ code.old
+          ++ (spec.copies (spec.is_wide (spec.of_size s)) 16 from ++ spec.pairs target 16 31)
+    }
+{
+    copy(is_wide(of_size(s)), 16, from, code);
+    pair(target, 16, 31, code);
+}
+
+pub fn from_vector(s: Size, target: u8, from: u8, code: &mut Vec<Inst>)
+    ensures {
+        code.new
+        ≡ code.old
+          ++ (Word.Half false 16 from ∷ spec.copies (spec.is_wide (spec.of_size s)) target 16)
+    }
+{
+    code.push(Inst::Half {
+        high: false,
+        target: 16,
+        from,
+    });
+    copy(is_wide(of_size(s)), target, 16, code);
+}
+
+pub fn load_float(f: Float, target: u8, place: Mem, code: &mut Vec<Inst>)
+    requires { RealMem place }
+    requires is_low { target < 16 }
+    ensures {
+        code.new
+        ≡ code.old ++ (spec.loads (spec.float_width f) 16 place ++ spec.pairs target 16 31)
+    }
+{
+    load(float_width(f), 16, place, code);
+    pair(target, 16, 31, code);
+}
+
+pub fn store_float(f: Float, from: u8, place: Mem, code: &mut Vec<Inst>)
+    requires { RealMem place }
+    ensures {
+        code.new
+        ≡ code.old
+          ++ ((spec.reach (spec.float_width f) place).code
+            ++ [
+              Word.Half false 16 from,
+              Word.Store (spec.float_width f) 16 (spec.reach (spec.float_width f) place).base
+                (spec.reach (spec.float_width f) place).count
+            ])
+    }
+{
+    let w = float_width(f);
+    let at = put_place(w, place, code);
+    code.push(Inst::Half {
+        high: false,
+        target: 16,
+        from,
+    });
+    code.push(Inst::Store {
+        w,
+        from: 16,
+        base: at.base,
+        count: at.count,
+    });
+}

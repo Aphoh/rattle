@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a `Job` emits: two words of a result, lane by lane, from those of two operands.
+
+ghost { use Rattle.a64_spell.specs.Spelling as spec };
+ghost { from Rattle.a64_spell.types use Piece as Way, Stance as Stands };
+ghost { from Rattle.x64.specs.Valid use RealXm };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.Option use some };
+
+use crate::float::is_double;
+use crate::instructions::{halves, logic};
+use crate::int_lanes::{
+    act, can_act, each_distance, finish, is_signed, lanes_in, look_up, on_both, pick, put_lane,
+    shift_far, sum_products, take_lane,
+};
+use crate::float_lanes::{can_float, cast_size, floats, mix, mix_width, recast};
+use crate::place::{is_wide, put_place};
+use crate::vector::{float_width, load_words, pair, vector};
+use crate::{Both, Cast, Job, Pick, Piece, Then};
+use a64::{Inst, LogicOp};
+use machine::Width;
+use x64::{LaneOp, Mix, PackedOp, ShiftOp, Whole, Xm};
+
+fn make(it: Piece, at: u8, code: &mut Vec<Inst>)
+    requires { at < 16 }
+    requires formed { spec.IsFormed it }
+    requires can { IsTrue (spec.can_make it) }
+    ensures { code.new ≡ code.old ++ spec.made it at }
+{
+    match it {
+        Piece::Act { op, w } => {
+            let signed = is_signed(op, w);
+            take_lane(signed, w, 17, 16, at, code);
+            take_lane(signed, w, 21, 20, at, code);
+            act(op, w, code);
+        }
+        Piece::One {
+            signed,
+            w,
+            from,
+            then,
+        } => {
+            let (is_first, lane) = pick(from, at);
+            take_lane(signed, w, 17, if is_first { 16 } else { 20 }, lane, code);
+            finish(then, code);
+        }
+        Piece::Two { signed, w, it } => {
+            take_lane(signed, w, 17, 16, at, code);
+            take_lane(signed, w, 21, 20, at, code);
+            on_both(it, code);
+        }
+        Piece::Products { signed, w, then } => {
+            sum_products(signed, w, at + at, code);
+            finish(then, code);
+        }
+        Piece::Distances => {
+            logic(LogicOp::Orr, 22, 31, 31, code);
+            each_distance(8, 8 * at, code);
+            logic(LogicOp::Orr, 17, 31, 22, code);
+        }
+        Piece::LookUp => look_up(at, code),
+        Piece::ShiftAll { op, w } => {
+            take_lane(false, w, 17, 16, at, code);
+            logic(LogicOp::Orr, 21, 31, 20, code);
+            shift_far(op, w, code);
+        }
+        Piece::Floats { op, double } => floats(op, double, at, code),
+        Piece::Recast { it, start } => recast(it, start, at, code),
+        Piece::Mixed { it, first, third } => mix(it, first, third, at, code),
+    }
+}
+
+fn each_lane(w: Width, it: Piece, target: u8, count: u8, at: u8, code: &mut Vec<Inst>)
+    requires { at + count ≤ 16 }
+    requires formed { spec.IsFormed it }
+    requires can { IsTrue (spec.can_make it) }
+    ensures { code.new ≡ code.old ++ spec.each_lane w (spec.made it) target count at }
+{
+    if count == 0 {
+        return;
+    }
+    make(it, at, code);
+    put_lane(w, target, code);
+    each_lane(w, it, target, count - 1, at + 1, code);
+}
+
+pub fn both_words(w: Width, it: Piece, code: &mut Vec<Inst>)
+    requires formed { spec.IsFormed it }
+    requires can { IsTrue (spec.can_make it) }
+    ensures { code.new ≡ code.old ++ spec.both_words w (spec.made it) }
+{
+    let count = lanes_in(w);
+    each_lane(w, it, 24, count, 0, code);
+    each_lane(w, it, 25, count, count, code);
+}
+
+fn on_words(op: LogicOp, left: u8, right: u8, code: &mut Vec<Inst>)
+    requires { (left < 32) × (right < 32) }
+    ensures { code.new ≡ code.old ++ spec.on_words op left right }
+{
+    logic(op, 24, left, right, code);
+    logic(op, 25, left + 3, right + 3, code);
+}
+
+pub fn twice(w: Width) -> Width
+    ensures { result ≡ spec.twice w }
+{
+    match w {
+        Width::W8 => Width::W16,
+        Width::W16 => Width::W32,
+        _ => Width::W64,
+    }
+}
+
+/// Lanes that go to another place, one by one.
+pub fn move_lanes(signed: bool, w: Width, to: Width, from: Pick, then: Then, code: &mut Vec<Inst>)
+    requires { spec.IsPicked from }
+    ensures {
+        code.new ≡ code.old ++ spec.both_words to (spec.made (Way.One signed w from then))
+    }
+{
+    both_words(
+        to,
+        Piece::One {
+            signed,
+            w,
+            from,
+            then,
+        },
+        code,
+    );
+}
+
+/// Both words, from an operation on the two lanes in each place.
+fn pairwise(signed: bool, w: Width, it: Both, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.both_words w (spec.made (Way.Two signed w it)) }
+{
+    both_words(w, Piece::Two { signed, w, it }, code);
+}
+
+fn word_from(at: u8) -> u8
+    ensures { result ≡ spec.word_from at }
+{
+    match at {
+        0 => 20,
+        1 => 23,
+        2 => 16,
+        3 => 19,
+        _ => 31,
+    }
+}
+
+/// The bytes of both operands from the `skip`-th on.
+fn align(skip: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.aligns skip }
+{
+    let (wide, at, from) = (true, skip / 8, 8 * (skip % 8));
+    let middle = word_from(at + 1);
+    code.push(Inst::Joined {
+        wide,
+        target: 24,
+        high: middle,
+        low: word_from(at),
+        from,
+    });
+    code.push(Inst::Joined {
+        wide,
+        target: 25,
+        high: word_from(at + 2),
+        low: middle,
+        from,
+    });
+}
+
+/// Whether `work` has the operation.
+fn can_work(by: Whole) -> bool
+    ensures { result ≡ spec.is_found (spec.works by) }
+{
+    match by {
+        Whole::Packed { .. } => true,
+        Whole::Lanes { op, w } => match op {
+            LaneOp::UnpackLow | LaneOp::UnpackHigh | LaneOp::Magnitude => true,
+            LaneOp::Extend => !is_wide(w),
+            _ => can_act(op, w),
+        },
+        Whole::Spread { .. } | Whole::Align { .. } => true,
+        Whole::Floats { op, f } => can_float(op, is_double(f)),
+        Whole::ShiftBy { op, .. } | Whole::ShiftAll { op, .. } => !matches!(op, ShiftOp::Rol),
+        _ => false,
+    }
+}
+
+/// The lanes of both operands, at half the width.
+fn pack(signed: bool, to: Width, from: Width, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.code_of (spec.packs signed to from) }
+{
+    let (picks, then) = (
+        Pick::Halves { half: lanes_in(to) },
+        Then::Clamp { signed, w: to },
+    );
+    move_lanes(true, from, to, picks, then, code);
+}
+
+/// The lanes of the second operand, from this one on, as others.
+pub fn cast_all(it: Cast, start: u8, code: &mut Vec<Inst>)
+    requires { start ≤ 2 }
+    ensures { code.new ≡ code.old ++ spec.all_cast it start }
+{
+    both_words(cast_size(it), Piece::Recast { it, start }, code);
+}
+
+/// From the words in x16 and x19, and in x20 and x23, to x24 and x25.
+fn work(by: Whole, code: &mut Vec<Inst>)
+    requires { IsTrue (spec.is_found (spec.works by)) }
+    ensures { code.new ≡ code.old ++ spec.code_of (spec.works by) }
+{
+    match by {
+        Whole::Packed { op } => match op {
+            PackedOp::Andps => on_words(LogicOp::And, 16, 20, code),
+            PackedOp::Orps => on_words(LogicOp::Orr, 16, 20, code),
+            PackedOp::Xorps => on_words(LogicOp::Eor, 16, 20, code),
+            PackedOp::Andnps => on_words(LogicOp::Bic, 20, 16, code),
+            PackedOp::Packsswb => pack(true, Width::W8, Width::W16, code),
+            PackedOp::Packuswb => pack(false, Width::W8, Width::W16, code),
+            PackedOp::Packssdw => pack(true, Width::W16, Width::W32, code),
+            PackedOp::Packusdw => pack(false, Width::W16, Width::W32, code),
+            PackedOp::Pmulhuw => pairwise(false, Width::W16, Both::High, code),
+            PackedOp::Pmulhw => pairwise(true, Width::W16, Both::High, code),
+            PackedOp::Pmuludq => {
+                pairwise(false, Width::W64, Both::Long { signed: false }, code);
+            }
+            PackedOp::Pmuldq => pairwise(false, Width::W64, Both::Long { signed: true }, code),
+            PackedOp::Pmaddwd => {
+                let (signed, w, then) = (true, Width::W16, Then::Nothing);
+                both_words(Width::W32, Piece::Products { signed, w, then }, code);
+            }
+            PackedOp::Pmaddubsw => {
+                let then = Then::Clamp {
+                    signed: true,
+                    w: Width::W16,
+                };
+                let (signed, w) = (false, Width::W8);
+                both_words(Width::W16, Piece::Products { signed, w, then }, code);
+            }
+            PackedOp::Psadbw => both_words(Width::W64, Piece::Distances, code),
+            PackedOp::Pshufb => both_words(Width::W8, Piece::LookUp, code),
+            PackedOp::Cvtdq2ps => cast_all(Cast::FromInts { double: false }, 0, code),
+            PackedOp::Cvttps2dq => cast_all(Cast::ToInts { double: false }, 0, code),
+            PackedOp::Cvtps2pd => cast_all(Cast::Across { double: true }, 0, code),
+            PackedOp::Cvtpd2ps => cast_all(Cast::Across { double: false }, 0, code),
+            PackedOp::Cvtdq2pd => cast_all(Cast::FromInts { double: true }, 0, code),
+            PackedOp::Cvttpd2dq => cast_all(Cast::ToInts { double: true }, 0, code),
+        },
+        Whole::Lanes { op, w } => {
+            let none = Then::Nothing;
+            match op {
+                LaneOp::UnpackLow => move_lanes(false, w, w, Pick::Zip { start: 0 }, none, code),
+                LaneOp::UnpackHigh => {
+                    move_lanes(false, w, w, Pick::Zip { start: lanes_in(w) }, none, code);
+                }
+                LaneOp::Magnitude => {
+                    move_lanes(true, w, w, Pick::From { start: 0 }, Then::Magnitude, code);
+                }
+                LaneOp::Extend => {
+                    move_lanes(true, w, twice(w), Pick::From { start: 0 }, none, code);
+                }
+                _ => both_words(w, Piece::Act { op, w }, code),
+            }
+        }
+        Whole::Spread { w } => move_lanes(false, w, w, Pick::Lowest, Then::Nothing, code),
+        Whole::Align { skip } => align(skip, code),
+        Whole::ShiftBy { op, w } => pairwise(false, w, Both::Shift { op, w }, code),
+        Whole::ShiftAll { op, w } => both_words(w, Piece::ShiftAll { op, w }, code),
+        Whole::Floats { op, f } => {
+            both_words(
+                float_width(f),
+                Piece::Floats {
+                    op,
+                    double: is_double(f),
+                },
+                code,
+            );
+        }
+        _ => {}
+    }
+}
+
+pub fn can_do(it: Job) -> bool
+    ensures { result ≡ spec.is_found (spec.worked it) }
+{
+    match it {
+        Job::By { by } => can_work(by),
+        Job::Make {
+            it: Piece::Act { op, w },
+            ..
+        } => can_act(op, w),
+        Job::Make {
+            it: Piece::Floats { op, double },
+            ..
+        } => can_float(op, double),
+        Job::Make { .. } => true,
+    }
+}
+
+pub fn do_job(it: Job, code: &mut Vec<Inst>)
+    requires formed { spec.IsJob it }
+    requires { IsTrue (spec.is_found (spec.worked it)) }
+    ensures { code.new ≡ code.old ++ spec.code_of (spec.worked it) }
+{
+    match it {
+        Job::By { by } => work(by, code),
+        Job::Make { w, it } => both_words(w, it, code),
+    }
+}
+
+pub fn mix_job(it: Mix, first: u8, third: u8) -> Job
+    ensures value { result ≡ spec.mix_job it first third }
+    ensures formed { spec.IsJob result }
+{
+    Job::Make {
+        w: mix_width(it),
+        it: Piece::Mixed { it, first, third },
+    }
+}
+
+pub fn shift_job(op: ShiftOp, w: Width, count: u8) -> Job
+    ensures value { result ≡ spec.shift_job op w count }
+    ensures formed { spec.IsJob result }
+{
+    let signed = matches!(op, ShiftOp::Sar);
+    let (from, then) = (Pick::From { start: 0 }, Then::Shift { op, count });
+    Job::Make {
+        w,
+        it: Piece::One {
+            signed,
+            w,
+            from,
+            then,
+        },
+    }
+}
+
+/// Lanes of 32 bits in the order that `order` names, two bits for each.
+pub fn order_job(order: u8) -> Job
+    ensures value { result ≡ spec.order_job order }
+    ensures formed { spec.IsJob result }
+{
+    let (signed, w, from) = (false, Width::W32, Pick::Order { order });
+    Job::Make {
+        w,
+        it: Piece::One {
+            signed,
+            w,
+            from,
+            then: Then::Nothing,
+        },
+    }
+}
+
+/// The words of an operand of 128 bits, to x20 and x23.
+pub fn take_two(from: Xm, code: &mut Vec<Inst>) -> bool
+    requires { RealXm from }
+    requires is_empty { code.old ≡ [] }
+    ensures { IsTrue result → spec.takes_two from ≡ some code.new }
+{
+    match from {
+        Xm::Xmm { xmm } => halves(20, 23, vector(xmm), code),
+        Xm::Mem { mem } => {
+            let at = put_place(Width::W64, mem, code);
+            if at.count >= 4095 {
+                return false;
+            }
+            load_words(20, 23, at, code);
+        }
+    }
+    true
+}
+
+/// The operations on two vectors of 128 bits. Declines the ones that are not here.
+pub fn two(job: Job, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> bool
+    requires formed { spec.IsJob job }
+    requires { RealXm from }
+    requires is_empty { code.old ≡ [] }
+    requires is_low { target < 16 }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.spelled_two (spec.worked job) target first from before
+          ≡ some (record { code = code.new; stance = before })
+    }
+{
+    if !can_do(job) {
+        return false;
+    }
+    if !take_two(from, code) {
+        return false;
+    }
+    halves(16, 19, first, code);
+    do_job(job, code);
+    pair(target, 24, 25, code);
+    true
+}
