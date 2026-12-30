@@ -1,0 +1,123 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The start states and the runner of the tests that `conformance/gen_hardware.py` writes from
+-- recordings of real AArch64 processors.
+use AArch64.Conformance.Support.{bitIf, statusTag}
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{Mem, Mem-read64, Perm-rw, Perm-rx, vmMetaUnit}
+use AArch64.Ops.{PState}
+use AArch64.Semantics.{fetchMem}
+use AArch64.State.{CpuState, Halted, Running, setStatus}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+  List, Nat, [], addBits, eqBits, false, modNat, mulBits, mulNat, none, some, subBits, suc, zero,
+  if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<<<◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌∷◌,
+}
+
+abbrev Plain : Type 0
+Plain = CpuState (Unit {0}) (Unit {0})
+
+unfoldable pub nth : List (Bits 64) → Nat → Bits 64
+nth [] _ = 0 # 64
+nth (x ∷ _) zero = x
+nth (_ ∷ rest) (suc i) = nth rest i
+
+-- The byte at an offset from the start of these little-endian doublewords.
+unfoldable pub byte_of : List (Bits 64) → Bits 64 → Bits 8
+byte_of words offset =
+    Bits.slice (nth words (Bits.toNat (offset >>> 3))) (8 * (Bits.toNat offset % 8)) 8
+
+-- `code` can be read and executed, and `heap` can be read and written.
+unfoldable pub memory :
+    (code_at code_size : Bits 64) (code : List (Bits 64)) (heap_at heap_size : Bits 64)
+    (heap : List (Bits 64))
+    → Mem (Unit {0})
+memory code_at code_size code heap_at heap_size heap = record {
+  cells = λ a.
+      if Bits.ult (a - code_at) code_size then some (some (Perm-rx, tt), byte_of code (a - code_at))
+      else if Bits.ult (a - heap_at) heap_size
+      then some (some (Perm-rw, tt), byte_of heap (a - heap_at))
+      else none;
+}
+
+unfoldable pub state :
+    (regs : List (Bits 64)) (sp pc : Bits 64) (flags : PState) → Mem (Unit {0}) → Plain
+state regs sp pc flags mem = record {
+  regs = λ i. nth regs (Bits.toNat i);
+  vregs = λ _. 0 # 128;
+  sp = sp;
+  pc = pc;
+  pstate = flags;
+  mem = mem;
+  tpidrEl0 = 0 # 64;
+  fpsr = 0 # 32;
+  dit = false;
+  exclFails = [];
+  status = Running;
+  os = tt;
+}
+
+-- The rules `exec` and `halt_unmapped` of `AArch64.Semantics.Step`, as a function.
+unfoldable pub run : Nat → Plain → Plain
+run zero s = s
+run (suc n) s = run n (elim (fetchMem {OsExt = Unit {0}} s.mem s.pc) [
+  | none ↦ setStatus s Halted
+  | some i ↦ execInstPure i s
+])
+
+unfoldable pub flags_of : Plain → Bits 64
+flags_of s =
+    bitIf s.pstate.n <<< 3
+    ||| bitIf s.pstate.z <<< 2
+    ||| bitIf s.pstate.c <<< 1
+    ||| bitIf s.pstate.v
+
+unfoldable pub read_words : Mem (Unit {0}) → Bits 64 → Nat → List (Bits 64)
+read_words m a zero = []
+read_words m a (suc n) = Mem-read64 m a ∷ read_words m (a + 8 # 64) n
+
+unfoldable pub read_regs : Plain → List (Bits 5) → List (Bits 64)
+read_regs s [] = []
+read_regs s (r ∷ rest) = s.regs r ∷ read_regs s rest
+
+-- SP, PC, NZCV, the status, and then these registers.
+unfoldable pub observed : Plain → List (Bits 5) → List (Bits 64)
+observed s rs = s.sp ∷ s.pc ∷ flags_of s ∷ statusTag s.status ∷ read_regs s rs
+
+-- ## Whole functions
+
+abbrev pub Call : Type 0
+Call = Bits 64 × Bits 64 × PState × Nat
+
+unfoldable pub link : Bits 64
+link = 0x200000010000 # 64
+
+-- A call of the function with X0, X1 and the flags. The stack has 64 KiB of zeros.
+unfoldable pub called : (code : List (Bits 64)) → Call → Plain
+called code (x0, x1, flags, steps) = run steps (
+    state
+      (x0 ∷ x1 ∷ [ 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64,
+        0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64,
+        0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0x1234 # 64, link ])
+      (0x30000000f000 # 64) (0x200000000800 # 64) flags
+      (memory (0x200000000800 # 64) (0x1000 # 64) code (0x300000000000 # 64) (0x10000 # 64) []))
+
+-- X0 and the flags of each call that returns to `link` with its X1, X29, X30 and SP restored.
+unfoldable pub returned : (code : List (Bits 64)) → List Call → List (Bits 64 × Bits 64)
+returned code [] = []
+returned code (c ∷ rest) =
+    let s = called code c in
+    let is_back =
+      s.pc == link
+      && s.sp == 0x30000000f000 # 64
+      && s.regs (30 # 5) == link
+      && s.regs (29 # 5) == 0x1234 # 64
+      && s.regs (1 # 5) == c.1
+      && statusTag s.status == 0 # 64 in
+    (if is_back then s.regs (0 # 5) else 0xbad # 64, if is_back then flags_of s else 0xbad # 64)
+    ∷ returned code rest
+
+unfoldable pub all_registers : List (Bits 5)
+all_registers = [ 0 # 5, 1 # 5, 2 # 5, 3 # 5, 4 # 5, 5 # 5, 6 # 5, 7 # 5, 8 # 5, 9 # 5, 10 # 5,
+    11 # 5, 12 # 5, 13 # 5, 14 # 5, 15 # 5, 16 # 5, 17 # 5, 18 # 5, 19 # 5, 20 # 5, 21 # 5, 22 # 5,
+    23 # 5, 24 # 5, 25 # 5, 26 # 5, 27 # 5, 28 # 5, 29 # 5, 30 # 5 ]
