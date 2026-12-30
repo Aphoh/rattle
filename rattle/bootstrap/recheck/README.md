@@ -4,7 +4,7 @@ A verdict is normally checked by the compiler's own binary. `recheck.sh` checks 
 
 1. AnTT checks the claim, from `claims/` and the crates' `specs/`.
 2. The verdict's MIR is written out as modules, with search trees for the backend.
-3. AnTT checks the logic, the model of x86, the backend's proof, those modules and `Result.antt`, whose `Wanted` is the statement.
+3. AnTT checks the logic, the processor model, the backend's proof, those modules and `Result.antt`, whose `Wanted` is the statement.
 4. `antt-core` checks all of that and the compiler's files again, and then a term of that type. The compiler's copies of what the claim cites have to print as those of step 1 do.
 5. `../assemble.sh` runs the backend on the modules.
 
@@ -13,6 +13,8 @@ With `MIR` and `LISTING` set, step 2 takes the modules from a file of MIR. That 
 The proof has to be for the compiler's default type depth, unless `MAX_TYPE_DEPTH` names another.
 
 Set `KERNEL=both` for a release too. By default only the kernel that AnTT itself uses runs, so proofs or caches that were crafted against a fault in it could pass. `both` adds AnTT's proved kernel, whose theorem doesn't cover sealing.
+
+With `ISA=a64` the executable is for AArch64. The caches, the claim and the MIR stay the same.
 
 ## From source to a proved compiler
 

@@ -4,6 +4,8 @@
 
 # assemble.sh OUTPUT: compiles the MIR in this folder's module Whole, a `Source`, to an executable.
 #
+# `ISA` names the processor, as modules.sh says, and the project has to mount the backend and the proof for it.
+#
 # The program has the statics that it reaches, or those whose ids are in the file `statics`, in order.
 
 set -euo pipefail
@@ -46,9 +48,12 @@ if cut -d' ' -f2 items | uniq -d | sed 's/^/error: two items have the hash /' | 
 grep '^stub' items | cut -d' ' -f6- > stubs || :
 echo "$(wc -l < stubs) functions aren't compiled, and overflow if they are called; $PWD/stubs lists them" >&2
 
-# Writes a module of entries for each batch, and the term for the hints.
-awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" '
+# Writes a module of entries for each batch, and the term for the hints. The page is `largest_page` of
+# isa/$ISA/target.
+if [ $ISA = a64 ]; then page=65536; else page=4096; fi
+awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" -v page="$page" '
   function pages(size) { return (int(size / 4096) + 1) * 4096 }
+  function on_large_page(after) { return (int(after / page) + 1) * page }
   function entries(low, high,   middle) {
     if (low > high) return "no_entries"
     middle = int((low + high) / 2)
@@ -78,7 +83,8 @@ awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" '
   function slot(size, align,   room) { room = int((size + align + 14) / 16) * 16; return room < 16 ? 16 : room }
   { section = $1 == "stub" ? "code" : $1; line[section, ++lines[section]] = $0; size[section] += slot($3, $4); pointers += 24 * $5 }
   END {
-    rodata = 4096 + pages(pointers); text = rodata + pages(size["constant"]); data = text + pages(size["code"])
+    rodata = 4096 + pages(pointers); text = on_large_page(rodata + size["constant"])
+    data = on_large_page(text + size["code"])
     bss = data + pages(size["data"]); locals = bss + pages(size["zeros"]) + 4096
     printf "record { sizes = record { pointers = %d; rodata = %d; text = %d; variables = %d; bss = %d; locals = %d };",
       pointers, size["constant"], size["code"], size["data"], size["zeros"], size["local"]
