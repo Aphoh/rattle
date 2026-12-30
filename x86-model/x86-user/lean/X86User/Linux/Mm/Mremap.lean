@@ -152,14 +152,14 @@ def tryPlace (i : Nat) (room : Option PageRange) (moved new : PageRange) : M Uni
   inDoubt i fun x =>
     (settle A (fun _ => .map cause moved nowhere new room) choice x).pages.getD nowhere
 
-/-- Unless it is told to, memory moves only to gain pages. It ends past `taskSize` only if it
+/-- Unless it is told to, memory moves only to gain pages. It ends past `TASK_SIZE` only if it
 may do so in place. -/
 def mremapRange (i : Nat) (a size newSize flags to : U64) : M U64 := do
   let x ← get
   let p := PageRange.of a size
   let stay := PageRange.of a newSize
   let clear := x.inSpace stay && !x.stackInWay (stay.drop p.count)
-  let reach := PageRange.span 1 (max anywhere.stop (if clear then stay.stop else 0))
+  let reach := PageRange.span 1 (max x.anywhere.stop (if clear then stay.stop else 0))
   let room := if has flags MREMAP_MAYMOVE && p.count <ᵇ stay.count then some reach else none
   demand (x.isPageRange a size)
   if hasFlags flags (MREMAP_MAYMOVE ||| MREMAP_FIXED) MREMAP_DONTUNMAP then
@@ -188,7 +188,7 @@ def growInPlace (x : MmState) (a newSize : U64) (p gained : PageRange) : M U64 :
   match ← allocateAt A (fun _ => .map cause nowhere nowhere gained none) extend with
   | .granted _ _ => pure a
   | .refused y _ => do
-    failIf (y.inWholeStack p && !tooLarge newSize) ENOMEM
+    failIf (y.inWholeStack p && !tooLarge y.boot newSize) ENOMEM
     failAmong ENOMEM remapErrors
 
 /-- Pages that were loaded may only grow in place. A range that passes the end of the space must

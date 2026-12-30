@@ -76,9 +76,9 @@ def MmState.roomAt (x : MmState) (p : PageRange) : Bool :=
     && x.maybeMapped.all (·.disjoint p)
     && lastFit (fun k => (x.pages.get (p.first + k - 1)).isSome) p.count == 0
 
-/-- Where room from `low` up ends. Below 47 bits, that is `guard` pages below the stack. -/
+/-- Where room from `low` up ends. Below `TASK_SIZE`, that is `guard` pages below the stack. -/
 def MmState.roomEnd (x : MmState) (low : Nat) : Nat :=
-  if low <ᵇ userPages then x.stack.low - x.boot.guard else maxPages
+  if low <ᵇ x.boot.taskPages + 1 then x.stack.low - x.boot.guard else maxPages
 
 /-- `count` pages surely fit between `low` and `high`. -/
 def MmState.roomBetween (x : MmState) (low high count : Nat) : Bool :=

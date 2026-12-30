@@ -4,14 +4,14 @@
 -- What the processor does at each line's address.
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
-from Rattle.assembler.specs.Follows use Chip
+from Rattle.assembler.specs.Follows use Chip, range_of
 from Rattle.ids.types use Label
 from Rattle.machine.types use Reg
-from Rattle.o3_bytes.specs.Lines use
+from Rattle.o3_lines.specs.Lines use
     Line, Referent, address_of, branch_to, byte_of, call_to, item, jump_to, pool, pool_byte,
     pool_header, release_from, releases
-from Rattle.o3_bytes.specs.Machine use Machine
-from Rattle.x64.specs.Exec use exec, is_sync, named, push, rax, spanned
+from Rattle.o3_lines.specs.Machine use Machine
+from Rattle.x64.specs.Exec use distance, exec, is_sync, named, pop, push, rax, spanned
 from Rattle.x64.specs.Flags use holds, undefined
 from Rattle.x64.specs.State use Core, State
 from Rattle.x64.types use Cond, Inst, SyncOp
@@ -23,19 +23,21 @@ from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleLemmas.Memory use can_read, update
 from RattleLemmas.Processor use IsWellFormed, at, set_gpr, set_mem
-from native.Bool use eqb
+from RattleLemmas.Words use displace
+from native.Bool use eqb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true
 from std.List use List
 from std.Option use Option, some
-from std.Path use ◌≡◌
+from std.Path use refl, ◌≡◌
 
 -- The instruction makes this one indivisible access.
 abbrev pub Makes : Core → Inst → Access → Type 0
 Makes core (Inst.Sync SyncOp.Load width place register) access =
     let it = Inst.Sync SyncOp.Load width place register in
     access ≡ reads (range (named core it) (spanned it))
--- One that fails need only be a load, so the rights for an update aren't enough for every processor.
+-- One that fails need only be a load, so the rights for an update aren't enough for every
+-- processor.
 Makes core (Inst.Sync SyncOp.CompareSwap width place register) access =
     let it = Inst.Sync SyncOp.CompareSwap width place register in
     (named core it % spanned it ≡ 0)
@@ -67,9 +69,43 @@ leaves _ = false
 abbrev pub lands : Option State → Option State
 lands answer = answer >>= λ after. some (at after.pc (unflagged after.core))
 
+abbrev pub goes_below : (limit address : ℕ) → Core → Option State
+goes_below limit address core = only_if (ltb address limit) (at address core)
+
+-- As `exec`, for an instruction that leaves, where user space ends at `limit`.
+abbrev pub leaving : (limit : ℕ) → Inst → (next : ℕ) → Core → Option State
+leaving limit (Inst.Jmp r) next c = goes_below limit (displace next (distance r)) c
+leaving limit (Inst.Jcc k r) next c = holds k c.flags >>= λ taken.
+    cond taken (goes_below limit (displace next (distance r)) c) (some (at next c))
+leaving limit (Inst.JmpTo r) next c = goes_below limit (c.gpr r.n) c
+leaving limit (Inst.Call z) next c = push c next >>= goes_below limit (displace next z)
+leaving limit (Inst.CallTo r) next c = push c next >>= goes_below limit (c.gpr r.n)
+leaving limit Inst.Ret next c = pop c >>= λ r. goes_below limit r.0 r.1
+leaving _ it next c = exec it next c
+
+-- On x86-64, `leaving` is `exec`.
+pub leaving_is_exec :
+    (it : Inst) (next : ℕ) (core : Core) → leaving (2 ^ 47) it next core ≡ exec it next core
+unfolding exec
+leaving_is_exec (Inst.Jmp _) _ _ = refl
+leaving_is_exec (Inst.Jcc _ _) _ _ = refl
+leaving_is_exec (Inst.JmpTo _) _ _ = refl
+leaving_is_exec (Inst.Call _) _ _ = refl
+leaving_is_exec (Inst.CallTo _) _ _ = refl
+leaving_is_exec Inst.Ret _ _ = refl
+leaving_is_exec (Inst.Op _ _) _ _ = refl
+leaving_is_exec (Inst.LeaRip _ _) _ _ = refl
+leaving_is_exec Inst.Ud2 _ _ = refl
+leaving_is_exec Inst.Vzeroupper _ _ = refl
+leaving_is_exec Inst.Pause _ _ = refl
+leaving_is_exec (Inst.Sync _ _ _ _) _ _ = refl
+leaving_is_exec (Inst.Push _) _ _ = refl
+leaving_is_exec (Inst.Pop _) _ _ = refl
+
 -- An instruction's effect, in which one that leaves forgets the flags.
-abbrev pub effect_of : Inst → (next : ℕ) → Core → Option State
-effect_of it next core = cond (leaves it) (lands (exec it next core)) (exec it next core)
+abbrev pub effect_of : (limit : ℕ) → Inst → (next : ℕ) → Core → Option State
+effect_of limit it next core =
+    cond (leaves it) (lands (leaving limit it next core)) (exec it next core)
 
 mod _ (by_stub : Bool) (target : ℕ) where
   abbrev pub calling : (next : ℕ) → Core → Option State
@@ -110,7 +146,7 @@ mod _ {chip : Chip} (machine : Machine chip) (image : Image) where
   AreLow readable writable =
       (address : ℕ)
       → can_read (permissions image (plain readable writable) address) ≡ true
-      → address < 2 ^ 47
+      → address < machine.limit
 
   -- The code at this address has this effect.
   abbrev pub From : (address : ℕ) (effect : Core → Option State) → Type 0
@@ -130,6 +166,7 @@ mod _ {chip : Chip} (machine : Machine chip) (image : Image) where
     pub steps : (seen : ℕ → ℕ) (access : Access) (after : State)
         → ((address : ℕ) → seen address < 256)
         → Makes (set_mem core seen) it access
+        → ((address : ℕ) → in_range (range_of access) address ≡ true → address < machine.limit)
         → exec it next (under (atomic access) (set_mem core seen)) ≡ some after
         → chip.MayRun image (atomic access) (record ready { bytes = seen })
           × ((stepped : Cpu Registers)
@@ -162,7 +199,8 @@ mod _ {chip : Chip} (machine : Machine chip) (image : Image) where
   mod _ (address label : ℕ → ℕ) (place : Referent → ℕ) where
     abbrev pub ItemBehaves : (here next : ℕ) → Item → Type 0
     ItemBehaves here next (Item.Inst it) =
-        (is_sync it ≡ false → From here (effect_of it next)) × (is_sync it ≡ true → Syncs here it next)
+        (is_sync it ≡ false → From here (effect_of machine.limit it next))
+        × (is_sync it ≡ true → Syncs here it next)
     ItemBehaves here next (Item.Here it) = (label it.id ≡ here) × (next ≡ here)
     ItemBehaves here _ (Item.Jmp to) = From here λ core. some (at (label to.id) core)
     ItemBehaves here next (Item.Jcc condition to) = From here λ core.
@@ -195,12 +233,13 @@ mod _ {chip : Chip} (machine : Machine chip) (image : Image) where
       pub by_table : (i row : ℕ) (target : Reg) (table to : Label)
           → get_elem? lines i ≡ some (item (Item.Inst (Inst.JmpTo target)))
           → get_elem? lines row ≡ some (item (Item.Entry table to))
-          → From (address i) λ core.
-            only_if (eqb (core.gpr target.n) (label to.id)) (at (label to.id) core)
-      pub are_low : (i : ℕ) → (address i < 2 ^ 47) × (label i < 2 ^ 47)
+          → From
+              (address i)
+              λ core. only_if (eqb (core.gpr target.n) (label to.id)) (at (label to.id) core)
+      pub are_low : (i : ℕ) → (address i < machine.limit) × (label i < machine.limit)
       pub are_near : (first second : ℕ) → label first < label second + 2 ^ 31
-      pub places_are_low : (it : Referent) → place it < 2 ^ 47
+      pub places_are_low : (it : Referent) → place it < machine.limit
       pub has_pool : (i : ℕ)
           → i < 8 * length constants
           → HasConstant (place pool + pool_header + i) (pool_byte constants i)
-      pub pool_is_low : place pool + pool_header + 8 * length constants < 2 ^ 47
+      pub pool_is_low : place pool + pool_header + 8 * length constants < machine.limit

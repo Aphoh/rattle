@@ -10,10 +10,11 @@ public import X86User.Linux.Monad
 @[expose] public section
 namespace X86.User.Linux
 
-/-- Too large for the space below `taskSize`. -/
-def tooLarge (size : U64) : Bool := taskSize - pageBytes <ᵇ size.toNat
+/-- Too large for the space below `TASK_SIZE`. -/
+def tooLarge (boot : Boot) (size : U64) : Bool := (boot.taskPages - 1) * pageBytes <ᵇ size.toNat
 
-def State.spacePages (x : State) : Nat := if x.boot.la57 then maxPages else userPages
+/-- One page more than user memory has: a range stops below it. -/
+def State.spacePages (x : State) : Nat := if x.boot.la57 then maxPages else x.boot.taskPages + 1
 
 def State.inSpace (x : State) (p : PageRange) : Bool :=
   p.valid && p.stop <ᵇ x.spacePages
@@ -32,9 +33,12 @@ def State.isPageRange (x : State) (a size : U64) : Bool :=
 /-- The pages start past 47 bits, and five-level paging is on. -/
 def State.isHigh (x : State) (p : PageRange) : Bool := x.boot.la57 && userPages ≤ᵇ p.first
 
-/-- Linux places pages past 47 bits only if they are asked for there. -/
+/-- All pages below `TASK_SIZE` but the first. -/
+def State.anywhere (x : State) : PageRange := ⟨1, x.boot.taskPages - 1⟩
+
+/-- Linux places pages past 47 bits there only if they are asked for, with five-level paging. -/
 def State.roomFor (x : State) (asked : PageRange) : PageRange :=
-  if x.isHigh asked then everywhere else anywhere
+  if x.isHigh asked then everywhere else x.anywhere
 
 /-- The part below the end of user memory. -/
 def State.clip (x : State) (p : PageRange) : PageRange :=

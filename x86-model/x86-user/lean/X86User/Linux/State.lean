@@ -385,6 +385,8 @@ def Vdso.image (v : Vdso) : File := ⟨v.size.toNat, v.byte⟩
 /-- What Linux keeps of its `Host`. -/
 structure Boot extends settings : Settings where
   la57 : Bool
+  /-- The pages below `TASK_SIZE`, where user memory ends without five-level paging. -/
+  taskPages : Nat
   vdsoFile : Option Vdso
   /-- The components that XSAVE stores, or zero if it is off. -/
   xfeatures : U64

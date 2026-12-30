@@ -3,8 +3,9 @@
 
 -- Linux pins and fills any list of ranges. They may be empty, and where they overlap the last wins.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.linux.specs.Executable use is_at_most_sigpipe
+from Rattle.linux.specs.Lemmas.Cpu use Cpu
 from Rattle.linux.specs.Lemmas.Follows.Calls use Never, entering
 from Rattle.linux.specs.Lemmas.Follows.Follows use Guards, Stay, Wp, range_of, stored
 from Rattle.linux.specs.Lemmas.Follows.Group use Mood, calm, dying, is_doomed
@@ -19,6 +20,7 @@ from Rattle.linux.specs.Lemmas.Follows.Transfers.Phases use
     Caller, IsReply, during, filled_is_written, is_copied, task_in
 from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use length_of_numbers, offset_address
 from Rattle.linux.specs.Observe use numbers
+from RattleFunction.Processor use user_end
 from RattleLanguage.Bytes use Range, in_range, range
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
@@ -30,7 +32,6 @@ from X86.State.Translation use AccessKind
 use X86.Std.BitVec
 use X86.Std.List
 from X86User.Abi.Errno use EINTR
-from X86User.Abi.Limits use taskSize
 from X86User.Linux.Choose use choose
 use X86User.Linux.External.Marshal
 from X86User.Linux.External.Marshal use
@@ -51,18 +52,20 @@ from std.Path use refl, sym, ◌∙◌, ◌≡◌
 abbrev pub targets_in : List Marshalled → List OutBuffer
 targets_in = List.filterMap λ (it : Marshalled). it.out
 
-abbrev pub AreLow : List Range → Type 0
-AreLow parts = (address : ℕ) → in_ranges parts address ≡ true → address + 4096 < 2 ^ 47
+-- Every byte of these ranges is a page or more below `user_end`, so it is in user space.
+abbrev pub AreLow : (cpu : Cpu) → List Range → Type 0
+AreLow cpu parts =
+    (address : ℕ) → in_ranges parts address ≡ true → address + 4096 < user_end cpu.limit
 
-pub record IsInside (filled : List Range) (it : Buffer) : Type 0 where
+pub record IsInside (cpu : Cpu) (filled : List Range) (it : Buffer) : Type 0 where
   pub writes : it.kind ≡ AccessKind.write
-  pub starts_low : toNat it.start + 4096 ≤ 2 ^ 47
+  pub starts_low : toNat it.start + 4096 < user_end cpu.limit
   pub within :
       (address : ℕ) → in_range (range_of it) address ≡ true → in_ranges filled address ≡ true
 
-abbrev pub AreInside : (filled : List Range) → List Buffer → Type 0
-AreInside _ [] = Unit {0}
-AreInside filled (first ∷ rest) = IsInside filled first × AreInside filled rest
+abbrev pub AreInside : (cpu : Cpu) (filled : List Range) → List Buffer → Type 0
+AreInside _ _ [] = Unit {0}
+AreInside cpu filled (first ∷ rest) = IsInside cpu filled first × AreInside cpu filled rest
 
 -- What goes in each range.
 abbrev pub cut : List Buffer → List Byte → List (List ℕ)
@@ -84,7 +87,7 @@ takes_no_more zero _ = omega
 
 mod _ (setup : Setup) (caller : Caller setup) where
   guards_part : {it : Buffer} (start : U64) (size : ℕ)
-      → IsInside caller.wants.filled it
+      → IsInside setup.cpu caller.wants.filled it
       → toNat it.start ≤ toNat start
       → toNat start + size ≤ toNat it.start + it.size
       → Guards setup (task_in setup caller entered) (buffer_for AccessKind.write start size)
@@ -94,7 +97,7 @@ mod _ (setup : Setup) (caller : Caller setup) where
           (inside.within address (grind_qf only (above, below, here)))))
 
   guards_whole : {it : Buffer}
-      → IsInside caller.wants.filled it
+      → IsInside setup.cpu caller.wants.filled it
       → Guards setup (task_in setup caller entered) it
   guards_whole inside = (refl,
       λ address here.
@@ -128,7 +131,7 @@ mod _ (setup : Setup) (caller : Caller setup) where
     scatters :
         {Returns : Unit {0} → Stay setup → Type 0} (ranges : List Buffer) (bytes : List Byte)
         (old : ℕ → ℕ)
-        → AreInside caller.wants.filled ranges
+        → AreInside setup.cpu caller.wants.filled ranges
         → Given (scattered ranges bytes old) (Returns tt)
         → Given old (Wp caller.slot Returns Never (scatter bytes ranges))
     unfolding scatter store
@@ -145,8 +148,9 @@ mod _ (setup : Setup) (caller : Caller setup) where
                 (shows_store first.start own seen old shows)))
 
     inside_both : (front back : List Buffer)
-        → AreInside caller.wants.filled (front ++ back)
-        → AreInside caller.wants.filled front × AreInside caller.wants.filled back
+        → AreInside setup.cpu caller.wants.filled (front ++ back)
+        → AreInside setup.cpu caller.wants.filled front
+          × AreInside setup.cpu caller.wants.filled back
     inside_both [] _ inside = (tt, inside)
     inside_both (_ ∷ front) back inside =
         let later = inside_both front back inside.1 in ((inside.0, later.0), later.1)
@@ -154,7 +158,8 @@ mod _ (setup : Setup) (caller : Caller setup) where
     scatters_all :
         (Returns : Unit {0} → Stay setup → Type 0) (targets : List OutBuffer)
         (written : List (List Byte)) (old : ℕ → ℕ)
-        → AreInside caller.wants.filled (List.flatMap (λ (it : OutBuffer). it.ranges) targets)
+        → AreInside setup.cpu caller.wants.filled
+            (List.flatMap (λ (it : OutBuffer). it.ranges) targets)
         → Given (all_scattered (List.zip targets written) old) (Returns tt)
         → Given old (
             Wp caller.slot Returns Never (
@@ -179,7 +184,7 @@ mod _ (setup : Setup) (caller : Caller setup) where
       (otherwise : M SyscallReply) (mood : Mood) (is_drained : Bool) (old wanted : ℕ → ℕ)
       → (is_doomed mood ≡ true) ⊎ (mood ≡ calm)
       → is_at_most_sigpipe given.signal ≡ true
-      → AreInside caller.wants.filled (Marshal.outputs args)
+      → AreInside setup.cpu caller.wants.filled (Marshal.outputs args)
       → all_scattered (List.zip (targets_in args) given.outputs) old ≡ wanted
       → ((last : Stay setup)
           → last.local.mood ≡ mood
@@ -205,7 +210,7 @@ mod _ (setup : Setup) (caller : Caller setup) where
       (is_drained : Bool) (old wanted : ℕ → ℕ)
       → (is_doomed mood ≡ true) ⊎ (mood ≡ calm)
       → is_at_most_sigpipe given.signal ≡ true
-      → AreInside caller.wants.filled (Marshal.outputs args)
+      → AreInside setup.cpu caller.wants.filled (Marshal.outputs args)
       → all_scattered (List.zip (targets_in args) given.outputs) old ≡ wanted
       → Wp caller.slot (IsReply setup caller) Never (unmarshal args otherwise (some given)) (
           during setup caller
@@ -223,9 +228,9 @@ mod _ (setup : Setup) (caller : Caller setup) where
       (is_drained : Bool) (seen : Patch)
       → Holds (during setup caller abandoned dying is_drained seen)
 
-  mod _ (is_low : AreLow caller.wants.filled) where
+  mod _ (is_low : AreLow setup.cpu caller.wants.filled) where
     stores_junk : (Returns : Unit {0} → Stay setup → Type 0) (it : Buffer)
-        → IsInside caller.wants.filled it
+        → IsInside setup.cpu caller.wants.filled it
         → OnceKilled (Returns tt)
         → (left : ℕ) → left ≤ it.size
         → OnceKilled (Wp caller.slot Returns Never (storeEach (anyBits 8) it.start left))
@@ -243,7 +248,7 @@ mod _ (setup : Setup) (caller : Caller setup) where
                 stores_junk Returns it inside next left (omega is_short) false _)))
 
     spoils : (Returns : Unit {0} → Stay setup → Type 0) (ranges : List Buffer)
-        → AreInside caller.wants.filled ranges
+        → AreInside setup.cpu caller.wants.filled ranges
         → OnceKilled (Returns tt)
         → OnceKilled (Wp caller.slot Returns Never (havocAll ranges))
     unfolding forM havoc
@@ -254,7 +259,7 @@ mod _ (setup : Setup) (caller : Caller setup) where
 
     pub is_killed_then :
         {Returns : SyscallReply → Stay setup → Type 0} (args : List Marshalled) (is_drained : Bool)
-        → AreInside caller.wants.filled (Marshal.outputs args)
+        → AreInside setup.cpu caller.wants.filled (Marshal.outputs args)
         → let given : SyscallReply = record {
           result = negErrno EINTR;
           outputs = [];
@@ -280,7 +285,7 @@ mod _ (setup : Setup) (caller : Caller setup) where
                   λ _. wp_pure (next _ refl (refl, (refl, inl refl)))))))
 
     pub is_killed : (args : List Marshalled) (is_drained : Bool)
-        → AreInside caller.wants.filled (Marshal.outputs args)
+        → AreInside setup.cpu caller.wants.filled (Marshal.outputs args)
         → Wp caller.slot
             (IsReply setup caller)
             Never
@@ -291,12 +296,12 @@ mod _ (setup : Setup) (caller : Caller setup) where
   -- ## Before the request
 
   pins_each : (Returns : Unit {0} → Stay setup → Type 0) (old : ℕ → ℕ) (ranges pins : List Buffer)
-      → AreInside caller.wants.filled ranges
+      → AreInside setup.cpu caller.wants.filled ranges
       → ((more : List Buffer) → Returns tt (gathered setup caller old more))
       → Wp caller.slot Returns Never
           (forM (λ it. void (pinData it)) ranges)
           (gathered setup caller old pins)
-  unfolding void forM pinData taskSize
+  unfolding void forM pinData
   pins_each _ _ [] pins _ next = wp_pure (next pins)
   pins_each Returns old (first ∷ rest) pins inside next = wp_bind _ _ (
       wp_bind _ _ (
@@ -304,20 +309,20 @@ mod _ (setup : Setup) (caller : Caller setup) where
           wp_request (KernelReq.pinLoose first) (guards_whole inside.0,
             λ _ sees _ _. (_, unchanged {stay = gathered setup caller old (first ∷ pins)} sees,
               wp_bind _ _ (
-                wp_user_start first (omega only (inside.0).starts_low) (
+                wp_user_start first (inside.0).starts_low (
                   wp_pure (wp_pure (pins_each Returns old rest (first ∷ pins) inside.1 next)))))))))
 
   pub pins_all :
       {Returns : Unit {0} → Stay setup → Type 0} (args : List Marshalled) (old : ℕ → ℕ)
       (pins : List Buffer)
-      → AreInside caller.wants.filled (Marshal.outputs args)
+      → AreInside setup.cpu caller.wants.filled (Marshal.outputs args)
       → ((more : List Buffer) → Returns tt (gathered setup caller old more))
       → Wp caller.slot Returns Never (pinOutputs args) (gathered setup caller old pins)
   unfolding pinOutputs
   pins_all {Returns} args old = pins_each Returns old (Marshal.outputs args)
 
   pub are_intact : {now : Scene setup} (ranges : List Buffer)
-      → AreInside caller.wants.filled ranges
+      → AreInside setup.cpu caller.wants.filled ranges
       → Sees caller.slot (entering setup caller.id (task_in setup caller entered)).local now
       → List.flatMap (MmState-freedUnder now.kernel.mm) ranges ≡ []
   are_intact [] _ _ = refl

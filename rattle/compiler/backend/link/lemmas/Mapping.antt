@@ -4,31 +4,42 @@
 -- Linux maps the segments that our headers describe.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
 from Rattle.link.specs.Internal.Bytes use HasAt
 from Rattle.link.specs.Internal.Elf use
-    Bounds, CanWrite, MapsBody, Sections, bounds_of, headers_with, rights_in
+    Bounds, CanWrite, MapsBody, MapsBodyAt, Sections, bounds_of, headers_with, rights_in
 from Rattle.link.specs.Internal.Sections use
     in_pages, load_align, locals_end, padded_total, size_in, start_of
 from Rattle.link.specs.Lemmas.Alignment use aligned_for_less, is_pages
-from Rattle.link.specs.Link use IsAlignment
 from Rattle.link.specs.Lemmas.Parsing use
     AreInOrder, File-get-at, flag_bits, has_alignment, has_no_skew, loaded_segments, parse-headers,
     parsed
 from Rattle.link.specs.Lemmas.Sections use start_of-first
+from Rattle.link.specs.Link use IsAlignment
 from Rattle.link.specs.Loading use
-    FitsIn, HasByte, HasBytes, IsStaticPie, WhenLoaded, file_of, writable
+    FitsIn, HasByte, HasBytes, IsStartImage, IsStaticPie, WhenLoaded, WhenLoadedBy, file_of,
+    writable
+from Rattle.link.specs.Placement use user_end
 from Rattle.link.specs.Types.SectionSizes use Sizes
 from Rattle.link.types use
     Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals, section-Section as Section
 from RattleLemmas.Lists use get_or_zero
 from RattleLemmas.Quantifiers use All
+use X86.Base.Bits
 from X86.Init use Option, none, some, ◌∈◌
+use X86.Std.BitVec
+use X86User.Abi.Elf
 from X86User.Abi.Elf use
     Elf, Image, Image-entry, Image-start, Segment-byte, Segment-contains, Segment-pageEnd,
     Segment-pageStart
+from X86User.Abi.Limits use taskSize
 from X86User.Linux.Execve.Loaded use
-    EntryRegs, Launch, Launch-InterpreterFor, ProcessImage, ProcessImage-MappedAs,
-    ProcessImage-Valid, ProcessImage-machine, ProcessImage-state, State-pageIn, WellFormed
+    EntryRegs, Launch, Launch-InterpreterFor, Launch-stackPages, ProcessImage,
+    ProcessImage-MappedAs, ProcessImage-Valid, ProcessImage-machine, ProcessImage-state,
+    State-pageIn, WellFormed
+use X86User.Linux.Execve.Stack
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Settings
 from X86User.Linux.State use Boot, spaces
 from native.List use get_or-eq_default, length
 from native.Nat use add-zero, mod-eq_of_lt
@@ -36,10 +47,6 @@ from std.Bool use false, true, ◌&&◌
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use refl, ◌≡◌
-use X86.Base.Bits
-use X86.Std.BitVec
-use X86User.Abi.Elf
-use X86User.Linux.Mm.PageRange
 
 no_interpreter : (launch : Launch) (elf : Elf) (image : Option Image)
     → Launch-InterpreterFor launch elf image
@@ -49,12 +56,42 @@ no_interpreter launch elf none _ _ = refl
 no_interpreter launch elf (some image) named static = absurd (cc (rw static at named.0))
 
 mapped_in_user_space :
-    (boot : Boot) (launch : Launch) (process : ProcessImage) (file : Elf.File) (address : ℕ)
-    → ProcessImage-Valid process boot file launch
+    {limit : ℕ} (boot : Boot) (launch : Launch) (process : ProcessImage) (file : Elf.File)
+    (address : ℕ)
+    → IsStartImage limit process boot file launch
     → ProcessImage-MappedAs process address true false
-    → address + 4096 < 2 ^ 47
+    → address + 4096 < user_end limit
 mapped_in_user_space _ _ _ _ address valid (_, page) =
     omega only (valid.low (address / 4096) (rw page))
+
+-- A process of the x86 model has all of it, at 47 bits.
+pub of_valid : (process : ProcessImage) (boot : Boot) (file : Elf.File) (launch : Launch)
+    → ProcessImage-Valid process boot file launch
+    → IsStartImage (2 ^ 47) process boot file launch
+unfolding Launch-stackPages Settings.valid Settings.stackRoom taskSize BitVec.toNat BitVec.ofNat
+    Stack.Layout-randomAndPlatform
+of_valid process _ _ _ valid = record {
+  started = valid.started;
+  segments = λ g a listed inside.
+      let (frame, page, contents, below) = valid.segments g a listed inside in
+      (frame, page, λ _. contents, below);
+  low = λ p found. omega only (valid.low p found);
+  stackRoomFits = grind_qf only (valid.settings, valid.stackHigh);
+  processorName = Stack.platformName;
+  argBlock = valid.argBlock;
+}
+
+-- What holds of the processes that meet `IsStartImage` holds of those that are sure to meet it.
+pub when_loaded_by :
+    {IsImage : ProcessImage → Boot → Elf.File → Launch → Type 0} {limit : ℕ} {bytes : Bytes}
+    {P : ProcessImage → Type 0}
+    → ((process : ProcessImage) (boot : Boot) (file : Elf.File) (launch : Launch)
+        → IsImage process boot file launch
+        → IsStartImage limit process boot file launch)
+    → WhenLoadedBy (IsStartImage limit) bytes P
+    → WhenLoadedBy IsImage bytes P
+when_loaded_by reads loads boot launch process is_image formed =
+    loads boot launch process (reads process boot _ launch is_image) formed
 
 mapped_above_null :
     (boot : Boot) (launch : Launch) (process : ProcessImage) (address : ℕ) (s : Elf.Segment)
@@ -87,12 +124,14 @@ bounds_are_in_order : (sizes : Sizes) → AreInOrder (bounds_of sizes)
 bounds_are_in_order sizes =
     let is_alignment = load_align-is_alignment sizes in
     record {
-  are_pages = omega only sizes.gaps.fits;
-  increase = omega;
-  fits = grind_qf only (sizes.fits, sizes.gaps.fits, sizes.gaps_fit);
-  aligns = (is_alignment, is_pages (load_align sizes) is_alignment (omega only sizes.gaps.fits));
-  pages = (sizes.gaps.fits.0, is_pages sizes.gaps.page sizes.gaps.fits.0 sizes.gaps.fits.1.0, omega);
-}
+      are_pages = omega only sizes.gaps.fits;
+      increase = omega;
+      fits = grind_qf only (sizes.fits, sizes.gaps.fits, sizes.gaps_fit);
+      aligns =
+          (is_alignment, is_pages (load_align sizes) is_alignment (omega only sizes.gaps.fits));
+      pages = (sizes.gaps.fits.0, is_pages sizes.gaps.page sizes.gaps.fits.0 sizes.gaps.fits.1.0,
+          omega);
+    }
 
 -- The segment maps the whole section, and any part of it that isn't in the file lies past the body.
 record Covers (sizes : Sizes) (section : Section) (s : Elf.Segment) : Type 0 where
@@ -210,8 +249,8 @@ mod _ {bytes body : List ℕ} {sizes : Sizes} {entry : ℕ} (sections : Sections
       get_or-eq_default body 0 {n = i})
 
   mod _ (is_bytes : All (λ byte. byte < 256) body) {boot : Boot} {launch : Launch}
-      {process : ProcessImage}
-      (valid : ProcessImage-Valid process boot (file_of bytes) launch) where
+      {process : ProcessImage} {limit : ℕ}
+      (valid : IsStartImage limit process boot (file_of bytes) launch) where
     is_ours : process.program.elf ≡ ours
     is_ours = cc only (parses, valid.parsed.1)
 
@@ -237,6 +276,7 @@ mod _ {bytes body : List ℕ} {sizes : Sizes} {entry : ℕ} (sections : Sections
           is_byte = rw (valid.parsed.0, segment_byte covers i in_segment below, BitVec.toNat_ofNat,
               mod-eq_of_lt is_small);
           has_rights = covers.rights;
+          is_not_machine = omega only covers.contains.0;
         }
 
     is_mapped : {address byte : ℕ}
@@ -307,10 +347,11 @@ mod _ {bytes body : List ℕ} {sizes : Sizes} {entry : ℕ} (sections : Sections
             (rw is_ours) in
         rw (is_static, is_ours) at valid.regs
 
-  pub headers_map_body :
-      All (λ byte. byte < 256) body → WhenLoaded bytes (MapsBody sizes entry body)
+  pub headers_map_body_at : {limit : ℕ}
+      → All (λ byte. byte < 256) body
+      → WhenLoadedBy (IsStartImage limit) bytes (MapsBodyAt limit sizes entry body)
   unfolding segment_for
-  headers_map_body is_bytes boot launch process valid well_formed =
+  headers_map_body_at is_bytes boot launch process valid well_formed =
       let last = locals_end sizes - 4097 in
       let has_last = is_mapped is_bytes valid (maps_byte is_bytes valid Data last omega omega) in
       record {
@@ -323,3 +364,7 @@ mod _ {bytes body : List ℕ} {sizes : Sizes} {entry : ℕ} (sections : Sections
         has_part = maps_part is_bytes valid;
         starts = starts_at_entry is_bytes valid;
       }
+
+  pub headers_map_body :
+      All (λ byte. byte < 256) body → WhenLoaded bytes (MapsBody sizes entry body)
+  headers_map_body is_bytes = when_loaded_by of_valid (headers_map_body_at is_bytes)

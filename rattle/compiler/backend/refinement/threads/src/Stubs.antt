@@ -5,7 +5,7 @@
 --
 -- A stub runs by itself between its requests to the kernel, so these need no reasoning about threads.
 
-from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from RattleBehavior.Behavior use exited, overflowed, panicked
 from RattleDenotation.Intrinsics use null
@@ -16,8 +16,8 @@ from RattleFunction.Agreement use Encodes, IsPublic, is_private
 from RattleFunction.Cache use Updates
 from RattleFunction.Operations use IsRoutine, IsShared
 from RattleFunction.Processor use
-    Cpu, Encoding, Processor, Rights, Routine, Setting, atomic, function, in_cache, overflow, panic,
-    plain, updates, writes
+    Cpu, Encoding, ProcessorAt, Rights, Routine, Setting, atomic, function, in_cache, overflow,
+    panic, plain, updates, user_end, writes
 from RattleFunction.Simulation use HoldsTables, the_cache
 from RattleInstances.Behavior use MayReach
 from RattleIntegers.Integer use negsuc, pos, ℤ
@@ -92,7 +92,7 @@ abbrev pub AllShared : Memory → List Buffer → Type 0
 AllShared memory buffers =
     (i : ℕ) (it : Buffer) → get_elem? buffers i ≡ some it → IsShared memory it.start
 
-mod _ {processor : Processor} (build : Build processor) where
+mod _ {limit : ℕ} {processor : ProcessorAt limit} (build : Build processor) where
   abbrev pub Condition : Type 1
   Condition = Cpu processor.Registers → Type 0
 
@@ -140,6 +140,13 @@ mod _ {processor : Processor} (build : Build processor) where
       → build.host.kernel.Resumes before.registers result after.registers
       → ((address : ℕ) → scratch address ≡ true → after.bytes address ≡ before.bytes address)
       → Then after
+
+  -- The condition holds whatever other threads do to the memory that isn't scratch.
+  abbrev pub WhateverElse : (scratch : ℕ → Bool) → Condition → Condition
+  WhateverElse scratch Then before =
+      (bytes : ℕ → ℕ)
+      → ((address : ℕ) → scratch address ≡ true → bytes address ≡ before.bytes address)
+      → Then (record before { bytes = bytes })
 
   -- A thread with no stack gets to its end.
   pub data Leaves : processor.Registers → Type 0 where
@@ -287,8 +294,9 @@ mod _ {processor : Processor} (build : Build processor) where
           first
 
 -- One call of a routine.
-mod _ {processor : Processor} (build : Build processor) (region : Region) (known : Knowledge build)
-    (routine : Routine) (arguments : List Value) (start : Cpu processor.Registers) where
+mod _ {limit : ℕ} {processor : ProcessorAt limit} (build : Build processor) (region : Region)
+    (known : Knowledge build) (routine : Routine) (arguments : List Value)
+    (start : Cpu processor.Registers) where
   abbrev pub scratch_of : (address : ℕ) → Bool
   scratch_of =
       stack_below build region
@@ -320,7 +328,7 @@ mod _ {processor : Processor} (build : Build processor) (region : Region) (known
       ((error : ℕ) → OnResult build scratch_of (negsuc error) IfRefused cpu)
       × ((address : ℕ) (block : BlockId)
           → 4096 ≤ address
-          → address < 2 ^ 47
+          → address < user_end limit
           → ReturnsOn (pos address) (ptr (pointer_into block address)) cpu)
 
   -- The same, once it has given advice about the pages that it got.
@@ -330,14 +338,22 @@ mod _ {processor : Processor} (build : Build processor) (region : Region) (known
       × ((address : ℕ) (block : BlockId)
           → address % 4096 ≡ 0
           → 4096 ≤ address
-          → address < 2 ^ 47
+          → address < user_end limit
           → OnResult build scratch_of (pos address)
               (RequestsOnly (advises (range address size)) (ptr (pointer_into block address))) cpu)
+
+  -- For a size that it never asks Linux for, it makes room and returns, as after a refusal.
+  abbrev pub GivesUpUnasked : (size : ℕ) → Value → Type 0
+  GivesUpUnasked size value =
+      (2 ^ 47 - 8192 < size)
+      × RunsWithin build scratch_of (λ _. false) (WhateverElse build scratch_of (MakesRoom value))
+          start
 
   abbrev pub DoesMap : (size : ℕ) → Type 0
   DoesMap size =
       Requests build scratch_of (maps (max 1 size)) (ReturnsPages (MakesRoom (ptr null))) start
       ⊎ Requests build scratch_of (maps (max 1 size)) (AdvisesOnPages (max 1 size)) start
+      ⊎ GivesUpUnasked size (ptr null)
 
   abbrev pub JustReturns : Value → Type 0
   JustReturns value =
@@ -357,11 +373,14 @@ mod _ {processor : Processor} (build : Build processor) (region : Region) (known
             (result : ℤ) → OnResult build scratch_of result (RequestsOnly (unmaps part) unit) cpu)
           start
 
-  -- Linux rejects an empty range, so the routine just returns.
+  -- Linux rejects an empty range, so the routine just returns. MIR unmaps only pages that it has,
+  -- so the address is one of user space.
   abbrev pub DoesUnmap : Pointer → (size : ℕ) → Type 0
   DoesUnmap _ zero = JustReturns unit
   DoesUnmap pointer size =
-      pointer.address % 4096 ≡ 0 → DiscardsAndUnmaps (range pointer.address size)
+      pointer.address % 4096 ≡ 0
+      → pointer.address < user_end limit
+      → DiscardsAndUnmaps (range pointer.address size)
 
   -- It asks Linux only to grow pages, and only where they can't grow past 2^47.
   abbrev pub DoesRemap : Pointer → (size new_size : ℕ) → Type 0
@@ -476,6 +495,7 @@ mod _ {processor : Processor} (build : Build processor) (region : Region) (known
       ⊎ Takes build scratch_of 0
           (Takes build scratch_of 1 (MapsRegion invocation asked) (Reuses invocation))
           (Reuses invocation) start
+      ⊎ GivesUpUnasked (build.region_size asked) (bool false)
 
   abbrev pub DoesNamed : (name : String) (operands : List Value) → Type 0
   DoesNamed name operands =
@@ -496,7 +516,8 @@ mod _ {processor : Processor} (build : Build processor) (region : Region) (known
       DoesNamed name operands ⊎ ¬ MayReach (source_in build) (Builtin.system_call name operands)
   Does _ = ⊥
 
-pub record Stubs {processor : Processor} (build : Build processor) : Type 0 where
+pub record Stubs {limit : ℕ} {processor : ProcessorAt limit} (build : Build processor)
+    : Type 0 where
   -- A request to the kernel isn't an ordinary instruction.
   pub are_not_run : (rights : Rights) (cpu : Cpu processor.Registers)
       → processor.MayRun build.host.image rights cpu
