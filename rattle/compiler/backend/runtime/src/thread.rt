@@ -7,12 +7,13 @@
 //! stack's limit, and then has the stack and the thread locals. The main thread uses Linux's stack,
 //! with the same reserve, and the executable's own copy of the thread locals.
 
-ghost { from Rattle.assembler.specs.Assembler use Appends, Meets };
+ghost { from Rattle.assembler.specs.Assembler use Appends, MeetsFor, enters };
 ghost { from Rattle.assembler.specs.Labels use SettlesWithin };
 ghost { from Rattle.runtime.specs.Launch use RecordsSettings, RunsProgram, StartCode };
 ghost { use Rattle.runtime.specs.Routines as spec };
 
 use crate::linux::{self, SYS_CLONE, SYS_EXIT, SYS_EXIT_GROUP, SYS_MUNMAP, SYS_RT_SIGACTION};
+use crate::processor::reuses_regions;
 use crate::{Fills, at, inputs, launch, pages, slots, vdso};
 use assembler::AluOp::{Add, And, Cmp, Sub};
 use assembler::Instruction::{Alu, CallIndirect, Cmov, DivWord, Lea, Mov, MovAbs, Ret, Store};
@@ -47,6 +48,7 @@ pub const SETTINGS_BYTES: i32 = 112;
 
 /// The process's first instructions. They end it as an overflow if its stack is too small.
 pub fn start(
+    isa: Isa,
     has_clock: bool,
     main: Symbol,
     stack: u64,
@@ -56,12 +58,14 @@ pub fn start(
 ) -> Code
     requires few { spec.AreFew fills.now.ids fills.now.holes }
     ensures {
-        Meets result (
-          StartCode has_clock main stack tables reserve
-            (spec.FillsTables fills.now.ids fills.now.holes))
+        MeetsFor isa result (
+          enters isa (
+            StartCode has_clock main stack tables reserve
+              (spec.FillsTables fills.now.ids fills.now.holes)))
     }
 {
-    let mut asm = Assembler::new(Isa::X64);
+    let mut asm = Assembler::new(isa);
+    asm.enter();
     asm.emit(Mov(Rbx, Reg(Rsp)));
     launch::find_top(&mut asm);
     inputs::record_bounds(&mut asm);
@@ -72,6 +76,7 @@ pub fn start(
 /// The same once libc's frames are on the stack, and C's `main` has put in `rbx` the stack pointer
 /// that Linux gave. `rdx` still has `main`'s third argument, the environment.
 pub fn start_hosted(
+    isa: Isa,
     has_clock: bool,
     main: Symbol,
     stack: u64,
@@ -81,7 +86,8 @@ pub fn start_hosted(
 ) -> Code
     requires few { spec.AreFew fills.now.ids fills.now.holes }
 {
-    let mut asm = Assembler::new(Isa::X64);
+    let mut asm = Assembler::new(isa);
+    asm.enter();
     asm.emit(Alu(And, Rsp, Imm(-16)));
     asm.emit(Mov(R13, Reg(Rdx)));
     launch::find_top(&mut asm);
@@ -212,10 +218,10 @@ fn fill_in_pointer(asm: &mut Assembler)
 /// `fn(entry: fn(*mut u8), argument: *mut u8, size: u64) -> bool`, which is false if Linux refuses.
 /// `size` is the stack's, in bytes, and 0 means the default. The entry can't be a stand-in for a
 /// descriptor that isn't built yet.
-pub fn spawn(reserve: i32) -> Code
-    ensures { Meets result (spec.SpawnCode reserve) }
+pub fn spawn(isa: Isa, reserve: i32) -> Code
+    ensures { MeetsFor isa result (spec.SpawnCode reserve) }
 {
-    let mut asm = Assembler::new(Isa::X64);
+    let mut asm = Assembler::new(isa);
     let child = asm.new_label();
     let to_child = child.label();
     let clone_failed = asm.new_label();
@@ -265,10 +271,22 @@ pub fn spawn(reserve: i32) -> Code
     asm.finish_short()
 }
 
-/// Puts in `rax` a region whose size is in `rsi`, or an error. It may come from a slot if the
-/// stack's size in `rdx` is the default, in `r9`.
+/// Puts in `rax` a region whose size is in `rsi`, or an error.
 fn find_region(asm: &mut Assembler)
     ensures appends { Appends asm.old asm.new spec.FindsRegion }
+    ensures settles { SettlesWithin asm.old asm.new 2048 }
+{
+    if reuses_regions(asm.isa()) {
+        find_used_region(asm);
+    } else {
+        pages::map_stack(asm);
+    }
+}
+
+/// The region comes from a slot if one has it, and the stack's size in `rdx` is the default, in
+/// `r9`.
+fn find_used_region(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.FindsUsedRegion }
     ensures settles { SettlesWithin asm.old asm.new 2048 }
 {
     let fresh = asm.new_label();
@@ -315,6 +333,21 @@ fn run_child(asm: &mut Assembler, reserve: i32)
 /// handler, so Linux doesn't use the stack either. Handlers would have to be blocked first.
 fn end_child(asm: &mut Assembler, reserve: i32)
     ensures appends { Appends asm.old asm.new (spec.EndsChild reserve) }
+    ensures settles { SettlesWithin asm.old asm.new 5120 }
+{
+    if reuses_regions(asm.isa()) {
+        leave_region(asm, reserve);
+    } else {
+        asm.emit(Mov(Rsi, Reg(Rsp)));
+        unmap(asm, Rbx);
+        asm.emit(Mov(Rdi, Imm(0)));
+        linux::call(asm, SYS_EXIT);
+    }
+}
+
+/// Leaves the region in a slot, if one is empty and the region has the default size.
+fn leave_region(asm: &mut Assembler, reserve: i32)
+    ensures appends { Appends asm.old asm.new (spec.LeavesRegion reserve) }
     ensures settles { SettlesWithin asm.old asm.new 5120 }
 {
     let not_left = asm.new_label();
