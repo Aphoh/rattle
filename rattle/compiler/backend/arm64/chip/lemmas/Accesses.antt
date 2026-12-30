@@ -1,0 +1,558 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The one access that `LoadAcquire` or `Locked` makes: its instruction, what the model does, the
+-- word that it leaves, and what the chip needs for it.
+
+use AArch64.Eval.{
+  MemWidth-regWidth, casExpected, checkRegSPAligned, execAtomicRmw, execCas, execInstPure,
+  execLdarStlr, untag,
+}
+use AArch64.Memory.{Mem-canRead, Mem-canWrite, Mem-readSized, Mem-writeSized, vmMetaUnit}
+use AArch64.Ops.{
+  AtomicOp, LDADD, MemWidth-bytes, MemWidth-isAligned, SWP, atomicResult, evalAtomicOp,
+}
+use AArch64.State.{Running, advancePC, readReg64, setMem, writeReg64, writeRegs, writeSp}
+use AArch64.Syntax.{Instr, atomicRmw, cas, gpr, ldarStlr}
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_chip.specs.Chip use advance, index, put
+from Rattle.a64_chip.specs.Lemmas.Access use
+    fits_width, from_nat, is_whole, load_fits, load_small, lowers, same_size, short, width_of
+from Rattle.a64_chip.specs.Lemmas.Line use isn't_zero, small, untagged
+from Rattle.a64_chip.specs.Lemmas.Memory use leaves_bytes, may_read, may_write, reads_word, size_of
+from Rattle.a64_chip.specs.Lemmas.Steps use Model, same_bytes, with
+from Rattle.a64_chip.specs.Processor use
+    Fits, HasImage, Registers, grants_read, grants_write, lift, lower
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc
+from Rattle.assembler.specs.Machine use bit_count, byte_count, load, stored
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, reads, updates, writes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{eqBits, ◌==◌}
+use X86.Std.BitVec
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, []
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The instructions
+
+abbrev pub Acquires : Width → (target : ℕ) → Instr
+Acquires w target = ldarStlr (size_of w) true (gpr (index 17)) (gpr (index target))
+
+-- `LDADD` or `SWP`, as an acquire and a release.
+abbrev pub Updates : AtomicOp → Width → (register : ℕ) → Instr
+Updates op w register =
+    atomicRmw op (size_of w) true true (gpr (index register)) (gpr (index 17))
+      (gpr (index register))
+
+abbrev pub Exchanges : Width → (new : ℕ) → Instr
+Exchanges w new = cas (size_of w) true true (gpr (index 0)) (gpr (index 17)) (gpr (index new))
+
+-- What a compare-exchange compares with.
+abbrev pub expected : Width → Bits 64 → Bits 64
+expected w = casExpected {OsExt = Unit {0}} {VmExt = Unit {0}} (size_of w)
+
+-- A store that is a release.
+abbrev pub Releases : Width → (from : ℕ) → Instr
+Releases w from = ldarStlr (size_of w) false (gpr (index 17)) (gpr (index from))
+
+same_width : (w : Width) → MemWidth-regWidth (size_of w) ≡ width_of w
+unfolding MemWidth-regWidth
+same_width Bits8 = refl
+same_width Bits16 = refl
+same_width Bits32 = refl
+same_width Bits64 = refl
+
+is_aligned : (w : Width) (ea : Bits 64)
+    → Bits.toNat ea % byte_count w ≡ 0
+    → MemWidth-isAligned (size_of w) ea ≡ true
+unfolding MemWidth-isAligned BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+is_aligned Bits8 ea aligned = refl
+is_aligned Bits16 ea aligned = grind (bit_and-two-pow-sub-one 1 (Bits.toNat ea), aligned)
+is_aligned Bits32 ea aligned = grind (bit_and-two-pow-sub-one 2 (Bits.toNat ea), aligned)
+is_aligned Bits64 ea aligned = grind (bit_and-two-pow-sub-one 3 (Bits.toNat ea), aligned)
+
+pub in_width : (w : Width) (n : ℕ) → n < 256 ^ byte_count w → n % 256 ^ byte_count w ≡ n
+in_width Bits8 n small = omega small
+in_width Bits16 n small = omega small
+in_width Bits32 n small = omega small
+in_width Bits64 n small = omega small
+
+pub same_power : (w : Width) (n : ℕ) → n % 2 ^ bit_count w ≡ n % 256 ^ byte_count w
+same_power Bits8 n = refl
+same_power Bits16 n = refl
+same_power Bits32 n = refl
+same_power Bits64 n = refl
+
+-- ### What the model does
+
+mod _ (w : Width) (q : Registers) (s : Model) (old : Bits 64)
+    (small : Bits.toNat old < 256 ^ byte_count w)
+    (no_tag : untag (q.regs (index 17)) ≡ q.regs (index 17))
+    (aligned : MemWidth-isAligned (size_of w) (q.regs (index 17)) ≡ true)
+    (can_read : Mem-canRead s.mem (q.regs (index 17)) (byte_count w) ≡ true)
+    (is_old : Mem-readSized s.mem (size_of w) false (q.regs (index 17)) ≡ old) where
+  acquires_step : (target : ℕ)
+      → target < 31
+      → execInstPure (Acquires w target) (with q s) ≡ with (put target old q) s
+  unfolding execInstPure execLdarStlr advancePC readReg64 writeReg64 writeRegs writeSp
+      checkRegSPAligned
+  acquires_step target low =
+      rw (isn't_zero 17 omega, no_tag, aligned, same_size w, can_read, same_width w, is_old,
+          fits_width w old small (with q s) (gpr (index target)), isn't_zero target low)
+        refl
+
+  mod _ (can_write : Mem-canWrite s.mem (q.regs (index 17)) (byte_count w) ≡ true) where
+    updates_step : (op : AtomicOp) (r : ℕ)
+        → r < 31
+        → execInstPure (Updates op w r) (with q s)
+          ≡ with (put r old q) (
+              setMem s (
+                Mem-writeSized s.mem
+                  (size_of w)
+                  (q.regs (index 17))
+                  (evalAtomicOp op (size_of w) old (q.regs (index r)))))
+    unfolding execInstPure execAtomicRmw advancePC setMem readReg64 writeReg64 writeRegs writeSp
+        checkRegSPAligned
+    updates_step op r low =
+        let left =
+          Mem-writeSized s.mem (size_of w) (q.regs (index 17))
+            (evalAtomicOp op (size_of w) old (q.regs (index r))) in
+        rw (isn't_zero 17 omega, no_tag, aligned, same_size w, can_read, can_write, same_width w,
+            is_old, isn't_zero r low,
+            fits_width w old small (setMem (with q s) left) (gpr (index r)), isn't_zero r low)
+          refl
+
+    exchanges_step : (r : ℕ) (same : Bool)
+        → r < 31
+        → (old == expected w (q.regs (index 0))) ≡ same
+        → execInstPure (Exchanges w r) (with q s)
+          ≡ with (put 0 old q) (
+              cond same
+                (setMem s (Mem-writeSized s.mem (size_of w) (q.regs (index 17)) (q.regs (index r))))
+                s)
+    unfolding execInstPure execCas advancePC setMem readReg64 writeReg64 writeRegs writeSp
+        checkRegSPAligned
+    exchanges_step r true low is =
+        let left = Mem-writeSized s.mem (size_of w) (q.regs (index 17)) (q.regs (index r)) in
+        rw (isn't_zero 17 omega, no_tag, aligned, same_size w, can_read, can_write, same_width w,
+            is_old, isn't_zero 0 omega, is, isn't_zero r low,
+            fits_width w old small (setMem (with q s) left) (gpr (index 0)), isn't_zero 0 omega)
+          refl
+    exchanges_step r false low is =
+        rw (isn't_zero 17 omega, no_tag, aligned, same_size w, can_read, can_write, same_width w,
+            is_old, isn't_zero 0 omega, is, fits_width w old small (with q s) (gpr (index 0)),
+            isn't_zero 0 omega)
+          refl
+
+releases_step : (w : Width) (q : Registers) (s : Model) (from : ℕ)
+    → from < 31
+    → untag (q.regs (index 17)) ≡ q.regs (index 17)
+    → MemWidth-isAligned (size_of w) (q.regs (index 17)) ≡ true
+    → Mem-canWrite s.mem (q.regs (index 17)) (byte_count w) ≡ true
+    → execInstPure (Releases w from) (with q s)
+      ≡ with
+          (record q { pc = advance q.pc })
+          (setMem s (Mem-writeSized s.mem (size_of w) (q.regs (index 17)) (q.regs (index from))))
+unfolding execInstPure execLdarStlr advancePC setMem readReg64 checkRegSPAligned
+releases_step w q s from low no_tag aligned can_write =
+    rw (isn't_zero 17 omega, no_tag, aligned, same_size w, can_write, isn't_zero from low) refl
+
+-- ### The words that it leaves
+
+abbrev pub low : Width → ℕ → ℕ
+low w n = n % 256 ^ byte_count w
+
+pub swaps_low : (w : Width) (old new : Bits 64)
+    → low w (Bits.toNat (evalAtomicOp SWP (size_of w) old new)) ≡ low w (Bits.toNat new)
+unfolding evalAtomicOp atomicResult MemWidth-bytes Bits.allOnes BitVec.allOnes BitVec.◌&&&◌
+    BitVec.sub BitVec.◌<<<◌ BitVec.toNat BitVec.ofNat
+swaps_low Bits8 old new =
+    let b = Bits.toNat new in
+    let kept = bit_and b 0xFF % 2 ^ 64 in
+    let is : Bits.toNat (evalAtomicOp SWP (size_of Bits8) old new) ≡ bit_and kept 0xFF % 2 ^ 64 =
+      refl in
+    omega only
+      (is, bit_and-two-pow-sub-one 8 b, bit_and-two-pow-sub-one 8 kept, BitVec.toNat_lt new)
+swaps_low Bits16 old new =
+    let b = Bits.toNat new in
+    let kept = bit_and b 0xFFFF % 2 ^ 64 in
+    let is : Bits.toNat (evalAtomicOp SWP (size_of Bits16) old new) ≡ bit_and kept 0xFFFF % 2 ^ 64 =
+      refl in
+    omega only
+      (is, bit_and-two-pow-sub-one 16 b, bit_and-two-pow-sub-one 16 kept, BitVec.toNat_lt new)
+swaps_low Bits32 old new =
+    let b = Bits.toNat new in
+    let kept = bit_and b 0xFFFF_FFFF % 2 ^ 64 in
+    let is : Bits.toNat (evalAtomicOp SWP (size_of Bits32) old new)
+        ≡ bit_and kept 0xFFFF_FFFF % 2 ^ 64 =
+      refl in
+    omega only
+      (is, bit_and-two-pow-sub-one 32 b, bit_and-two-pow-sub-one 32 kept, BitVec.toNat_lt new)
+swaps_low Bits64 old new =
+    let b = Bits.toNat new in
+    let kept = bit_and b 0xFFFF_FFFF_FFFF_FFFF % 2 ^ 64 in
+    let is : Bits.toNat (evalAtomicOp SWP (size_of Bits64) old new)
+        ≡ bit_and kept 0xFFFF_FFFF_FFFF_FFFF % 2 ^ 64 =
+      refl in
+    omega only
+      (is, bit_and-two-pow-sub-one 64 b, bit_and-two-pow-sub-one 64 kept, BitVec.toNat_lt new)
+
+pub adds_low : (w : Width) (old new : Bits 64)
+    → low w (Bits.toNat (evalAtomicOp LDADD (size_of w) old new))
+      ≡ low w (Bits.toNat old + Bits.toNat new)
+unfolding evalAtomicOp atomicResult MemWidth-bytes Bits.allOnes BitVec.allOnes BitVec.◌&&&◌
+    BitVec.sub BitVec.add BitVec.◌<<<◌ BitVec.toNat BitVec.ofNat
+adds_low Bits8 old new =
+    let a = Bits.toNat old in
+    let b = Bits.toNat new in
+    let total = (bit_and a 0xFF % 2 ^ 64 + bit_and b 0xFF % 2 ^ 64) % 2 ^ 64 in
+    let is : Bits.toNat (evalAtomicOp LDADD (size_of Bits8) old new) ≡ bit_and total 0xFF % 2 ^ 64 =
+      refl in
+    omega only (is, bit_and-two-pow-sub-one 8 a, bit_and-two-pow-sub-one 8 b,
+      bit_and-two-pow-sub-one 8 total, BitVec.toNat_lt old, BitVec.toNat_lt new)
+adds_low Bits16 old new =
+    let a = Bits.toNat old in
+    let b = Bits.toNat new in
+    let total = (bit_and a 0xFFFF % 2 ^ 64 + bit_and b 0xFFFF % 2 ^ 64) % 2 ^ 64 in
+    let is : Bits.toNat (evalAtomicOp LDADD (size_of Bits16) old new)
+        ≡ bit_and total 0xFFFF % 2 ^ 64 =
+      refl in
+    omega only (is, bit_and-two-pow-sub-one 16 a, bit_and-two-pow-sub-one 16 b,
+      bit_and-two-pow-sub-one 16 total, BitVec.toNat_lt old, BitVec.toNat_lt new)
+adds_low Bits32 old new =
+    let a = Bits.toNat old in
+    let b = Bits.toNat new in
+    let total = (bit_and a 0xFFFF_FFFF % 2 ^ 64 + bit_and b 0xFFFF_FFFF % 2 ^ 64) % 2 ^ 64 in
+    let is : Bits.toNat (evalAtomicOp LDADD (size_of Bits32) old new)
+        ≡ bit_and total 0xFFFF_FFFF % 2 ^ 64 =
+      refl in
+    omega only (is, bit_and-two-pow-sub-one 32 a, bit_and-two-pow-sub-one 32 b,
+      bit_and-two-pow-sub-one 32 total, BitVec.toNat_lt old, BitVec.toNat_lt new)
+adds_low Bits64 old new =
+    let a = Bits.toNat old in
+    let b = Bits.toNat new in
+    let total =
+      (bit_and a 0xFFFF_FFFF_FFFF_FFFF % 2 ^ 64 + bit_and b 0xFFFF_FFFF_FFFF_FFFF % 2 ^ 64)
+      % 2 ^ 64 in
+    let is : Bits.toNat (evalAtomicOp LDADD (size_of Bits64) old new)
+        ≡ bit_and total 0xFFFF_FFFF_FFFF_FFFF % 2 ^ 64 =
+      refl in
+    omega only (is, bit_and-two-pow-sub-one 64 a, bit_and-two-pow-sub-one 64 b,
+      bit_and-two-pow-sub-one 64 total, BitVec.toNat_lt old, BitVec.toNat_lt new)
+
+is_expected : (w : Width) (word : ℕ) (x : Bits 64)
+    → word < 256 ^ byte_count w
+    → (Bits.ofNat 64 word == expected w x) ≡ eqb word (low w (Bits.toNat x))
+unfolding casExpected Bits.zext BitVec.setWidth BitVec.toNat BitVec.ofNat
+is_expected Bits8 word x small = grind only (small, BitVec.toNat_lt x)
+is_expected Bits16 word x small = grind only (small, BitVec.toNat_lt x)
+is_expected Bits32 word x small = grind only (small, BitVec.toNat_lt x)
+is_expected Bits64 word x small = grind only (small, BitVec.toNat_lt x)
+
+-- A store takes only the low bytes of its word.
+pub stored_low : (count address x y : ℕ) (bytes : ℕ → ℕ)
+    → x % 256 ^ count ≡ y % 256 ^ count
+    → (n : ℕ) → stored count address x bytes n ≡ stored count address y bytes n
+unfolding stored
+stored_low zero address x y bytes same n = refl
+stored_low (suc count) address x y bytes same n =
+    let both : x % 256 + 256 * (x / 256 % 256 ^ count) ≡ y % 256 + 256 * (y / 256 % 256 ^ count) =
+      sym (low_bytes-suc count x) ∙ same ∙ low_bytes-suc count y in
+    let first : x % 256 ≡ y % 256 = omega only both in
+    let rest : x / 256 % 256 ^ count ≡ y / 256 % 256 ^ count = omega only both in
+    rw (first, stored_low count (address + 1) (x / 256) (y / 256) bytes rest n) refl
+
+-- To store what is there changes nothing.
+stored_same : (count address : ℕ) (bytes : ℕ → ℕ)
+    → ((address : ℕ) → bytes address < 256)
+    → (n : ℕ) → stored count address (load count address bytes) bytes n ≡ bytes n
+unfolding load stored
+stored_same zero address bytes are_bytes n = refl
+stored_same (suc count) address bytes are_bytes n =
+    let rest = load count (address + 1) bytes in
+    let high : (bytes address % 256 + 256 * rest) / 256 ≡ rest = omega in
+    let here : (bytes address % 256 + 256 * rest) % 256 ≡ bytes address =
+      omega (are_bytes address) in
+    by_test (eqb n address) (λ same. rw (same, here) (ap bytes (sym (eq_of_eqb n address same))))
+      λ differs. rw (differs, high) (stored_same count (address + 1) bytes are_bytes n)
+
+-- ## One access
+
+mod _ {image : Image} (w : Width) (q : Registers) (bytes : ℕ → ℕ) (start : ℕ)
+    (is_there : Bits.toNat (q.regs (index 17)) ≡ start)
+    (are_bytes : (address : ℕ) → bytes address < 256) (whole : start % byte_count w ≡ 0) where
+  abbrev pub cpu : Cpu Registers
+  cpu = record { registers = q; bytes = bytes }
+
+  abbrev pub word : ℕ
+  word = load (byte_count w) start bytes
+
+  is_small : Bits.toNat (Bits.ofNat 64 word) < 256 ^ byte_count w
+  is_small = rw (is_whole word (load_fits w start bytes)) (load_small w start bytes)
+
+  -- What the processor does, whatever a store-exclusive would do.
+  abbrev pub Goes : Rights → Instr → Cpu Registers → Type 0
+  Goes rights i next =
+      HasImage image rights cpu
+      → (fails : List Bool)
+      → ((execInstPure i (lift image rights cpu fails)).status ≡ Running)
+        × (lower image rights cpu (execInstPure i (lift image rights cpu fails)) ≡ next)
+
+  abbrev pub written : Rights
+  written = atomic (writes (range start (byte_count w)))
+
+  abbrev pub own : Rights
+  own = atomic (updates (range start (byte_count w)))
+
+  -- What a compare-exchange has.
+  abbrev pub compared : Rights
+  compared =
+      atomic (Access.compares (range start (byte_count w)) (low w (Bits.toNat (q.regs (index 0)))))
+
+  granted : (k : ℕ) → k < byte_count w → in_range (range start (byte_count w)) (start + k) ≡ true
+  granted k inside = grind_qf inside
+
+  goes_on : Bits.toNat (q.regs (index 17)) % byte_count w ≡ 0
+  goes_on = rw is_there whole
+
+  mod _ (is_user : start + byte_count w ≤ 2 ^ 55) where
+    fits : start + byte_count w ≤ 2 ^ 64
+    fits = omega only is_user
+
+    no_tag : untag (q.regs (index 17)) ≡ q.regs (index 17)
+    no_tag =
+        let some_bytes : 0 < byte_count w = grind_qf in
+        untagged (q.regs (index 17)) (rw is_there (omega only (is_user, some_bytes)))
+
+    pub acquires_48 : (rights : Rights) (target : ℕ)
+        → target < 31
+        → ((k : ℕ)
+            → k < byte_count w
+            → (grants_write rights (start + k) || grants_read rights (start + k)) ≡ true)
+        → Goes rights
+            (Acquires w target)
+            (record { registers = put target (Bits.ofNat 64 word) q; bytes = bytes })
+    unfolding lift
+    acquires_48 rights target small granted has fails =
+        let s = lift image rights cpu fails in
+        let there = q.regs (index 17) in
+        let same =
+          acquires_step w q s (Bits.ofNat 64 word) is_small no_tag
+            (is_aligned w there (rw is_there whole))
+            (may_read image rights cpu fails there start is_there (byte_count w) fits (short w)
+              granted)
+            (from_nat _ word
+              (reads_word image rights cpu fails there start is_there are_bytes w fits))
+            target small in
+        (ap (λ (s : Model). s.status) same,
+          ap (lower image rights cpu) same ∙ same_bytes image rights cpu _ fails are_bytes)
+
+    releases_48 : (from : ℕ)
+        → from < 31
+        → Goes written (Releases w from) (record {
+          registers = record q { pc = advance q.pc };
+          bytes = stored (byte_count w) start (Bits.toNat (q.regs (index from))) bytes;
+        })
+    unfolding lift setMem
+    releases_48 from small has fails =
+        let s = lift image written cpu fails in
+        let there = q.regs (index 17) in
+        let after = setMem s (Mem-writeSized s.mem (size_of w) there (q.regs (index from))) in
+        let now = record q { pc = advance q.pc } in
+        let all : (k : ℕ)
+            → k < byte_count w
+            → in_range (range start (byte_count w)) (start + k) ≡ true =
+          λ k inside. grind_qf inside in
+        let same = releases_step w q s from small no_tag (is_aligned w there (rw is_there whole)) (
+          may_write image written cpu fails there start is_there (byte_count w) fits (short w) has
+            all) in
+        (ap (λ (s : Model). s.status) same,
+          ap (lower image written cpu) same
+            ∙ lowers image written cpu after now _ (
+                leaves_bytes image written cpu fails there start is_there are_bytes w
+                  (q.regs (index from)) (with now after) fits all refl))
+
+    releases_fits_48 : (from : ℕ) → Fits written (Releases w from) (lift image written cpu [])
+    unfolding lift readReg64
+    releases_fits_48 from = rw (isn't_zero 17 omega, no_tag, is_there, same_size w) refl
+
+    pub acquires_fits_48 : (target : ℕ)
+        → Fits
+            (atomic (reads (range start (byte_count w))))
+            (Acquires w target)
+            (lift image (atomic (reads (range start (byte_count w)))) cpu [])
+    unfolding lift readReg64
+    acquires_fits_48 target = rw (isn't_zero 17 omega, no_tag, is_there, same_size w) refl
+
+    mod _ (rights : Rights)
+        (grants : (k : ℕ) → k < byte_count w → grants_write rights (start + k) ≡ true) where
+      may_read_own : (fails : List Bool)
+          → Mem-canRead (lift image rights cpu fails).mem (q.regs (index 17)) (byte_count w) ≡ true
+      may_read_own fails =
+          may_read image rights cpu fails (q.regs (index 17)) start is_there (byte_count w) fits
+            (short w) λ k inside. rw (grants k inside) refl
+
+      may_write_own :
+          HasImage image rights cpu
+          → (fails : List Bool)
+          → Mem-canWrite (lift image rights cpu fails).mem (q.regs (index 17)) (byte_count w) ≡ true
+      may_write_own has fails =
+          may_write image rights cpu fails (q.regs (index 17)) start is_there (byte_count w) fits
+            (short w) has grants
+
+      is_word : (fails : List Bool)
+          → Mem-readSized (lift image rights cpu fails).mem (size_of w) false (q.regs (index 17))
+            ≡ Bits.ofNat 64 word
+      is_word fails =
+          from_nat _ word
+            (reads_word image rights cpu fails (q.regs (index 17)) start is_there are_bytes w fits)
+
+    pub updates_word_48 : (op : AtomicOp) (r new : ℕ)
+        → r < 31
+        → low w (Bits.toNat (evalAtomicOp op (size_of w) (Bits.ofNat 64 word) (q.regs (index r))))
+          ≡ low w new
+        → Goes own (Updates op w r) (record {
+          registers = put r (Bits.ofNat 64 word) q;
+          bytes = stored (byte_count w) start new bytes;
+        })
+    unfolding lift setMem
+    updates_word_48 op r new small is_new has fails =
+        let s = lift image own cpu fails in
+        let there = q.regs (index 17) in
+        let left = evalAtomicOp op (size_of w) (Bits.ofNat 64 word) (q.regs (index r)) in
+        let after = setMem s (Mem-writeSized s.mem (size_of w) there left) in
+        let now = put r (Bits.ofNat 64 word) q in
+        let same =
+          updates_step w q s (Bits.ofNat 64 word) is_small no_tag (is_aligned w there goes_on)
+            (may_read_own own granted fails) (is_word own granted fails)
+            (may_write_own own granted has fails) op r small in
+        (ap (λ (s : Model). s.status) same,
+          ap (lower image own cpu) same
+            ∙ lowers image own cpu after now _ λ n.
+              leaves_bytes image own cpu fails there start is_there are_bytes w left
+                (with now after) fits granted refl n
+              ∙ stored_low (byte_count w) start (Bits.toNat left) new bytes is_new n)
+
+    pub updates_fits_48 :
+        (op : AtomicOp) (r : ℕ) → Fits own (Updates op w r) (lift image own cpu [])
+    unfolding lift readReg64
+    updates_fits_48 op r = rw (isn't_zero 17 omega, no_tag, is_there, same_size w) refl
+
+    pub exchanges_word_48 : (r : ℕ)
+        → r < 31
+        → Goes compared (Exchanges w r) (record {
+          registers = put 0 (Bits.ofNat 64 word) q;
+          bytes =
+              stored
+                (byte_count w)
+                start
+                (cond
+                  (eqb word (low w (Bits.toNat (q.regs (index 0)))))
+                  (Bits.toNat (q.regs (index r)))
+                  word)
+                bytes;
+        })
+    unfolding lift setMem
+    exchanges_word_48 r small has fails =
+        let s = lift image compared cpu fails in
+        let there = q.regs (index 17) in
+        let new = q.regs (index r) in
+        let now = put 0 (Bits.ofNat 64 word) q in
+        by_test (eqb word (low w (Bits.toNat (q.regs (index 0)))))
+          (λ equal.
+            let same =
+              exchanges_step w q s (Bits.ofNat 64 word) is_small no_tag (is_aligned w there goes_on)
+                (may_read_own compared granted fails) (is_word compared granted fails)
+                (may_write_own compared granted has fails) r true small
+                (is_expected w word (q.regs (index 0)) (load_small w start bytes) ∙ equal) in
+            let after = setMem s (Mem-writeSized s.mem (size_of w) there new) in
+            rw equal (ap (λ (s : Model). s.status) same,
+              ap (lower image compared cpu) same
+                ∙ lowers image compared cpu after now _ (
+                    leaves_bytes image compared cpu fails there start is_there are_bytes w new
+                      (with now after) fits granted refl)))
+          λ differs.
+            let same =
+              exchanges_step w q s (Bits.ofNat 64 word) is_small no_tag (is_aligned w there goes_on)
+                (may_read_own compared granted fails) (is_word compared granted fails)
+                (may_write_own compared granted has fails) r false small
+                (is_expected w word (q.regs (index 0)) (load_small w start bytes) ∙ differs) in
+            rw differs (ap (λ (s : Model). s.status) same,
+              ap (lower image compared cpu) same
+                ∙ same_bytes image compared cpu now fails are_bytes
+                ∙ ap (λ (bytes : ℕ → ℕ). record { registers = now; bytes = bytes })
+                    (fun_ext λ n. sym (stored_same (byte_count w) start bytes are_bytes n)))
+
+    pub exchanges_fits_48 : (r : ℕ) → Fits compared (Exchanges w r) (lift image compared cpu [])
+    unfolding lift readReg64
+    exchanges_fits_48 r =
+        rw (isn't_zero 17 omega, no_tag, isn't_zero 0 omega, is_there, same_size w) refl
+
+  -- The same, under the names that the proofs of `lines` use.
+  mod _ (is_user : start + byte_count w ≤ 2 ^ 55) where
+    pub acquires : (rights : Rights) (target : ℕ)
+        → target < 31
+        → ((k : ℕ)
+            → k < byte_count w
+            → (grants_write rights (start + k) || grants_read rights (start + k)) ≡ true)
+        → Goes rights
+            (Acquires w target)
+            (record { registers = put target (Bits.ofNat 64 word) q; bytes = bytes })
+    acquires rights target small granted =
+        acquires_48 (omega only is_user) rights target small granted
+
+    pub releases : (from : ℕ)
+        → from < 31
+        → Goes written (Releases w from) (record {
+          registers = record q { pc = advance q.pc };
+          bytes = stored (byte_count w) start (Bits.toNat (q.regs (index from))) bytes;
+        })
+    releases from small = releases_48 (omega only is_user) from small
+
+    pub releases_fits : (from : ℕ) → Fits written (Releases w from) (lift image written cpu [])
+    releases_fits from = releases_fits_48 (omega only is_user) from
+
+    pub acquires_fits : (target : ℕ)
+        → Fits
+            (atomic (reads (range start (byte_count w))))
+            (Acquires w target)
+            (lift image (atomic (reads (range start (byte_count w)))) cpu [])
+    acquires_fits target = acquires_fits_48 (omega only is_user) target
+
+    pub updates_word : (op : AtomicOp) (r new : ℕ)
+        → r < 31
+        → low w (Bits.toNat (evalAtomicOp op (size_of w) (Bits.ofNat 64 word) (q.regs (index r))))
+          ≡ low w new
+        → Goes own (Updates op w r) (record {
+          registers = put r (Bits.ofNat 64 word) q;
+          bytes = stored (byte_count w) start new bytes;
+        })
+    updates_word op r new small is_new = updates_word_48 (omega only is_user) op r new small is_new
+
+    pub updates_fits : (op : AtomicOp) (r : ℕ) → Fits own (Updates op w r) (lift image own cpu [])
+    updates_fits op r = updates_fits_48 (omega only is_user) op r
+
+    pub exchanges_word : (r : ℕ)
+        → r < 31
+        → Goes compared (Exchanges w r) (record {
+          registers = put 0 (Bits.ofNat 64 word) q;
+          bytes =
+              stored
+                (byte_count w)
+                start
+                (cond
+                  (eqb word (low w (Bits.toNat (q.regs (index 0)))))
+                  (Bits.toNat (q.regs (index r)))
+                  word)
+                bytes;
+        })
+    exchanges_word r small = exchanges_word_48 (omega only is_user) r small
+
+    pub exchanges_fits : (r : ℕ) → Fits compared (Exchanges w r) (lift image compared cpu [])
+    exchanges_fits r = exchanges_fits_48 (omega only is_user) r
