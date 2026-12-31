@@ -8,8 +8,8 @@ No check of a pull request runs these proofs: they take an hour and more. So a c
 
   Tree.needs()   the crates to prove for some changed files:
                  - a file of rattle/compiler or rattle/library that a crate's proof reads: that crate (Tree.owner)
-                 - what proofs share, such as rattle/logic, a library of lemmas, the model of x86 and antt itself: one
-                   crate that is proved with it stands for all (Tree.shared)
+                 - what proofs share, such as rattle/logic, a library of lemmas, the models of x86 and AArch64 and antt
+                   itself: one crate that is proved with it stands for all (Tree.shared)
                  - what a crate shows to others, its specs and lemmas: also the crates that name it in their deps, if
                    there are at most MOST_USERS
   with_code()    the changed files but for sources in which only comments differ. Nothing is asked for those: no theorem
@@ -53,7 +53,7 @@ from pathlib import Path
 import review_hold
 
 ROOT = Path(__file__).resolve().parents[2]
-PROVED_FOLDERS = ("antt", "rattle", "x86-model")
+PROVED_FOLDERS = ("antt", "arm64-model", "rattle", "x86-model")
 # What the antt that checks the proofs is built from, and its libraries that rattle/antt/BUILD.bazel declares.
 ANTT = re.compile(r"antt/(Cargo\.lock$|(crates/[^/]+|kernels/([^/]+/)+?)/?(src|prelude|modules)/|lib/|port/(collections|seplogic)/)")
 THIRD_PARTY = re.compile(r"third_party/[^/]+/")
@@ -73,13 +73,17 @@ PIECE = re.compile(r"""(?P<bare>^[ \t]*(?://[^\n]*)?(?:\n|(?<=[^\n])\Z))
 STD = "library/std"  # the largest proof with the logic that every crate has
 LIBRARY = {"library/core", STD}  # what every crate of the compiler rests on
 WITH_ALL_LEMMAS = "compiler/backend/passes/statics/executable"  # its logic is //compiler:logic, the largest
+WITH_ARM64 = "compiler/backend/arm64/chip"  # the theorem that AArch64 does what the shared proof of the backend says
 # (the build file, the logic it declares, the crate that is proved with all of its libraries), smallest logic first
-LOGICS = (("bazel", "logic", STD), ("bazel", "linux_logic", WITH_ALL_LEMMAS), ("compiler", "logic", WITH_ALL_LEMMAS))
+LOGICS = (("bazel", "logic", STD), ("bazel", "linux_logic", WITH_ALL_LEMMAS), ("compiler", "logic", WITH_ALL_LEMMAS),
+          ("compiler/backend/arm64", "logic", WITH_ARM64))
 # What builds antt and declares its libraries for the proofs, and the crate that stands for all.
 ANTT_BUILDS = {"rattle/antt/BUILD.bazel": STD, "rattle/bazel/antt.BUILD.bazel": STD}
 # The lists of the files that a proof reads of the model of x86, and the crate that is proved with them.
 MODEL_LOCKS = {"rattle/logic/linux/table/model.lock": STD,
                "rattle/compiler/backend/refinement/model/source/model.lock": WITH_ALL_LEMMAS}
+# A build reads this model where it lies, with no list of sums. The second folder links it into the build.
+ARM64_MODEL = re.compile(r"arm64-model/antt/AArch64/.*\.antt|rattle/compiler/backend/arm64/model/.*")
 TITLE = re.compile(r"prove (.+) at ([0-9a-f]{40})")  # the run-name of prove-crates.yml
 JOB = re.compile(r"(?:.* / )?prove \((.+)\)")  # the name of its jobs, one for each machine
 DAYS = 30
@@ -187,6 +191,8 @@ class Tree:
         """The crates that stand for all whose proof reads this file, which no crate owns."""
         if ANTT.match(path):
             return {STD}
+        if ARM64_MODEL.fullmatch(path):
+            return {WITH_ARM64}
         if path in self.named:
             return self.named[path]
         found = self.package(path)

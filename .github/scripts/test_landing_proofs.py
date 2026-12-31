@@ -39,6 +39,9 @@ FILES = {
                               'logic(name = "linux_logic", base = ":logic", libraries = {"//logic/host": "C"})\n',
     "rattle/compiler/BUILD.bazel": 'rattle_logic(name = "logic", libraries = {"//compiler/lemmas": "D"})\n',
     **{f"rattle/{it}/BUILD.bazel": LEMMAS for it in ("logic/sep", "logic/checker", "logic/host", "logic/sep/tests", "compiler/lemmas")},
+    "rattle/compiler/backend/arm64/BUILD.bazel": 'rattle_logic(name = "logic", base = "//compiler:logic", '
+                                                'libraries = {"//compiler/backend/arm64/floats": "F"})\n',
+    "rattle/compiler/backend/arm64/floats/BUILD.bazel": LEMMAS,
     "rattle/logic/linux/table/model.lock": f"{SUM}  x86/A.antt\n",
     "rattle/compiler/backend/refinement/model/source/model.lock": f"{SUM}  x86/A.antt\n{SUM}  x86/B.antt\n",
 }
@@ -96,18 +99,25 @@ class Needed(unittest.TestCase):
 
     def test_a_shared_library_needs_a_crate_that_is_proved_with_it(self):
         for folder, stands in (("logic/sep", L.STD), ("logic/checker", L.STD), ("logic/host", L.WITH_ALL_LEMMAS),
-                               ("compiler/lemmas", L.WITH_ALL_LEMMAS)):
+                               ("compiler/lemmas", L.WITH_ALL_LEMMAS), ("compiler/backend/arm64/floats", L.WITH_ARM64)):
             self.assertEqual(self.needs(f"rattle/{folder}/src/A.antt"), [stands], folder)
 
     def test_a_build_file_that_lists_what_proofs_read_needs_a_crate_too(self):
         self.assertEqual(self.needs("rattle/antt/BUILD.bazel"), [L.STD])
         self.assertEqual(self.needs("rattle/bazel/BUILD.bazel"), sorted([L.STD, L.WITH_ALL_LEMMAS]))
         self.assertEqual(self.needs("rattle/compiler/BUILD.bazel"), [L.WITH_ALL_LEMMAS])
+        self.assertEqual(self.needs("rattle/compiler/backend/arm64/BUILD.bazel"), [L.WITH_ARM64])
 
     def test_the_model_of_x86_needs_the_crates_that_are_proved_with_it(self):
         self.assertEqual(self.needs("x86-model/x86/A.antt"), sorted([L.STD, L.WITH_ALL_LEMMAS]))
         self.assertEqual(self.needs("x86-model/x86/B.antt"), [L.WITH_ALL_LEMMAS])
         self.assertEqual(self.needs("rattle/logic/linux/table/model.lock"), [L.STD])
+
+    def test_the_model_of_aarch64_needs_a_crate_that_is_proved_with_it(self):
+        for path in ("arm64-model/antt/AArch64/Eval.antt", "arm64-model/antt/AArch64/Proofs/Mem.antt",
+                     "rattle/compiler/backend/arm64/model/a64_model.bzl"):
+            self.assertEqual(self.needs(path), [L.WITH_ARM64], path)
+        self.assertEqual(self.needs("arm64-model/README.md", "arm64-model/lean/Arm64/Eval.lean"), [])
 
 
 class Stated(unittest.TestCase):
@@ -244,7 +254,8 @@ class RealTree(unittest.TestCase):
                 found |= L.folders(arguments["libraries"])
                 below = L.value(arguments, "base")
                 if below or rule in base:
-                    found |= self.libraries(folder, below[1:]) if below else self.libraries(*base[rule])
+                    where, name_below = (below or ":").removeprefix("//").split(":")
+                    found |= self.libraries(where or folder, name_below) if below else self.libraries(*base[rule])
         return found
 
     def test_every_file_that_a_proof_reads_has_an_answer(self):
@@ -283,15 +294,20 @@ class RealTree(unittest.TestCase):
         copied = {f"{path.rpartition('/')[0]}/{lock}" for path in self.paths if path.endswith(".bzl")
                   for lock in re.findall(r'copy_model\(rctx, Label\(":([^"]+)"\)', text_of(path))}
         self.assertEqual(copied, set(L.MODEL_LOCKS))
+        linked = "rattle/compiler/backend/arm64/model/a64_model.bzl"
+        self.assertIn('_MODEL = "../../../../../arm64-model/antt/AArch64"', text_of(linked))
+        for path in (linked, *(it.relative_to(L.ROOT).as_posix() for it in (L.ROOT / "arm64-model/antt/AArch64").rglob("*.antt"))):
+            self.assertEqual(self.tree.shared(path), {L.WITH_ARM64}, path)
         for path in self.paths:
-            if path.endswith((".bzl", "/BUILD.bazel")):
+            if path.endswith((".bzl", "/BUILD.bazel")) and path != linked:
                 self.assertNotRegex(text_of(path), r"(win|arm64|ptx)-model", path)
 
     def test_each_stand_in_is_proved_with_what_it_stands_for(self):
-        for crate, logic in ((L.STD, None), (L.WITH_ALL_LEMMAS, "//compiler:logic")):
+        for crate, logic in ((L.STD, None), (L.WITH_ALL_LEMMAS, "//compiler:logic"),
+                             (L.WITH_ARM64, "//compiler/backend/arm64:logic")):
             self.assertEqual(L.value(self.tree.crate(crate), "logic"), logic)
         for library, crate in self.tree.lemmas.items():
-            logic = ("bazel", "logic") if crate == L.STD else ("compiler", "logic")
+            logic = {L.STD: ("bazel", "logic"), L.WITH_ARM64: ("compiler/backend/arm64", "logic")}.get(crate, ("compiler", "logic"))
             self.assertIn(library, self.libraries(*logic))
 
     def test_the_reference_says_which_platforms_have_files_of_their_own_and_that_no_proof_reads_them(self):

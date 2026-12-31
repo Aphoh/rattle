@@ -1482,6 +1482,9 @@ CONTROLS = [
     # A change to antt asks for no proof.
     ("scripts/landing_proofs.py", "        if ANTT.match(path):\n            return {STD}\n", "",
      "test_landing_proofs.Needed", "test_antt_needs_the_proof_of_the_standard_library"),
+    # So does the model of AArch64.
+    ("scripts/landing_proofs.py", "        if ARM64_MODEL.fullmatch(path):\n            return {WITH_ARM64}\n", "",
+     "test_landing_proofs.Needed", "test_the_model_of_aarch64_needs_a_crate_that_is_proved_with_it"),
     # The libraries of rattle/logic ask for none.
     ("scripts/landing_proofs.py", "found[0] in self.lemmas:", "False:",
      "test_landing_proofs.Needed", "test_a_shared_library_needs_a_crate_that_is_proved_with_it"),

@@ -1,0 +1,495 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that other threads may see: `LoadAcquire` and `Locked`. The address goes to x17
+-- by steps that use registers only. Then one instruction makes the access, which `Accesses.antt`
+-- describes, and what follows it uses registers only again.
+
+use AArch64.Eval.{execInstPure}
+use AArch64.Memory.{vmMetaUnit}
+use AArch64.Ops.{AtomicOp, LDADD, SWP, UBFM, evalAtomicOp}
+use AArch64.State.{Running}
+use AArch64.Syntax.{Instr, SUBS, gpr, xzr}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.a64_chip.specs.Chip use a64_chip, index, put
+from Rattle.a64_chip.specs.Lemmas.Access use is_whole, load_fits, load_small
+from Rattle.a64_chip.specs.Lemmas.Accesses use
+    Acquires, Exchanges, Updates, acquires_48, acquires_fits_48, adds_low, exchanges_fits_48,
+    exchanges_word_48, in_width, low, same_power, swaps_low, updates_fits_48, updates_word_48
+from Rattle.a64_chip.specs.Lemmas.Alu use gives
+from Rattle.a64_chip.specs.Lemmas.Arithmetic use Adding, compares, gives_compare
+from Rattle.a64_chip.specs.Lemmas.Computing use Sum, gives_sum, is_sum, sum
+from Rattle.a64_chip.specs.Lemmas.Fields use Moves, gives_moved, is_zero_extended, moved
+from Rattle.a64_chip.specs.Lemmas.Flags use answers_zero, is_zero, minus
+from Rattle.a64_chip.specs.Lemmas.Line use
+    Executes, HasInstr, Line, Sets, advances_48, ends, goes, joins, number-lt, read_other, read_own,
+    shows_set, small
+from Rattle.a64_chip.specs.Lemmas.Memory use size_of
+from Rattle.a64_chip.specs.Lemmas.Path use
+    QuietPath, follows, line_path, quiet_line, runs_quietly, stays, steps
+from Rattle.a64_chip.specs.Lemmas.Registers use nothing_known
+from Rattle.a64_chip.specs.Lemmas.Steps use fetches, isn't_request, takes_with
+from Rattle.a64_chip.specs.Lemmas.Wide use IsWord, word_line
+from Rattle.a64_chip.specs.Processor use
+    Fits, HasImage, MayRun, Registers, Step, is_request, lift, lower
+from Rattle.assembler.specs.Encoding use number
+from Rattle.assembler.specs.Follows use
+    AccessesAt, AllowsAt, Makes, MayLock, Quietly, Shows, is_quiet, range_of
+from Rattle.assembler.specs.Instructions use
+    Address, Instruction, LoadAcquire, Locked, LockedOp, Rax, Register, Width
+from Rattle.assembler.specs.Loaded use IsUserAddressAt
+from Rattle.assembler.specs.Machine use
+    Core, MayGive, access_of, bit_count, byte_count, destination, effective, exchanged, execute,
+    immediate_word, load, set_flags, set_register, stored, unknown_flags
+from RattleFunction.Processor use Access, Cpu, Image, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use Range, end_of, range
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+from native.Bool use eqb
+from std.Bool use Bool, cond, false
+from std.List use List, []
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The whole of an instruction
+
+-- What it leaves after its access, from where `given` was in memory.
+abbrev Left : Image → Instruction → (to : ℕ) (given : Core) → Cpu Registers → Type 0
+Left image i to given after =
+    (result : ℕ) × MayGive i given result
+    × (after.bytes ≡ (execute i to result given).bytes)
+    × Quietly a64_chip image
+        (λ last. Shows a64_chip last (destination i to given) (execute i to result given))
+        after.registers
+
+mod _ {image : Image} {access : Access} {i : Instruction} {inst : Instr} {from middle to : ℕ}
+    {q ready : Registers} {s : Core} (made : Access) where
+  -- Quiet steps, and then the one instruction that makes the access.
+  pub synchronizes_by : {limit : ℕ}
+      → QuietPath image from middle q ready
+      → HasInstr image middle inst
+      → is_request inst ≡ false
+      → Bits.toNat q.pc ≡ from
+      → from % 4 ≡ 0
+      → middle % 4 ≡ 0
+      → middle + 4 < 2 ^ 48
+      → ((bytes : ℕ → ℕ) → access_of i (record s { bytes = bytes }) ≡ some made)
+      → (Makes made access → made ≡ access)
+      → ((bytes : ℕ → ℕ)
+          → ((address : ℕ) → bytes address < 256)
+          → (range_of made).start % (range_of made).size ≡ 0
+          → IsUserAddressAt limit (end_of (range_of made))
+          → Bits.toNat ready.pc ≡ middle
+          → (next : Cpu Registers) × (HasImage image
+                (atomic made)
+                (record { registers = ready; bytes = bytes })
+              → (fails : List Bool)
+              → ((execInstPure inst (
+                    lift image
+                      (atomic made)
+                      (record { registers = ready; bytes = bytes })
+                      fails)).status
+                  ≡ Running)
+                × (lower image
+                      (atomic made)
+                      (record { registers = ready; bytes = bytes })
+                      (execInstPure inst (
+                        lift image
+                          (atomic made)
+                          (record { registers = ready; bytes = bytes })
+                          fails))
+                    ≡ next))
+            × Fits
+                (atomic made)
+                inst
+                (lift image (atomic made) (record { registers = ready; bytes = bytes }) [])
+            × Left image i to (record s { bytes = bytes }) next)
+      → Quietly a64_chip image
+          (λ ready. (bytes : ℕ → ℕ)
+            → AccessesAt a64_chip limit image i to access (record s { bytes = bytes }) ready)
+          q
+  synchronizes_by path has ordinary is_at aligned also_aligned fits same_access only_made one =
+      runs_quietly image path is_at aligned (omega only fits) λ there.
+        is_quiet λ bytes are_bytes _ allows.
+          let cpu : Cpu Registers = record { registers = ready; bytes = bytes } in
+          let given = record s { bytes = bytes } in
+          let allowed : AllowsAt _ (atomic access) (some made) =
+            subst (AllowsAt _ (atomic access)) (same_access bytes) allows in
+          let (next, does, suits, left) = one bytes are_bytes allowed.1 allowed.2 there in
+          subst
+            (λ access.
+              MayRun image (atomic access) cpu
+              × ((after : Cpu Registers)
+                  → Step image (atomic access) cpu after
+                  → Left image i to given after))
+            (only_made allowed.0)
+            let turns =
+                takes_with next
+                  (isn't_request image there has.has_word has.is_small has.decodes ordinary)
+                  (λ true_to.
+                    fetches image _ cpu there (omega only fits) has.has_word true_to also_aligned
+                      has.is_small has.decodes)
+                  ordinary does λ _. suits in
+              (turns.0, λ after went. subst⁻¹ (Left image i to given) (turns.1 after went) left)
+
+-- ### The address
+
+pub record AddressCode (image : Image) (a : Address) (from : ℕ) : Type 0 where
+  pub word : IsWord image 16 (immediate_word a.offset) from
+  pub fits : immediate_word a.offset < 2 ^ 64
+  pub adds : HasInstr image (from + 4 + 4 + 4 + 4) (Sum 17 (number a.base) 16)
+
+pub record HasAddress (image : Image) (a : Address) (from : ℕ) (q : Registers) (s : Core)
+    : Type 0 where
+  pub ready : Registers
+  pub line : Line image from (from + 4 + 4 + 4 + 4 + 4) q ready
+  pub same : (n : ℕ) → n < 16 → ready.regs (index n) ≡ q.regs (index n)
+  pub vregs : ready.vregs ≡ q.vregs
+  pub pstate : ready.pstate ≡ q.pstate
+  pub is_there : Bits.toNat (ready.regs (index 17)) ≡ effective a s
+
+pub has_address : {image : Image} {a : Address} {from : ℕ} {q : Registers} {s : Core}
+    → AddressCode image a from
+    → Shows a64_chip q from s
+    → HasAddress image a from q s
+has_address {a = a} {q = q} {s = s} code shows =
+    let base = number a.base in
+    let (now, line, sets, same_flags, others) = word_line q omega code.fits code.word in
+    let place = sum (now.regs (index base)) (now.regs (index 16)) in
+    let ready = put 17 place now in
+    record {
+      ready = ready;
+      line =
+          joins line
+            (goes _ code.adds (gives_sum 17 now omega base 16 (small a.base) omega) refl ends);
+      same = λ n is_low.
+          read_other 17 n place now omega (omega only is_low) (grind only is_low)
+          ∙ others n (omega only is_low) (grind only is_low);
+      vregs = sets.vregs;
+      pstate = same_flags;
+      is_there =
+          ap Bits.toNat (read_own 17 place now omega)
+          ∙ is_sum (now.regs (index base)) (now.regs (index 16))
+          ∙ rw (sets.own,
+                others base (omega only (number-lt a.base)) (grind only (number-lt a.base)),
+                ap (λ (register : Register → ℕ). register a.base) shows.register)
+              refl;
+    }
+
+mod _ {q ready : Registers} {from : ℕ} {s : Core} (shows : Shows a64_chip q from s)
+    (same : (n : ℕ) → n < 16 → ready.regs (index n) ≡ q.regs (index n))
+    (vregs : ready.vregs ≡ q.vregs) where
+  still : (x : Register) → Bits.toNat (ready.regs (index (number x))) ≡ s.register x
+  still x =
+      ap Bits.toNat (same (number x) (number-lt x))
+      ∙ ap (λ (register : Register → ℕ). register x) shows.register
+
+  -- The register that gets the old value.
+  sets_old : (target : Register) (word : ℕ)
+      → word < 2 ^ 64
+      → Sets (number target) word q (put (number target) (Bits.ofNat 64 word) ready)
+  sets_old target word fits = record {
+    own =
+        ap Bits.toNat
+          (read_own (number target) (Bits.ofNat 64 word) ready (omega (number-lt target)))
+        ∙ is_whole word fits;
+    others = λ n is_low differs.
+        read_other (number target) n (Bits.ofNat 64 word) ready (omega (number-lt target))
+          (omega only is_low) differs
+        ∙ same n is_low;
+    vregs = vregs;
+  }
+
+-- ### `LoadAcquire`
+
+pub record AcquireCode (image : Image) (w : Width) (a : Address) (r from to : ℕ) : Type 0 where
+  pub address : AddressCode image a from
+  pub loads : HasInstr image (from + 4 + 4 + 4 + 4 + 4) (Acquires w r)
+  pub ends : to ≡ from + 4 + 4 + 4 + 4 + 4 + 4
+
+mod _ {image : Image} {w : Width} {a : Address} {r : Register} {from to : ℕ}
+    (code : AcquireCode image w a (number r) from to) (aligned : from % 4 ≡ 0)
+    (is_low : to < 2 ^ 48) where
+  pub synchronizes_load : {limit : ℕ} {access : Access} (q : Registers) (s : Core)
+      → Shows a64_chip q from s
+      → Quietly a64_chip image
+          (λ ready. (bytes : ℕ → ℕ)
+            → AccessesAt a64_chip limit image
+                (LoadAcquire r w a)
+                to access
+                (record s { bytes = bytes })
+                ready)
+          q
+  synchronizes_load q s shows =
+      let it = has_address code.address shows in
+      let start = effective a s in
+      synchronizes_by {i = LoadAcquire r w a} {to = to} {s = s} (reads (range start (byte_count w)))
+        (quiet_line image it.line) code.loads refl shows.is_at aligned (omega only aligned)
+        (omega only (is_low, code.ends)) (λ _. refl) (λ makes. makes)
+        λ bytes are_bytes whole user is_at.
+          let word = load (byte_count w) start bytes in
+          let last = put (number r) (Bits.ofNat 64 word) it.ready in
+          let ends : Bits.toNat last.pc ≡ to =
+            advances_48 it.ready.pc _ is_at (omega only (is_low, code.ends)) ∙ sym code.ends in
+          let all =
+            shows_set r word s.flags shows
+              (sets_old {ready = it.ready} shows it.same it.vregs r word (load_fits w start bytes))
+              (rw it.pstate shows.flags) ends in
+          (record { registers = last; bytes = bytes },
+            acquires_48 w it.ready bytes start it.is_there are_bytes whole (omega only user) _
+              (number r) (small r) λ k inside. grind_qf inside,
+            acquires_fits_48 w it.ready bytes start it.is_there are_bytes whole (omega only user)
+              (number r),
+            (0, tt, refl,
+            is_quiet (record {
+              is_at = all.is_at;
+              register = all.register;
+              xmm = all.xmm;
+              wide = all.wide;
+              flags = all.flags;
+            })))
+
+  pub executes_load_acquire :
+      {limit : ℕ} → from < to → Executes limit image (LoadAcquire r w a) from to
+  executes_load_acquire room =
+      gives aligned room is_low (LoadAcquire r w a) r
+        (λ s. load (byte_count w) (effective a s) s.bytes) (λ s. s.flags)
+        (λ readable writable q s shows are_bytes whole allows.
+          let it = has_address code.address shows in
+          let start = effective a s in
+          let word = load (byte_count w) start s.bytes in
+          (put (number r) (Bits.ofNat 64 word) it.ready,
+            follows image readable writable
+              (line_path image readable writable s.bytes are_bytes it.line)
+              (rw code.ends (
+                steps _ code.loads (refl,
+                    acquires_48 w it.ready s.bytes start it.is_there are_bytes whole
+                      (omega only allows.is_low) (plain readable writable) (number r) (small r)
+                      λ k inside. rw (allows.each (start + k) omega (omega only inside)) grind_qf)
+                  refl stays)),
+            sets_old {ready = it.ready} shows it.same it.vregs r word (load_fits w start s.bytes),
+            rw it.pstate shows.flags))
+        (λ s. refl) λ s. (tt, refl)
+
+-- ### `Locked`
+
+pub record UpdateCode (image : Image) (op : AtomicOp) (w : Width) (a : Address) (r from to : ℕ)
+    : Type 0 where
+  pub address : AddressCode image a from
+  pub updates : HasInstr image (from + 4 + 4 + 4 + 4 + 4) (Updates op w r)
+  pub ends : to ≡ from + 4 + 4 + 4 + 4 + 4 + 4
+
+mod _ {image : Image} {op : AtomicOp} {w : Width} {a : Address} {r : Register} {from to : ℕ}
+    (code : UpdateCode image op w a (number r) from to) (aligned : from % 4 ≡ 0)
+    (is_low : to < 2 ^ 48) where
+  -- `Swap` and `Add`, which differ in the word that they store.
+  updates_by :
+      {limit : ℕ} {access : Access} (locked : LockedOp) (new : (old own : ℕ) → ℕ) (q : Registers)
+      (s : Core)
+      → ((bytes : ℕ → ℕ)
+          → access_of (Locked locked w a r) (record s { bytes = bytes })
+            ≡ some (updates (range (effective a s) (byte_count w))))
+      → ((bytes : ℕ → ℕ) (result : ℕ)
+          → execute (Locked locked w a r) to result (record s { bytes = bytes })
+            ≡ set_flags unknown_flags (
+                set_register r result (record s {
+                  bytes =
+                      stored
+                        (byte_count w)
+                        (effective a s)
+                        (new (load (byte_count w) (effective a s) bytes) (s.register r))
+                        bytes;
+                })))
+      → ((old own : Bits 64)
+          → low w (Bits.toNat (evalAtomicOp op (size_of w) old own))
+            ≡ low w (new (Bits.toNat old) (Bits.toNat own)))
+      → Shows a64_chip q from s
+      → Quietly a64_chip image
+          (λ ready. (bytes : ℕ → ℕ)
+            → AccessesAt a64_chip limit image
+                (Locked locked w a r)
+                to access
+                (record s { bytes = bytes })
+                ready)
+          q
+  updates_by locked new q s same_access means computes shows =
+      let it = has_address code.address shows in
+      let start = effective a s in
+      synchronizes_by {i = Locked locked w a r} {to = to} {s = s}
+        (updates (range start (byte_count w))) (quiet_line image it.line) code.updates refl
+        shows.is_at aligned (omega only aligned) (omega only (is_low, code.ends)) same_access
+        (λ makes. makes)
+        λ bytes are_bytes whole user is_at.
+          let word = load (byte_count w) start bytes in
+          let last = put (number r) (Bits.ofNat 64 word) it.ready in
+          let ends : Bits.toNat last.pc ≡ to =
+            advances_48 it.ready.pc _ is_at (omega only (is_low, code.ends)) ∙ sym code.ends in
+          let all =
+            shows_set r word unknown_flags shows
+              (sets_old {ready = it.ready} shows it.same it.vregs r word (load_fits w start bytes))
+              (nothing_known last.pstate) ends in
+          (record {
+            registers = last;
+            bytes = stored (byte_count w) start (new word (s.register r)) bytes;
+          },
+            updates_word_48 w it.ready bytes start it.is_there are_bytes whole (omega only user) op
+              (number r) (new word (s.register r)) (small r)
+              (computes (Bits.ofNat 64 word) (it.ready.regs (index (number r)))
+                ∙ rw (is_whole word (load_fits w start bytes),
+                      still {ready = it.ready} shows it.same it.vregs r)
+                    refl),
+            updates_fits_48 w it.ready bytes start it.is_there are_bytes whole (omega only user) op
+              (number r),
+            (word, in_width w word (load_small w start bytes),
+            ap (λ (s : Core). s.bytes) (sym (means bytes word)),
+            is_quiet (
+              subst⁻¹ (Shows a64_chip last to) (means bytes word) (record {
+                is_at = all.is_at;
+                register = all.register;
+                xmm = all.xmm;
+                wide = all.wide;
+                flags = all.flags;
+              }))))
+
+pub synchronizes_swap :
+    {limit : ℕ} {image : Image} {access : Access} {w : Width} {a : Address} {r : Register}
+    {from to : ℕ}
+    → UpdateCode image SWP w a (number r) from to
+    → from % 4 ≡ 0
+    → to < 2 ^ 48
+    → (q : Registers) (s : Core) → Shows a64_chip q from s
+    → Quietly a64_chip image
+        (λ ready. (bytes : ℕ → ℕ)
+          → AccessesAt a64_chip limit image
+              (Locked LockedOp.Swap w a r)
+              to access
+              (record s { bytes = bytes })
+              ready)
+        q
+synchronizes_swap {w = w} code aligned is_low q s shows =
+    updates_by code aligned is_low LockedOp.Swap (λ _ own. own) q s (λ _. refl) (λ _ _. refl)
+      (swaps_low w) shows
+
+pub synchronizes_add :
+    {limit : ℕ} {image : Image} {access : Access} {w : Width} {a : Address} {r : Register}
+    {from to : ℕ}
+    → UpdateCode image LDADD w a (number r) from to
+    → from % 4 ≡ 0
+    → to < 2 ^ 48
+    → (q : Registers) (s : Core) → Shows a64_chip q from s
+    → Quietly a64_chip image
+        (λ ready. (bytes : ℕ → ℕ)
+          → AccessesAt a64_chip limit image
+              (Locked LockedOp.Add w a r)
+              to access
+              (record s { bytes = bytes })
+              ready)
+        q
+synchronizes_add {w = w} code aligned is_low q s shows =
+    updates_by code aligned is_low LockedOp.Add (λ old own. old + own) q s (λ _. refl) (λ _ _. refl)
+      (adds_low w) shows
+
+-- The expected value waits in x16, since the old one replaces it in `Rax`.
+pub record ExchangeCode (image : Image) (w : Width) (a : Address) (r from to : ℕ) : Type 0 where
+  pub address : AddressCode image a from
+  pub keeps : HasInstr image (from + 4 + 4 + 4 + 4 + 4) (Moves UBFM (bit_count w) 16 0)
+  pub exchanges : HasInstr image (from + 4 + 4 + 4 + 4 + 4 + 4) (Exchanges w r)
+  pub tests :
+      HasInstr image
+        (from + 4 + 4 + 4 + 4 + 4 + 4 + 4)
+        (Adding SUBS xzr (gpr (index 0)) (gpr (index 16)))
+  pub ends : to ≡ from + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4
+
+-- The rights for an update aren't enough here.
+only_compares : (access : Access) {part : Range} {old : ℕ}
+    → MayLock LockedOp.CompareSwap (atomic access)
+    → Makes (Access.compares part old) access
+    → Access.compares part old ≡ access
+only_compares (updates _) may _ = absurd may
+only_compares (reads _) _ makes = makes
+only_compares (writes _) _ makes = makes
+only_compares (Access.compares _ _) _ makes = makes
+
+pub synchronizes_exchange :
+    {limit : ℕ} {image : Image} {access : Access} {w : Width} {a : Address} {r : Register}
+    {from to : ℕ}
+    → ExchangeCode image w a (number r) from to
+    → from % 4 ≡ 0
+    → to < 2 ^ 48
+    → MayLock LockedOp.CompareSwap (atomic access)
+    → (q : Registers) (s : Core) → Shows a64_chip q from s
+    → Quietly a64_chip image
+        (λ ready. (bytes : ℕ → ℕ)
+          → AccessesAt a64_chip limit image
+              (Locked LockedOp.CompareSwap w a r)
+              to access
+              (record s { bytes = bytes })
+              ready)
+        q
+synchronizes_exchange {image} {access} {w = w} {a = a} {r = r} {to = to} code aligned is_low may q s
+      shows =
+    let it = has_address code.address shows in
+    let start = effective a s in
+    let kept = moved UBFM (bit_count w) (it.ready.regs (index 16)) (it.ready.regs (index 0)) in
+    let ready = put 16 kept it.ready in
+    let same : (n : ℕ) → n < 16 → ready.regs (index n) ≡ q.regs (index n) = λ n small_n.
+      read_other 16 n kept it.ready omega (omega only small_n) (grind only small_n)
+      ∙ it.same n small_n in
+    let is_there : Bits.toNat (ready.regs (index 17)) ≡ start =
+      ap Bits.toNat (read_other 16 17 kept it.ready omega omega refl) ∙ it.is_there in
+    let is_kept : Bits.toNat (ready.regs (index 16)) ≡ low w (s.register Rax) =
+      ap Bits.toNat (read_own 16 kept it.ready omega)
+      ∙ is_zero_extended (it.ready.regs (index 16)) (it.ready.regs (index 0)) w
+      ∙ same_power w (Bits.toNat (it.ready.regs (index 0)))
+      ∙ ap (low w) (still {ready = it.ready} shows it.same it.vregs Rax) in
+    synchronizes_by {i = Locked LockedOp.CompareSwap w a r} {to = to} {s = s}
+      (Access.compares (range start (byte_count w)) (low w (s.register Rax)))
+      (quiet_line image (
+        joins it.line
+          (goes _ code.keeps (gives_moved 16 it.ready omega 0 omega UBFM (bit_count w)) refl ends)))
+      code.exchanges refl shows.is_at aligned (omega only aligned) (omega only (is_low, code.ends))
+      (λ _. refl) (only_compares access may)
+      λ bytes are_bytes whole user is_at.
+        let word = load (byte_count w) start bytes in
+        let after = put 0 (Bits.ofNat 64 word) ready in
+        let x = after.regs (index 0) in
+        let y = after.regs (index 16) in
+        let last = compares (minus x y).1 after in
+        let next_at : Bits.toNat after.pc ≡ _ =
+          advances_48 ready.pc _ is_at (omega only (is_low, code.ends)) in
+        let sets =
+          sets_old {ready = ready} shows same it.vregs Rax word (load_fits w start bytes) in
+        let is_same : (minus x y).1.z ≡ eqb word (low w (s.register Rax)) =
+          is_zero x y
+          ∙ rw (sets.own,
+                ap Bits.toNat (read_other 0 16 (Bits.ofNat 64 word) ready omega omega refl),
+                is_kept)
+              refl in
+        (record {
+          registers = after;
+          bytes =
+              stored (byte_count w) start
+                (cond (eqb word (low w (s.register Rax))) (s.register r) word) bytes;
+        },
+          rw (← still {ready = ready} shows same it.vregs Rax,
+              ← still {ready = ready} shows same it.vregs r)
+            (exchanges_word_48 w ready bytes start is_there are_bytes whole (omega only user)
+              (number r) (small r)),
+          rw (← still {ready = ready} shows same it.vregs Rax) (
+            exchanges_fits_48 w ready bytes start is_there are_bytes whole (omega only user)
+              (number r)),
+          (word, in_width w word (load_small w start bytes), refl,
+          runs_quietly image
+            (quiet_line image (goes _ code.tests (gives_compare after 0 16 omega omega) refl ends))
+            next_at (omega only aligned) (omega only (is_low, code.ends))
+            λ at_end.
+              let all =
+                shows_set Rax word (exchanged (eqb word (low w (s.register Rax)))) {last = last}
+                  shows (record { own = sets.own; others = sets.others; vregs = sets.vregs })
+                  (answers_zero (minus x y).1 _ is_same) (at_end ∙ sym code.ends) in
+              is_quiet (record {
+                is_at = all.is_at;
+                register = all.register;
+                xmm = all.xmm;
+                wide = all.wide;
+                flags = all.flags;
+              })))
