@@ -1,0 +1,463 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model does what `Machine.antt` says, one instruction at a time.
+
+use AArch64.Eval.{
+  AddSubOp-isSub, AddSubOp-setFlags, LogicalOp-setFlags, dataProc3Result, evalAddSub, evalAddSubAt,
+  evalLogical, execAddSubCarry, execAddSubImm, execAddSubShift, execBitfield, execCondSelect,
+  execDataProc1, execDataProc2, execDataProc3, execExtr, execInstPure, execLogicalShift,
+  execMoveWide, finishFlags, flagsIf, narrow, optionGetD, setPStateOpt,
+}
+use AArch64.Memory.{vmMetaUnit}
+use AArch64.Ops.{PState}
+use AArch64.State.{
+  Running, advancePC, readReg, readReg32, readReg64, setPState, writeReg, writeReg64, writeRegs,
+  writeVRegs,
+}
+use AArch64.Syntax.{Reg-fromSPBits, Reg-fromZRBits}
+use AArch64.Unfold
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.a64.specs.Rows use Fits
+from Rattle.a64.types use FloatAlone, FloatPair, Inst, SumOp
+from Rattle.a64_chip.specs.Chip use advance, index
+from Rattle.a64_chip.specs.Lemmas.Line use Gives, isn't_zero, same_index
+from Rattle.a64_chip.specs.Lemmas.Steps use Model, with
+from Rattle.a64_chip.specs.Lemmas.Vectors use half
+from Rattle.a64_chip.specs.Processor use Registers
+from Rattle.a64_steps.specs.Lemmas.Machine use
+    A64, alone_result, compared, flagged, fused_result, gives, gives_vector, high_half, joined,
+    of_int_result, pair_result, product, run, to_int_result, twice, with_high
+from Rattle.a64_steps.specs.Lemmas.Shapes use instr_of, or_sp, z
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+use X86.Base.Bits.{Bits}
+use X86.Init.{eqBits, ◌#◌}
+use X86.Std.BitVec
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The model's registers, by number
+
+pub record Stands (s : A64) (r : Registers) : Type 0 where
+  pub zero : s.r 31 ≡ 0 # 64
+  pub regs : (n : ℕ) → n < 31 → r.regs (index n) ≡ s.r n
+  pub vregs : (n : ℕ) → n < 32 → r.vregs (index n) ≡ s.v n
+  pub pstate : r.pstate ≡ s.p
+
+pub blank : Model
+blank = record {
+  regs = λ _. 0 # 64;
+  vregs = λ _. 0 # 128;
+  sp = 0 # 64;
+  pc = 0 # 64;
+  pstate = record { n = false; z = false; c = false; v = false };
+  mem = record { cells = λ _. none };
+  tpidrEl0 = 0 # 64;
+  fpsr = 0 # 32;
+  dit = false;
+  exclFails = [];
+  status = Running;
+  os = tt;
+}
+
+abbrev pub registers_of : Model → Registers
+registers_of s = record {
+  regs = s.regs;
+  vregs = s.vregs;
+  sp = s.sp;
+  pc = s.pc;
+  pstate = s.pstate;
+  tpidr = s.tpidrEl0;
+  fpsr = s.fpsr;
+  dit = s.dit;
+}
+
+abbrev pub after : Inst → Registers → Registers
+after it r = registers_of (execInstPure (instr_of it) (with r blank))
+
+mod _ {s : A64} {r : Registers} (stands : Stands s r) where
+  pub reads : (n : ℕ) → n < 32 → readReg64 (with r blank) (z n) ≡ s.r n
+  unfolding readReg64 BitVec.toNat BitVec.ofNat Reg-fromZRBits
+  reads n small =
+      by_test (eqb n 31) (λ same. let is_it = eq_of_eqb n 31 same in rw is_it (sym stands.zero))
+        λ other.
+          let low : n < 31 = grind only (small, other) in
+          rw (isn't_zero n low, isn't_zero n low) (stands.regs n low)
+
+  -- What stands after a register got this word.
+  pub leaves : (t : ℕ) (x y : Bits 64) (p : PState) (last : Registers)
+      → t < 32
+      → last.regs ≡ writeRegs r.regs (z t) x
+      → last.vregs ≡ r.vregs
+      → x ≡ y
+      → last.pstate ≡ p
+      → Stands (record (gives t y s) { p = p }) last
+  unfolding writeRegs BitVec.toNat BitVec.ofNat Reg-fromZRBits
+  leaves t x y p last small regs vregs same same_flags = record {
+    zero =
+        by_test (eqb 31 t) (λ is_it. rw (is_it, sym (eq_of_eqb 31 t is_it)) refl)
+          λ other. rw other stands.zero;
+    regs = λ n low.
+        by_test (eqb t 31)
+          (λ is_it.
+            let is_zero = eq_of_eqb t 31 is_it in
+            let differs : eqb n 31 ≡ false = grind only low in
+            rw (regs, is_zero, differs) (stands.regs n low))
+          λ other.
+            let is_low : t < 31 = grind only (small, other) in
+            rw (regs, isn't_zero t is_low, isn't_zero t is_low, same_index n t (omega low) small,
+                other, same, stands.regs n low)
+              refl;
+    vregs = λ n low. rw vregs (stands.vregs n low);
+    pstate = same_flags;
+  }
+
+  -- What stands after a register got a word, and the instruction may have set the flags.
+  pub leaves_flagged : (t : ℕ) (x : Bits 64) (flags : Option PState) (last : Registers)
+      → t < 32
+      → last.regs ≡ writeRegs r.regs (z t) x
+      → last.vregs ≡ r.vregs
+      → last.pstate ≡ (flagged flags s).p
+      → Stands (flagged flags (gives t x s)) last
+  leaves_flagged t x none last small regs vregs same =
+      leaves t x x s.p last small regs vregs refl same
+  leaves_flagged t x (some p) last small regs vregs same =
+      leaves t x x p last small regs vregs refl same
+
+  -- What stands after a vector register got these bits.
+  pub leaves_vector : (t : ℕ) (x y : Bits 128) (last : Registers)
+      → t < 32
+      → last.vregs ≡ writeVRegs r.vregs (index t) x
+      → last.regs ≡ r.regs
+      → x ≡ y
+      → last.pstate ≡ r.pstate
+      → Stands (gives_vector t y s) last
+  unfolding writeVRegs
+  leaves_vector t x y last small vregs regs same same_flags = record {
+    zero = stands.zero;
+    regs = λ n low. rw regs (stands.regs n low);
+    vregs =
+        λ n low. rw (vregs, same_index n t low small, same, stands.vregs n low) (as_cond (eqb n t));
+    pstate = same_flags ∙ stands.pstate;
+  }
+    where
+      as_cond : (is : Bool) {a b : Bits 128} → cond is a b ≡ cond is a b
+      as_cond _ = refl
+
+  -- What stands after only the flags changed.
+  pub leaves_flags : (p : PState) (last : Registers)
+      → last.regs ≡ r.regs
+      → last.vregs ≡ r.vregs
+      → last.pstate ≡ p
+      → Stands (record s { p = p }) last
+  leaves_flags p last regs vregs same = record {
+    zero = stands.zero;
+    regs = λ n low. rw regs (stands.regs n low);
+    vregs = λ n low. rw vregs (stands.vregs n low);
+    pstate = same;
+  }
+
+-- ## The instructions that use vector registers
+
+half_stands : (high : Bool) (t from : ℕ) {s : A64} {r : Registers}
+    → t < 32
+    → from < 32
+    → Stands s r
+    → Stands (run (Inst.Half high t from) r.pc s) (after (Inst.Half high t from) r)
+unfolding after AArch64.Unfold.all half
+half_stands false t from {r = r} k m stands =
+    leaves stands t _ _ _ (after (Inst.Half false t from) r) k refl refl
+      (rw (stands.vregs from m) refl) stands.pstate
+half_stands true t from {r = r} k m stands =
+    leaves stands t _ _ _ (after (Inst.Half true t from) r) k refl refl
+      (rw (stands.vregs from m) refl) stands.pstate
+
+twice_stands : (t from : ℕ) {s : A64} {r : Registers}
+    → t < 32
+    → from < 32
+    → Stands s r
+    → Stands (run (Inst.Twice t from) r.pc s) (after (Inst.Twice t from) r)
+unfolding after AArch64.Unfold.all twice
+twice_stands t from {r = r} k m stands =
+    leaves_vector stands t _ _ (after (Inst.Twice t from) r) k refl refl
+      (rw (reads stands from m) refl) refl
+
+high_stands : (t from : ℕ) {s : A64} {r : Registers}
+    → t < 32
+    → from < 32
+    → Stands s r
+    → Stands (run (Inst.PutHigh t from) r.pc s) (after (Inst.PutHigh t from) r)
+unfolding after AArch64.Unfold.all with_high
+high_stands t from {r = r} k m stands =
+    leaves_vector stands t _ _ (after (Inst.PutHigh t from) r) k refl refl
+      (rw (reads stands from m, stands.vregs t k) refl) refl
+
+-- ## The instructions on floats
+
+two_stands : (double : Bool) (op : FloatPair) (t l r : ℕ) {s : A64} {r' : Registers}
+    → t < 32
+    → l < 32
+    → r < 32
+    → Stands s r'
+    → Stands
+        (run (Inst.FloatTwo double op t l r) r'.pc s)
+        (after (Inst.FloatTwo double op t l r) r')
+unfolding after AArch64.Unfold.all pair_result
+two_stands double op t l r {r' = r'} k m n stands =
+    leaves_vector stands t _ _ (after (Inst.FloatTwo double op t l r) r') k
+      (grind_qf only (stands.vregs l m, stands.vregs r n)) grind_qf refl grind_qf
+
+one_stands : (double : Bool) (op : FloatAlone) (t from : ℕ) {s : A64} {r' : Registers}
+    → t < 32
+    → from < 32
+    → Stands s r'
+    → Stands
+        (run (Inst.FloatOne double op t from) r'.pc s)
+        (after (Inst.FloatOne double op t from) r')
+unfolding after AArch64.Unfold.all alone_result
+one_stands double op t from {r' = r'} k m stands =
+    leaves_vector stands t _ _ (after (Inst.FloatOne double op t from) r') k
+      (grind_qf only (stands.vregs from m)) grind_qf refl grind_qf
+
+fused_stands : (double : Bool) (t l r sum : ℕ) {s : A64} {r' : Registers}
+    → t < 32
+    → l < 32
+    → r < 32
+    → sum < 32
+    → Stands s r'
+    → Stands (run (Inst.Fused double t l r sum) r'.pc s) (after (Inst.Fused double t l r sum) r')
+unfolding after AArch64.Unfold.all fused_result
+fused_stands false t l r sum {r' = r'} k m n o stands =
+    leaves_vector stands t _ _ (after (Inst.Fused false t l r sum) r') k refl refl
+      (rw (stands.vregs l m, stands.vregs r n, stands.vregs sum o) refl) refl
+fused_stands true t l r sum {r' = r'} k m n o stands =
+    leaves_vector stands t _ _ (after (Inst.Fused true t l r sum) r') k refl refl
+      (rw (stands.vregs l m, stands.vregs r n, stands.vregs sum o) refl) refl
+
+of_int_stands : (double : Bool) (t from : ℕ) {s : A64} {r' : Registers}
+    → t < 32
+    → from < 32
+    → Stands s r'
+    → Stands (run (Inst.OfInt double t from) r'.pc s) (after (Inst.OfInt double t from) r')
+unfolding after AArch64.Unfold.all of_int_result
+of_int_stands false t from {r' = r'} k m stands =
+    leaves_vector stands t _ _ (after (Inst.OfInt false t from) r') k refl refl
+      (rw (reads stands from m) refl) refl
+of_int_stands true t from {r' = r'} k m stands =
+    leaves_vector stands t _ _ (after (Inst.OfInt true t from) r') k refl refl
+      (rw (reads stands from m) refl) refl
+
+to_int_stands : (double : Bool) (t from : ℕ) {s : A64} {r' : Registers}
+    → t < 32
+    → from < 32
+    → Stands s r'
+    → Stands (run (Inst.ToInt double t from) r'.pc s) (after (Inst.ToInt double t from) r')
+unfolding after AArch64.Unfold.all to_int_result
+to_int_stands false t from {r' = r'} k m stands =
+    leaves stands t _ _ _ (after (Inst.ToInt false t from) r') k refl refl
+      (rw (stands.vregs from m) refl) stands.pstate
+to_int_stands true t from {r' = r'} k m stands =
+    leaves stands t _ _ _ (after (Inst.ToInt true t from) r') k refl refl
+      (rw (stands.vregs from m) refl) stands.pstate
+
+compare_stands : (double again : Bool) (l r : ℕ) {s : A64} {r' : Registers}
+    → l < 32
+    → r < 32
+    → Stands s r'
+    → Stands
+        (run (Inst.Compare double again l r) r'.pc s)
+        (after (Inst.Compare double again l r) r')
+unfolding after AArch64.Unfold.all compared
+compare_stands false false l r {r' = r'} k m stands =
+    leaves_flags stands _ (after (Inst.Compare false false l r) r') refl refl
+      (rw (stands.vregs l k, stands.vregs r m) refl)
+compare_stands false true l r {s = s} {r' = r'} k m stands =
+    by_test s.p.v
+      (λ is.
+        leaves_flags stands _ (after (Inst.Compare false true l r) r') (rw (stands.pstate, is) refl)
+          (rw (stands.pstate, is) refl) (rw (stands.pstate, is) refl))
+      λ is.
+        leaves_flags stands _ (after (Inst.Compare false true l r) r') (rw (stands.pstate, is) refl)
+          (rw (stands.pstate, is) refl)
+          (rw (stands.pstate, is, stands.vregs l k, stands.vregs r m) refl)
+compare_stands true false l r {r' = r'} k m stands =
+    leaves_flags stands _ (after (Inst.Compare true false l r) r') refl refl
+      (rw (stands.vregs l k, stands.vregs r m) refl)
+compare_stands true true l r {s = s} {r' = r'} k m stands =
+    by_test s.p.v
+      (λ is.
+        leaves_flags stands _ (after (Inst.Compare true true l r) r') (rw (stands.pstate, is) refl)
+          (rw (stands.pstate, is) refl) (rw (stands.pstate, is) refl))
+      λ is.
+        leaves_flags stands _ (after (Inst.Compare true true l r) r') (rw (stands.pstate, is) refl)
+          (rw (stands.pstate, is) refl)
+          (rw (stands.pstate, is, stands.vregs l k, stands.vregs r m) refl)
+
+-- ## The instructions that use registers alone
+
+abbrev pub is_quiet : Inst → Bool
+is_quiet (Inst.Load _ _ _ _) = false
+is_quiet (Inst.Store _ _ _ _) = false
+is_quiet (Inst.Acquire _ _ _) = false
+is_quiet (Inst.Release _ _ _) = false
+is_quiet (Inst.Update _ _ _ _) = false
+is_quiet (Inst.Exchange _ _ _ _) = false
+is_quiet (Inst.Jump _) = false
+is_quiet (Inst.JumpIf _ _) = false
+is_quiet (Inst.JumpTo _) = false
+is_quiet Inst.Trap = false
+is_quiet _ = true
+
+-- Below 31, both names are of the same register.
+or_sp_is : (n : ℕ) → n < 31 → or_sp n ≡ z n
+unfolding Reg-fromSPBits Reg-fromZRBits
+or_sp_is n small = rw (isn't_zero n small) refl
+
+pub turns : (it : Inst) → is_quiet it ≡ true → (r : Registers) → Gives (instr_of it) r (after it r)
+unfolding AArch64.Unfold.all narrow product high_half joined readReg64
+turns it quiet r = (grind_qf, λ s _. grind_qf)
+
+pub stands_after : (it : Inst)
+    → Fits it
+    → is_quiet it ≡ true
+    → {s : A64} {r : Registers} → Stands s r
+    → Stands (run it r.pc s) (after it r)
+unfolding after execInstPure execAddSubShift execAddSubImm execAddSubCarry execLogicalShift
+    execMoveWide execBitfield execExtr execCondSelect execDataProc1 execDataProc2 execDataProc3
+    dataProc3Result finishFlags evalAddSub evalAddSubAt evalLogical setPStateOpt setPState flagsIf
+    AddSubOp-isSub AddSubOp-setFlags LogicalOp-setFlags optionGetD advancePC writeReg writeReg64
+    readReg readReg32 narrow product high_half joined
+stands_after (Inst.Sum wide op t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves_flagged stands t _ _ (after (Inst.Sum wide op t l r by) r') k
+      (grind_qf only (reads stands l m, reads stands r n)) grind_qf
+      (grind_qf only (reads stands l m, reads stands r n, stands.pstate))
+stands_after (Inst.Carry wide op t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves_flagged stands t _ _ (after (Inst.Carry wide op t l r) r') k
+      (grind_qf only (reads stands l m, reads stands r n, stands.pstate)) grind_qf
+      (grind_qf only (reads stands l m, reads stands r n, stands.pstate))
+stands_after (Inst.Logic wide op t l r by) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves_flagged stands t _ _ (after (Inst.Logic wide op t l r by) r') k
+      (grind_qf only (reads stands l m, reads stands r n)) grind_qf
+      (grind_qf only (reads stands l m, reads stands r n, stands.pstate))
+stands_after (Inst.Field false op t from first last) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Field false op t from first last) r') k refl refl
+      (rw (reads stands t k, reads stands from m) refl) stands.pstate
+stands_after (Inst.Field true op t from first last) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Field true op t from first last) r') k refl refl
+      (rw (reads stands t k, reads stands from m) refl) stands.pstate
+stands_after (Inst.Two false op t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two false op t l r) r') k refl refl
+      (rw (reads stands l m, reads stands r n) refl) stands.pstate
+stands_after (Inst.Two true op t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Two true op t l r) r') k refl refl
+      (rw (reads stands l m, reads stands r n) refl) stands.pstate
+stands_after (Inst.One false op t from) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.One false op t from) r') k refl refl
+      (rw (reads stands from m) refl) stands.pstate
+stands_after (Inst.One true op t from) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.One true op t from) r') k refl refl
+      (rw (reads stands from m) refl) stands.pstate
+stands_after (Inst.Joined false t high low from) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Joined false t high low from) r') k refl refl
+      (rw (reads stands high m, reads stands low n) refl) stands.pstate
+stands_after (Inst.Joined true t high low from) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Joined true t high low from) r') k refl refl
+      (rw (reads stands high m, reads stands low n) refl) stands.pstate
+stands_after (Inst.Part op t at part) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Part op t at part) r') k refl refl
+      (rw (reads stands t k) refl) stands.pstate
+stands_after (Inst.Product false false t l r sum) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Product false false t l r sum) r') k refl refl
+      (rw (reads stands l m, reads stands r n, reads stands sum o) refl) stands.pstate
+stands_after (Inst.Product false true t l r sum) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Product false true t l r sum) r') k refl refl
+      (rw (reads stands l m, reads stands r n, reads stands sum o) refl) stands.pstate
+stands_after (Inst.Product true false t l r sum) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Product true false t l r sum) r') k refl refl
+      (rw (reads stands l m, reads stands r n, reads stands sum o) refl) stands.pstate
+stands_after (Inst.Product true true t l r sum) (k, m, n, o) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Product true true t l r sum) r') k refl refl
+      (rw (reads stands l m, reads stands r n, reads stands sum o) refl) stands.pstate
+stands_after (Inst.HighHalf false t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.HighHalf false t l r) r') k refl refl
+      (rw (reads stands l m, reads stands r n) refl) stands.pstate
+stands_after (Inst.HighHalf true t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.HighHalf true t l r) r') k refl refl
+      (rw (reads stands l m, reads stands r n) refl) stands.pstate
+stands_after (Inst.Select false op test t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Select false op test t l r) r') k refl refl
+      (rw (reads stands l m, reads stands r n, stands.pstate) refl) stands.pstate
+stands_after (Inst.Select true op test t l r) (k, m, n) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Select true op test t l r) r') k refl refl
+      (rw (reads stands l m, reads stands r n, stands.pstate) refl) stands.pstate
+stands_after (Inst.Half false t from) (k, m) _ stands = half_stands false t from k m stands
+stands_after (Inst.Half true t from) (k, m) _ stands = half_stands true t from k m stands
+stands_after (Inst.Twice t from) (k, m) _ stands = twice_stands t from k m stands
+stands_after (Inst.PutHigh t from) (k, m) _ stands = high_stands t from k m stands
+stands_after (Inst.FloatTwo double op t l r) (k, m, n) _ stands =
+    two_stands double op t l r k m n stands
+stands_after (Inst.FloatOne double op t from) (k, m) _ stands =
+    one_stands double op t from k m stands
+stands_after (Inst.Fused double t l r sum) (k, m, n, o) _ stands =
+    fused_stands double t l r sum k m n o stands
+stands_after (Inst.OfInt double t from) (k, m) _ stands = of_int_stands double t from k m stands
+stands_after (Inst.ToInt double t from) (k, m) _ stands = to_int_stands double t from k m stands
+stands_after (Inst.Compare double again l r) (k, m) _ stands =
+    compare_stands double again l r k m stands
+stands_after (Inst.Address t by) (k, m) _ {s} {r = r'} stands =
+    leaves stands t _ _ _ (after (Inst.Address t by) r') k refl refl refl stands.pstate
+stands_after (Inst.SumConstant wide SumOp.Add t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves_flagged stands t _ _ (after (Inst.SumConstant wide SumOp.Add t l value) r')
+      (omega only k) (grind_qf only (or_sp_is t k, or_sp_is l m, reads stands l (omega only m)))
+      grind_qf
+      (grind_qf only (or_sp_is t k, or_sp_is l m, reads stands l (omega only m), stands.pstate))
+stands_after (Inst.SumConstant wide SumOp.Sub t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves_flagged stands t _ _ (after (Inst.SumConstant wide SumOp.Sub t l value) r')
+      (omega only k) (grind_qf only (or_sp_is t k, or_sp_is l m, reads stands l (omega only m)))
+      grind_qf
+      (grind_qf only (or_sp_is t k, or_sp_is l m, reads stands l (omega only m), stands.pstate))
+stands_after (Inst.SumConstant wide SumOp.Adds t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves_flagged stands t _ _ (after (Inst.SumConstant wide SumOp.Adds t l value) r') k
+      (grind_qf only (or_sp_is l m, reads stands l (omega only m))) grind_qf
+      (grind_qf only (or_sp_is l m, reads stands l (omega only m), stands.pstate))
+stands_after (Inst.SumConstant wide SumOp.Subs t l value) (k, m, n) _ {s} {r = r'} stands =
+    leaves_flagged stands t _ _ (after (Inst.SumConstant wide SumOp.Subs t l value) r') k
+      (grind_qf only (or_sp_is l m, reads stands l (omega only m))) grind_qf
+      (grind_qf only (or_sp_is l m, reads stands l (omega only m), stands.pstate))
+stands_after _ _ quiet _ = absurd (grind_qf only quiet)
+
+pub moves : (it : Inst) → is_quiet it ≡ true → (r : Registers) → (after it r).pc ≡ advance r.pc
+unfolding AArch64.Unfold.all narrow product high_half joined readReg64
+moves it quiet r = grind_qf
+
+flags_only : (p : Option PState) (s : A64) → (flagged p s).mem ≡ s.mem
+flags_only none s = refl
+flags_only (some p) s = refl
+
+pub same_mem : (it : Inst) (pc : Bits 64) (s : A64) → is_quiet it ≡ true → (run it pc s).mem ≡ s.mem
+same_mem (Inst.Sum _ _ _ _ _ _) _ _ _ = flags_only _ _
+same_mem (Inst.SumConstant _ _ _ _ _) _ _ _ = flags_only _ _
+same_mem (Inst.Carry _ _ _ _ _) _ _ _ = flags_only _ _
+same_mem (Inst.Logic _ _ _ _ _ _) _ _ _ = flags_only _ _
+same_mem (Inst.Field _ _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.Joined _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.Part _ _ _ _) _ _ _ = refl
+same_mem (Inst.Product _ _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.HighHalf _ _ _ _) _ _ _ = refl
+same_mem (Inst.Two _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.One _ _ _ _) _ _ _ = refl
+same_mem (Inst.Select _ _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.Half _ _ _) _ _ _ = refl
+same_mem (Inst.Twice _ _) _ _ _ = refl
+same_mem (Inst.PutHigh _ _) _ _ _ = refl
+same_mem (Inst.FloatTwo _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.FloatOne _ _ _ _) _ _ _ = refl
+same_mem (Inst.Fused _ _ _ _ _) _ _ _ = refl
+same_mem (Inst.OfInt _ _ _) _ _ _ = refl
+same_mem (Inst.ToInt _ _ _) _ _ _ = refl
+same_mem (Inst.Compare _ _ _ _) _ _ _ = refl
+same_mem (Inst.Address _ _) _ _ _ = refl
+same_mem _ _ _ quiet = absurd (grind_qf only quiet)
