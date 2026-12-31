@@ -4,6 +4,8 @@ A Lean 4 model of 64-bit A64 user mode, in the style of `x86-model/x86/lean`. It
 has no dependencies beyond Lean core. Tracking issue:
 [#7](https://github.com/openrattleorg/rattle/issues/7).
 
+[`antt`](antt/README.md) has a second model, in AnTT, which the proofs of a backend can use.
+
 ## Scope
 
 64-bit A64, user mode. Decode, encode and execute for:

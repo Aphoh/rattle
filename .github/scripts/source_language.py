@@ -147,6 +147,11 @@ KEPT = {
     ".github/scripts/crate_site_markup.py": "a helper of test_crate_site.py, renamed because it holds no tests",
     ".github/scripts/test_sandboxed.py": "tests of the shell sandbox and of who calls it",
     ".github/scripts/test_build_site.py": "tests of the shell script that builds the page",
+    "arm64-model/antt/gen-unfold.py": "writes the list of the model's definitions from its files, on a machine that has only antt",
+    "arm64-model/check.sh": "runs antt and antt-core on the model alone, on a machine with no Rattle compiler",
+    "arm64-model/conformance/gen_hardware.py": "writes the model's tests from recordings, on a machine with no Rattle compiler, like the scripts of x86-model",
+    "arm64-model/conformance/gen_vecfp_sail.py": "drives sail and QEMU, programs of the system, and writes the model's tests of floats",
+    "arm64-model/conformance/thin.py": "thins what Gen.lean writes, on a machine with no Rattle compiler",
     "stack/guide/test.py": "builds and starts the guide's programs through the shell, as a reader of the guide does",
 }
 HIDDEN = '#[cfg(panic = "unwind")]'
