@@ -1,0 +1,306 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A platform may know more system calls than a program was proved with. A safe program never makes
+-- the others, so it behaves the same there.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Allows, Behavior, Explanation, HangingCalls, IsSafe, MayAsk, MayReach, Shows, Source, StartsIn,
+    Status, is_deadlocked
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage, usage_after
+from RattleDenotation.Operations use Builtin, Invocation
+from RattleDenotation.Platform use Event, SystemCall
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use IsFair, Run, access_count, in_calls, missed_writes, mover
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    State, Step, Steps, calls_platform, cleans_up, exhausts, faulted, first_step, halted, halts,
+    misuses_platform, moves, no_steps, pauses, performs, schedules, spawn_fails, spawns, violates,
+    wakes_up
+from RattleMachine.Thread use Thread, ThreadStep, calls, chooses, reserves, returns
+from RattleMachine.World use World, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use undefined
+from RattleMirOptimizer.Proofs.Needs use NeedsNoMore
+from native.Bool use leb
+from std.HLevel use ⊥_prop
+from std.List use List
+from std.Logic use ∥∥₁_elim, ∥∥₁_map
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Calls : Type 0
+Calls = (name : String) → Option SystemCall
+
+abbrev pub Extends : (more few : Calls) → Type 0
+Extends more few = (name : String) (row : SystemCall) → few name ≡ some row → more name ≡ some row
+
+abbrev pub with_calls : Calls → Program → Program
+with_calls table program = record program { system_calls = table }
+
+abbrev IsNoFault : State → Type 0
+IsNoFault (halted faulted _) = ⊥
+IsNoFault _ = Unit
+
+shown_is_no_fault : {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → IsNoFault state
+shown_is_no_fault (is_deadlocked {state = halted _ _} never) = absurd never
+shown_is_no_fault _ = tt
+
+mod _ (source : Program) (more : Calls) (extends : Extends more source.system_calls) where
+  abbrev target : Program
+  target = with_calls more source
+
+  record Copy {a b : State} (step : Step target a b) : Type 0 where
+    copy : Step source a b
+    same_mover : mover copy ≡ mover step
+    same_missed : missed_writes copy ≡ missed_writes step
+
+  abbrev NeverFaults : State → Type 0
+  NeverFaults a = (trace : List Event) → ¬ (Steps source a (halted faulted trace))
+
+  safe_after : {a b : State} → Step source a b → NeverFaults a → NeverFaults b
+  safe_after step safe trace steps = safe trace (first_step step steps)
+
+  same_thread_step : {a b : Thread} → ThreadStep target a b → ThreadStep source a b
+  same_thread_step (chooses arity next callers choice) = chooses arity next callers choice
+  same_thread_step (reserves room next callers) = reserves room next callers
+  same_thread_step (calls invocation next callers) = calls invocation next callers
+  same_thread_step (returns value caller callers) = returns value caller callers
+
+  -- An unknown call is undefined.
+  same_row : (me : ThreadId) (name : String) (operands : List Value) (junk : ℕ → ℕ) (world : World)
+      → ¬ (
+          start_call source.declarations.target me
+            (source.system_calls name)
+            name operands junk world
+          ≡ undefined)
+      → more name ≡ source.system_calls name
+  same_row me name operands junk world defined = by_row (source.system_calls name) refl
+    where
+      by_row : (row : Option SystemCall)
+          → source.system_calls name ≡ row
+          → more name ≡ source.system_calls name
+      by_row (some row) same = extends name row same ∙ sym same
+      by_row none same = absurd (defined (
+            ap (λ found. start_call source.declarations.target me found name operands junk world)
+              same))
+
+  copied : {a b : State} (step : Step target a b) → NeverFaults a → Copy step
+  copied (pauses state) _ = record { copy = pauses state; same_mover = refl; same_missed = refl }
+  copied (wakes_up threads world id asleep) _ = record {
+    copy = wakes_up threads world id asleep;
+    same_mover = refl;
+    same_missed = refl;
+  }
+  copied (schedules threads world me thread found awake (moves step)) _ = record {
+    copy = schedules threads world me thread found awake (moves (same_thread_step step));
+    same_mover = refl;
+    same_missed = refl;
+  }
+  copied (schedules threads world me _ found awake (halts thread outcome ends)) _ = record {
+    copy = schedules threads world me thread found awake (halts thread outcome ends);
+    same_mover = refl;
+    same_missed = refl;
+  }
+  copied
+        (schedules threads world me thread found awake
+          (performs request next callers choice answer after done))
+        _ =
+      record {
+        copy =
+            schedules threads world me thread found awake
+              (performs request next callers choice answer after done);
+        same_mover = refl;
+        same_missed = refl;
+      }
+  copied (schedules threads world me thread found awake (violates request next callers choice bad))
+        _ =
+      record {
+        copy =
+            schedules threads world me thread found awake
+              (violates request next callers choice bad);
+        same_mover = refl;
+        same_missed = refl;
+      }
+  copied
+        (schedules threads world me thread found awake
+          (calls_platform name operands next callers junk it after done))
+        safe =
+      let same = same_row me name operands junk world λ bad. safe world.trace (
+        first_step
+          (schedules threads world me thread found awake
+            (misuses_platform name operands next callers junk bad))
+          (no_steps _)) in
+      record {
+        copy = schedules threads world me thread found awake (
+            calls_platform name operands next callers junk it after (
+              sym (
+                ap (λ row. start_call source.declarations.target me row name operands junk world)
+                  same)
+              ∙ done));
+        same_mover = refl;
+        same_missed = refl;
+      }
+  copied
+        (schedules threads world me thread found awake
+          (misuses_platform name operands next callers junk bad))
+        safe =
+      let same = same_row me name operands junk world λ bad. safe world.trace (
+        first_step
+          (schedules threads world me thread found awake
+            (misuses_platform name operands next callers junk bad))
+          (no_steps _)) in
+      record {
+        copy = schedules threads world me thread found awake (
+            misuses_platform name operands next callers junk (
+              sym (
+                ap (λ row. start_call source.declarations.target me row name operands junk world)
+                  same)
+              ∙ bad));
+        same_mover = refl;
+        same_missed = refl;
+      }
+  copied (schedules threads world me _ found awake (exhausts thread room)) _ = record {
+    copy = schedules threads world me thread found awake (exhausts thread room);
+    same_mover = refl;
+    same_missed = refl;
+  }
+  copied (schedules threads world me thread found awake (cleans_up value id o frees)) _ = record {
+    copy = schedules threads world me thread found awake (cleans_up value id o frees);
+    same_mover = refl;
+    same_missed = refl;
+  }
+  copied (schedules threads world me thread found awake (spawns invocation next callers)) _ =
+      record {
+        copy = schedules threads world me thread found awake (spawns invocation next callers);
+        same_mover = refl;
+        same_missed = refl;
+      }
+  copied (schedules threads world me thread found awake (spawn_fails invocation next callers)) _ =
+      record {
+        copy = schedules threads world me thread found awake (spawn_fails invocation next callers);
+        same_mover = refl;
+        same_missed = refl;
+      }
+
+  steps_too : {a b : State} → Steps target a b → NeverFaults a → Steps source a b
+  steps_too (no_steps state) _ = no_steps state
+  steps_too (first_step step rest) safe =
+      let own = (copied step safe).copy in first_step own (steps_too rest (safe_after own safe))
+
+  mod _ (main : Invocation) (config : RuntimeConfig) where
+    abbrev new : Source
+    new = record { program = target; main = main; config = config }
+
+    abbrev old : Source
+    old = record { program = source; main = main; config = config }
+
+    mod _ (safe : IsSafe old) where
+      at_first : (a : State) → StartsIn new a → NeverFaults a
+      at_first a starts trace steps =
+          ∥∥₁_elim (safe faulted trace (a, starts, steps)) ⊥_prop λ it. shown_is_no_fault it.2
+
+      stays_safe : IsSafe new
+      stays_safe outcome trace (a, starts, steps) =
+          safe outcome trace (a, starts, steps_too steps (at_first a starts))
+
+      source_needs : (operation : Builtin) → MayReach new operation → MayReach old operation
+      source_needs _ it = record {
+        first = it.first;
+        starts = it.starts;
+        threads = it.threads;
+        world = it.world;
+        steps = steps_too it.steps (at_first it.first it.starts);
+        id = it.id;
+        is_next = it.is_next;
+      }
+
+      mod _ (run : Run target) (starts : StartsIn new (run.state 0)) where
+        safe_at : (time : ℕ) → NeverFaults (run.state time)
+        safe_at zero = at_first (run.state 0) starts
+        safe_at (suc time) = safe_after (copied (run.step time) (safe_at time)).copy (safe_at time)
+
+        abbrev same_run : Run source
+        same_run = record {
+          state = run.state;
+          step = λ time. (copied (run.step time) (safe_at time)).copy;
+        }
+
+        same_usage : (time : ℕ) → usage config same_run time ≡ usage config run time
+        same_usage zero = refl
+        same_usage (suc time) = λ i.
+            usage_after config ((copied (run.step time) (safe_at time)).same_mover i)
+              (same_usage time i)
+
+        stays_fair : (may_hang : HangingCalls)
+            → IsFair (in_calls may_hang) run
+            → IsFair (in_calls may_hang) same_run
+        stays_fair _ fair = record {
+          to_threads = λ id now.
+              let (later, late, turn) = fair.to_threads id now in
+              (later, late,
+                λ runs.
+                  let (thread, moved) = turn runs in
+                  (thread, (copied (run.step later) (safe_at later)).same_mover ∙ moved));
+          to_writes = λ now.
+              let (settled, seen) = fair.to_writes now in
+              (settled,
+                λ time late.
+                  ap (all λ (write : Message). leb (access_count (run.state now)) write.access)
+                    (copied (run.step time) (safe_at time)).same_missed
+                  ∙ seen time late);
+        }
+
+      source_explains : (may_hang : HangingCalls) (behavior : Behavior)
+          → Explanation new may_hang behavior
+          → Explanation old may_hang behavior
+      source_explains may_hang behavior why = record {
+        run = same_run why.run why.starts;
+        starts = why.starts;
+        is_fair = stays_fair why.run why.starts may_hang why.is_fair;
+        clock = why.clock;
+        never_goes_back = why.never_goes_back;
+        never_stops = why.never_stops;
+        explains = λ time.
+            let (shown, asked, maps, threads) = why.explains time in
+            (shown,
+              subst
+                (λ (used : Usage).
+                  MayAsk config (why.run.state (why.clock time)) used (behavior time).ledger.asked)
+                (sym (same_usage why.run why.starts (why.clock time))) asked,
+              maps, threads);
+      }
+
+pub more_calls_are_unused :
+    (config : RuntimeConfig) (source : Program) (more : Calls) (main : Invocation)
+    → Extends more source.system_calls
+    → let old : Source = record { program = source; main = main; config = config } in
+      let new : Source = record {
+        program = with_calls more source;
+        main = main;
+        config = config;
+      } in
+      IsSafe old
+      → IsSafe new
+        × ((may_hang : HangingCalls) (behavior : Behavior)
+            → Allows new may_hang behavior
+            → Allows old may_hang behavior)
+more_calls_are_unused config source more main extends safe =
+    (stays_safe source more extends main config safe,
+      λ may_hang behavior allowed.
+        ∥∥₁_map allowed (source_explains source more extends main config safe may_hang behavior))
+
+pub more_calls_need_no_more :
+    (config : RuntimeConfig) (source : Program) (more : Calls) (main : Invocation)
+    → Extends more source.system_calls
+    → NeedsNoMore
+        (record { program = with_calls more source; main = main; config = config })
+        (record { program = source; main = main; config = config })
+more_calls_need_no_more config source more main extends safe operation _ =
+    source_needs source more extends main config safe operation
