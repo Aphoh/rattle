@@ -254,7 +254,7 @@ A verdict for [AArch64](../compiler/backend/arm64/README.md) assumes the facts b
 
 **The processor** acts as [our model](../../arm64-model/antt/README.md) says, which is a translation of DeepMind's A64 model. It has the LSE atomics of ARMv8.1. The model is right only if the register `FPCR` is zero, as Linux sets it for a new program. No code of ours writes it, and a program for AArch64 has no foreign code. The model runs one instruction at a time. [The thread machine](../compiler/backend/refinement/threads/src/Machine.antt) adds the memory order between threads, and it is our own design.
 
-The thread machine has no late loads, which Arm has. We assume that a program without a race has no more results on Arm than on the machine. The theorem proves that there is no race.
+The thread machine has no late loads, which Arm has. We assume that a program without a race has no more results on Arm than on the machine. The theorem proves that there is no race. [A comparison with `herd7`](../compiler/backend/arm64/EVIDENCE.md#the-memory-order) tests the assumption on small programs.
 
 For a program with threads, we also assume these facts:
 
@@ -265,6 +265,8 @@ For a program with threads, we also assume these facts:
 **Linux** is the kernel model of x86-64, with a higher end of user space. [A short list of facts](../compiler/backend/arm64/linux/specs/Kernel.antt) says how the AArch64 calls map to it. Each call has another number and other registers, the older calls go through newer ones, and four bits of the open flags change places. Nothing says what the bytes of `struct stat` mean, which has another size and order. The loader is that of the x86-64 model, which gets the file with the machine number of x86-64 in place of that of AArch64.
 
 **The kernel** has to act as Linux 6.18 intends, as for x86-64. It has user addresses of 48 bits and pages of 4 KiB. No theorem covers a kernel with pages of 64 KiB, which some AArch64 machines have.
+
+The evidence for Linux on AArch64 is [a comparison of calls](../compiler/backend/arm64/linux/conformance/README.md) with two kinds of kernel. One is Linux 6.12.114+ with pages of 64 KiB on a Grace machine. The other is Linux 6.18.60 and 6.18.71 with pages of 4 KiB on an emulated processor. The comparison did not use a real processor with pages of 4 KiB. It found one result that the model forbids, on x86-64 too: if the buffer of `fstat` or `semctl` goes past the end of a mapping, Linux writes a part of the bytes before it gives `EFAULT`, and the model says that it writes nothing.
 
 The clock is a system call, so no code of the vDSO runs in the process. The assumptions above about signals, files, resource limits, other processes and the descriptors 0 to 2 apply to AArch64 too. So do the conditions on the kernel in `x86-model/x86-user/docs/CLAIM.md`, because the model is the same. The theorem on the detailed model states the condition on seccomp with the numbers and arguments of x86-64. [That model](../compiler/backend/arm64/DETAILS.md#the-detailed-model-of-linux) also misses some behaviors of the processor, such as a load from before the last step of the kernel.
 
@@ -393,6 +395,7 @@ A match guard that writes through a raw pointer can also change which arm runs.
 
 ## How it has been tested
 
+- **AArch64** is newer than all the searches below. [Its own page](../compiler/backend/arm64/EVIDENCE.md) says how its models are tested.
 - **The front end** was compared with an independent compiler on about 26,000 generated programs and 14,000 tests of inference, and with a separate reference written in AnTT. That found dozens of bugs, including miscompilations. Our generator makes no floats, threads, linear types or lifetime parameters, and parts of the front end have had no full review. Macros, dialects and most of the library came later, and were compared separately.
 - **The trait solver** was attacked by AI agents with about 420 small programs, on lifetimes, overlap, named impls, a `dyn`'s hidden type and markers across crates. None showed wrong code or an unsound program that compiles. A later audit found both.
 - **The backend** was fuzzed against the MIR interpreter. AI agents later built thousands more programs unoptimized, with fuel and at O3, and compared the three runs. They also ran programs in ten ways each, many also against the interpreter. None whose behavior is defined gave two results. The agents' runs were on earlier versions of this compiler.

@@ -72,6 +72,8 @@ bazel test --define checked=off //...              # tests, and proofs of the lo
 bazel test //compiler:proved //compiler:verdicts   # the compiler's own proofs
 ```
 
+These commands do not run the program tests for AArch64. [A separate setting](compiler/backend/arm64/EVIDENCE.md#program-tests) adds them.
+
 The `rattle` executable checks these proofs itself, and it is not verified since it links AnTT and musl. You can [recheck the backend's proofs](bootstrap/recheck/README.md) with AnTT alone.
 
 ## Layout

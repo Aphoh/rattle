@@ -4,7 +4,7 @@
 
 ## The instructions
 
-[`Arm64.antt`](../assembler/specs/Arm64.antt) has one table, from each virtual instruction to its AArch64 words. The chip proof covers each instruction. [`encode_a64.rt`](../assembler/src/encode_a64.rt) writes these words, and its contract says that the bytes are equal to that table.
+[`Arm64.antt`](../x86/assembler/specs/Arm64.antt) has one table, from each virtual instruction to its AArch64 words. The chip proof covers each instruction. [`encode_a64.rt`](../x86/assembler/src/encode_a64.rt) writes these words, and its contract says that the bytes are equal to that table.
 
 The small backend does not compile each operation of the MIR. [What it leaves out](../../../bootstrap/BACKEND.md#what-it-leaves-out) is the same for both processors.
 
@@ -14,7 +14,7 @@ Three crates of the compiler serve both processors. The processor is a value in 
 
 | Crate | How it takes the processor |
 |---|---|
-| [assembler](../assembler) | `Assembler::new(isa)` |
+| [assembler](../x86/assembler) | `Assembler::new(isa)` |
 | [linker](../link) | `link::link(isa, …)` |
 | [runtime](../runtime) | `runtime::object(isa, …)` |
 
@@ -40,7 +40,7 @@ Each routine has one source and one proof for both processors. [`Processor.antt`
 - the use of the vDSO for the clock, which only x86-64 has here
 - the reuse of the stack of a thread that ended, which only x86-64 has here
 
-A routine reads the processor from the loaded image, through `WithIsa` in [`Assembler.antt`](../assembler/specs/Assembler.antt). The small backend uses the same definitions.
+A routine reads the processor from the loaded image, through `WithIsa` in [`Assembler.antt`](../x86/assembler/specs/Assembler.antt). The small backend uses the same definitions.
 
 One rule makes `realloc` slower on AArch64. The runtime does not ask Linux to move a block that starts above the stack pointer and above 2^47 - 8192 - `new_size` ([`pages.rt`](../runtime/src/pages.rt)). The heap then copies the block. AArch64 Linux usually gives memory above 2^47. So this occurs in a spawned thread, for a block above its stack.
 
@@ -143,7 +143,7 @@ The machine does not have late loads. Arm lets a plain load take its value after
 
 A late load is visible only if another thread uses the same byte at that time. The theorem proves that this does not occur. While a plain access is in progress, no other thread can change the byte. If the access writes, no other thread can read the byte. `IsApart` in [`Runs.antt`](../refinement/threads/src/Runs.antt) states this for each state of the machine.
 
-One step is not a proof. It is that a program without such a race has no more results on Arm than on the machine.
+One step is not a proof. It is that a program without such a race has no more results on Arm than on the machine. [A comparison with the model of Arm](EVIDENCE.md#the-memory-order) tests it.
 
 The theorem assumes these facts for a program with threads:
 

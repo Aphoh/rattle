@@ -156,6 +156,7 @@ KEPT = {
     "rattle/compiler/backend/runtime/generate.sh": "rewrites two tables of the compiler's own runtime, so it runs before there is a compiler",
     "rattle/bootstrap/isa/a64/generate.sh": "part of the bootstrap, which runs before there is a compiler, like bootstrap/mounts/generate.sh",
     "rattle/compiler/backend/arm64/check.sh": "checks the bootstrap's proof with antt alone, with no compiler, like reference/check.sh",
+    "rattle/compiler/backend/arm64/linux/conformance/": "a probe of real kernels: it runs in QEMU and on test machines that have no Rattle compiler",
     "rattle/tests/aarch64.sh": "drives Bazel and compares its list of failed tests, like the other scripts of rattle/tests",
     "rattle/tests/files/refused/run.sh": "starts a program under a filter of system calls and compares two runs, as a Bazel test",
     "stack/guide/test.py": "builds and starts the guide's programs through the shell, as a reader of the guide does",

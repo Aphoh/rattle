@@ -3,6 +3,7 @@
 Rattle makes proved executables for AArch64 Linux, also with `-O3`. This folder has what the [backend's proof](../refinement/README.md) needs for this processor, and the AArch64 code of the optimizing generator.
 
 - [DETAILS.md](DETAILS.md) has the design.
+- [EVIDENCE.md](EVIDENCE.md) says how the models of the processor and of Linux are tested.
 - [The threat model](../../../docs/THREAT_MODEL_DETAILS.md#the-machine-for-aarch64) says what a verdict assumes.
 
 ## Compile a program
@@ -16,7 +17,7 @@ Put code that only one processor can use under `#[cfg(target_arch = "aarch64")]`
 - An `asm fn` for AVX-512 runs its ordinary body.
 - With `-O3`, all the passes on MIR run. The optimizing generator then compiles each function. If it has no code for a function, the baseline generator compiles that function, and `--notes` names it.
 
-In a `program_test`, `aarch64_too = True` adds verdict tests for AArch64. It also adds tests that run the program, which run only if you name them.
+In a `program_test`, `aarch64_too = True` adds verdict tests for AArch64. It also adds tests that run the program, which run only if you name them. [EVIDENCE.md](EVIDENCE.md#program-tests) has a command for all program tests.
 
 ### The generators
 
@@ -37,7 +38,7 @@ The [small backend](../../../bootstrap/BACKEND.md) needs no Rattle compiler. Set
 
 ## How the parts fit
 
-The backend's proof does not know which processor runs the program. It uses a [virtual machine](../assembler/specs/Machine.antt) of about 43 instructions. A processor joins the proof through one statement, `Follows chip isa` in [`Follows.antt`](../assembler/specs/Follows.antt). The statement says that the processor does what the virtual machine says. An operating system joins through a second statement, [`Platform`](../runtime/theory/specs/Lemmas/Platform.antt).
+The backend's proof does not know which processor runs the program. It uses a [virtual machine](../x86/assembler/specs/Machine.antt) of about 43 instructions. A processor joins the proof through one statement, `Follows chip isa` in [`Follows.antt`](../x86/assembler/specs/Follows.antt). The statement says that the processor does what the virtual machine says. An operating system joins through a second statement, [`Platform`](../runtime/theory/specs/Lemmas/Platform.antt).
 
 This folder has both statements for AArch64 Linux. No file here names a program, an address in a program or a hash of an executable. So a new program needs no AArch64 proof.
 
@@ -87,6 +88,8 @@ The theorems include these cases, so they make no assumption about this page:
 - The [detailed model of Linux](DETAILS.md#the-detailed-model-of-linux) gives AArch64 2^36 pages (`a64_boot` in [`Platform.antt`](linux/specs/Platform.antt)).
 - [`Addresses48.antt`](linux/tests/lemmas/Addresses48.antt) has a start image with the stack in the last page.
 
+[A test on Linux 6.18](linux/conformance/README.md#the-last-page-and-the-top-of-the-stack) shows what the kernel does with this page.
+
 ## Limits
 
 A theorem does not apply to a machine that breaks one of these limits.
@@ -107,7 +110,7 @@ The [small backend](#the-small-backend) adds these gaps to each executable for A
 
 ## Effect on x86-64
 
-AArch64 shares the compiler, the linker, the runtime and `std` with x86-64. The code that the compiler makes for x86-64 is the same as without AArch64 support. [`compare.py`](../../../tools/compare-code/README.md) compares the code of two compilers. These differences between the processors are permanent:
+AArch64 shares the compiler, the linker, the runtime and `std` with x86-64. The code that the compiler makes for x86-64 is the same as without AArch64 support. These differences between the processors are permanent:
 
 - **Size check.** Only the runtime for AArch64 refuses a request for more than 2^47 - 8192 bytes before the system call. x86-64 Linux cannot grant such a request.
 - **Gaps.** Only executables for AArch64 have the gaps for [pages of 64 KiB](#pages-of-64-kib).
