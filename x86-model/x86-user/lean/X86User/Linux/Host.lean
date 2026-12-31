@@ -17,7 +17,9 @@ structure Host extends config : UserConfig where
   vdsoFile : Option Vdso
 
 def Host.boot (h : Host) : Boot :=
-  ⟨h.settings, h.la57, h.vdsoFile, if h.osxsave then h.xcr0.toBits else 0#64, h.fsgsbase⟩
+  -- x86-64 keeps the page below 2^47 free.
+  ⟨h.settings, h.la57, userPages - 1, h.vdsoFile, if h.osxsave then h.xcr0.toBits else 0#64,
+    h.fsgsbase⟩
 
 def vdsoSymbol (image : File) (call : Sysno) : Option Nat :=
   (vdsoNames.lookup call).bind fun name => Elf.findSymbol image (vdsoPrefix ++ name)

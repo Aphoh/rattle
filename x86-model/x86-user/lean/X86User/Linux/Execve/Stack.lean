@@ -65,14 +65,15 @@ structure Layout where
 
 def Layout.randomAndPlatform (l : Layout) : List Byte := l.random.toBytes ++ cStrings [platformName]
 
-structure LaidOut (read : ByteView) (rsp : U64) (path : List Byte) (args env : List (List Byte))
-    (auxv : Auxv) (l : Layout) : Prop where
+/-- `extras` stands at `randomAddr`: the random bytes and the name of the processor. -/
+structure LaidOut (extras : List Byte) (read : ByteView) (rsp : U64) (path : List Byte)
+    (args env : List (List Byte)) (auxv : Auxv) (l : Layout) : Prop where
   aligned : rsp.toNat % 16 = 0
   holdsArgBlock : read.Contains rsp.toNat (argBlock l.stringsAddr args env auxv)
-  holdsExtras : read.Contains l.randomAddr l.randomAndPlatform
+  holdsExtras : read.Contains l.randomAddr extras
   holdsStrings : read.Contains l.stringsAddr (cStrings (args ++ env ++ [path]))
   argBlockFirst : rsp.toNat + (argBlock l.stringsAddr args env auxv).length ≤ l.randomAddr
-  stringsLast : l.randomAddr + l.randomAndPlatform.length ≤ l.stringsAddr
+  stringsLast : l.randomAddr + extras.length ≤ l.stringsAddr
   noZeroByte : ∀ s, s ∈ args ++ env ++ [path] → s.contains 0#8 = false
   noZeroKey : ∀ x, x ∈ auxv → x.1 ≠ AT_NULL
   platform : auxv.Maps AT_PLATFORM (l.randomAddr + 16)
@@ -81,7 +82,7 @@ structure LaidOut (read : ByteView) (rsp : U64) (path : List Byte) (args env : L
 
 def Initial (read : ByteView) (rsp : U64) (path : List Byte) (args env : List (List Byte))
     (auxv : Auxv) : Prop :=
-  ∃ l, LaidOut read rsp path args env auxv l
+  ∃ l, LaidOut l.randomAndPlatform read rsp path args env auxv l
 
 end Stack
 end X86.User.Linux

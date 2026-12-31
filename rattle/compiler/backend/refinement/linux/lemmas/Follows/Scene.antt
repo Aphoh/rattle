@@ -3,7 +3,7 @@
 
 -- How the kernel's state relates to the middle machine's, and what a thread may count on.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.linux.specs.Executable use Subscription, is_usual_use, linux_with
 from Rattle.linux.specs.Lemmas.Cpu use Cpu
 from Rattle.linux.specs.Lemmas.Follows.Group use
@@ -22,7 +22,7 @@ from Rattle.x86_processor.specs.Instruction use Registers
 from Rattle.x86_processor.specs.Lemmas.User.Matches use AreValid, MemoryMatches, Pages
 from RattleBehavior.Behavior use Ledger, Status
 from RattleBehavior.Budget use mapped_bytes, new_threads, unmappings
-from RattleFunction.Processor use Processor
+from RattleFunction.Processor use ProcessorAt, user_end
 from RattleLanguage.Options use is_some
 from RattleLinux.SystemCalls use linux_calls
 from RattleLinuxDescriptors.Table use Descriptors
@@ -54,7 +54,7 @@ from std.Path use sym, ◌∙◌, ◌≡◌
 
 pub record Setup : Type 1 where
   pub cpu : Cpu
-  pub loading : Loading
+  pub loading : Loading (user_end cpu.limit)
   pub filter : SeccompFilter
   pub inherited : Descriptors
   pub subscription : Subscription  -- at the start
@@ -66,8 +66,12 @@ allocator_of setup = record setup.allocator { demandPaged = false }
 abbrev pub linux_of : Setup → Kernel interface State
 linux_of setup = linux_with setup.allocator
 
-abbrev pub processor_of : Setup → Processor
+abbrev pub processor_of : (setup : Setup) → ProcessorAt setup.cpu.limit
 processor_of setup = setup.cpu.processor
+
+-- Where the user space of the process ends.
+abbrev pub top_of : Setup → ℕ
+top_of setup = user_end setup.cpu.limit
 
 -- The registers of its own that a thread has, and how the kernel model sees them.
 abbrev pub Own : Setup → Type 0
@@ -76,7 +80,7 @@ Own setup = setup.cpu.processor.Registers
 abbrev pub viewed : (setup : Setup) → Own setup → Registers
 viewed setup = setup.cpu.view
 
-abbrev pub linux_host : (cpu : Cpu) → Loading → Middle.Host cpu.processor
+abbrev pub linux_host : (cpu : Cpu) → Loading (user_end cpu.limit) → Middle.Host cpu.processor
 linux_host cpu loading = record {
   kernel = cpu.kernel loading.clock loading.image;
   image = loading.image;
@@ -131,9 +135,10 @@ IsLoose (is_lowest, refusals, keeps_ids, parent, pid) =
     × (parent ≡ none)
     × (isTaskId pid ≡ true)
 
--- What the process never uses or changes.
-abbrev pub IsPlain : SeccompFilter → (stack_limit : ℕ) → State → Type 0
-IsPlain filter stack_limit kernel =
+-- What the process never uses or changes. `top` is where its user space ends. So the kernel has
+-- that many bytes below its `TASK_SIZE`, and one page more.
+abbrev pub IsPlain : SeccompFilter → (stack_limit top : ℕ) → State → Type 0
+IsPlain filter stack_limit top kernel =
     (kernel.sharers ≡ [])
     × (kernel.otherSpaces ≡ [])
     × (kernel.files ≡ [])
@@ -146,17 +151,18 @@ IsPlain filter stack_limit kernel =
     × (toNat kernel.stack.limit ≡ stack_limit)
     × (kernel.shared ≡ Table.const false)
     × IsLoose (given_to kernel.current)
+    × ((kernel.boot.taskPages + 1) * 4096 ≡ top)
 
-pub plain_with : {filter : SeccompFilter} {limit : ℕ} (kernel : State) (tasks : List KernelTask)
-    → IsPlain filter limit kernel
+pub plain_with : {filter : SeccompFilter} {limit top : ℕ} (kernel : State) (tasks : List KernelTask)
+    → IsPlain filter limit top kernel
     → ((number : ℕ) (args : List U64)
         → all_let_through kernel.tasks number args ≡ true
         → all_let_through tasks number args ≡ true)
-    → IsPlain filter limit (record kernel { tasks = tasks })
+    → IsPlain filter limit top (record kernel { tasks = tasks })
 plain_with _ _ it kept = (it.0, it.1, it.2, it.3, it.4, it.5,
-    λ number args passes. kept number args (it.6 number args passes), it.7, it.8, it.9)
+    λ number args passes. kept number args (it.6 number args passes), it.7, it.8, it.9, it.10)
 
-mod _ {processor : Processor} where
+mod _ {limit : ℕ} {processor : ProcessorAt limit} where
   abbrev pub sleeps_on : Task processor → Option ℕ
   sleeps_on (in_kernel _ (waits address _ _) (asleep _)) = some address
   sleeps_on _ = none
@@ -180,7 +186,7 @@ futex_key address = record {
   mask = FUTEX_BITSET_MATCH_ANY;
 }
 
-mod _ {processor : Processor} (seats : ℕ → Option ThreadId)
+mod _ {limit : ℕ} {processor : ProcessorAt limit} (seats : ℕ → Option ThreadId)
     (tasks : ThreadId → Task processor) where
   -- The futex queue holds just the sleepers.
   pub record IsQueue (queue : List (ℕ × FutexKey)) : Type 0 where
@@ -190,7 +196,7 @@ mod _ {processor : Processor} (seats : ℕ → Option ThreadId)
           × (sleeps_on (tasks id) ≡ some (toNat entry.1.address))
           × (entry.1 ≡ futex_key (toNat entry.1.address))
           × (toNat entry.1.address % 4 ≡ 0)
-          × toNat entry.1.address + 4096 < 2 ^ 47
+          × toNat entry.1.address + 4096 < user_end limit
     pub has_all : (id : ThreadId) (address : ℕ)
         → sleeps_on (tasks id) ≡ some address
         → (entry : ℕ × FutexKey) × entry ∈ queue × (seats entry.0 ≡ some id)
@@ -226,8 +232,8 @@ mod _ {processor : Processor} (seats : ℕ → Option ThreadId)
         → AsksToEnd tasks status
 
 pub one_seat :
-    {processor : Processor} {seats : ℕ → Option ThreadId} {tasks : ThreadId → Task processor}
-    {task_count : ℕ} {group : ProcessState}
+    {limit : ℕ} {processor : ProcessorAt limit} {seats : ℕ → Option ThreadId}
+    {tasks : ThreadId → Task processor} {task_count : ℕ} {group : ProcessState}
     → IsSeating seats tasks task_count group
     → (a b : ℕ) (id : ThreadId) → seats a ≡ some id
     → seats b ≡ some id
@@ -239,7 +245,7 @@ mod _ {setup : Setup} where
   pages_in now = pages_of setup.loading now.reserved now.process.mapped
 
   pub record IsScene (now : Scene setup) : Type 0 where
-    pub plain : IsPlain setup.filter setup.loading.stack_limit now.kernel
+    pub plain : IsPlain setup.filter setup.loading.stack_limit (top_of setup) now.kernel
     pub group : IsGroup now.world now.kernel.current
     pub layout :
         IsLayout setup.loading

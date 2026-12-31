@@ -152,7 +152,7 @@ def mapAnonymous (flags a size prot : U64) : M U64 := do
   let fixed := has flags (MAP_FIXED ||| MAP_FIXED_NOREPLACE)
   let noPlace := if has flags MAP_FIXED_NOREPLACE then [ENOMEM, EEXIST] else [ENOMEM]
   when (size == 0#64) (failAmong EINVAL mapDenied)
-  when (if fixed then x.spacePages ≤ᵇ p.stop else !x.isHigh p && tooLarge size)
+  when (if fixed then x.spacePages ≤ᵇ p.stop else !x.isHigh p && tooLarge x.boot size)
     (failAmong ENOMEM mapDenied)
   when (fixed && misaligned a) (failAmong EINVAL (ENOMEM :: mapDenied))
   forM (failAmong · (noPlace ++ x.mapErrors cause)) (badMapFlags flags).toList

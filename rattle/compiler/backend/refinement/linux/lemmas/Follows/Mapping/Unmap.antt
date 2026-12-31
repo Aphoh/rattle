@@ -19,7 +19,7 @@ from Rattle.linux.specs.Lemmas.Follows.Rules use
     accounts_allocation, assigned_own, own_task, wp_bind, wp_demand, wp_fail, wp_fail_if, wp_get,
     wp_pure, wp_request, wp_weaken, wp_when
 from Rattle.linux.specs.Lemmas.Follows.Scene use
-    Own, Scene, Sees, Setup, allocator_of, processor_of, viewed
+    Own, Scene, Sees, Setup, allocator_of, processor_of, top_of, viewed
 from Rattle.linux.specs.Lemmas.Follows.Signals.Return use wp_unless_ending
 from Rattle.linux.specs.Lemmas.Follows.Space use Growth, is_read_only, layout_of, layout_with
 from Rattle.linux.specs.Lemmas.Services use by_its_number, register
@@ -99,8 +99,9 @@ mod _ (start size : U64) (is_aligned : toNat start % 4096 ≡ 0) (is_positive : 
   abbrev pub region : Range
   region = range (toNat start) (toNat size)
 
-  abbrev pub InBounds : Type 0
-  InBounds = 0 < part.first × part.first + part.count < 2 ^ 35
+  -- `top` is where user space ends.
+  abbrev pub InBounds : (top : ℕ) → Type 0
+  InBounds top = 0 < part.first × part.first + part.count < top / 4096
 
   pub is_part : (address : ℕ)
       → in_range (whole_pages region) address ≡ PageRange.contains part (address / 4096)
@@ -112,33 +113,38 @@ mod _ (start size : U64) (is_aligned : toNat start % 4096 ≡ 0) (is_positive : 
   has_a_page = omega
 
   -- What the call's own checks find.
-  pub record PassesChecks : Type 0 where
+  pub record PassesChecks (top : ℕ) : Type 0 where
     skips_nothing : flagIf (start == 0 # 64) (ofNat 64 4096) ≡ 0 # 64
-    has_size :
-        (kernel : State) → size == 0 # 64 || State-spacePages kernel ≤ᵇ PageRange.stop part ≡ false
+    has_size : (kernel : State)
+        → (kernel.boot.taskPages + 1) * 4096 ≡ top
+        → size == 0 # 64 || State-spacePages kernel ≤ᵇ PageRange.stop part ≡ false
     is_above_zero : Bits.ult (0 # 64) size ≡ true
     same_start : BitVec.add start (0 # 64) ≡ start
     same_size : BitVec.sub size (0 # 64) ≡ size
     pub on_boundary : Bits.field start 0 12 ≡ 0
     pub does_not_wrap : PageRange.wraps part ≡ false
-    pub is_inside : (kernel : State) → State-clip kernel part ≡ part
+    pub is_inside :
+        (kernel : State) → (kernel.boot.taskPages + 1) * 4096 ≡ top → State-clip kernel part ≡ part
 
-  pub passes_checks : InBounds → PassesChecks
+  pub passes_checks : {top : ℕ} → top ≤ 2 ^ 48 + 4096 → InBounds top → PassesChecks top
   unfolding PageRange.of PageRange.wraps State-clip State-spacePages pagesFor flagIf BitVec.◌>>>◌
       Bits.ult BitVec.add BitVec.sub Bits.field Bits.slice Bits.zext BitVec.setWidth BitVec.toNat
       BitVec.ofNat
-  passes_checks (is_above, is_below) = record {
+  passes_checks fits (is_above, is_below) = record {
     skips_nothing = let nonzero : start == 0 # 64 ≡ false = grind_qf in rw nonzero;
-    has_size = λ _. grind_qf;
+    has_size = λ kernel boots.
+        let small : kernel.boot.taskPages + 1 ≤ 2 ^ 36 + 1 = omega (boots, fits) in
+        grind_qf only
+          (boots, small, is_above, is_below, fits, is_positive, BitVec.toNat_ofNat 64 0);
     is_above_zero = grind_qf;
     same_start = BitVec.ext _ _ omega;
     same_size = BitVec.ext _ _ omega;
     on_boundary = omega;
     does_not_wrap = grind_qf;
-    is_inside = λ kernel.
-        let fits : min part.count (State-spacePages kernel - 1 - part.first) ≡ part.count =
+    is_inside = λ kernel boots.
+        let all : min part.count (State-spacePages kernel - 1 - part.first) ≡ part.count =
           grind_qf in
-        rw fits;
+        rw all;
   }
 
   mod _ (setup : Setup) (slot : ℕ) (id : ThreadId) (registers : Own setup)
@@ -178,10 +184,12 @@ mod _ (start size : U64) (is_aligned : toNat start % 4096 ≡ 0) (is_positive : 
               (is_part (page * 4096) ∙ ap (PageRange.contains part) same ∙ inside) in
           (rw same at own.0.1, rw same at own.1)
 
-      is_placed : (page : ℕ) → PageRange.contains part page ≡ true → 0 < page × page + 1 < 2 ^ 35
+      is_placed : (page : ℕ)
+          → PageRange.contains part page ≡ true
+          → 0 < page × page + 1 < top_of setup / 4096
       is_placed page inside = sees.scene.layout.is_low page (page_is_own page inside).1
 
-      in_bounds : InBounds
+      in_bounds : InBounds (top_of setup)
       in_bounds =
           ((is_placed part.first (grind_qf only (contains_is part part.first, has_a_page))).0,
             omega (has_a_page,
@@ -343,7 +351,7 @@ mod _ (start size : U64) (is_aligned : toNat start % 4096 ≡ 0) (is_positive : 
     spares_vdso h = wp_bind _ _ (wp_get λ _ sees. wp_demand _ (is_outside true sees) h)
 
     unmaps_pages :
-        PassesChecks
+        PassesChecks (top_of setup)
         → Wp slot
             (λ (_ : Unit {0}). Gives (0 # 64))
             (λ code. Gives (negErrno code))
@@ -353,15 +361,17 @@ mod _ (start size : U64) (is_aligned : toNat start % 4096 ≡ 0) (is_positive : 
     unmaps_pages it =
         rw (it.skips_nothing, it.same_start, it.same_size)
           (wp_bind _ _ (
-            wp_get λ first _. wp_bind _ _ (
-              wp_fail_if _ _ (λ never. absurd (false≢true (sym (it.has_size first.kernel) ∙ never)))
+            wp_get λ first seen. wp_bind _ _ (
+              wp_fail_if _ _
+                (λ never.
+                  absurd (false≢true (sym (it.has_size first.kernel seen.scene.plain.10) ∙ never)))
                 λ _.
                   wp_when _ _
                     (λ _. wp_bind _ _ (
                       wp_fail_if _ _
                         (λ never. absurd (grind_qf only (never, it.on_boundary, it.does_not_wrap)))
                         λ _. wp_bind _ _ (
-                          wp_get λ now _. rw (it.is_inside now.kernel) (
+                          wp_get λ now seen. rw (it.is_inside now.kernel seen.scene.plain.10) (
                             wp_bind _ _ (
                               wp_when _ _
                                 (λ _. wp_bind _ _ (
@@ -407,14 +417,14 @@ mod _ (start size : U64) (is_aligned : toNat start % 4096 ≡ 0) (is_positive : 
                     (at_phase entered true) =
                   wp_remapping _ _ refl refl (
                     wp_bind _ _ (
-                      wp_weaken (unmaps_pages (passes_checks (in_bounds true sees)))
+                      wp_weaken (unmaps_pages (passes_checks omega (in_bounds true sees)))
                         (λ _ _ holds. wp_pure holds) λ _ _ holds. holds)) in
                 wp_when _ _ (λ _. wp_bind _ _ (wp_unless_ending refl λ _ _ _. wp_pure rest))
                   λ _. rest))))
 
 pub provides_munmap : (setup : Setup) → Provides setup Sysno.munmap
 unfolding doSyscall syscallArgs
-provides_munmap setup slot id registers context service is_context is_number is_service _ =
+provides_munmap setup slot id registers context service is_context is_number is_service _ _ =
     let value = register (viewed setup registers) in
     let number : value rax ≡ 11 = is_number ∙ unfold x86_user-specs-Proofs-Unfold-all in refl in
     let (fit, same) =

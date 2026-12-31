@@ -279,13 +279,17 @@ def foundAt (taken : List Image) (p : PageRange) (spare : Nat) : Bool :=
     || (x.legacyBase ≤ᵇ p.first + spare && !room boot.lowestPage x.mmapBase
       && !room x.legacyBase (p.stop - 1))
 
-/-- The segments are in place, below the stack. -/
-def SegmentsMapped (i : Image) : Prop :=
+/-- The segments are in place, below the stack. `shows g a` says what memory holds at offset `a`
+of segment `g`. -/
+def SegmentsShown (shows : Elf.Segment → Nat → Byte → Prop) (i : Image) : Prop :=
   ∀ g a, g ∈ i.elf.segments → g.contains a → ∃ frame,
     x.pages.get ((i.base + a) / pageBytes) =
         some ⟨frame, g.readable, g.writable, g.executable, .normal⟩ ∧
-      x.contents.get (frame * pageBytes + (i.base + a) % pageBytes) = g.byte i.file a ∧
+      shows g a (x.contents.get (frame * pageBytes + (i.base + a) % pageBytes)) ∧
       i.base + a < x.stackLow * pageBytes
+
+abbrev SegmentsMapped (i : Image) : Prop :=
+  x.SegmentsShown (fun g a byte => byte = g.byte i.file a) i
 
 /-- Under a fixed program, Linux takes the start of a movable interpreter as a hint, and raises a
 low one. -/
@@ -335,29 +339,17 @@ structure Fixed : Prop where
   bases : x.mmapBase = launch.fixedBase boot.settings ∧
     x.legacyBase = TASK_UNMAPPED_BASE / pageBytes
 
-/-- What is not bounded here may be anything. -/
-structure Valid : Prop where
+/-- The part of `Valid` that says the same of any processor. -/
+structure Started : Prop where
   loads : loadable f launch
   settings : boot.settings.valid
   parsed : x.program.file = f ∧ Elf.parse f = some x.program.elf
   interpreter : launch.InterpreterFor x.program.elf x.interpreter
   placed : x.program.base % pageBytes = 0 ∧ (x.program.elf.kind = .exec → x.program.base = 0)
-  /-- Linux finds room for a movable file with no interpreter, then lowers it to its alignment. -/
-  found : x.program.elf.kind = .dyn → x.interpreter = none →
-    x.foundAt boot [] (imageSpan x.program)
-      (spareFor x.program + (x.program.elf.maxAlignment + x.program.elf.skew f) / pageBytes - 1)
   aligned : x.program.elf.kind = .dyn → x.program.place % x.program.elf.maxAlignment = 0
-  segments : x.SegmentsMapped x.program
-  linked : ∀ i, x.interpreter = some i → x.InterpreterAt boot i
   stack : ∀ a, x.stackLow * pageBytes ≤ a → a < x.stackTop →
     x.MappedAs a (writable := true) x.program.elf.executableStack
-  only : ∀ p, (x.pages.get p).isSome → x.imagePages.get p ∨ x.vdso.contains p ∨
-    x.stackLow ≤ p ∧ p * pageBytes < x.stackTop
-  low : ∀ p, (x.pages.get p).isSome → p + 1 < userPages
-  stackHigh : taskSize ≤ x.stackTop + stackShift + stackJitter
   stackAbove : x.stackTop ≤ x.rsp + launch.aboveRsp
-  /-- A zero byte and a word follow. -/
-  path : x.auxv.Maps AT_EXECFN (x.stackTop - 9 - launch.path.length)
   /-- `execve` may have mapped more, as for the vectors. -/
   stackSize : x.stackTop % pageBytes = 0 ∧ x.stackLow ≤ x.rsp / pageBytes ∧
     x.stackLow + launch.mappedPages ≤ x.stackTop / pageBytes ∧
@@ -367,16 +359,34 @@ structure Valid : Prop where
   /-- Nothing else is mapped in `stackPages` or the gap below them. -/
   stackRoom : ∀ p, (x.pages.get p).isSome → p < x.stackLow →
     p + boot.guard + launch.stackPages boot.settings < x.stackTop / pageBytes
+  vdso : x.HasVdso boot boot.vdsoFile
+  vdsoApart : ∀ p, x.vdso.contains p → x.imagePages.get p = false
+  regs : EntryRegs (x.interpreter.getD x.program).entry x.regs
+  pid : isTaskId x.pid
+  /-- The other frames, with those for the stack to gain, are unused and hold zeros. -/
+  unused : (∀ p m, x.pages.get p = some m → m.frame < x.frames) ∧
+    ∀ a, x.frames * pageBytes ≤ a → x.contents.get a = 0#8
+
+/-- What is not bounded here may be anything. -/
+structure Valid : Prop extends Started x boot f launch where
+  /-- Linux finds room for a movable file with no interpreter, then lowers it to its alignment. -/
+  found : x.program.elf.kind = .dyn → x.interpreter = none →
+    x.foundAt boot [] (imageSpan x.program)
+      (spareFor x.program + (x.program.elf.maxAlignment + x.program.elf.skew f) / pageBytes - 1)
+  segments : x.SegmentsMapped x.program
+  linked : ∀ i, x.interpreter = some i → x.InterpreterAt boot i
+  only : ∀ p, (x.pages.get p).isSome → x.imagePages.get p ∨ x.vdso.contains p ∨
+    x.stackLow ≤ p ∧ p * pageBytes < x.stackTop
+  low : ∀ p, (x.pages.get p).isSome → p + 1 < userPages
+  stackHigh : taskSize ≤ x.stackTop + stackShift + stackJitter
+  /-- A zero byte and a word follow. -/
+  path : x.auxv.Maps AT_EXECFN (x.stackTop - 9 - launch.path.length)
   argBlock : Stack.Initial (fun a => if a.toNat <ᵇ x.stackTop then x.byteAt a.toNat else none)
     (x.regs.gpr.get .rsp) launch.path launch.args launch.env x.auxv
   describes : x.auxv.Describes x.program x.interpreter
   givenAuxv : x.auxv.filter (!loaderAuxKeys.contains ·.1) = launch.auxvOn boot.fsgsbase
-  vdso : x.HasVdso boot boot.vdsoFile
-  vdsoApart : ∀ p, x.vdso.contains p → x.imagePages.get p = false
   vdsoFound : ∀ p, x.vdso.contains p → p < x.stackLow →
     x.foundAt boot (x.program :: x.interpreter.toList) x.vdso 0
-  regs : EntryRegs (x.interpreter.getD x.program).entry x.regs
-  pid : isTaskId x.pid
   /-- A new program has no tile data. A marker of four bytes may follow the area. -/
   xsaveSize : 512 ≤ x.xsaveSize ∧ x.xsaveSize ≤ tileConfigEnd + 4 ∧
     launch.minSigstackFits x.xsaveSize
@@ -389,9 +399,6 @@ structure Valid : Prop where
   legacyBase : TASK_UNMAPPED_BASE ≤ x.legacyBase * pageBytes ∧
     x.legacyBase * pageBytes < TASK_UNMAPPED_BASE + maxShift
   fixed : launch.fixedLayout → x.Fixed boot launch
-  /-- The other frames, with those for the stack to gain, are unused and hold zeros. -/
-  unused : (∀ p m, x.pages.get p = some m → m.frame < x.frames) ∧
-    ∀ a, x.frames * pageBytes ≤ a → x.contents.get a = 0#8
 
 end ProcessImage
 variable (s : UserMachine interface State)

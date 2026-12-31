@@ -3,17 +3,18 @@
 
 -- The image of a loaded executable, and what is true of each item in it.
 
-from Rattle.assembler.specs.Loaded use Isa
+from Rattle.assembler.specs.Loaded use HasTextAt, Isa, LinkedAt, user_end_of
+from native.Nat use min-le_left
+from std.Option use none-ne-some
 mod Items (isa : Isa) where
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Lemmas.Detours use all_direct, one_is_near
 use Rattle.assembler.specs.Loaded as Assembled
-from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use test
 from Rattle.link.specs.Link use CanLink, definitions_of, is_cache, is_from_linux
 use Rattle.link.specs.Loading
-from Rattle.link.specs.Loading use HasBytes
-from Rattle.link.specs.Memory use HasItem, HasProgram, initial_bytes, rights_of
+from Rattle.link.specs.Loading use HasBytes, IsStartImage
+from Rattle.link.specs.Memory use HasItem, HasProgramAt, initial_bytes, rights_of
 from Rattle.link.specs.Placement use IsInRange, start_of_item
 use Rattle.object.specs.Code as Machine
 from Rattle.object.specs.Code use relocate
@@ -50,8 +51,7 @@ from RattleLemmas.Lists use flat_map
 from RattleLemmas.Quantifiers use All
 use X86.Base.Table
 use X86User.Abi.Elf
-from X86User.Linux.Execve.Loaded use
-    Launch, ProcessImage, ProcessImage-Valid, ProcessImage-byteAt, ProcessImage-rsp
+from X86User.Linux.Execve.Loaded use Launch, ProcessImage, ProcessImage-byteAt, ProcessImage-rsp
 from X86User.Linux.State use Boot, UserPage-promised
 from X86User.Machine.AddressSpace use Mapping-allows, lookup
 from native.Bool use eqb
@@ -63,15 +63,16 @@ from std.Option use Option, bind, none, some
 from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 ram_holds :
-    {process : ProcessImage} {boot : Boot} {file : Elf.File} {launch : Launch} {address n : ℕ}
-    {rights : Loading.Rights}
-    → ProcessImage-Valid process boot file launch
+    {limit : ℕ} {process : ProcessImage} {boot : Boot} {file : Elf.File} {launch : Launch}
+    {address n : ℕ} {rights : Loading.Rights}
+    → IsStartImage limit process boot file launch
     → Loading.HasByte process address rights n
     → ram_of process address ≡ n
 unfolding ProcessImage-byteAt lookup Mapping-allows UserPage-promised
 ram_holds valid has =
     let (_, page, contents, _) = valid.segments has.segment has.offset has.is_listed has.contains in
-    rw (← has.is_at, Table.get_ofFn, rw has.has_rights.0 at page, contents) has.is_byte
+    rw (← has.is_at, Table.get_ofFn, rw has.has_rights.0 at page, contents has.is_not_machine)
+      has.is_byte
 
 -- The program never writes these.
 abbrev pub is_fixed : Contents → Bool
@@ -88,14 +89,15 @@ is_local id size align (Symbols.ThreadLocal own) (Kinds.ThreadLocal own_size own
     eqb own id && eqb own_size size && eqb own_align align
 is_local _ _ _ _ _ = false
 
-pub record Mapped : Type 0 where
+pub record MappedAt (limit : ℕ) : Type 0 where
   pub objects : List Object
   pub process : ProcessImage
   pub boot : Boot
   pub file : Elf.File
   pub launch : Launch
-  pub is_valid : ProcessImage-Valid process boot file launch
-  pub program : HasProgram objects process
+  pub is_valid : IsStartImage limit process boot file launch
+  pub isa_fits : limit ≤ user_end_of isa
+  pub program : HasProgramAt limit objects process
   pub has_strings : program.offset strings_symbol ≡ strings_start is_valid - program.base
   pub has_lists : program.offset lists_symbol ≡ lists_start is_valid - program.base
   pub can_link : CanLink objects
@@ -108,7 +110,10 @@ pub record Mapped : Type 0 where
   pub has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings
   pub input_bounds : (it : Definition) × IsIn (definitions_of objects) it × IsInputBounds it
   pub instances : Instances
-  pub vdso : MappedVdso process
+  pub vdso : MappedVdso limit process
+
+abbrev pub Mapped : Type 0
+Mapped = MappedAt (2 ^ 47)
 
 whole_if : (isa : Assembled.Isa) (n : ℕ) → n % 4 ≡ 0 → Assembled.IsWhole isa n
 whole_if Assembled.x64 _ _ = tt
@@ -118,7 +123,12 @@ allows_none : (isa : Assembled.Isa) → Assembled.AllowsDetours isa λ _. none
 allows_none Assembled.x64 = tt
 allows_none Assembled.a64 = λ _. refl
 
-mod _ (mapped : Mapped) where
+only_if_held : {A : Type 0} (c : Bool) {x y : A} → only_if c x ≡ some y → c ≡ true
+unfolding only_if
+only_if_held true _ = refl
+only_if_held false h = absurd (none-ne-some _ h)
+
+mod _ {limit : ℕ} (mapped : MappedAt limit) where
   abbrev pub items : List Definition
   items = definitions_of mapped.objects
 
@@ -238,30 +248,6 @@ mod _ (mapped : Mapped) where
   pub lists_are_placed : address_of lists_symbol ≡ lists_start mapped.is_valid
   lists_are_placed = omega only (mapped.has_lists, stack_is_above)
 
-  abbrev pub linked_of : Linked
-  linked_of =
-      let bounds = mapped.program.has_bounds in
-      record {
-        isa = isa;
-        text = λ address.
-            only_if (in_range text_range address && in_an_item is_fixed address)
-              (final_ram address);
-        address = address_of;
-        start = mapped.program.base;
-        end = address_of strings_symbol;
-        has_symbol = λ symbol.
-            by_test (is_from_linux symbol)
-              (λ is. elim (is_either symbol is) [
-                | inl same ↦ omega only (ap address_of same)
-                | inr same ↦ omega only (ap address_of same, lists_are_placed, strings_are_placed,
-                    lists_are_below mapped.is_valid)
-              ])
-              λ is_linked. omega only (bounds.last symbol is_linked, strings_are_placed);
-        in_user_space =
-            omega only
-              (strings_are_placed, strings_are_below mapped.is_valid, top_is_low mapped.is_valid);
-      }
-
   -- ## Items
 
   pub ram_has : {address n : ℕ} {rights : Loading.Rights}
@@ -360,6 +346,42 @@ mod _ (mapped : Mapped) where
         ] in
       omega only
         (either _ _ it.contents (has_item is_item).is_in_range, mapped.program.has_pointers.1)
+
+  pub text_is_below : (address n : ℕ)
+      → only_if (in_range text_range address && in_an_item is_fixed address) (final_ram address)
+        ≡ some n
+      → address < address_of strings_symbol
+  text_is_below address n found =
+      let both : in_an_item is_fixed address ≡ true = grind_qf only (only_if_held _ found) in
+      let (it, owns, _) = which_item is_fixed address both in
+      omega only (owns.is_inside, (item_is_inside owns.is_item).1, strings_are_placed.1)
+
+  abbrev pub linked_of : LinkedAt limit
+  linked_of =
+      let bounds = mapped.program.has_bounds in
+      record {
+        isa = isa;
+        text = λ address.
+            only_if (in_range text_range address && in_an_item is_fixed address)
+              (final_ram address);
+        address = address_of;
+        start = mapped.program.base;
+        end = address_of strings_symbol;
+        has_symbol = λ symbol.
+            by_test (is_from_linux symbol)
+              (λ is. elim (is_either symbol is) [
+                | inl same ↦ omega only (ap address_of same)
+                | inr same ↦ omega only (ap address_of same, lists_are_placed, strings_are_placed,
+                    lists_are_below mapped.is_valid)
+              ])
+              λ is_linked. omega only (bounds.last symbol is_linked, strings_are_placed);
+        in_user_space =
+            omega only
+              (strings_are_placed, strings_are_below mapped.is_valid, top_is_low mapped.is_valid);
+        in_isa_space = omega only (strings_are_placed, strings_are_below mapped.is_valid,
+            top_is_low mapped.is_valid, min-le_left limit (2 ^ 48), mapped.isa_fits);
+        text_is_inside = λ address n found. text_is_below address n found;
+      }
 
   item_misses : (address k : ℕ) (d : Definition)
       → k < length items
@@ -651,7 +673,7 @@ mod _ (mapped : Mapped) where
           (in_text, mapped.program.has_text.is_in_range, mapped.program.has_bounds.has_locals) in
       let base = address_of (symbol_of it) in
       let HasText = λ (all : List (Relocation Symbol)).
-        Assembled.HasText linked_of.text base (relocate address_of base all code.bytes) in
+        Assembled.HasTextAt limit linked_of.text base (relocate address_of base all code.bytes) in
       let has_text : HasText code.relocations =
         rw (relocate-shift mapped.program.base offset start code.relocations code.bytes) (record {
           in_user_space = omega only (is_low, relocated, mapped.program.has_bounds.in_user_space);

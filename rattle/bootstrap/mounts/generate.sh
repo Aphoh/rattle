@@ -159,7 +159,9 @@ src=$out.new/listing/src
 mkdir -p $src
 ln -s ../../../../$here/listing/Listing.antt $src
 for module in Inputs Launch Routines Vdso; do
-  sed -E 's/Rattle\.assembler\.specs\.Assembler\b/RattleListing.Listing/; s/Rattle\.runtime\.specs\.(Inputs|Launch|Routines|Vdso)\b/RattleListing.\1/' \
+  # A listing has no use for the limit on addresses.
+  sed -E 's/Rattle\.assembler\.specs\.Assembler\b/RattleListing.Listing/; s/Rattle\.runtime\.specs\.(Inputs|Launch|Routines|Vdso)\b/RattleListing.\1/
+      s/ \{limit : ℕ\}( →)?//g; s/FragmentAt( limit)?/Fragment/g' \
     ${folder[runtime]}/specs/$module.antt > $src/$module.antt
 done
 printf 'pub mod %s\n' Inputs Launch Listing Routines Vdso > $src/Lib.antt
