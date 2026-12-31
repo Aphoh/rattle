@@ -13,6 +13,7 @@ load(":checked.bzl", "CHECKED_ATTRIBUTES", "actions_for")
 load(":limits.bzl", "limit_words")
 load(":logic.bzl", "LogicInfo", unchecked_logic = "logic")
 load(":malloc.bzl", "MALLOC_TUNING")
+load(":target.bzl", "files_for", "for_any", "target_words", "without_architecture")
 
 ProofInfo = provider(
     doc = "A proved crate.",
@@ -87,7 +88,7 @@ def crate_words(ctx, library_below = []):
     """The options that name a crate and its conditions."""
     name = crate_name(ctx)
     library = library_below + ([name] if is_library(ctx) else [])
-    words = ["--crate-name", name] + (["--library-crates", ",".join(library)] if library else [])
+    words = ["--crate-name", name] + target_words(ctx) + (["--library-crates", ",".join(library)] if library else [])
     for feature in getattr(ctx.attr, "crate_features", []):
         words += ["--feature", "%s/%s" % (name, feature)]
     if not getattr(ctx.attr, "debug_assertions", True):
@@ -117,7 +118,7 @@ def _prover_action(ctx, step, logic, output, threads, arguments, inputs, other_o
     megabytes = large[step] if is_large else usual.get(step, _OTHER_MEGABYTES)
     percent = _RESERVED_LIBRARY_PERCENT if is_library(ctx) and step in _LARGE_MEGABYTES else _RESERVED_PERCENT
     megabytes = megabytes * percent // 100
-    is_compilers = step in _COMPILERS_MEGABYTES and ctx.attr.logic and ctx.attr.logic.label.package == "compiler"
+    is_compilers = step in _COMPILERS_MEGABYTES and ctx.attr.logic[0].label.package == "compiler"
     if is_compilers and is_large and step == "contracts":
         megabytes = _LARGE_COMPILERS_CONTRACTS_MEGABYTES
     elif is_compilers:
@@ -157,7 +158,7 @@ def _checked(target):
 
 def logic_for(ctx, step):
     """A verdict always has our Linux, so it takes the program's logic only if that adds to ours."""
-    own, linux = _checked(ctx.attr.logic), _checked(ctx.attr._linux_logic)
+    own, linux = _checked(ctx.attr.logic[0]), _checked(ctx.attr._linux_logic[0])
     return linux if step == "verdict" and linux.hashes not in own.bases else own
 
 def _run_step(ctx, step, arguments, inputs, other_outputs = [], extension = None):
@@ -177,21 +178,26 @@ def _in_package(file):
     package = file.owner.package + "/" if file.owner.package else ""
     return file.short_path.removeprefix(repository + package)
 
+def read_by_theorem(ctx):
+    """The rule's proofs."""
+    return files_for(ctx, ctx.files.proofs)
+
 def read_by_contracts(ctx):
     """The rule's specs, and the proofs that give its impls' members."""
-    return ctx.files.specs + [
+    return files_for(ctx, ctx.files.specs) + [
         file
-        for file in ctx.files.proofs
+        for file in read_by_theorem(ctx)
         if _in_package(file) == "proofs/Impls.antt" or _in_package(file).startswith("proofs/Impls/")
     ]
 
 def antt_name(ctx, folder, file):
-    """A file's path from specs/ or from proofs/. lemmas/ stands for specs/Lemmas/."""
+    """A file's path from specs/ or from proofs/, without its target. lemmas/ stands for specs/Lemmas/."""
+    path = without_architecture(_in_package(file))
     if folder == "specs" and file not in ctx.files.specs:
-        return "../" + _in_package(file)
-    if _in_package(file).startswith("lemmas/"):
-        return "Lemmas/" + _in_package(file).removeprefix("lemmas/")
-    return _in_package(file).removeprefix(folder + "/")
+        return "../" + path
+    if path.startswith("lemmas/"):
+        return "Lemmas/" + path.removeprefix("lemmas/")
+    return path.removeprefix(folder + "/")
 
 def selection(ctx):
     """The options that say which of the rule's functions to prove."""
@@ -247,7 +253,7 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
     records = ctx.actions.declare_file(ctx.label.name + ".contracts.records")
     layouts_below = depset(transitive = [dep.layouts for dep in deps])
 
-    specs, proofs = read_by_contracts(ctx), ctx.files.proofs
+    specs, proofs = read_by_contracts(ctx), read_by_theorem(ctx)
     contracts = _run_crate_step(ctx, "contracts", interfaces, codegen_interfaces, direct, _antt_files(ctx, "--antt", "specs", specs), passed + specs, [layouts, passed_on, records])
 
     # The contracts and typing steps are for other crates to share, so a program skips both. Its theorem
@@ -295,15 +301,15 @@ def prove_and_compile(ctx, proof, options, bodies, other_inputs = [], other_outp
 
 PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | {
     "axioms": attr.string_list(doc = "The axioms that its specs and proofs may use: `Prim.Axiom.lem`, `Prim.Axiom.ac` or those of its logic's libraries. It needs all that its dependencies list."),
-    "logic": attr.label(doc = "A rattle_logic, if its specs or proofs import other antt libraries. It needs all that its dependencies add.", default = "//bazel:checked_logic", providers = [LogicInfo]),
+    "logic": attr.label(doc = "A rattle_logic, if its specs or proofs import other antt libraries. It needs all that its dependencies add.", default = "//bazel:checked_logic", providers = [LogicInfo], cfg = for_any),
     "needs_type_depth": attr.int(doc = "Its theorem holds for every `max_type_depth` from this one up. It is proved at this depth, so its constants and futures have to fit. By default that is the build's.", default = -1),
-    "proofs": attr.label_list(doc = "The files of its proofs/.", allow_files = [".antt"]),
+    "proofs": attr.label_list(doc = "The files of its proofs/. `X.aarch64.antt` is the module X of a build for AArch64, and `X.x86_64.antt` that of any other.", allow_files = [".antt"]),
     "proved": attr.bool(doc = "Whether building it checks its proofs.", default = True),
     "processor": attr.string(values = ["", "x86-64-v3", "x86-64-v4+vbmi2+vnni+vpopcntdq"], doc = "With `x86-64-v4+vbmi2+vnni+vpopcntdq`, its `asm fn`s for that processor run their code. A program and the crates below it that have such functions have to agree, and a verdict with such code holds only there. An unproved build ignores this."),
     "sliced": attr.bool(doc = "Whether each verdict takes only the items that the program's unsliced crates reach, and links and type checks those again. That is faster for a large library of which programs use little."),
     "specs": attr.label_list(doc = "The files of its specs/ and lemmas/.", allow_files = [".antt"]),
     "unproved": attr.string_list(doc = "Modules, like `io-error`, that its theorem leaves out, but for what the others use. A program that needs the rest gets no verdict."),
-    "_linux_logic": attr.label(default = "//bazel:checked_linux_logic"),
+    "_linux_logic": attr.label(default = "//bazel:checked_linux_logic", cfg = for_any),
 }
 
 def _checked_logic_impl(ctx):

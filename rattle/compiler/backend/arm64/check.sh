@@ -3,7 +3,7 @@
 
 # check.sh: checks the theorem of the small backend for AArch64, which Bazel does not check. Bazel has no target
 # for the proof of the small backend, for either processor. `reference/check.sh` checks it for x86-64, and runs
-# this file for AArch64.
+# this file for AArch64. Bazel checks the other proofs for AArch64, with `bazel test //compiler:proved`.
 # It needs `antt` on PATH or in ANTT, Bash 4 and GNU tools.
 
 set -euo pipefail

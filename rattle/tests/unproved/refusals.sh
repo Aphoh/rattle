@@ -63,6 +63,7 @@ says() {
 }
 says target-list << 'END'
 x86_64-linux
+aarch64-linux
 x86_64-windows
 wasm32-unknown-unknown
 END

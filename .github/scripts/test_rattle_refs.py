@@ -65,6 +65,11 @@ class Refs(unittest.TestCase):
     def test_logic_a_module_whose_file_is_gone(self):
         self.one({"rattle/logic/core/Steps.antt": None}, "mod Steps")
 
+    def test_a_module_with_a_file_for_each_processor(self):
+        lib, x86, arm = ("rattle/library/std/proofs/" + f for f in ("Calls.antt", "Calls/Old.x86_64.antt", "Calls/Old.aarch64.antt"))
+        self.assertEqual(problems(files={lib: "pub mod Old\n", x86: "", arm: ""}), [])
+        self.one({lib: "pub mod Old\n", x86: ""}, "mod Old", "has no file")
+
     def test_bootstrap_a_link_to_nothing(self):
         self.one({"rattle/bootstrap/imports": "->../logic/cores"}, "bootstrap/imports", "../logic/cores")
 

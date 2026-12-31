@@ -1,6 +1,6 @@
 # The baseline generator
 
-It compiles MIR to x86-64 in one pass, and keeps every value in the frame. A generic function has one copy, which reads its table. The other two generators leave it what they decline, so what it refuses gets no code. It also writes every level's thunks and statics.
+It compiles MIR to x86-64 or AArch64 in one pass, and keeps every value in the frame. A generic function has one copy, which reads its table. The other two generators leave it what they decline, so what it refuses gets no code. It also writes every level's thunks and statics.
 
 | Folder | What it has |
 |---|---|

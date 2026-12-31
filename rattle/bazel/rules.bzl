@@ -29,6 +29,7 @@ load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "fore
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
 load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
+load(":target.bzl", "TARGET_ATTRIBUTES", "for_any", "for_program", "target_of", "target_words")
 
 CrateInfo = provider(
     doc = "A compiled crate.",
@@ -247,7 +248,7 @@ def _build_whole(ctx, crate):
 
 def _source(ctx):
     """The crate's name and every attribute that isn't in `_OF_ONE_LEVEL`, with labels for targets."""
-    source = {"crate_name": (ctx.label.package, crate_name(ctx))}
+    source = {"crate_name": (ctx.label.package, crate_name(ctx)), "target": target_of(ctx)}
     for name in _ATTRIBUTES:
         if name not in _OF_ONE_LEVEL and not name.startswith("_"):
             value = getattr(ctx.attr, name)
@@ -267,6 +268,9 @@ def _check_twin(ctx, first):
 def _binary_impl(ctx):
     if foreign_info(ctx).shims:
         fail("a crate below this program calls foreign code, so the program needs `cc_deps = []`")
+
+    if target_words(ctx) and not ctx.attr.proved:
+        fail("only a verdict can be for `%s`, so %s can't have `proved = False`" % (target_of(ctx), ctx.label))
 
     first = ctx.attr.twin_of
     if first:
@@ -338,12 +342,12 @@ def _conditional_binary_impl(ctx):
     published = _publish(ctx, executable)
     return [crate, DefaultInfo(executable = published, files = depset([published, listed])), OutputGroupInfo(_validation = proof.checks)]
 
-_STEP_ATTRIBUTES = LIMIT_ATTRIBUTES | {
+_STEP_ATTRIBUTES = LIMIT_ATTRIBUTES | TARGET_ATTRIBUTES | {
     "large": attr.bool(doc = "Its proving steps reserve more memory. Outside the library and the compiler, its theorem also has fewer threads."),
     "proof_megabytes": attr.int(doc = "The memory that each step of proving reserves, or only the theorem of a large crate, if that needs more than most."),
     "threads": attr.int(doc = "Threads for each step, though proving uses at least 12. Raise it for a large crate.", default = 1),
     # With cfg = "exec", Bazel would build and prove the compiler a second time.
-    "_rattle": attr.label(default = "//bazel:rattle", executable = True, cfg = "target"),
+    "_rattle": attr.label(default = "//bazel:rattle", executable = True, cfg = for_any),
 }
 
 _FUEL = {
@@ -390,12 +394,17 @@ _RUNTIME_CONFIG = {
     "table_space": attr.string(doc = "Room for the tables that generic code builds."),
 }
 
+_TARGET = {
+    "target": attr.string(doc = "The machine that it and every crate below it are for, by default x86-64 Linux.", values = ["", "x86_64-linux", "aarch64-linux"]),
+}
+
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
 _binary = rule(
     implementation = _binary_impl,
-    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | {
+    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | _TARGET | {
         "twin_of": attr.label(doc = "The same program at another level, whose crate and theorem it takes.", providers = [CrateInfo, ProgramInfo]),
     },
+    cfg = for_program,
     executable = True,
 )
 _crate_test = rule(
@@ -526,6 +535,9 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     It is compiled up to MIR and proved once for both. Each twin gets an executable of its own, and a verdict or a build of its
     own; an unproved twin at the baseline or dev level links the first program's objects. A twin's tests are the first program's,
     so it has no `test_deps` or `unproved_tests` of its own.
+
+    With `target = "aarch64-linux"`, it and the crates below it are built for AArch64 Linux, where
+    `cfg(target_arch = "aarch64")` holds. No crate in it may have an `asm fn` or foreign code.
     """
     _export_files(name)
     of_logic, foreign = [it for it in axioms if "." in it], [it for it in axioms if "." not in it]

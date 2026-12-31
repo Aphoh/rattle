@@ -1,6 +1,6 @@
 # What the compiler proves
 
-Rattle's contracts are proven about MIR, but we ultimately care about the executable. This folder defines `IsCompiledFrom`, the theorem that each backend's source proves about a verified build's executable, which carries those contracts down to a process on our model of x86-64 and Linux.
+Rattle's contracts are proven about MIR, but we ultimately care about the executable. This folder defines `IsCompiledFrom`, the theorem that each backend's source proves about a verified build's executable, which carries those contracts down to a process on our model of x86-64 and Linux. [AArch64](../arm64/README.md) has its own statement of the theorem, on a model of Arm and Linux.
 
 ## The theorem
 

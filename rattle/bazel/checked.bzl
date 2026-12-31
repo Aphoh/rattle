@@ -7,7 +7,9 @@ With `--define checked=take`, each of their steps copies its outputs from build/
 trusted. With `--define checked=record`, each runs as usual and also packs them. Otherwise this does nothing.
 """
 
-CHECKED_ATTRIBUTES = {
+load(":target.bzl", "TARGET_ATTRIBUTES", "target_words")
+
+CHECKED_ATTRIBUTES = TARGET_ATTRIBUTES | {
     "_checked": attr.label(default = "//:checked"),
     "_checked_by": attr.label(default = "//:bootstrapped", allow_single_file = True),
     "_checked_script": attr.label(default = "//bazel:checked.sh", allow_single_file = True),
@@ -26,7 +28,9 @@ def actions_for(ctx):
     mode = ctx.var.get("checked", "off")
     if mode not in ["off", "record", "take"]:
         fail("--define checked has to be off, record or take")
-    if mode == "off" or not _is_released(ctx.label):
+
+    # A release has the results for x86-64 only.
+    if mode == "off" or target_words(ctx) or not _is_released(ctx.label):
         return ctx.actions
 
     def run_shell(command, tools, arguments, inputs, outputs, progress_message, **kwargs):

@@ -45,7 +45,7 @@ Linux sets up the processor so that it ignores the top byte of a user address. A
 
 ## Proofs
 
-`AArch64/Proofs/Mem` proves the laws of memory that the backend proofs use. They give the value of a byte after a write, and they show when a range is readable.
+`AArch64/Proofs/Mem` proves the laws of memory that the backend proofs use. They give the value of a byte after a write, and they show when a range is readable. [`arm64/chip`](../../rattle/compiler/backend/arm64/README.md) proves the other facts that the backend needs.
 
 ## Check
 

@@ -91,7 +91,7 @@ def generate(std, table, original, prefix):
     def body(m):
         count[0] += 1
         call, params = m.group("call"), params_of(m.group("params"))
-        assert m.group("fn") in (call, "raw_" + call), (original, m.group("fn"), call)
+        assert m.group("fn") in (call, "raw_" + call, call.removeprefix("a64_")), (original, m.group("fn"), call)
         area = area_of(table, call)
         if area is None:
             answer = "-38"
@@ -118,7 +118,10 @@ def restore(twin, original):
         call = m.group("fn")[4:] if m.group("fn").startswith("raw_") else m.group("fn")
         ind = m.group("ind")
         return f'{ind}#[system_call = "{call}"]\n{ind}{m.group("pub") or ""}unsafe fn {m.group("fn")}({m.group("params")}) -> isize;'
-    return BODY.sub(declaration, twin)
+    twin = BODY.sub(declaration, twin)
+    # The name of an AArch64 call that has another form there leaves out `a64_`.
+    only_there = '#[cfg(target_arch = "aarch64")]\n    #[system_call = "'
+    return twin.replace(only_there, only_there + "a64_")
 
 
 def main():

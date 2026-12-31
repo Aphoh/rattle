@@ -2,25 +2,33 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# Writes src/os/linux.rt and its proofs from the table of signatures. It needs antt on the PATH.
+# Writes src/os/linux.rt and its proofs from the table of signatures. It needs antt on the PATH, and the
+# call table that a build of the compiler generates.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-signatures=$(realpath ../../logic/linux/signatures) project=$(mktemp -d)
+signatures=$(realpath ../../logic/linux/signatures) linux=$(realpath ../../logic/linux/calls) project=$(mktemp -d)
 trap 'rm -r "$project"' EXIT
 mkdir "$project/src"
-sed "s|: \"\.|: \"$signatures/.|; s|RattleLinuxSignatures|Calls|; s|\"mounts\": {|& \"RattleLinuxSignatures\": \"$signatures\",|" \
+sed "s|: \"\.|: \"$signatures/.|; s|RattleLinuxSignatures|Calls|; s|\"mounts\": {|& \"RattleLinuxSignatures\": \"$signatures\", \"RattleLinux\": \"$linux\",|" \
   "$signatures/antt-project.json" > "$project/antt-project.json"
 cat > "$project/src/Lib.antt" << END
 from Prim.Native.String use String
+from RattleLinux.Calls use Entry, allowed
+from RattleLinux.SystemCalls use is_missing_on_a64, is_only_a64
 from RattleLinuxSignatures.Shapes use Test, shapes
 from RattleLinuxSignatures.Signatures use starts, test_of
 from RattleSpecs.SystemCalls use CallSignature
+from std.Bool use cond
 from std.List use List, [], map, ◌∷◌
 abbrev calls : List (String × CallSignature)
 calls = map (λ (it : String × (Test → CallSignature)). (it.0, it.1 (test_of it.0))) shapes
 abbrev with_starts : List String
 with_starts = map (λ (it : String × _). it.0) starts
+abbrev only_x86 : List String
+only_x86 = map (λ (it : String × _). cond (is_missing_on_a64 it.0) it.0 "") shapes
+abbrev only_a64 : List String
+only_a64 = map (λ (own : Entry). cond (is_only_a64 own.1) own.0 "") allowed
 END
 
 # One line for each call: its name, its kind, whether it takes any arguments or only some, and its parameters.
@@ -31,6 +39,14 @@ calls=$(antt nf --whole "$project/src/Lib.antt" calls | sed 's/("/\n&/g' |
 done)
 with_starts=$(antt nf --whole "$project/src/Lib.antt" with_starts)
 has_start() { [[ $with_starts = *\"$call\"* ]]; }
+
+# Those that AArch64 lacks, or has with other structs, have wrappers only on x86-64.
+only_x86=$(antt nf --whole "$project/src/Lib.antt" only_x86)
+is_only_x86() { [[ $only_x86 = *\"$call\"* ]]; }
+
+# Its own forms of some have wrappers only there, whose names leave out a64_.
+only_a64=$(antt nf --whole "$project/src/Lib.antt" only_a64)
+is_only_a64() { [[ $only_a64 = *\"$call\"* ]]; }
 
 joined() { local all=$(printf "%s$1" "${@:2}"); echo "${all%"$1"}"; }
 list() { if (($#)); then echo "[ $(joined ', ' "$@") ]"; else echo '[]'; fi; }
@@ -408,7 +424,7 @@ prove_cases() {
 
 # prove SUFFIX: the proof of the plain contract, or of the one named io.
 prove() {
-  local suffix=$1 f=os-linux-$call asked=z.1.0 seen='asked_possible _'
+  local suffix=$1 f=os-linux-$function asked=z.1.0 seen='asked_possible _'
   local pre='have [ "pre" ] [ "arguments", "requires" ] itself
     have [] [ "permit" ] itself'
   if [ -n "$1" ]; then
@@ -488,16 +504,38 @@ wrap() {
   sched_getscheduler) doc='    /// Returns the scheduling policy of thread `number_1`, or of the calling thread when `number_1` is 0.' ;;
   esac
 
+  local names=("${inputs[@]%%:*}") types=("${inputs[@]#*: }") splits=("${options[@]}") clauses=$requires
+  local condition= indented= function=$call target=
+  # What AArch64 lacks is on every other target, as WebAssembly's has the calls of x86-64.
+  if is_only_x86; then
+    target=x86_64 condition='not(target_arch = "aarch64")'
+  elif is_only_a64; then
+    target=aarch64 condition='target_arch = "aarch64"' function=${call#a64_}
+  fi
+  local proof="$(prove '')
+$(prove -io)
+"
+  if [ -n "$target" ]; then
+    indented="    #[cfg($condition)]" condition="
+#[cfg($condition)]"
+  fi
+  case $target in
+  x86_64) x86_proofs+=$proof ;;
+  aarch64) a64_proofs+=$proof ;;
+  *) proofs+=$proof ;;
+  esac
+
   declarations+="
 
 ${doc:+$doc
+}${indented:+$indented
 }    #[system_call = \"$call\"]
-    pub unsafe fn $call($(joined ', ' "${operands[@]}" "${last_operands[@]}")) -> isize;"
+    pub unsafe fn $function($(joined ', ' "${operands[@]}" "${last_operands[@]}")) -> isize;"
   wrappers+="
-
+$condition
 #[partial]
 #[unconfined]
-pub$(if_private '(crate)') $(unsafety)fn $call($(joined ', ' "${inputs[@]}")) -> isize$requires
+pub$(if_private '(crate)') $(unsafety)fn $function($(joined ', ' "${inputs[@]}")) -> isize$requires
     ensures { specs.linux.Made $request $changed result }
     panics_only_if { ⊥ }
     spec { λ run. limited_to ($limit) this-clauses run }
@@ -508,19 +546,14 @@ pub$(if_private '(crate)') $(unsafety)fn $call($(joined ', ' "${inputs[@]}")) ->
         × specs.linux.Gave it.call $changed result
     }
 {$body
-    unsafe { raw::$call($(joined ', ' "${passed[@]}" "${last_passed[@]}")) }
+    unsafe { raw::$function($(joined ', ' "${passed[@]}" "${last_passed[@]}")) }
 }"
-
-  local names=("${inputs[@]%%:*}") types=("${inputs[@]#*: }") splits=("${options[@]}") clauses=$requires
-  proofs+="$(prove '')
-$(prove -io)
-"
 }
 
 sized='(fixed_size|next_u32|next_usize|previous_u32):[0-9]+'
 known="takes_u32|takes_usize|(sends|fills)_bytes|sends_string|(fills|updates)_struct:[0-9]+|updates_(entries|size:[0-9]+|room)"
 known+="|(sends|fills)_queued|sends_items:$sized|fills_items:$sized:(true|false)"
-wrappers= declarations= proofs= skipped=()
+wrappers= declarations= proofs= x86_proofs= a64_proofs= skipped=()
 while read -r call kind takes rest; do
   if ! [[ "$call $kind $takes" =~ ^[a-z0-9_]+\ [a-z_]+\ (any|some)$ ]]; then
     echo "can't read the signature of $call" >&2
@@ -549,19 +582,21 @@ import sys, re
 old = open(sys.argv[1]).read()
 new = sys.stdin.read()
 comments = {}
-for m in re.finditer(r"((?:    ///[^\n]*\n)+)    #\[system_call = \"([^\"]+)\"\]", old):
+for m in re.finditer(r"((?:    ///[^\n]*\n)+)(?:    #\[cfg\([^\n]*\n)?    #\[system_call = \"([^\"]+)\"\]", old):
     comments[m.group(2)] = m.group(1)
 def repl(m):
-    name = m.group(2)
+    name = m.group(3)
     c = comments.get(name)
-    return (m.group(1) or c or "") + f"    #[system_call = \"{name}\"]"
-new = re.sub(r"((?:    ///[^\n]*\n)*)    #\[system_call = \"([^\"]+)\"\]", repl, new)
+    return (m.group(1) or c or "") + m.group(2) + f"    #[system_call = \"{name}\"]"
+new = re.sub(r"((?:    ///[^\n]*\n)*)((?:    #\[cfg\([^\n]*\n)?)    #\[system_call = \"([^\"]+)\"\]", repl, new)
 wrap_comments = {}
+# Two targets can each have a wrapper of one name.
+def wrap_key(m):
+    return "#[cfg(target_arch = \"aarch64\")]" in m.group(0), m.group(2)
 for m in re.finditer(r"((?:///[^\n]*\n)+)(?:#\[[^\n]*\n)*(?:pub(?:\(crate\))?(?: unsafe)? fn) (\w+)\(", old):
-    wrap_comments[m.group(2)] = m.group(1)
+    wrap_comments[wrap_key(m)] = m.group(1)
 def repl_wrap(m):
-    name = m.group(2)
-    c = wrap_comments.get(name)
+    c = wrap_comments.get(wrap_key(m))
     return (c + m.group(0)) if c else m.group(0)
 new = re.sub(r"^((?:#\[[^\n]*\n)*(?:pub(?:\(crate\))?(?: unsafe)? fn) (\w+)\()", repl_wrap, new, flags=re.MULTILINE)
 sys.stdout.write(new)
@@ -578,6 +613,10 @@ mod raw {${declarations#?}
 $(fmt -w 110 -p // <<< "// These take a kind of parameter that has no wrapper here: $(joined ', ' "${skipped[@]}").")}"
 replace proofs/System/Linux/Wrappers.antt "
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where$proofs"
+replace proofs/System/Linux/OneTarget.x86_64.antt "
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where$x86_proofs"
+replace proofs/System/Linux/OneTarget.aarch64.antt "
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where$a64_proofs"
 names=$(grep -oP '^ *pub \K[\w-]+-by_hand' proofs/System/Linux/Wrappers.antt)
 sed -zi "s/\(Linux.Wrappers {𝓁} use\)[^\n]*\(\n [^\n]*\)*/\1 $(joined ', ' $names)/" proofs/Lib.antt
 table=../../tests/programs/linux/unclaimed/proofs/Table.antt

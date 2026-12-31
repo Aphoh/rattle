@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FOLDERS = ("rattle/", "x86-model/", "win-model/", "ptx-model/", "arm64-model/")
 
 # Mounts of folders that a command writes and git ignores.
-WRITTEN = re.compile(r"(^|/)build/mounts/")
+WRITTEN = re.compile(r"(^|/)build/(mounts|a64)/")
 # x86-model/env.sh makes this link to the lib folder of the antt it runs.
 ANTT_LIB = "x86-model/antt.lib"
 
@@ -56,8 +56,11 @@ ANY = ".*"
 
 RT_MOD = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+(\w+);", re.M)
 ANTT_MOD = re.compile(r"^(?:pub )?mod ([\w-]+)[ \t]*$", re.M)
-# The harness is built from copies that a rule lays side by side.
-LAID_OUT = ("rattle/bazel/harness/",)
+# The harness is built from copies that a rule lays side by side. generate.sh lays the proof of the small backend
+# for AArch64 over the one for x86-64.
+LAID_OUT = ("rattle/bazel/harness/", "rattle/bootstrap/isa/a64/proof/")
+# A crate built for one processor reads X.PROCESSOR.antt as the module X (rattle/bazel/target.bzl), so each has to be there.
+PROCESSORS = ("x86_64", "aarch64")
 
 
 class Tree:
@@ -227,7 +230,8 @@ def module_problems(tree):
         ends = (".rt", ".rs", "/mod.rt", "/mod.rs", ".windows.rt") if end == ".rt" else (".antt", "/Lib.antt")
         for name in sorted(set(found)):
             # "mod _" opens a nameless module in the file itself.
-            if name != "_" and not any(tree.has(f"{root}/{name}{e}") for root in roots for e in ends):
+            for_each = end == ".antt" and any(all(tree.has(f"{root}/{name}.{p}.antt") for p in PROCESSORS) for root in roots)
+            if name != "_" and not for_each and not any(tree.has(f"{root}/{name}{e}") for root in roots for e in ends):
                 yield f"{f}: mod {name} has no file"
 
 

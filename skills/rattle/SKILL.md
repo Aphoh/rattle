@@ -33,7 +33,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(name = "sift", deps = ["@rattle//library/std"])
 ```
 
-`src/lib.rt`. Without the first line, each goal also has to hold for a 32-bit `usize`.
+`src/lib.rt`. Without the first line, each goal also has to hold for a 32-bit `usize`. For AArch64 too, add `"aarch64-linux"` to it. An item under `#[cfg(target_arch = "aarch64")]` is only in a build for that.
 
 ```rattle
 #![targets("x86_64-linux")]

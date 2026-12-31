@@ -348,7 +348,8 @@ CONTROLS = [
                           "test_a_derived_target_outside_a_computed_pattern_is_refused")),
     # Only .rt modules are looked up, so the logic and the lemmas can lose a file.
     ("scripts/rattle_refs.py", 'if end not in (".rt", ".antt") or', 'if end not in (".rt",) or',
-     "test_rattle_refs", ("test_compiler_a_lemma_module_in_neither_folder", "test_logic_a_module_whose_file_is_gone")),
+     "test_rattle_refs", ("test_a_module_with_a_file_for_each_processor", "test_compiler_a_lemma_module_in_neither_folder",
+                          "test_logic_a_module_whose_file_is_gone")),
     # A listener with a name that is dropped lines later goes unseen, as it did in four tests of stack/.
     ("scripts/free_ports.py", "in sorted(numbers.union(dropped_later(text), pair_dropped(text))):",
      "in sorted(numbers.union(pair_dropped(text))):",

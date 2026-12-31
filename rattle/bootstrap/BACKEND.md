@@ -8,7 +8,7 @@ The backend is proved. Plain AnTT checks the proof, so it rests on no Rattle bin
 |---|---|
 | `backend/` | Compiles MIR's own AnTT values. Read `Program`, then `Control`, `Simple`, `Words` and `X64`. |
 | `proof/` | Its proof. `Theorem` has the statement. |
-| `isa/` | What differs for each processor. `ISA=a64` chooses AArch64, and `x64` is the default. |
+| `isa/` | What differs for each processor. `ISA=a64` chooses [AArch64](../compiler/backend/arm64/README.md), and `x64` is the default. |
 | `mounts/` | Lets plain AnTT load the compiler's theory of the processors, Linux and the runtime. |
 | `assemble.sh`, `modules.sh` | Run the backend in many AnTT processes. |
 | `steps.sh`, `image/` | The steps of `../bootstrap.sh`, and the foreign code that it links into the compiler. |
@@ -21,7 +21,7 @@ The backend is proved. Plain AnTT checks the proof, so it rests on no Rattle bin
 
 The executable is computed in pieces, each by an AnTT process of its own. If the MIR is for x86-64 and every piece has a value, the pieces in order are a file that [`IsCompiledFrom`](../compiler/backend/refinement/DETAILS.md) the MIR. That is the compiler's own theorem, with the same assumptions and limits. So it says nothing if the MIR can fault on any run, as by calling something that the front end left out. It also holds of a file whose functions all overflow, so only running it shows that it works.
 
-With `ISA=a64` the input is the same MIR. The theorem then states `IsCompiledFromAt (2 ^ 48)` of the MIR and the file.
+With `ISA=a64` the input is the same MIR. The theorem then states [`IsCompiledFromAt (2 ^ 48)`](../compiler/backend/arm64/DETAILS.md#the-statements-about-an-executable) of the MIR and the file.
 
 The program is the front end's MIR, with the statics that the build lists. For `reference/` that is all of them, and there is a `main` that turns the status into a byte. Contracts aren't proved of the reference's MIR, so nothing carries them over to stage 1. `pieces_meet_claim` does that only for the MIR that a verdict is about.
 
