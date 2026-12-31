@@ -1,0 +1,409 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The AArch64 instructions for each operation. Registers 0 to 15 are the same on both sides. The
+-- others are free: 16 has what was loaded, 17 an address, 19 a constant, 20 a result, and 21 an
+-- operand that was moved up.
+
+-- `Spelling/Scalar.antt` and `Spelling/Vector.antt` have the parts, whose names are also names of
+-- this module.
+
+pub mod Scalar
+pub mod Vector
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.a64.types use FieldOp, FloatAlone, Inst, LogicOp, OneOp, SelectOp, SumOp, Test, TwoOp
+unfoldable pub from Rattle.a64_spell.specs.Spelling.Scalar use *
+unfoldable pub from Rattle.a64_spell.specs.Spelling.Vector use *
+from Rattle.a64_spell.types use Stance
+from Rattle.machine.types use Float, Size, Width
+from Rattle.x64.specs.Places use imm_val
+from Rattle.x64.types use
+    AluOp, BitsOp, Coding, FloatOp, Op-Type as Op, Rm, ThreeOp, WideOp, Xm, vector-LaneOp as LaneOp
+from RattleLemmas.Widths use of_ℤ, w64
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+-- Whether the result is a vector. Only under VEX does such an operation reach the high halves.
+abbrev pub into_vector : Op → Bool
+into_vector (Op.FloatLoad _ _ _) = true
+into_vector (Op.Movaps _ _) = true
+into_vector (Op.VecLoad _ _) = true
+into_vector (Op.ToXmm _ _ _) = true
+into_vector (Op.FloatArith _ _ _ _ _) = true
+into_vector (Op.Fma _ _ _ _) = true
+into_vector (Op.IntToFloat _ _ _ _ _) = true
+into_vector (Op.FloatToFloat _ _ _ _) = true
+into_vector (Op.Vector _ _ _ _) = true
+into_vector (Op.ShiftLanes _ _ _ _ _) = true
+into_vector (Op.Pshufd _ _ _) = true
+into_vector (Op.Long _) = true
+into_vector (Op.MixLanes _ _ _ _) = true
+into_vector _ = false
+
+abbrev pub KeepsHigh : Coding → Op → Type 0
+KeepsHigh coding op = coding ≡ Coding.Plain → into_vector op ≡ false
+
+-- ## Floats
+
+abbrev pub takes_float : Float → Xm → List Inst
+takes_float _ (Xm.Xmm x) = [ Inst.Half false 20 x.n ]
+takes_float t (Xm.Mem place) = loads (float_width t) 20 place
+
+abbrev pub nan_constants : (double : Bool) → List Inst
+nan_constants double = constant 21 (infinity double) ++ constant 22 (quiet_bit double)
+
+-- After this, a carry that is clear says that `from` has a NaN.
+abbrev pub finds_nan : (double : Bool) (from : ℕ) → List Inst
+finds_nan double from = [ Inst.Field true FieldOp.Unsigned 17 from 0 (cond double 62 30),
+    Inst.Sum true SumOp.Subs 31 21 17 0 ]
+
+abbrev pub selects_nan : (target : ℕ) → List Inst
+selects_nan target = [ Inst.Select true SelectOp.Same Test.CarryClear target 17 target ]
+
+-- A NaN in `target` becomes the one of x86-64.
+abbrev pub settles_nan : (double : Bool) (target : ℕ) → List Inst
+settles_nan double target =
+    finds_nan double target ++ (constant 17 (any_nan double) ++ selects_nan target)
+
+-- A NaN in `from` takes the place of what `target` has.
+abbrev pub keeps_nan : (double : Bool) (target from : ℕ) → List Inst
+keeps_nan double target from =
+    finds_nan double from ++ (Inst.Logic double LogicOp.Orr 17 from 22 0 ∷ selects_nan target)
+
+-- The result in x24 goes over the low bits of x16 and x19, which make the vector.
+abbrev pub puts_float : (double : Bool) (d : ℕ) → List Inst
+puts_float double d = Inst.Field true FieldOp.Keeps 16 24 0 (cond double 63 31) ∷ pairs d 16 19
+
+-- What the processor gave in `d` goes to x24, with x86-64's NaN if it is one.
+abbrev pub settled_in : (double : Bool) (d : ℕ) → List Inst
+settled_in double d = Inst.Half false 24 d ∷ (nan_constants double ++ settles_nan double 24)
+
+-- The second operand is in x20.
+abbrev pub calculates : (double first : Bool) → Inst → (d x : ℕ) → List Inst
+calculates double first it d x =
+    Inst.Half false 16 x
+    ∷ Inst.Half true 19 x
+    ∷ Inst.Twice (upper d) 20
+    ∷ it
+    ∷ (settled_in double d
+        ++ (keeps_nan double 24 20
+            ++ (cond first (keeps_nan double 24 16) [] ++ puts_float double d)))
+
+abbrev pub spelled_float : FloatOp → Float → (d x : ℕ) → Xm → Option Spelled
+spelled_float op t d x from =
+    let double = is_double t in
+    elim (float_inst double op d x (upper d)) [
+      | none ↦ none
+      | some it ↦
+          quiet Stance.Unknown (takes_float t from ++ calculates double (has_first op) it d x)
+    ]
+
+-- `d` has the summand, and x20 has the second factor.
+abbrev pub fuses : (double : Bool) (d x : ℕ) → List Inst
+fuses double d x =
+    Inst.Half false 16 d
+    ∷ Inst.Half true 19 d
+    ∷ Inst.Half false 23 x
+    ∷ Inst.Twice (upper d) 20
+    ∷ Inst.Fused double d x (upper d) d
+    ∷ (settled_in double d
+        ++ (keeps_nan double 24 16
+            ++ (keeps_nan double 24 20 ++ (keeps_nan double 24 23 ++ puts_float double d))))
+
+-- An integer from a register.
+abbrev pub from_integer : (double : Bool) → Size → (d x from : ℕ) → List Inst
+from_integer double s d x from =
+    Inst.Field true FieldOp.Signed 20 from 0 (bits (of_size s) - 1)
+    ∷ Inst.Half false 16 x
+    ∷ Inst.Half true 19 x
+    ∷ Inst.OfInt double d 20
+    ∷ Inst.Half false 24 d
+    ∷ puts_float double d
+
+abbrev pub other_float : Float → Float
+other_float Float.F32 = Float.F64
+other_float Float.F64 = Float.F32
+
+-- The operand is in x20, and has the other precision.
+abbrev pub changes_precision : (double : Bool) (d x : ℕ) → List Inst
+changes_precision double d x =
+    Inst.Half false 16 x
+    ∷ Inst.Half true 19 x
+    ∷ Inst.Twice (upper d) 20
+    ∷ Inst.FloatOne (not double) FloatAlone.Across d (upper d)
+    ∷ Inst.Half false 24 d
+    ∷ (nan_constants (not double)
+        ++ (finds_nan (not double) 20
+            ++ (carries_nan double 20 23 17
+                ++ (Inst.Select true SelectOp.Same Test.CarryClear 24 23 24
+                    ∷ puts_float double d))))
+
+-- The integer in x24 goes to a register. One that needs more bits becomes the least integer.
+abbrev pub lands : Size → (d : ℕ) → List Inst
+lands Size.S64 d = copies true d 24
+lands Size.S32 d =
+    Inst.Field true FieldOp.Signed 21 24 0 31
+    ∷ (constant 17 0x80000000 ++ [ Inst.Sum true SumOp.Subs 31 21 24 0,
+        Inst.Select false SelectOp.Same Test.Equal d 24 17 ])
+
+-- The float is in x20. The vector register is free for a moment.
+abbrev pub to_integer : (double : Bool) → Size → (d : ℕ) → List Inst
+to_integer double s d =
+    Inst.Half false 16 0
+    ∷ Inst.Half true 19 0
+    ∷ Inst.Twice 0 20
+    ∷ Inst.ToInt double 24 0
+    ∷ (joins 0 16 19
+        ++ (nan_constants double
+            ++ (finds_nan double 20
+                ++ (constant 17 0x8000000000000000
+                    ++ (selects_nan 24
+                        ++ (constant 21 0x7FFFFFFFFFFFFFFF
+                            ++ (Inst.Sum true SumOp.Subs 31 24 21 0
+                                ∷ Inst.Select true SelectOp.Same Test.Equal 24 17 24
+                                ∷ lands s d)))))))
+
+-- The second operand is in x20. After the second comparison, floats that have no order have the
+-- flags of x86-64.
+abbrev pub orders : (double : Bool) (x : ℕ) → List Inst
+orders double x =
+    Inst.Half false 16 16
+    ∷ Inst.Half true 19 16
+    ∷ Inst.Twice 16 20
+    ∷ Inst.Compare double false x 16
+    ∷ Inst.Compare double true x 16
+    ∷ joins 16 16 19
+
+-- `wanted` says whether something reads the flags that this leaves.
+abbrev pub spelled : Op → (wanted : Bool) → Stance → Option Spelled
+spelled (Op.Mov s d (Rm.Reg r)) _ before = quiet before (copies (is_wide (of_size s)) d.n r.n)
+spelled (Op.Mov s d (Rm.Mem place)) _ before = quiet before (loads (of_size s) d.n place)
+spelled (Op.Const d value) _ before = quiet before (constant d.n value)
+spelled (Op.Store w place r) _ before = quiet before (stores w r.n place)
+spelled (Op.StoreImm place value) _ before =
+    let it = reach (imm_width value) place in
+    quiet before (
+      it.code
+      ++ (constant 20 (imm_val value) ++ [ Inst.Store (imm_width value) 20 it.base it.count ]))
+spelled (Op.Movzx n d (Rm.Reg r)) _ before =
+    quiet before [ Inst.Field false FieldOp.Unsigned d.n r.n 0 (bits (of_narrow n) - 1) ]
+spelled (Op.Movzx n d (Rm.Mem place)) _ before = quiet before (loads (of_narrow n) d.n place)
+spelled (Op.Movsx n s d from) _ before = quiet before (
+    fetches (of_narrow n) from
+    ++ [ Inst.Field (is_wide (of_size s)) FieldOp.Signed d.n (fetched_in from) 0
+          (bits (of_narrow n) - 1) ])
+spelled (Op.Movsxd d from) _ before =
+    quiet before
+      (fetches Width.W32 from ++ [ Inst.Field true FieldOp.Signed d.n (fetched_in from) 0 31 ])
+spelled (Op.Lea s d place) _ before = quiet before (address_in (is_wide (of_size s)) d.n place)
+spelled (Op.Alu op w d from) wanted before =
+    cond (can_do op w wanted before)
+      (quiet (known_if wanted (leaves op)) (
+        fetches w from
+        ++ (does_after op w before wanted (result_in w (Rm.Reg d)) d.n (fetched_in from)
+            ++ cond (only_tests op) [] (settles w (Rm.Reg d)))))
+      none
+spelled (Op.AluTo op w place r) wanted before =
+    cond (can_do op w wanted before)
+      (quiet (known_if wanted (leaves op)) (
+        fetches w place
+        ++ (does_after op w before wanted (result_in w place) (fetched_in place) r.n
+            ++ cond (only_tests op) [] (settles w place))))
+      none
+spelled (Op.AluImm op place value) wanted before =
+    let w = imm_width value in
+    cond (can_do op w wanted before)
+      (quiet (known_if wanted (leaves op)) (
+        fetches w place
+        ++ (constant 19 (imm_val value)
+            ++ (does_after op w before wanted (result_in w place) (fetched_in place) 19
+                ++ cond (only_tests op) [] (settles w place)))))
+      none
+spelled (Op.Test w place r) wanted _ =
+    quiet (known_if wanted Stance.Bitwise)
+      (fetches w place ++ does AluOp.And w wanted 20 (fetched_in place) r.n)
+spelled (Op.TestImm place value) wanted _ =
+    let w = imm_width value in
+    quiet (known_if wanted Stance.Bitwise) (
+      fetches w place
+      ++ (constant 19 (imm_val value) ++ does AluOp.And w wanted 20 (fetched_in place) 19))
+spelled (Op.Unary op w place) wanted before = spell_unary op w place wanted before
+spelled (Op.Shift op s place count) wanted _ =
+    let w = of_size s in
+    let by = count % bits w in
+    cond (wanted && not (sets_flags op by)) none (
+      quiet (known_if wanted Stance.Result)
+        (on_place w place λ from target. shifts op w by from target ++ tests_if wanted w target))
+spelled (Op.ShiftCl op s place) wanted _ =
+    let w = of_size s in if_unwanted wanted (on_place w place (shifts_by_cl op w))
+spelled (Op.Imul s d from) wanted _ =
+    let w = of_size s in
+    quiet (known_if wanted Stance.Product)
+      (fetches w from ++ multiplies_low wanted (is_wide w) d.n d.n (fetched_in from))
+spelled (Op.ImulImm s d from value) wanted _ =
+    let w = of_size s in
+    quiet (known_if wanted Stance.Product) (
+      fetches w from
+      ++ (constant 19 (of_ℤ w64 value)
+          ++ multiplies_low wanted (is_wide w) d.n (fetched_in from) 19))
+spelled (Op.Cdq s) _ before =
+    let w = of_size s in
+    quiet before [ Inst.Field (is_wide w) FieldOp.Signed 2 0 (bits w - 1) (bits w - 1) ]
+spelled (Op.Set condition place) _ before = elim (test_of before condition) [
+  | none ↦ none
+  | some test ↦ quiet before (
+      on_place Width.W8 place
+        λ _ target. [ Inst.Select false SelectOp.Next (opposite test) target 31 31 ])
+]
+spelled (Op.Cmov condition s d from) _ before =
+    let w = of_size s in
+    elim (test_of before condition) [
+      | none ↦ none
+      | some test ↦ quiet before (
+          fetches w from
+          ++ [ Inst.Select (is_wide w) SelectOp.Same test d.n (fetched_in from) d.n ])
+    ]
+spelled (Op.Prefetch _) _ before = quiet before []
+spelled (Op.Three ThreeOp.Shlx s d from r) _ before = quiet before (turns TwoOp.Lsl s d.n from r.n)
+spelled (Op.Three ThreeOp.Shrx s d from r) _ before = quiet before (turns TwoOp.Lsr s d.n from r.n)
+spelled (Op.Three ThreeOp.Sarx s d from r) _ before = quiet before (turns TwoOp.Asr s d.n from r.n)
+spelled (Op.Three ThreeOp.Andn s d from r) wanted _ =
+    let w = of_size s in
+    if_unwanted wanted
+      (fetches w from ++ [ Inst.Logic (is_wide w) LogicOp.Bic d.n (fetched_in from) r.n 0 ])
+spelled (Op.Rorx s d from count) _ before =
+    let w = of_size s in
+    quiet before (
+      fetches w from
+      ++ [ Inst.Joined (is_wide w) d.n (fetched_in from) (fetched_in from) (count % bits w) ])
+spelled (Op.Mulx Size.S64 h l from) _ before =
+    quiet before (fetches Width.W64 from ++ multiplies false l.n h.n 2 (fetched_in from))
+spelled (Op.Mulx Size.S32 h l from) _ before =
+    quiet before (fetches Width.W32 from ++ multiplies_32 false l.n h.n 2 (fetched_in from))
+spelled (Op.Wide WideOp.Mul Size.S32 from) wanted _ =
+    if_unwanted wanted (fetches Width.W32 from ++ multiplies_32 false 0 2 0 (fetched_in from))
+spelled (Op.Wide WideOp.Imul Size.S32 from) wanted _ =
+    if_unwanted wanted (fetches Width.W32 from ++ multiplies_32 true 0 2 0 (fetched_in from))
+spelled (Op.Wide WideOp.Div Size.S32 from) wanted _ =
+    if_unwanted wanted (fetches Width.W32 from ++ divides_32 false (fetched_in from))
+spelled (Op.Wide WideOp.Idiv Size.S32 from) wanted _ =
+    if_unwanted wanted (fetches Width.W32 from ++ divides_32 true (fetched_in from))
+spelled (Op.Wide WideOp.Div Size.S64 from) wanted _ =
+    if_unwanted wanted (fetches Width.W64 from ++ divides_64 false (fetched_in from))
+spelled (Op.Wide WideOp.Idiv Size.S64 from) wanted _ =
+    if_unwanted wanted (fetches Width.W64 from ++ divides_64 true (fetched_in from))
+spelled (Op.Wide WideOp.Mul Size.S64 from) wanted _ =
+    if_unwanted wanted (fetches Width.W64 from ++ multiplies false 0 2 0 (fetched_in from))
+spelled (Op.Wide WideOp.Imul Size.S64 from) wanted _ =
+    if_unwanted wanted (fetches Width.W64 from ++ multiplies true 0 2 0 (fetched_in from))
+spelled (Op.VecLoad d place) _ before = loads_pair d.n place before
+spelled (Op.VecStore place x) _ before = stores_pair x.n place before
+spelled (Op.Movaps d x) _ before =
+    quiet before (Inst.Half false 16 x.n ∷ Inst.Half true 19 x.n ∷ pairs d.n 16 19)
+spelled (Op.ToXmm s d r) _ before =
+    quiet before (copies (is_wide (of_size s)) 16 r.n ++ pairs d.n 16 31)
+spelled (Op.FromXmm s d x) _ before =
+    quiet before (Inst.Half false 16 x.n ∷ copies (is_wide (of_size s)) d.n 16)
+spelled (Op.FloatLoad t d place) _ before =
+    quiet before (loads (float_width t) 16 place ++ pairs d.n 16 31)
+spelled (Op.FloatStore t place x) _ before =
+    let it = reach (float_width t) place in
+    quiet before
+      (it.code ++ [ Inst.Half false 16 x.n, Inst.Store (float_width t) 16 it.base it.count ])
+spelled (Op.Vector by d x from) _ before = spelled_two (works by) d.n x.n from before
+spelled (Op.ShiftLanes op w d x count) _ before =
+    spelled_two (worked (shift_job op w count)) d.n x.n (Xm.Xmm x) before
+spelled (Op.MixLanes it d x from) _ before =
+    spelled_two (worked (mix_job it x.n d.n)) d.n x.n from before
+spelled (Op.Pshufd d x order) _ before =
+    spelled_two (worked (order_job order)) d.n x.n (Xm.Xmm x) before
+spelled (Op.Signs w d x) _ before = quiet before (takes_signs_two w d.n x.n)
+spelled (Op.Long long) _ before = spelled_long long before
+spelled (Op.Bits BitsOp.Lzcnt s d from) wanted _ =
+    let w = of_size s in
+    if_unwanted wanted (fetches w from ++ [ Inst.One (is_wide w) OneOp.Clz d.n (fetched_in from) ])
+spelled (Op.Bits BitsOp.Tzcnt s d from) wanted _ =
+    let w = of_size s in
+    if_unwanted wanted (
+      fetches w from ++ [ Inst.One (is_wide w) OneOp.Rbit 19 (fetched_in from),
+        Inst.One (is_wide w) OneOp.Clz d.n 19 ])
+spelled (Op.Bits BitsOp.Blsi s d from) wanted _ =
+    let w = of_size s in
+    if_unwanted wanted (fetches w from ++ lowest_one (is_wide w) d.n (fetched_in from))
+spelled (Op.Bits BitsOp.Blsr s d from) wanted _ =
+    let w = of_size s in
+    quiet (known_if wanted Stance.Result) (
+      fetches w from ++ (without_lowest (is_wide w) d.n (fetched_in from) ++ tests_if wanted w d.n))
+spelled (Op.Bits BitsOp.Popcnt s d from) wanted _ =
+    let w = of_size s in
+    if_unwanted wanted (fetches w from ++ counts_ones (is_wide w) d.n (fetched_in from))
+spelled (Op.Bit op s d at) _ _ =
+    let wide = is_wide (of_size s) in
+    quiet Stance.Taken (tests_bit wide d.n at.n ++ by_bit op wide d.n at.n)
+spelled (Op.FloatArith op t d x from) _ _ = spelled_float op t d.n x.n from
+spelled (Op.Fma t d x from) _ _ =
+    quiet Stance.Unknown (takes_float t from ++ fuses (is_double t) d.n x.n)
+spelled (Op.IntToFloat t s d x from) _ _ =
+    quiet Stance.Unknown
+      (fetches (of_size s) from ++ from_integer (is_double t) s d.n x.n (fetched_in from))
+spelled (Op.FloatToFloat t d x from) _ _ =
+    quiet Stance.Unknown
+      (takes_float (other_float t) from ++ changes_precision (is_double t) d.n x.n)
+spelled (Op.FloatToInt t s d from) _ _ =
+    quiet Stance.Unknown (takes_float t from ++ to_integer (is_double t) s d.n)
+spelled (Op.Ucomis t x from) _ _ =
+    quiet Stance.Compared (takes_float t from ++ orders (is_double t) x.n)
+spelled _ _ _ = none
+
+pub lanes_done : (it : Option (Bool × List Inst)) (op : LaneOp) (w : Width)
+    → is_found it ≡ true
+    → both_words w (lane_done it w) ≡ code_of (works_lanes it op w)
+lanes_done (some _) _ _ _ = refl
+lanes_done none _ _ never = absurd (cc only never)
+
+pub each_sign_next : (w : Width) (count at : ℕ)
+    → 0 < count
+    → each_sign w count at
+      ≡ Inst.Field true FieldOp.Unsigned 17
+          (word_with w 20 at)
+          (bits w * (at % lanes_in w) + (bits w - 1))
+          (bits w * (at % lanes_in w) + (bits w - 1))
+        ∷ Inst.Joined true 24 17 24 1
+        ∷ each_sign w (count - 1) (at + 1)
+each_sign_next w (suc count) at _ =
+    let less : count ≡ suc count - 1 = omega in
+    let place = bits w * (at % lanes_in w) + (bits w - 1) in
+    ap
+      (λ n.
+        Inst.Field true FieldOp.Unsigned 17 (word_with w 20 at) place place
+        ∷ Inst.Joined true 24 17 24 1
+        ∷ each_sign w n (at + 1))
+      less
+each_sign_next w zero at never = absurd (omega only never)
+
+-- One more lane, by its number.
+pub each_lane_next : (w : Width) (piece : ℕ → List Inst) (target count at : ℕ)
+    → 0 < count
+    → each_lane w piece target count at
+      ≡ piece at ++ (puts_lane w target ∷ each_lane w piece target (count - 1) (at + 1))
+each_lane_next w piece target (suc count) at _ =
+    let less : count ≡ suc count - 1 = omega in
+    ap (λ n. piece at ++ (puts_lane w target ∷ each_lane w piece target n (at + 1))) less
+each_lane_next w piece target zero at never = absurd (omega only never)
+
+unfoldable pub spell : Op → (wanted : Bool) → Stance → Option Spelled
+spell = spelled
+
+mod _ where
+  unfolding constant moved spell
+
+  pub constant_is : (target value : ℕ) → constant target value ≡ parts_of target value
+  constant_is _ _ = refl
+
+  pub moved_is : (w : Width) (base distance : ℕ) → moved w base distance ≡ moves w base distance
+  moved_is _ _ _ = refl
+
+  pub spell_is : (op : Op) (wanted : Bool) (before : Stance)
+      → spell op wanted before ≡ spelled op wanted before
+  spell_is _ _ _ = refl

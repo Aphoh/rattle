@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The instructions for each operation of x86-64.
+
+ghost { use Rattle.a64_spell.specs.Spelling as spec };
+ghost { from Rattle.x64.specs.Valid use RealOp, RealRm };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::{Job, Stance};
+use crate::arithmetic::{
+    calculate, can_do, copy, known_if, leaves, only_tests, sets_flags, shift, shift_by_cl, step,
+    test_if, turn_carry,
+};
+use crate::bits::{change_bit, count_ones, lowest_one, test_bit, without_lowest};
+use crate::conditions::{opposite, test_of};
+use crate::float::{change_precision, compare, float, from_integer, fuse, to_integer};
+use crate::instructions::field;
+use crate::int_lanes::take_signs_two;
+use crate::jobs::{mix_job, order_job, shift_job, two};
+use crate::long::long;
+use crate::place::{
+    bits, fetch, imm_value, imm_width, is_narrow, is_wide, load, number, of_narrow, of_size,
+    put_constant, put_place, result_register, settle, sign_extended, store, take_address,
+};
+use crate::products::{divide, multiply, multiply_low};
+use crate::vector::{
+    copy_vector, from_vector, load_float, load_pair, store_float, store_pair, to_vector, vector,
+};
+use a64::{FieldOp, Inst, LogicOp, OneOp, SelectOp, TwoOp};
+use machine::{Size, Width};
+use x64::{AluOp, BitsOp, Coding, Op, Rm, ThreeOp, UnaryOp, WideOp, Xm};
+
+/// Between two registers, with the result in its place.
+fn on_places(
+    op: AluOp,
+    w: Width,
+    before: Stance,
+    flagged: bool,
+    place: Rm,
+    left: u8,
+    right: u8,
+    code: &mut Vec<Inst>,
+)
+    requires { RealRm place }
+    ensures {
+        code.new
+        ≡ code.old
+          ++ (spec.does_after op w before flagged (spec.result_in w place) left right
+            ++ cond (spec.only_tests op) [] (spec.settles w place))
+    }
+{
+    let target = result_register(w, place);
+    turn_carry(op, before, code);
+    calculate(op, w, flagged, target, left, right, code);
+    if !only_tests(op) {
+        settle(w, place, code);
+    }
+}
+
+fn unary(
+    op: UnaryOp,
+    w: Width,
+    place: Rm,
+    wanted: bool,
+    before: Stance,
+    code: &mut Vec<Inst>,
+) -> Option<Stance>
+    requires is_place { RealRm place }
+    requires is_empty { code.old ≡ [] }
+    ensures {
+        IfSome result λ stance.
+          spec.spell_unary op w place wanted before
+          ≡ Some (record { code = code.new; stance = stance })
+    }
+{
+    if matches!(op, UnaryOp::Swap) & is_narrow(w) {
+        return None;
+    }
+
+    let from = fetch(w, place, code);
+    let target = result_register(w, place);
+    let wide = is_wide(w);
+    match op {
+        UnaryOp::Not => {
+            let op = LogicOp::Orn;
+            code.push(Inst::Logic {
+                wide,
+                op,
+                target,
+                left: 31,
+                right: from,
+                by: 0,
+            });
+            settle(w, place, code);
+            return Some(before);
+        }
+        UnaryOp::Neg => {
+            calculate(AluOp::Sub, w, wanted, target, 31, from, code);
+            settle(w, place, code);
+            return Some(known_if(wanted, Stance::Taken));
+        }
+        UnaryOp::Swap => {
+            code.push(Inst::One {
+                wide,
+                op: OneOp::Rev,
+                target,
+                from,
+            });
+            settle(w, place, code);
+            return Some(before);
+        }
+        UnaryOp::Inc => {
+            step(true, w, wanted, from, target, code);
+            settle(w, place, code);
+            return Some(known_if(wanted, Stance::Signs));
+        }
+        UnaryOp::Dec => {
+            step(false, w, wanted, from, target, code);
+            settle(w, place, code);
+            return Some(known_if(wanted, Stance::Signs));
+        }
+    }
+}
+
+/// Shifts or rotates a source by the count in a register, into `target`.
+fn turn(op: TwoOp, s: Size, target: u8, from: Rm, count: u8, code: &mut Vec<Inst>)
+    requires { RealRm from }
+    ensures { code.new ≡ code.old ++ spec.turns op s target from count }
+{
+    let w = of_size(s);
+    let left = fetch(w, from, code);
+    code.push(Inst::Two {
+        wide: is_wide(w),
+        op,
+        target,
+        left,
+        right: count,
+    });
+}
+
+/// Gives what the flags say after it, or declines. `wanted` says whether something reads the flags
+/// that this leaves.
+pub fn spell(
+    coding: Coding,
+    op: Op,
+    wanted: bool,
+    before: Stance,
+    code: &mut Vec<Inst>,
+) -> Option<Stance>
+    requires is_real { RealOp coding op }
+    requires is_empty { code.old ≡ [] }
+    ensures {
+        IfSome result λ stance.
+          spec.spell op wanted before ≡ Some (record { code = code.new; stance = stance })
+    }
+{
+    match op {
+        Op::Mov {
+            s,
+            dst,
+            src: Rm::Reg { reg },
+        } => {
+            copy(is_wide(of_size(s)), number(dst), number(reg), code);
+            return Some(before);
+        }
+        Op::Mov {
+            s,
+            dst,
+            src: Rm::Mem { mem },
+        } => {
+            load(of_size(s), number(dst), mem, code);
+            return Some(before);
+        }
+        Op::Const { dst, value } => {
+            put_constant(number(dst), value, code);
+            return Some(before);
+        }
+        Op::Store { w, dst, src } => {
+            store(w, number(src), dst, code);
+            return Some(before);
+        }
+        Op::StoreImm { dst, imm } => {
+            let w = imm_width(imm);
+            let at = put_place(w, dst, code);
+            put_constant(20, imm_value(imm), code);
+            code.push(Inst::Store {
+                w,
+                from: 20,
+                base: at.base,
+                count: at.count,
+            });
+            return Some(before);
+        }
+        Op::Movzx {
+            from,
+            dst,
+            src: Rm::Reg { reg },
+        } => {
+            let last = bits(of_narrow(from)) - 1;
+            let (target, from, op) = (number(dst), number(reg), FieldOp::Unsigned);
+            code.push(Inst::Field {
+                wide: false,
+                op,
+                target,
+                from,
+                first: 0,
+                last,
+            });
+            return Some(before);
+        }
+        Op::Movzx {
+            from,
+            dst,
+            src: Rm::Mem { mem },
+        } => {
+            load(of_narrow(from), number(dst), mem, code);
+            return Some(before);
+        }
+        Op::Movsx { from, to, dst, src } => {
+            let w = of_narrow(from);
+            let from = fetch(w, src, code);
+            let (wide, target, last) = (is_wide(of_size(to)), number(dst), bits(w) - 1);
+            code.push(Inst::Field {
+                wide,
+                op: FieldOp::Signed,
+                target,
+                from,
+                first: 0,
+                last,
+            });
+            return Some(before);
+        }
+        Op::Movsxd { dst, src } => {
+            let from = fetch(Width::W32, src, code);
+            field(FieldOp::Signed, number(dst), from, 0, 31, code);
+            return Some(before);
+        }
+        Op::Lea { s, dst, src } => {
+            take_address(is_wide(of_size(s)), number(dst), src, code);
+            return Some(before);
+        }
+        Op::Alu { op, w, dst, src } => {
+            if !can_do(op, w, wanted, before) {
+                return None;
+            }
+            let right = fetch(w, src, code);
+            on_places(
+                op,
+                w,
+                before,
+                wanted,
+                Rm::Reg { reg: dst },
+                number(dst),
+                right,
+                code,
+            );
+            return Some(known_if(wanted, leaves(op)));
+        }
+        Op::AluTo { op, w, dst, src } => {
+            if !can_do(op, w, wanted, before) {
+                return None;
+            }
+            let left = fetch(w, dst, code);
+            on_places(op, w, before, wanted, dst, left, number(src), code);
+            return Some(known_if(wanted, leaves(op)));
+        }
+        Op::AluImm { op, dst, imm } => {
+            let w = imm_width(imm);
+            if !can_do(op, w, wanted, before) {
+                return None;
+            }
+            let left = fetch(w, dst, code);
+            put_constant(19, imm_value(imm), code);
+            on_places(op, w, before, wanted, dst, left, 19, code);
+            return Some(known_if(wanted, leaves(op)));
+        }
+        Op::Test { w, a, b } => {
+            let left = fetch(w, a, code);
+            calculate(AluOp::And, w, wanted, 20, left, number(b), code);
+            return Some(known_if(wanted, Stance::Bitwise));
+        }
+        Op::TestImm { a, imm } => {
+            let w = imm_width(imm);
+            let left = fetch(w, a, code);
+            put_constant(19, imm_value(imm), code);
+            calculate(AluOp::And, w, wanted, 20, left, 19, code);
+            return Some(known_if(wanted, Stance::Bitwise));
+        }
+        Op::Unary { op, w, dst } => return unary(op, w, dst, wanted, before, code),
+        Op::Shift { op, s, dst, count } => {
+            let w = of_size(s);
+            let by = count % bits(w);
+            if wanted && !sets_flags(op, by) {
+                return None;
+            }
+            let from = fetch(w, dst, code);
+            shift(op, w, by, from, result_register(w, dst), code);
+            test_if(wanted, w, result_register(w, dst), code);
+            settle(w, dst, code);
+            return Some(known_if(wanted, Stance::Result));
+        }
+        Op::ShiftCl { op, s, dst } => {
+            if wanted {
+                return None;
+            }
+            let w = of_size(s);
+            let from = fetch(w, dst, code);
+            shift_by_cl(op, w, from, result_register(w, dst), code);
+            settle(w, dst, code);
+            return Some(Stance::Unknown);
+        }
+        Op::Imul { s, dst, src } => {
+            let w = of_size(s);
+            let right = fetch(w, src, code);
+            multiply_low(wanted, is_wide(w), number(dst), number(dst), right, code);
+            return Some(known_if(wanted, Stance::Product));
+        }
+        Op::ImulImm { s, dst, src, imm } => {
+            let w = of_size(s);
+            let left = fetch(w, src, code);
+            put_constant(19, sign_extended(imm), code);
+            multiply_low(wanted, is_wide(w), number(dst), left, 19, code);
+            return Some(known_if(wanted, Stance::Product));
+        }
+        Op::Cdq { s } => {
+            let w = of_size(s);
+            let (wide, op, last) = (is_wide(w), FieldOp::Signed, bits(w) - 1);
+            code.push(Inst::Field {
+                wide,
+                op,
+                target: 2,
+                from: 0,
+                first: last,
+                last,
+            });
+            return Some(before);
+        }
+        Op::Set { cond, dst } => {
+            let test = opposite(test_of(before, cond)?);
+            fetch(Width::W8, dst, code);
+            let target = result_register(Width::W8, dst);
+            let op = SelectOp::Next;
+            code.push(Inst::Select {
+                wide: false,
+                op,
+                test,
+                target,
+                left: 31,
+                right: 31,
+            });
+            settle(Width::W8, dst, code);
+            return Some(before);
+        }
+        Op::Cmov { cond, s, dst, src } => {
+            let test = test_of(before, cond)?;
+            let w = of_size(s);
+            let left = fetch(w, src, code);
+            let (wide, op, target) = (is_wide(w), SelectOp::Same, number(dst));
+            code.push(Inst::Select {
+                wide,
+                op,
+                test,
+                target,
+                left,
+                right: target,
+            });
+            return Some(before);
+        }
+        Op::Prefetch { .. } => return Some(before),
+        Op::Three {
+            op: ThreeOp::Andn,
+            s,
+            dst,
+            src,
+            by,
+        } => {
+            if wanted {
+                return None;
+            }
+            let w = of_size(s);
+            let left = fetch(w, src, code);
+            let (wide, op, target, right) = (is_wide(w), LogicOp::Bic, number(dst), number(by));
+            code.push(Inst::Logic {
+                wide,
+                op,
+                target,
+                left,
+                right,
+                by: 0,
+            });
+            return Some(Stance::Unknown);
+        }
+        Op::Three {
+            op,
+            s,
+            dst,
+            src,
+            by,
+        } => {
+            let shifted = match op {
+                ThreeOp::Shlx => TwoOp::Lsl,
+                ThreeOp::Shrx => TwoOp::Lsr,
+                ThreeOp::Sarx => TwoOp::Asr,
+                _ => return None,
+            };
+            turn(shifted, s, number(dst), src, number(by), code);
+            return Some(before);
+        }
+        Op::Rorx { s, dst, src, count } => {
+            let w = of_size(s);
+            let low = fetch(w, src, code);
+            let (wide, target, from) = (is_wide(w), number(dst), count % bits(w));
+            code.push(Inst::Joined {
+                wide,
+                target,
+                high: low,
+                low,
+                from,
+            });
+            return Some(before);
+        }
+        Op::Mulx { s, high, low, src } => {
+            let w = of_size(s);
+            let right = fetch(w, src, code);
+            multiply(false, is_wide(w), number(low), number(high), 2, right, code);
+            return Some(before);
+        }
+        Op::Wide { op, s, src } => {
+            let w = of_size(s);
+            if wanted {
+                return None;
+            }
+            let by = fetch(w, src, code);
+            let wide = is_wide(w);
+            match op {
+                WideOp::Mul => multiply(false, wide, 0, 2, 0, by, code),
+                WideOp::Imul => multiply(true, wide, 0, 2, 0, by, code),
+                WideOp::Div => divide(false, wide, by, code),
+                WideOp::Idiv => divide(true, wide, by, code),
+            }
+            return Some(Stance::Unknown);
+        }
+        Op::VecLoad { dst, src } => {
+            if load_pair(vector(dst), src, code) {
+                return Some(before);
+            }
+            return None;
+        }
+        Op::VecStore { dst, src } => {
+            if store_pair(vector(src), dst, code) {
+                return Some(before);
+            }
+            return None;
+        }
+        Op::Movaps { dst, src } => {
+            copy_vector(vector(dst), vector(src), code);
+            return Some(before);
+        }
+        Op::ToXmm { s, dst, src } => {
+            to_vector(s, vector(dst), number(src), code);
+            return Some(before);
+        }
+        Op::FromXmm { s, dst, src } => {
+            from_vector(s, number(dst), vector(src), code);
+            return Some(before);
+        }
+        Op::FloatLoad { f, dst, src } => {
+            load_float(f, vector(dst), src, code);
+            return Some(before);
+        }
+        Op::FloatStore { f, dst, src } => {
+            store_float(f, vector(src), dst, code);
+            return Some(before);
+        }
+        Op::FloatArith {
+            op,
+            f,
+            dst,
+            first,
+            src,
+        } => {
+            if !float(op, f, vector(dst), vector(first), src, code) {
+                return None;
+            }
+            return Some(Stance::Unknown);
+        }
+        Op::Fma { f, dst, first, src } => {
+            fuse(f, vector(dst), vector(first), src, code);
+            return Some(Stance::Unknown);
+        }
+        Op::IntToFloat {
+            f,
+            s,
+            dst,
+            first,
+            src,
+        } => {
+            let from = fetch(of_size(s), src, code);
+            from_integer(f, s, vector(dst), vector(first), from, code);
+            return Some(Stance::Unknown);
+        }
+        Op::FloatToFloat {
+            to,
+            dst,
+            first,
+            src,
+        } => {
+            change_precision(to, vector(dst), vector(first), src, code);
+            return Some(Stance::Unknown);
+        }
+        Op::FloatToInt { f, s, dst, src } => {
+            to_integer(f, s, number(dst), src, code);
+            return Some(Stance::Unknown);
+        }
+        Op::Ucomis { f, a, b } => {
+            compare(f, vector(a), b, code);
+            return Some(Stance::Compared);
+        }
+        Op::Vector {
+            by,
+            dst,
+            first,
+            src,
+        } => {
+            if !two(Job::By { by }, vector(dst), vector(first), src, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Op::MixLanes { f, dst, first, src } => {
+            let (target, first) = (vector(dst), vector(first));
+            if !two(mix_job(f, first, target), target, first, src, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Op::ShiftLanes {
+            op,
+            w,
+            dst,
+            src,
+            count,
+        } => {
+            let from = Xm::Xmm { xmm: src };
+            if !two(
+                shift_job(op, w, count),
+                vector(dst),
+                vector(src),
+                from,
+                code,
+            ) {
+                return None;
+            }
+            return Some(before);
+        }
+        Op::Pshufd { dst, src, order } => {
+            let from = Xm::Xmm { xmm: src };
+            if !two(order_job(order), vector(dst), vector(src), from, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Op::Signs { w, dst, src } => {
+            take_signs_two(w, number(dst), vector(src), code);
+            return Some(before);
+        }
+        Op::Long { op } => return long(op, before, code),
+        Op::Bits {
+            op: BitsOp::Blsr,
+            s,
+            dst,
+            src,
+        } => {
+            let w = of_size(s);
+            let from = fetch(w, src, code);
+            without_lowest(is_wide(w), number(dst), from, code);
+            test_if(wanted, w, number(dst), code);
+            return Some(known_if(wanted, Stance::Result));
+        }
+        Op::Bits { op, s, dst, src } => {
+            if wanted {
+                return None;
+            }
+            let w = of_size(s);
+            let from = fetch(w, src, code);
+            let (wide, target) = (is_wide(w), number(dst));
+            match op {
+                BitsOp::Lzcnt => code.push(Inst::One {
+                    wide,
+                    op: OneOp::Clz,
+                    target,
+                    from,
+                }),
+                BitsOp::Popcnt => count_ones(wide, target, from, code),
+                BitsOp::Tzcnt => {
+                    code.push(Inst::One {
+                        wide,
+                        op: OneOp::Rbit,
+                        target: 19,
+                        from,
+                    });
+                    code.push(Inst::One {
+                        wide,
+                        op: OneOp::Clz,
+                        target,
+                        from: 19,
+                    });
+                }
+                _ => lowest_one(wide, target, from, code),
+            }
+            return Some(Stance::Unknown);
+        }
+        Op::Bit { op, s, dst, at } => {
+            let wide = is_wide(of_size(s));
+            test_bit(wide, number(dst), number(at), code);
+            change_bit(op, wide, number(dst), number(at), code);
+            return Some(Stance::Taken);
+        }
+        _ => return None,
+    }
+}

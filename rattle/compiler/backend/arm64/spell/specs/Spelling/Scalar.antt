@@ -1,0 +1,513 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The parts of `Spelling.antt` for general registers: widths, addresses, operands, arithmetic,
+-- conditions, quotients and bits.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.a64.types use
+    CarryOp, FieldOp, Inst, LogicOp, OneOp, PartOp, SelectOp, SumOp, Test, TwoOp
+from Rattle.a64_spell.types use Stance
+from Rattle.machine.types use Scale, Size, Width
+from Rattle.x64.types use AluOp, BitOp, Cond, Imm, Mem-Type as Mem, Narrow, Rm, ShiftOp, UnaryOp
+from RattleLemmas.Widths use of_ℤ, w64
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Widths
+
+abbrev pub is_wide : Width → Bool
+is_wide Width.W64 = true
+is_wide _ = false
+
+-- Whether an operation leaves the rest of a register as it was.
+abbrev pub is_narrow : Width → Bool
+is_narrow Width.W8 = true
+is_narrow Width.W16 = true
+is_narrow _ = false
+
+abbrev pub of_size : Size → Width
+of_size Size.S32 = Width.W32
+of_size Size.S64 = Width.W64
+
+abbrev pub of_narrow : Narrow → Width
+of_narrow Narrow.N8 = Width.W8
+of_narrow Narrow.N16 = Width.W16
+
+abbrev pub imm_width : Imm → Width
+imm_width (Imm.I8 _) = Width.W8
+imm_width (Imm.I16 _) = Width.W16
+imm_width (Imm.I32 _) = Width.W32
+imm_width (Imm.I64 _) = Width.W64
+
+abbrev pub bits : Width → ℕ
+bits Width.W8 = 8
+bits Width.W16 = 16
+bits Width.W32 = 32
+bits Width.W64 = 64
+
+abbrev pub bytes : Width → ℕ
+bytes Width.W8 = 1
+bytes Width.W16 = 2
+bytes Width.W32 = 4
+bytes Width.W64 = 8
+
+abbrev pub log : Scale → ℕ
+log Scale.X1 = 0
+log Scale.X2 = 1
+log Scale.X4 = 2
+log Scale.X8 = 3
+
+-- How far up a narrow operand goes, so that its top bit is the processor's.
+abbrev pub gap : Width → ℕ
+gap w = 32 - bits w
+
+-- ## Constants
+
+abbrev pub part : (at value : ℕ) → ℕ
+part at value = value / 2 ^ (16 * at) % 2 ^ 16
+
+abbrev pub keeps_part : (without target at value : ℕ) → List Inst
+keeps_part without target at value =
+    cond (eqb (part at value) without) [] [ Inst.Part PartOp.Kept target at (part at value) ]
+
+abbrev pub parts_of : (target value : ℕ) → List Inst
+parts_of target value =
+    cond (eqb (value / 2 ^ 32) (2 ^ 32 - 1))
+      (Inst.Part PartOp.Negated target 0 (2 ^ 16 - 1 - part 0 value)
+        ∷ keeps_part (2 ^ 16 - 1) target 1 value)
+      (Inst.Part PartOp.Zeroed target 0 (part 0 value)
+        ∷ (keeps_part 0 target 1 value
+            ++ (keeps_part 0 target 2 value ++ keeps_part 0 target 3 value)))
+
+unfoldable pub constant : (target value : ℕ) → List Inst
+constant = parts_of
+
+-- ## Addresses
+
+-- After `code`, the address is that of `base` and `count` times the width.
+pub record Place : Type 0 where
+  pub code : List Inst
+  pub base : ℕ
+  pub count : ℕ
+
+abbrev pub is_count : Width → (distance : ℕ) → Bool
+is_count w distance = eqb (distance % bytes w) 0 && ltb (distance / bytes w) 4096
+
+abbrev pub moves : Width → (base distance : ℕ) → Place
+moves w base distance =
+    cond (is_count w distance) (record { code = []; base = base; count = distance / bytes w })
+      (record {
+        code = cond (ltb distance 4096) [ Inst.SumConstant true SumOp.Add 17 base distance ] (
+            cond (ltb (2 ^ 64 - 4096) distance)
+              [ Inst.SumConstant true SumOp.Sub 17 base (2 ^ 64 - distance) ]
+              (constant 19 distance ++ [ Inst.Sum true SumOp.Add 17 base 19 0 ]));
+        base = 17;
+        count = 0;
+      })
+
+unfoldable pub moved : Width → (base distance : ℕ) → Place
+moved = moves
+
+abbrev pub after : List Inst → Place → Place
+after code place = record place { code = code ++ place.code }
+
+abbrev pub reach : Width → Mem → Place
+reach w (Mem.Base base distance) = moved w base.n (of_ℤ w64 distance)
+reach w (Mem.Indexed base index scale distance) =
+    after [ Inst.Sum true SumOp.Add 17 base.n index.n (log scale) ] (moved w 17 (of_ℤ w64 distance))
+reach w (Mem.Scaled index scale distance) =
+    after [ Inst.Sum true SumOp.Add 17 31 index.n (log scale) ] (moved w 17 (of_ℤ w64 distance))
+
+-- ## Operands
+
+abbrev pub loads : Width → (target : ℕ) → Mem → List Inst
+loads w target place = let it = reach w place in it.code ++ [ Inst.Load w target it.base it.count ]
+
+abbrev pub stores : Width → (from : ℕ) → Mem → List Inst
+stores w from place = let it = reach w place in it.code ++ [ Inst.Store w from it.base it.count ]
+
+abbrev pub fetches : Width → Rm → List Inst
+fetches _ (Rm.Reg _) = []
+fetches w (Rm.Mem place) = loads w 16 place
+
+abbrev pub fetched_in : Rm → ℕ
+fetched_in (Rm.Reg register) = register.n
+fetched_in (Rm.Mem _) = 16
+
+-- Where a result goes at first, and what brings it to its place. The place is still the one that
+-- was loaded.
+abbrev pub result_in : Width → Rm → ℕ
+result_in w (Rm.Reg register) = cond (is_narrow w) 20 register.n
+result_in _ (Rm.Mem _) = 20
+
+abbrev pub settles : Width → Rm → List Inst
+settles w (Rm.Reg register) =
+    cond (is_narrow w) [ Inst.Field true FieldOp.Keeps register.n 20 0 (bits w - 1) ] []
+settles w (Rm.Mem place) = let it = reach w place in [ Inst.Store w 20 it.base it.count ]
+
+-- An operation on a place, which gets the registers of its operand and its result.
+abbrev pub on_place : Width → Rm → (work : (from target : ℕ) → List Inst) → List Inst
+on_place w place work =
+    fetches w place ++ (work (fetched_in place) (result_in w place) ++ settles w place)
+
+-- ## Arithmetic
+
+abbrev pub sums :
+    (narrow wide flagged : Bool) (k : ℕ) (plain flags : SumOp) (target left right : ℕ) → List Inst
+sums true _ flagged k plain flags target left right =
+    cond flagged [ Inst.Sum false SumOp.Add 21 31 left k, Inst.Sum false flags 31 21 right k ] []
+    ++ [ Inst.Sum false plain target left right 0 ]
+sums false wide flagged _ plain flags target left right =
+    [ Inst.Sum wide (cond flagged flags plain) target left right 0 ]
+
+abbrev pub compares : Width → (left right : ℕ) → List Inst
+compares w left right =
+    cond (is_narrow w)
+      [ Inst.Sum false SumOp.Add 21 31 left (gap w), Inst.Sum false SumOp.Subs 31 21 right (gap w) ]
+      [ Inst.Sum (is_wide w) SumOp.Subs 31 left right 0 ]
+
+-- The flags of a result after a bitwise operation.
+abbrev pub tests : Width → (register : ℕ) → List Inst
+tests w register =
+    cond (is_narrow w)
+      [ Inst.Sum false SumOp.Add 21 31 register (gap w), Inst.Logic false LogicOp.Ands 31 21 21 0 ]
+      [ Inst.Logic (is_wide w) LogicOp.Ands 31 register register 0 ]
+
+abbrev pub tests_if : (flagged : Bool) → Width → (register : ℕ) → List Inst
+tests_if flagged w register = cond flagged (tests w register) []
+
+abbrev pub bitwise : LogicOp → Width → (flagged : Bool) (target left right : ℕ) → List Inst
+bitwise op w flagged target left right =
+    Inst.Logic (is_wide w) op target left right 0 ∷ cond flagged (tests w target) []
+
+pub record Spelled : Type 0 where
+  pub code : List Inst
+  pub stance : Stance
+
+abbrev pub known_if : Bool → Stance → Stance
+known_if flagged stance = cond flagged stance Stance.Unknown
+
+abbrev pub knows_carry : Stance → Bool
+knows_carry Stance.Added = true
+knows_carry Stance.Taken = true
+knows_carry _ = false
+
+-- The stance after each.
+abbrev pub leaves : AluOp → Stance
+leaves AluOp.Add = Stance.Added
+leaves AluOp.Adc = Stance.Added
+leaves AluOp.Sub = Stance.Taken
+leaves AluOp.Sbb = Stance.Taken
+leaves AluOp.Cmp = Stance.Taken
+leaves _ = Stance.Bitwise
+
+-- Whether the operation can be spelled where the flags stand so. The flags after a narrow sum with
+-- a carry are not spelled.
+abbrev pub can_do : AluOp → Width → (flagged : Bool) → Stance → Bool
+can_do AluOp.Adc w flagged before = knows_carry before && not (is_narrow w && flagged)
+can_do AluOp.Sbb w flagged before = knows_carry before && not (is_narrow w && flagged)
+can_do _ _ _ _ = true
+
+abbrev pub does : AluOp → Width → (flagged : Bool) (target left right : ℕ) → List Inst
+does AluOp.Add w flagged = sums (is_narrow w) (is_wide w) flagged (gap w) SumOp.Add SumOp.Adds
+does AluOp.Sub w flagged = sums (is_narrow w) (is_wide w) flagged (gap w) SumOp.Sub SumOp.Subs
+does AluOp.Cmp w _ = λ _ left right. compares w left right
+does AluOp.And w flagged = bitwise LogicOp.And w flagged
+does AluOp.Or w flagged = bitwise LogicOp.Orr w flagged
+does AluOp.Xor w flagged = bitwise LogicOp.Eor w flagged
+does AluOp.Adc w _ = λ target left right. [ Inst.Carry (is_wide w) CarryOp.Adcs target left right ]
+does AluOp.Sbb w _ = λ target left right. [ Inst.Carry (is_wide w) CarryOp.Sbcs target left right ]
+
+-- The opposite carry, by a comparison of one or zero with one.
+abbrev pub turned : List Inst
+turned = [ Inst.Select false SelectOp.Next Test.CarrySet 21 31 31,
+    Inst.SumConstant false SumOp.Subs 21 21 1 ]
+
+-- A sum takes a carry and a difference takes a borrow, and each may come from the other.
+abbrev pub turns_carry : AluOp → Stance → List Inst
+turns_carry AluOp.Adc Stance.Taken = turned
+turns_carry AluOp.Sbb Stance.Added = turned
+turns_carry _ _ = []
+
+abbrev pub does_after :
+    AluOp → Width → Stance → (flagged : Bool) (target left right : ℕ) → List Inst
+does_after op w before flagged target left right =
+    turns_carry op before ++ does op w flagged target left right
+
+abbrev pub only_tests : AluOp → Bool
+only_tests AluOp.Cmp = true
+only_tests _ = false
+
+-- ## Conditions
+
+abbrev pub signs_test : Cond → Option Test
+signs_test Cond.O = some Test.Overflow
+signs_test Cond.No = some Test.NoOverflow
+signs_test Cond.E = some Test.Equal
+signs_test Cond.Ne = some Test.NotEqual
+signs_test Cond.S = some Test.Minus
+signs_test Cond.Ns = some Test.Plus
+signs_test Cond.L = some Test.Less
+signs_test Cond.Ge = some Test.GreaterOrEqual
+signs_test Cond.Le = some Test.LessOrEqual
+signs_test Cond.G = some Test.Greater
+signs_test _ = none
+
+abbrev pub test_of : Stance → Cond → Option Test
+test_of Stance.Added Cond.B = some Test.CarrySet
+test_of Stance.Added Cond.Ae = some Test.CarryClear
+test_of Stance.Taken Cond.B = some Test.CarryClear
+test_of Stance.Taken Cond.Ae = some Test.CarrySet
+test_of Stance.Taken Cond.Be = some Test.LowerOrSame
+test_of Stance.Taken Cond.A = some Test.Higher
+test_of Stance.Bitwise Cond.Be = some Test.Equal
+test_of Stance.Bitwise Cond.A = some Test.NotEqual
+test_of Stance.Compared Cond.B = some Test.CarryClear
+test_of Stance.Compared Cond.Ae = some Test.CarrySet
+test_of Stance.Compared Cond.Be = some Test.LowerOrSame
+test_of Stance.Compared Cond.A = some Test.Higher
+test_of Stance.Compared Cond.E = some Test.Equal
+test_of Stance.Compared Cond.Ne = some Test.NotEqual
+test_of Stance.Compared Cond.P = some Test.Overflow
+test_of Stance.Compared Cond.Np = some Test.NoOverflow
+test_of Stance.Compared _ = none
+test_of Stance.Result Cond.E = some Test.Equal
+test_of Stance.Result Cond.Ne = some Test.NotEqual
+test_of Stance.Result Cond.S = some Test.Minus
+test_of Stance.Result Cond.Ns = some Test.Plus
+test_of Stance.Result _ = none
+test_of Stance.Product Cond.O = some Test.NotEqual
+test_of Stance.Product Cond.No = some Test.Equal
+test_of Stance.Product _ = none
+test_of Stance.Unknown _ = none
+test_of _ condition = signs_test condition
+
+abbrev pub opposite : Test → Test
+opposite Test.Equal = Test.NotEqual
+opposite Test.NotEqual = Test.Equal
+opposite Test.CarrySet = Test.CarryClear
+opposite Test.CarryClear = Test.CarrySet
+opposite Test.Minus = Test.Plus
+opposite Test.Plus = Test.Minus
+opposite Test.Overflow = Test.NoOverflow
+opposite Test.NoOverflow = Test.Overflow
+opposite Test.Higher = Test.LowerOrSame
+opposite Test.LowerOrSame = Test.Higher
+opposite Test.GreaterOrEqual = Test.Less
+opposite Test.Less = Test.GreaterOrEqual
+opposite Test.Greater = Test.LessOrEqual
+opposite Test.LessOrEqual = Test.Greater
+
+-- ## Each operation
+
+abbrev pub quiet : Stance → List Inst → Option Spelled
+quiet stance code = some (record { code = code; stance = stance })
+
+abbrev pub copies : (wide : Bool) (target from : ℕ) → List Inst
+copies wide target from = [ Inst.Logic wide LogicOp.Orr target 31 from 0 ]
+
+-- Whether x86-64 sets the flags by the result. A count of 0 leaves them as they were.
+abbrev pub sets_flags : ShiftOp → (count : ℕ) → Bool
+sets_flags ShiftOp.Rol _ = false
+sets_flags _ count = not (eqb count 0)
+
+abbrev pub shifts : ShiftOp → Width → (count from target : ℕ) → List Inst
+shifts ShiftOp.Rol w count from target =
+    [ Inst.Joined (is_wide w) target from from ((bits w - count) % bits w) ]
+shifts ShiftOp.Shl w count from target =
+    cond (eqb count 0) (copies (is_wide w) target from)
+      [ Inst.Field (is_wide w) FieldOp.Unsigned target from (bits w - count) (bits w - 1 - count) ]
+shifts ShiftOp.Shr w count from target =
+    [ Inst.Field (is_wide w) FieldOp.Unsigned target from count (bits w - 1) ]
+shifts ShiftOp.Sar w count from target =
+    [ Inst.Field (is_wide w) FieldOp.Signed target from count (bits w - 1) ]
+
+abbrev pub shifts_by_cl : ShiftOp → Width → (from target : ℕ) → List Inst
+shifts_by_cl ShiftOp.Rol w from target =
+    [ Inst.Sum false SumOp.Sub 19 31 1 0, Inst.Two (is_wide w) TwoOp.Ror target from 19 ]
+shifts_by_cl ShiftOp.Shl w from target = [ Inst.Two (is_wide w) TwoOp.Lsl target from 1 ]
+shifts_by_cl ShiftOp.Shr w from target = [ Inst.Two (is_wide w) TwoOp.Lsr target from 1 ]
+shifts_by_cl ShiftOp.Sar w from target = [ Inst.Two (is_wide w) TwoOp.Asr target from 1 ]
+
+abbrev pub steps_by_one : SumOp → SumOp → Width → (flagged : Bool) (from target : ℕ) → List Inst
+steps_by_one plain flags w flagged from target =
+    cond (is_narrow w)
+      (Inst.Part PartOp.Zeroed 19 0 1 ∷ sums true false flagged (gap w) plain flags target from 19)
+      [ Inst.SumConstant (is_wide w) (cond flagged flags plain) target from 1 ]
+
+abbrev pub spell_unary : UnaryOp → Width → Rm → (wanted : Bool) → Stance → Option Spelled
+spell_unary UnaryOp.Not w place _ before =
+    quiet before
+      (on_place w place λ from target. [ Inst.Logic (is_wide w) LogicOp.Orn target 31 from 0 ])
+spell_unary UnaryOp.Neg w place wanted _ =
+    quiet (known_if wanted Stance.Taken)
+      (on_place w place λ from target. does AluOp.Sub w wanted target 31 from)
+spell_unary UnaryOp.Swap w place _ before =
+    cond (is_narrow w) none (
+      quiet before (on_place w place λ from target. [ Inst.One (is_wide w) OneOp.Rev target from ]))
+spell_unary UnaryOp.Inc w place wanted _ =
+    quiet (known_if wanted Stance.Signs)
+      (on_place w place (steps_by_one SumOp.Add SumOp.Adds w wanted))
+spell_unary UnaryOp.Dec w place wanted _ =
+    quiet (known_if wanted Stance.Signs)
+      (on_place w place (steps_by_one SumOp.Sub SumOp.Subs w wanted))
+
+abbrev pub address_in : (wide : Bool) (target : ℕ) → Mem → List Inst
+address_in wide target place =
+    let it = reach Width.W8 place in
+    it.code ++ [ Inst.SumConstant wide SumOp.Add target it.base it.count ]
+
+abbrev pub if_unwanted : (wanted : Bool) → List Inst → Option Spelled
+if_unwanted wanted code = cond wanted none (quiet Stance.Unknown code)
+
+-- Both halves of a product of words. The operands are read before their registers change.
+abbrev pub multiplies : (signed : Bool) (low high left right : ℕ) → List Inst
+multiplies signed low high left right =
+    Inst.HighHalf signed 20 left right
+    ∷ Inst.Product true false low left right 31
+    ∷ copies true high 20
+
+-- The low 32 bits of a register, with zeros or with their sign above them.
+abbrev pub widens : (signed : Bool) (target from : ℕ) → List Inst
+widens true target from = [ Inst.Field true FieldOp.Signed target from 0 31 ]
+widens false target from = copies false target from
+
+-- The same for operands of 32 bits, whose product is one word.
+abbrev pub multiplies_32 : (signed : Bool) (low high left right : ℕ) → List Inst
+multiplies_32 signed low high left right =
+    widens signed 19 right
+    ++ (widens signed 16 left
+        ++ (Inst.Product true false 16 16 19 31
+            ∷ (copies false low 16 ++ [ Inst.Field true FieldOp.Unsigned high 16 32 63 ])))
+
+-- A signed product and a comparison that tells whether it fits: of its high half with the sign of
+-- the low half, or of the word that has it with the extension of its low 32 bits.
+abbrev pub checks_product : (wide : Bool) (target left right : ℕ) → List Inst
+checks_product true target left right = [ Inst.HighHalf true 20 left right,
+    Inst.Product true false target left right 31, Inst.Field true FieldOp.Signed 19 target 63 63,
+    Inst.Sum true SumOp.Subs 31 20 19 0 ]
+checks_product false target left right =
+    widens true 19 right
+    ++ (widens true 20 left
+        ++ (Inst.Product true false 20 20 19 31
+            ∷ (copies false target 20
+                ++ (widens true 19 20 ++ [ Inst.Sum true SumOp.Subs 31 20 19 0 ]))))
+
+abbrev pub multiplies_low : (flagged wide : Bool) (target left right : ℕ) → List Inst
+multiplies_low flagged wide target left right =
+    cond flagged (checks_product wide target left right)
+      [ Inst.Product wide false target left right 31 ]
+
+-- ## Quotients
+
+abbrev pub quotient_by : (signed : Bool) → TwoOp
+quotient_by true = TwoOp.Sdiv
+quotient_by false = TwoOp.Udiv
+
+-- `rdx` and `rax` have the two halves of one word.
+abbrev pub divides_32 : (signed : Bool) (by : ℕ) → List Inst
+divides_32 signed by =
+    widens signed 17 by
+    ++ (copies false 16 0
+        ++ (Inst.Sum true SumOp.Add 16 16 2 32
+            ∷ Inst.Two true (quotient_by signed) 19 16 17
+            ∷ Inst.Product true true 16 19 17 16
+            ∷ (copies false 0 19 ++ copies false 2 16)))
+
+-- A word in `rdx` and one in `rax`, by the word in x17. If `rdx` is zero, one instruction divides.
+-- If not, each round of a loop gives one bit of the quotient, and x19 counts the rounds.
+abbrev pub asks : List Inst
+asks = [ Inst.Sum true SumOp.Subs 31 2 31 0 ]
+
+abbrev pub directly : List Inst
+directly = Inst.Two true TwoOp.Udiv 16 0 17 ∷ Inst.Product true true 2 16 17 0 ∷ copies true 0 16
+
+abbrev pub counts : List Inst
+counts = [ Inst.Part PartOp.Zeroed 19 0 64 ]
+
+-- `rdx` has the rest so far. `rax` has what is left of the low word, and below it the quotient.
+abbrev pub round : List Inst
+round = [ Inst.Sum true SumOp.Sub 16 17 2 0, Inst.Field true FieldOp.Unsigned 20 0 63 63,
+    Inst.Sum true SumOp.Add 2 2 20 0, Inst.Sum true SumOp.Add 0 0 0 0,
+    Inst.Sum true SumOp.Subs 2 2 16 0, Inst.Sum true SumOp.Add 16 2 17 0,
+    Inst.Select true SelectOp.Same Test.CarrySet 2 2 16,
+    Inst.Select false SelectOp.Next Test.CarryClear 16 31 31, Inst.Sum true SumOp.Add 0 0 16 0,
+    Inst.SumConstant true SumOp.Subs 19 19 1 ]
+
+abbrev pub repeats : List Inst
+repeats = round ++ [ Inst.JumpIf Test.NotEqual (2 ^ 19 - 10) ]
+
+abbrev pub divides_words : List Inst
+divides_words =
+    asks ++ (Inst.JumpIf Test.NotEqual 5 ∷ (directly ++ (Inst.Jump 13 ∷ (counts ++ repeats))))
+
+-- The opposite of a number, if all bits of `mask` are ones.
+abbrev pub flips : (target mask : ℕ) → List Inst
+flips target mask = [ Inst.Logic true LogicOp.Eor target target mask 0,
+    Inst.Sum true SumOp.Sub target target mask 0 ]
+
+-- The magnitudes come first. x21 has the sign of the dividend, and x22 that of the quotient.
+abbrev pub takes_signs : (signed : Bool) → List Inst
+takes_signs false = []
+takes_signs true =
+    Inst.Field true FieldOp.Signed 21 2 63 63
+    ∷ Inst.Field true FieldOp.Signed 22 17 63 63
+    ∷ (flips 17 22 ++ [ Inst.Logic true LogicOp.Eor 0 0 21 0, Inst.Logic true LogicOp.Eor 2 2 21 0,
+        Inst.Sum true SumOp.Subs 0 0 21 0, Inst.Carry true CarryOp.Sbcs 2 2 21,
+        Inst.Logic true LogicOp.Eor 22 22 21 0 ])
+
+abbrev pub gives_signs : (signed : Bool) → List Inst
+gives_signs false = []
+gives_signs true = flips 0 22 ++ flips 2 21
+
+abbrev pub divides_64 : (signed : Bool) (by : ℕ) → List Inst
+divides_64 signed by =
+    copies true 17 by ++ (takes_signs signed ++ (divides_words ++ gives_signs signed))
+
+-- By a count in any register, which leaves the flags.
+abbrev pub turns : TwoOp → Size → (d : ℕ) → Rm → (count : ℕ) → List Inst
+turns op s d from count =
+    fetches (of_size s) from ++ [ Inst.Two (is_wide (of_size s)) op d (fetched_in from) count ]
+
+-- ## Bits
+
+-- Each two neighbor fields of `size` bits in x20 become one, which has their sum.
+abbrev pub adds_fields : (size mask : ℕ) → List Inst
+adds_fields size mask = constant 21 mask ++ [ Inst.Logic true LogicOp.And 19 20 21 0,
+    Inst.Field true FieldOp.Unsigned 20 20 size 63, Inst.Logic true LogicOp.And 20 20 21 0,
+    Inst.Sum true SumOp.Add 20 20 19 0 ]
+
+-- The number of ones. At first each bit is a field, and at last the word is.
+abbrev pub counts_ones : (wide : Bool) (d from : ℕ) → List Inst
+counts_ones wide d from =
+    copies wide 20 from
+    ++ (adds_fields 1 6148914691236517205
+        ++ (adds_fields 2 3689348814741910323
+            ++ (adds_fields 4 1085102592571150095
+                ++ (adds_fields 8 71777214294589695
+                    ++ (adds_fields 16 281470681808895
+                        ++ (adds_fields 32 4294967295 ++ (copies true d 20)))))))
+
+-- The lowest of the ones, or all but that one.
+abbrev pub lowest_one : (wide : Bool) (d from : ℕ) → List Inst
+lowest_one wide d from =
+    [ Inst.Sum wide SumOp.Sub 19 31 from 0, Inst.Logic wide LogicOp.And d from 19 0 ]
+
+abbrev pub without_lowest : (wide : Bool) (d from : ℕ) → List Inst
+without_lowest wide d from =
+    [ Inst.SumConstant wide SumOp.Sub 19 from 1, Inst.Logic wide LogicOp.And d from 19 0 ]
+
+-- 0 minus the bit borrows where the bit is a one. The one stays in x20.
+abbrev pub tests_bit : (wide : Bool) (d at : ℕ) → List Inst
+tests_bit wide d at = [ Inst.Two wide TwoOp.Lsr 19 d at, Inst.Part PartOp.Zeroed 20 0 1,
+    Inst.Logic wide LogicOp.And 19 19 20 0, Inst.Sum wide SumOp.Subs 31 31 19 0 ]
+
+abbrev pub puts_bit : LogicOp → (wide : Bool) (d at : ℕ) → List Inst
+puts_bit op wide d at = [ Inst.Two wide TwoOp.Lsl 20 20 at, Inst.Logic wide op d d 20 0 ]
+
+abbrev pub by_bit : BitOp → (wide : Bool) (d at : ℕ) → List Inst
+by_bit BitOp.Test _ _ _ = []
+by_bit BitOp.Set wide d at = puts_bit LogicOp.Orr wide d at
+by_bit BitOp.Flip wide d at = puts_bit LogicOp.Eor wide d at

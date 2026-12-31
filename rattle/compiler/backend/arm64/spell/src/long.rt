@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The operations on vectors of 256 bits, which take four words of 64 bits.
+
+ghost { use Rattle.a64_spell.specs.Spelling as spec };
+ghost { from Rattle.a64_spell.types use Stance as Stands };
+ghost { from Rattle.x64.specs.Valid use RealLane, RealLong, RealMem, RealXm };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.Option use some };
+
+use crate::arithmetic::copy;
+use crate::instructions::halves;
+use crate::int_lanes::{lanes_in, take_signs_four};
+use crate::jobs::{
+    can_do, cast_all, do_job, mix_job, move_lanes, order_job, shift_job, take_two, twice,
+};
+use crate::place::{Base, bits, is_wide, load, number, put_place};
+use crate::vector::{copy_vector, join, load_words, store_words, upper, vector};
+use crate::{Cast, Job, Pick, Stance, Then};
+use a64::Inst;
+use machine::Width;
+use x64::{Lane, Long, Mem, Xm};
+
+/// Four words of two vectors, to x16, x19, x20 and x23.
+fn gather(low: u8, high: u8, code: &mut Vec<Inst>)
+    ensures { code.new ≡ code.old ++ spec.gathers low high }
+{
+    halves(16, 19, low, code);
+    halves(20, 23, high, code);
+}
+
+/// Makes two vectors from the words in four registers.
+fn scatter(target: u8, a: u8, b: u8, c: u8, d: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ spec.scatters target a b c d }
+{
+    join(target, a, b, code);
+    join(upper(target), c, d, code);
+}
+
+/// The vectors `low` and `high` become the halves of the 256 bits in `target`.
+fn put_halves(low: u8, high: u8, target: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ (spec.gathers low high ++ spec.scatters target 16 19 20 23) }
+{
+    gather(low, high, code);
+    scatter(target, 16, 19, 20, 23, code);
+}
+
+/// Where a word that `gather` read is.
+fn word_in(at: u8) -> u8
+    ensures { result ≡ spec.word_in at }
+{
+    if at == 0 {
+        return 16;
+    }
+    if at == 1 {
+        return 19;
+    }
+    if at == 2 {
+        return 20;
+    }
+    23
+}
+
+/// Loads 256 bits into a pair of vectors, and fails if the offset is too large.
+fn load_whole(target: u8, place: Mem, code: &mut Vec<Inst>) -> bool
+    requires { RealMem place }
+    requires is_empty { code.old ≡ [] }
+    requires is_low { target < 16 }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.loads_whole target place before ≡ some (record { code = code.new; stance = before })
+    }
+{
+    let at = put_place(Width::W64, place, code);
+    if at.count >= 4093 {
+        return false;
+    }
+    load_words(16, 19, at, code);
+    load_words(
+        20,
+        23,
+        Base {
+            base: at.base,
+            count: at.count + 2,
+        },
+        code,
+    );
+    scatter(target, 16, 19, 20, 23, code);
+    true
+}
+
+/// Stores a pair of vectors as 256 bits, and fails if the offset is too large.
+fn store_whole(from: u8, place: Mem, code: &mut Vec<Inst>) -> bool
+    requires { RealMem place }
+    requires is_empty { code.old ≡ [] }
+    requires is_low { from < 16 }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.stores_whole from place before ≡ some (record { code = code.new; stance = before })
+    }
+{
+    let at = put_place(Width::W64, place, code);
+    if at.count >= 4093 {
+        return false;
+    }
+    gather(from, upper(from), code);
+    let next = Base {
+        base: at.base,
+        count: at.count + 2,
+    };
+    store_words(20, 23, next, code);
+    store_words(16, 19, at, code);
+    true
+}
+
+/// The words of an operand of 256 bits, to x20, x23, x26 and x27.
+fn take_four(from: Xm, code: &mut Vec<Inst>) -> bool
+    requires { RealXm from }
+    requires is_empty { code.old ≡ [] }
+    ensures { IsTrue result → spec.takes_four from ≡ some code.new }
+{
+    match from {
+        Xm::Xmm { xmm } => {
+            let from = vector(xmm);
+            halves(20, 23, from, code);
+            halves(26, 27, upper(from), code);
+        }
+        Xm::Mem { mem } => {
+            let at = put_place(Width::W64, mem, code);
+            if at.count >= 4093 {
+                return false;
+            }
+            load_words(20, 23, at, code);
+            let next = Base {
+                base: at.base,
+                count: at.count + 2,
+            };
+            load_words(26, 27, next, code);
+        }
+    }
+    true
+}
+
+/// A job on each half of 256 bits.
+fn four(job: Job, target: u8, first: u8, from: Xm, code: &mut Vec<Inst>) -> bool
+    requires formed { spec.IsJob job }
+    requires { RealXm from }
+    requires is_empty { code.old ≡ [] }
+    requires is_low { (target < 16) × (first < 16) }
+    ensures {
+        IsTrue result
+        → (before : Stands)
+        → spec.spelled_four (spec.worked job) target first from before
+          ≡ some (record { code = code.new; stance = before })
+    }
+{
+    if !can_do(job) {
+        return false;
+    }
+    if !take_four(from, code) {
+        return false;
+    }
+    on_halves(job, job, target, first, code);
+    true
+}
+
+/// The low half of the result, and then the high one.
+fn on_halves(low: Job, high: Job, target: u8, first: u8, code: &mut Vec<Inst>)
+    requires low_formed { spec.IsJob low }
+    requires high_formed { spec.IsJob high }
+    requires low_found { IsTrue (spec.is_found (spec.worked low)) }
+    requires high_found { IsTrue (spec.is_found (spec.worked high)) }
+    requires is_low { (target < 16) × (first < 16) }
+    ensures {
+        code.new
+        ≡ code.old
+          ++ spec.on_halves
+            (spec.code_of (spec.worked low)) (spec.code_of (spec.worked high)) target first
+    }
+{
+    halves(16, 19, first, code);
+    do_job(low, code);
+    join(target, 24, 25, code);
+    copy(true, 20, 26, code);
+    copy(true, 23, 27, code);
+    halves(16, 19, upper(first), code);
+    do_job(high, code);
+    join(upper(target), 24, 25, code);
+}
+
+/// Lanes of the operand in x20 and x23, at a greater width.
+fn grow(signed: bool, w: Width, to: Width, target: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ spec.grows signed w to target }
+{
+    move_lanes(signed, w, to, Pick::From { start: 0 }, Then::Nothing, code);
+    join(target, 24, 25, code);
+    let start = lanes_in(to) + lanes_in(to);
+    move_lanes(signed, w, to, Pick::From { start }, Then::Nothing, code);
+    join(upper(target), 24, 25, code);
+}
+
+/// Four lanes of 32 bits as floats of 64 bits.
+fn grow_floats(ints: bool, target: u8, code: &mut Vec<Inst>)
+    requires { target < 16 }
+    ensures { code.new ≡ code.old ++ spec.grows_floats ints target }
+{
+    let double = true;
+    let it = if ints {
+        Cast::FromInts { double }
+    } else {
+        Cast::Across { double }
+    };
+    cast_all(it, 0, code);
+    join(target, 24, 25, code);
+    cast_all(it, 2, code);
+    join(upper(target), 24, 25, code);
+}
+
+/// One lane in all of the places.
+fn repeat(w: Width, target: u8, from: Lane, code: &mut Vec<Inst>)
+    requires { RealLane from }
+    requires is_low { target < 16 }
+    ensures { code.new ≡ code.old ++ (spec.takes_one w from ++ spec.fills_whole w target) }
+{
+    match from {
+        Lane::Xmm { xmm } => halves(20, 23, vector(xmm), code),
+        Lane::Mem { mem } => {
+            load(w, 20, mem, code);
+            copy(true, 23, 31, code);
+        }
+    }
+    move_lanes(false, w, w, Pick::Lowest, Then::Nothing, code);
+    scatter(target, 24, 25, 24, 25, code);
+}
+
+/// The operations on 256 bits. Declines the ones that are not here.
+pub fn long(op: Long, before: Stance, code: &mut Vec<Inst>) -> Option<Stance>
+    requires is_real { RealLong op }
+    requires is_empty { code.old ≡ [] }
+    ensures {
+        IfSome result λ stance.
+          spec.spelled_long op before ≡ Some (record { code = code.new; stance = stance })
+    }
+{
+    match op {
+        Long::Load { dst, src } => {
+            if !load_whole(vector(dst), src, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Long::Store { dst, src } => {
+            if !store_whole(vector(src), dst, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Long::Move { dst, src } => {
+            let from = vector(src);
+            put_halves(from, upper(from), vector(dst), code);
+            return Some(before);
+        }
+        Long::Insert {
+            dst,
+            first,
+            src,
+            high: true,
+        } => {
+            put_halves(vector(first), vector(src), vector(dst), code);
+            return Some(before);
+        }
+        Long::Insert {
+            dst,
+            first,
+            src,
+            high: false,
+        } => {
+            put_halves(vector(src), upper(vector(first)), vector(dst), code);
+            return Some(before);
+        }
+        Long::Extract { dst, src } => {
+            copy_vector(vector(dst), upper(vector(src)), code);
+            return Some(before);
+        }
+        Long::Vpermq { dst, src, order } => {
+            let from = vector(src);
+            gather(from, upper(from), code);
+            let (a, b) = (word_in(order % 4), word_in(order / 4 % 4));
+            let (c, d) = (word_in(order / 16 % 4), word_in(order / 64 % 4));
+            scatter(vector(dst), a, b, c, d, code);
+            return Some(before);
+        }
+        Long::Vector {
+            by,
+            dst,
+            first,
+            src,
+        } => {
+            if !four(Job::By { by }, vector(dst), vector(first), src, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Long::Shift {
+            op,
+            w,
+            dst,
+            src,
+            count,
+        } => {
+            let from = Xm::Xmm { xmm: src };
+            if !four(
+                shift_job(op, w, count),
+                vector(dst),
+                vector(src),
+                from,
+                code,
+            ) {
+                return None;
+            }
+            return Some(before);
+        }
+        Long::Pshufd { dst, src, order } => {
+            let from = Xm::Xmm { xmm: src };
+            if !four(order_job(order), vector(dst), vector(src), from, code) {
+                return None;
+            }
+            return Some(before);
+        }
+        Long::Widen {
+            signed,
+            from,
+            dst,
+            src,
+        } => {
+            if is_wide(from) {
+                return None;
+            }
+            if !take_two(src, code) {
+                return None;
+            }
+            grow(signed, from, twice(from), vector(dst), code);
+            return Some(before);
+        }
+        Long::Grow {
+            signed,
+            from,
+            to,
+            dst,
+            src,
+        } => {
+            if bits(from) >= bits(to) {
+                return None;
+            }
+            halves(20, 23, vector(src), code);
+            grow(signed, from, to, vector(dst), code);
+            return Some(before);
+        }
+        Long::WidenFloats { ints, dst, src } => {
+            if !take_two(src, code) {
+                return None;
+            }
+            grow_floats(ints, vector(dst), code);
+            return Some(before);
+        }
+        Long::Mix { f, dst, first, src } => {
+            if !take_four(src, code) {
+                return None;
+            }
+            let (target, first) = (vector(dst), vector(first));
+            let low = mix_job(f, first, target);
+            on_halves(
+                low,
+                mix_job(f, upper(first), upper(target)),
+                target,
+                first,
+                code,
+            );
+            return Some(before);
+        }
+        Long::Broadcast { w, dst, src } => {
+            repeat(w, vector(dst), src, code);
+            return Some(before);
+        }
+        Long::Signs { w, dst, src } => {
+            take_signs_four(w, number(dst), vector(src), code);
+            return Some(before);
+        }
+        _ => return None,
+    }
+}
