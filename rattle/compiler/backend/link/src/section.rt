@@ -2,16 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The executable's sections. Each one starts on a new page, after a page of headers.
+//!
+//! A kernel for AArch64 may have pages of up to 64 KiB, and it gives each page one set of rights. So
+//! there each segment also starts at a multiple of that, unless the executable would take more than
+//! `MAX_OFFSET` bytes.
 
-ghost { from Rattle.limits.specs.TheConstants use MAX_IMAGE_BYTES };
+ghost { from Rattle.limits.specs.TheConstants use MAX_IMAGE_BYTES, MAX_OFFSET };
 ghost { from Rattle.link.specs.Link use IsAlignment, max_footprint };
 ghost { from Rattle.link.specs.TheConstants use section-PAGE_BYTES as PAGE_BYTES };
+ghost { from std.Logic use ◌⊎◌ };
 
 use crate::align::padding_at;
-use limits::MAX_IMAGE_BYTES;
-use object::Contents;
+use limits::{MAX_IMAGE_BYTES, MAX_OFFSET};
+use object::{Contents, Isa};
 
 pub const PAGE_BYTES: u64 = 4096;
+
+/// The largest page that a kernel may have.
+const LARGE_PAGE_BYTES: u64 = 1 << 16;
 
 /// A page of headers, and a page of padding for each section.
 const OVERHEAD_BYTES: u64 = 8 * PAGE_BYTES;
@@ -132,6 +140,22 @@ impl Widest {
     }
 }
 
+/// What a segment's start is a multiple of, and the extra padding that this takes.
+#[derive(Clone, Copy)]
+pub struct Gaps {
+    page: u64,
+    /// Before the text.
+    text: u64,
+    /// Before the variables.
+    variables: u64,
+    ghost fits: {
+        IsAlignment page
+        × ((4096 ≤ page) × (page ≤ 65536))
+        × ((text % 4096 ≡ 0) × (text ≤ 65536))
+        × ((variables % 4096 ≡ 0) × (variables ≤ 65536))
+    },
+}
+
 /// Where an item is.
 #[derive(Clone, Copy)]
 pub struct Site {
@@ -153,6 +177,7 @@ pub struct Sizes {
     /// The largest alignment, and at least a page.
     align: u64,
     widest: Widest,
+    gaps: Gaps,
     ghost aligns: {
         IsAlignment align × (widest.align ≤ align) × (widest.slot + widest.room ≤ thread_locals)
     },
@@ -160,15 +185,21 @@ pub struct Sizes {
         pointers + rodata + text + variables + bss + tables + thread_locals + (align - 4096)
         ≤ max_footprint
     },
+    ghost gaps_fit: {
+        ((gaps.page ≡ 4096) × (gaps.text + gaps.variables ≡ 0))
+        ⊎ (pointers + rodata + text + variables + bss + tables + thread_locals + align + 8 * 4096
+            + gaps.text + gaps.variables
+            ≤ MAX_OFFSET)
+    },
 }
 
 impl Sizes {
     ghost {
       from Rattle.link.specs.Internal.Sections use
-        Grows, IsEmpty, end_of, first_local, locals_end, padded_total, room_in, site_at, size_in,
-        slot_address, start_of, total as total_
+        Grows, HoldsSame, IsEmpty, end_of, first_local, load_align, locals_end, padded_total, room_in,
+        site_at, size_in, slot_address, start_of, total as total_
     };
-    ghost { from Rattle.link.specs.Link use footprint };
+    ghost { from Rattle.link.specs.Link use footprint, gap_most };
     ghost { from Rattle.object.specs.Contents use align_of };
     ghost { from RattleLemmas.Options use IfSome };
 
@@ -188,6 +219,11 @@ impl Sizes {
                 align: PAGE_BYTES,
                 slot: 0,
                 room: 0,
+            },
+            gaps: Gaps {
+                page: PAGE_BYTES,
+                text: 0,
+                variables: 0,
             },
         }
     }
@@ -237,7 +273,71 @@ impl Sizes {
             thread_locals: thread_locals as u64,
             align: largest,
             widest,
+            // An item more moves the sections, so the gaps start over.
+            gaps: Gaps {
+                page: PAGE_BYTES,
+                text: 0,
+                variables: 0,
+            },
         })
+    }
+
+    /// The same items, with each segment where this processor's kernels can map it.
+    pub fn laid_out_for(self, isa: Isa) -> Self
+        ensures { HoldsSame self result }
+        ensures gaps { result.gaps.text + result.gaps.variables ≤ gap_most isa }
+    {
+        let none = Gaps {
+            page: PAGE_BYTES,
+            text: 0,
+            variables: 0,
+        };
+        if let Isa::X64 = isa {
+            return self.with_gaps(none);
+        }
+
+        let rodata_end = PAGE_BYTES + in_pages(self.pointers) + in_pages(self.rodata);
+        let before_text = padding_at(rodata_end, LARGE_PAGE_BYTES);
+        let text_end = rodata_end + before_text + in_pages(self.text);
+        let before_variables = padding_at(text_end, LARGE_PAGE_BYTES);
+
+        // Gaps never take an executable past `MAX_OFFSET` bytes, where references may not reach.
+        let in_file = self.pointers + self.rodata + self.text + self.variables;
+        let zeros = self.bss + self.tables + self.thread_locals;
+        let most = in_file + zeros + self.align + OVERHEAD_BYTES + before_text + before_variables;
+        if most > MAX_OFFSET as u64 {
+            return self.with_gaps(none);
+        }
+
+        self.with_gaps(Gaps {
+            page: LARGE_PAGE_BYTES,
+            text: before_text,
+            variables: before_variables,
+        })
+    }
+
+    /// The same sizes with other alignment gaps between the segments.
+    #[inline]
+    fn with_gaps(self, gaps: Gaps) -> Self
+        requires {
+            ((gaps.page ≡ 4096) × (gaps.text + gaps.variables ≡ 0))
+            ⊎ (total_ self + self.align + 8 * 4096 + gaps.text + gaps.variables ≤ MAX_OFFSET)
+        }
+        ensures { HoldsSame self result }
+        ensures gaps { result.gaps ≡ gaps }
+    {
+        Sizes {
+            pointers: self.pointers,
+            rodata: self.rodata,
+            text: self.text,
+            variables: self.variables,
+            bss: self.bss,
+            tables: self.tables,
+            thread_locals: self.thread_locals,
+            align: self.align,
+            widest: self.widest,
+            gaps,
+        }
     }
 
     #[inline(always)]
@@ -271,13 +371,13 @@ impl Sizes {
     {
         let pointers = PAGE_BYTES;
         let rodata = pointers + in_pages(self.pointers);
-        let text = rodata + in_pages(self.rodata);
+        let text = rodata + in_pages(self.rodata) + self.gaps.text;
         // Most items are code.
         if let Section::Text = section {
             return text;
         }
 
-        let variables = text + in_pages(self.text);
+        let variables = text + in_pages(self.text) + self.gaps.variables;
         let bss = variables + in_pages(self.variables);
         let tables = bss + in_pages(self.bss);
         let thread_locals = tables + in_pages(self.tables);
@@ -306,10 +406,18 @@ impl Sizes {
         self.start(Section::ThreadLocals) + in_pages(self.thread_locals)
     }
 
+    /// What the executable's address must be a multiple of.
     pub fn align(&self) -> u64
-        ensures { result ≡ self.now.align }
+        ensures { result ≡ load_align self.now }
     {
-        self.align
+        self.align.max(self.gaps.page)
+    }
+
+    /// The alignment and padding between the segments of the executable.
+    pub fn gaps(&self) -> Gaps
+        ensures { result ≡ self.now.gaps }
+    {
+        self.gaps
     }
 
     pub fn locals_align(&self) -> u64
@@ -360,7 +468,30 @@ impl Sizes {
     {
         let in_file = self.pointers + self.rodata + self.text + self.variables;
         let zeros = self.bss + self.tables + self.thread_locals;
-        in_file + zeros + OVERHEAD_BYTES
+        in_file + zeros + OVERHEAD_BYTES + self.gaps.text + self.gaps.variables
+    }
+}
+
+impl Gaps {
+    /// The number of bytes that the start of a segment is a multiple of.
+    pub fn page(self) -> u64
+        ensures { result ≡ self.page }
+    {
+        self.page
+    }
+
+    /// The extra padding before the text.
+    pub fn text(self) -> u64
+        ensures { result ≡ self.text }
+    {
+        self.text
+    }
+
+    /// The extra padding before the variables.
+    pub fn variables(self) -> u64
+        ensures { result ≡ self.variables }
+    {
+        self.variables
     }
 }
 
@@ -380,9 +511,16 @@ impl std::marker::Model for Widest {
     ghost Widest = { λ align slot room. whole.view align slot room };
 }
 
+impl std::marker::Model for Gaps {
+    ghost { use Rattle.link.specs.Types.SectionGaps as whole };
+
+    ghost Value = { whole.Gaps };
+    ghost Gaps = { λ page text variables. whole.view page text variables };
+}
+
 impl std::marker::Model for Sizes {
     ghost { use Rattle.link.specs.Types.SectionSizes as whole };
 
     ghost Value = { whole.Sizes };
-    ghost Sizes = { λ pointers rodata text variables bss tables thread_locals align widest. whole.view pointers rodata text variables bss tables thread_locals align widest };
+    ghost Sizes = { λ pointers rodata text variables bss tables thread_locals align widest gaps. whole.view pointers rodata text variables bss tables thread_locals align widest gaps };
 }
