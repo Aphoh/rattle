@@ -152,6 +152,7 @@ KEPT = {
     "arm64-model/conformance/gen_hardware.py": "writes the model's tests from recordings, on a machine with no Rattle compiler, like the scripts of x86-model",
     "arm64-model/conformance/gen_vecfp_sail.py": "drives sail and QEMU, programs of the system, and writes the model's tests of floats",
     "arm64-model/conformance/thin.py": "thins what Gen.lean writes, on a machine with no Rattle compiler",
+    "rattle/compiler/backend/refinement/threads/litmus/generate.py": "drives herd7, a program of the system, and writes the tests that antt checks",
     "stack/guide/test.py": "builds and starts the guide's programs through the shell, as a reader of the guide does",
 }
 HIDDEN = '#[cfg(panic = "unwind")]'

@@ -1,0 +1,697 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Runs of small programs on the thread machine's memory.
+--
+-- A step here has the premises of the machine's own step. `moved` makes one and proves them, so a
+-- result that a list of moves gives is one that the machine has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Holds, IsWithin, MayRecall, Patch, Store, acquires, after_action,
+    assigned, loads, locks, no_patch, seen_by, stores, with_landed
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inr, ◌⊎◌
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub data Kind : Type 0 where
+  ldr ldar : Kind
+  str stlr swpal ldaddal casal : (value : ℕ) → Kind  -- `ldaddal` adds, and `casal` expects 0
+
+pub record Op : Type 0 where
+  pub kind : Kind
+  pub place : ℕ
+  -- The thread ends here unless this one of its results, from 0, is this value.
+  pub needs : Option (ℕ × ℕ)
+
+pub record Running : Type 0 where
+  pub code : List Op
+  pub found : List ℕ  -- the result of each operation, with 0 for a store
+
+pub record State : Type 0 where
+  pub threads : ThreadId → Running
+  pub memory : Buffered
+
+abbrev pub one : (place value : ℕ) → Patch
+one place value address = cond (eqb address place) (some value) none
+
+abbrev pub item : List ℕ → ℕ → ℕ
+item [] _ = 0
+item (first ∷ _) zero = first
+item (_ ∷ rest) (suc n) = item rest n
+
+abbrev pub goes_on : Option (ℕ × ℕ) → List ℕ → Bool
+goes_on none _ = true
+goes_on (some it) found = eqb (item found it.0) it.1
+
+pub data Performs : Kind → (place : ℕ) → Action → (result : ℕ) → Type 0 where
+  by_ldr : {place n : ℕ} → Performs ldr place (loads (one place n)) n
+  by_ldar : {place n : ℕ} → Performs ldar place (acquires (one place n)) n
+  by_str : {place value : ℕ}
+      → Performs
+          (str value)
+          place
+          (stores (record { patch = one place value; is_unordered = true }))
+          0
+  by_stlr : {place value : ℕ}
+      → Performs
+          (stlr value)
+          place
+          (stores (record { patch = one place value; is_unordered = false }))
+          0
+  by_swpal :
+      {place value n : ℕ} → Performs (swpal value) place (locks (one place n) (one place value)) n
+  by_ldaddal : {place value n : ℕ}
+      → Performs (ldaddal value) place (locks (one place n) (one place (n + value))) n
+  by_casal :
+      {place value : ℕ} → Performs (casal value) place (locks (one place 0) (one place value)) 0
+  by_failure : {place value n : ℕ}
+      → eqb n 0 ≡ false
+      → Performs (casal value) place (acquires (one place n)) n
+
+abbrev pub with_result : State → ThreadId → (rest : List Op) (result : ℕ) → Buffered → State
+with_result now id rest result memory = record {
+  threads =
+      assigned now.threads id
+        (record { code = rest; found = (now.threads id).found ++ [ result ] });
+  memory = memory;
+}
+
+pub data Step (now : State) : State → Type 0 where
+  acts : (id : ThreadId) {op : Op} {rest : List Op} {action : Action} {result : ℕ}
+      → (now.threads id).code ≡ op ∷ rest
+      → goes_on op.needs (now.threads id).found ≡ true
+      → Performs op.kind op.place action result
+      → CanAct now.memory id action
+      → Step now (with_result now id rest result (after_action now.memory id action))
+  recalls : (id : ThreadId) {op : Op} {rest : List Op} {old : Patch} {result : ℕ}
+      → (now.threads id).code ≡ op ∷ rest
+      → goes_on op.needs (now.threads id).found ≡ true
+      → Performs op.kind op.place (loads old) result
+      → MayRecall now.memory id old
+      → Step now (with_result now id rest result now.memory)
+  stops : (id : ThreadId) {op : Op} {rest : List Op}
+      → (now.threads id).code ≡ op ∷ rest
+      → goes_on op.needs (now.threads id).found ≡ false
+      → Step now
+          (record now { threads = assigned now.threads id (record (now.threads id) { code = [] }) })
+  flushes : (id : ThreadId) (oldest : Store) (rest : List Store)
+      → now.memory.buffers id ≡ oldest ∷ rest
+      → Step now (record now { memory = with_landed now.memory id oldest.patch rest })
+  flushes_early : (id : ThreadId) (older : List Store) (patch : Patch) (newer : List Store)
+      → now.memory.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
+      → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
+      → Step now (record now {
+        memory =
+            with_landed now.memory id patch
+              (older ++ record { patch = no_patch; is_unordered = true } ∷ newer);
+      })
+
+pub data Move : Type 0 where
+  runs : ThreadId → Move
+  finds_older : ThreadId → (value : ℕ) → Move
+  lands : ThreadId → Move  -- the oldest
+  lands_early : ThreadId → (skipped : ℕ) → Move
+
+-- A store in a buffer. An `stlr` is not unordered, so it can't land before an older store.
+pub record Held : Type 0 where
+  pub place : ℕ
+  pub value : ℕ
+  pub is_unordered : Bool
+
+-- What a buffer holds, as data: a store, or what is left of one that landed early.
+abbrev pub Pending : Type 0
+Pending = List (Option Held)
+
+abbrev pub store_of : Option Held → Store
+store_of (some it) = record { patch = one it.place it.value; is_unordered = it.is_unordered }
+store_of none = record { patch = no_patch; is_unordered = true }
+
+pub record Known (now : State) : Type 0 where
+  pub pending : ThreadId → Pending
+  pub is_pending : (id : ThreadId) → now.memory.buffers id ≡ map store_of (pending id)
+
+pub record Next (now : State) : Type 0 where
+  pub after : State
+  pub step : Step now after
+  pub known : Known after
+
+-- A buffer changes for one thread.
+abbrev pub changed : (buffers : ThreadId → List Store) (pending : ThreadId → Pending)
+    → ((id : ThreadId) → buffers id ≡ map store_of (pending id))
+    → (id : ThreadId) (buffer : List Store) (new : Pending) → buffer ≡ map store_of new
+    → (other : ThreadId)
+    → assigned buffers id buffer other ≡ map store_of (assigned pending id new other)
+changed buffers pending is_pending id buffer new is_new other = go (eqb other id)
+  where
+    go : (test : Bool)
+        → cond test buffer (buffers other) ≡ map store_of (cond test new (pending other))
+    go true = is_new
+    go false = is_pending other
+
+-- The byte that a load finds is the one it reports.
+holds_one : (bytes : ℕ → ℕ) (place n : ℕ) → bytes place ≡ n → Holds bytes (one place n)
+holds_one bytes place n is_n address m = by_place (eqb address place) refl
+  where
+    by_place : (test : Bool)
+        → eqb address place ≡ test
+        → cond test (some n) none ≡ some m
+        → bytes address ≡ m
+    by_place true is_place is_m =
+        let same : address ≡ place = (eqb-eq-true_iff address place).0 is_place in
+        ap bytes same ∙ is_n ∙ some_inj.0 is_m
+    by_place false _ never = absurd (cc only never)
+
+is_byte :
+    (place value : ℕ) → value < 256 → (address n : ℕ) → one place value address ≡ some n → n < 256
+is_byte place value is_small address n = by_place (eqb address place)
+  where
+    by_place : (test : Bool) → cond test (some value) none ≡ some n → n < 256
+    by_place true is_n = subst (λ m. m < 256) (some_inj.0 is_n) is_small
+    by_place false never = absurd (cc only never)
+
+mod _ (now : State) (known : Known now) (id : ThreadId) where
+  abbrev pub bytes : ℕ → ℕ
+  bytes = seen_by now.memory id
+
+  pub can_load : (place n : ℕ) → bytes place ≡ n → CanAct now.memory id (loads (one place n))
+  can_load place n is_n = record {
+    finds = holds_one bytes place n is_n;
+    writes_bytes = λ _ _ never. absurd (cc only never);
+    is_drained = λ never. absurd never;
+  }
+
+  pub can_acquire : (place n : ℕ) → bytes place ≡ n → CanAct now.memory id (acquires (one place n))
+  can_acquire place n is_n = record {
+    finds = holds_one bytes place n is_n;
+    writes_bytes = λ _ _ never. absurd (cc only never);
+    is_drained = λ never. absurd never;
+  }
+
+  pub can_store : (place value : ℕ) (is_unordered : Bool)
+      → value < 256
+      → CanAct now.memory id
+          (stores (record { patch = one place value; is_unordered = is_unordered }))
+  can_store place value _ is_small = record {
+    finds = λ _ _ never. absurd (cc only never);
+    writes_bytes = is_byte place value is_small;
+    is_drained = λ never. absurd never;
+  }
+
+  pub can_lock : (place n value : ℕ)
+      → bytes place ≡ n
+      → value < 256
+      → now.memory.buffers id ≡ []
+      → CanAct now.memory id (locks (one place n) (one place value))
+  can_lock place n value is_n is_small is_drained = record {
+    finds = holds_one bytes place n is_n;
+    writes_bytes = is_byte place value is_small;
+    is_drained = λ _. is_drained;
+  }
+
+  abbrev pub drained : Option (now.memory.buffers id ≡ [])
+  drained = go (known.pending id) (known.is_pending id)
+    where
+      go : (pending : Pending)
+          → now.memory.buffers id ≡ map store_of pending
+          → Option (now.memory.buffers id ≡ [])
+      go [] is_empty = some is_empty
+      go (_ ∷ _) _ = none
+
+  abbrev pub small : (value : ℕ) → Option (value < 256)
+  small value = go (ltb value 256) refl
+    where
+      go : (test : Bool) → ltb value 256 ≡ test → Option (value < 256)
+      go true is_small = some ((ltb-eq-true_iff value 256).0 is_small)
+      go false _ = none
+
+  -- The step leaves every buffer as it is.
+  abbrev pub still : (after : State)
+      → Step now after
+      → ((other : ThreadId) → after.memory.buffers other ≡ now.memory.buffers other)
+      → Option (Next now)
+  still after step is_same = some (record {
+    after = after;
+    step = step;
+    known = record {
+      pending = known.pending;
+      is_pending = λ other. is_same other ∙ known.is_pending other;
+    };
+  })
+
+  mod _ {op : Op} {rest : List Op} (is_code : (now.threads id).code ≡ op ∷ rest)
+      (goes : goes_on op.needs (now.threads id).found ≡ true) where
+    abbrev pub buffered : (value : ℕ) (is_unordered : Bool)
+        → Performs op.kind op.place
+            (stores (record { patch = one op.place value; is_unordered = is_unordered }))
+            0
+        → Option (Next now)
+    buffered value is_unordered performs =
+        let held : Held =
+            record { place = op.place; value = value; is_unordered = is_unordered } in
+        elim (small value) [
+          | none ↦ none
+          | some is_small ↦ some (record {
+            after =
+                with_result now id rest 0
+                  (after_action now.memory id (stores (store_of (some held))));
+            step = acts id is_code goes performs (can_store op.place value is_unordered is_small);
+            known = record {
+              pending = assigned known.pending id (known.pending id ++ [ some held ]);
+              is_pending =
+                  changed now.memory.buffers known.pending known.is_pending id
+                    (now.memory.buffers id ++ [ store_of (some held) ])
+                    (known.pending id ++ [ some held ])
+                    (ap (λ b. b ++ [ store_of (some held) ]) (known.is_pending id)
+                      ∙ sym (map-append store_of (known.pending id) [ some held ]));
+            };
+          })
+        ]
+
+    abbrev pub updated : (new : ℕ)
+        → Performs op.kind op.place
+            (locks (one op.place (bytes op.place)) (one op.place new))
+            (bytes op.place)
+        → Option (Next now)
+    updated new performs = elim (small new) [
+      | none ↦ none
+      | some is_small ↦ elim drained [
+        | none ↦ none
+        | some is_drained ↦
+            still _
+              (acts id is_code goes performs
+                (can_lock op.place (bytes op.place) new refl is_small is_drained))
+              λ _. refl
+      ]
+    ]
+
+    abbrev pub performed : (kind : Kind) → op.kind ≡ kind → Option (Next now)
+    performed ldr is_kind =
+        still _
+          (acts id is_code goes
+            (subst⁻¹
+              (λ k. Performs k op.place (loads (one op.place (bytes op.place))) (bytes op.place))
+              is_kind by_ldr)
+            (can_load op.place (bytes op.place) refl))
+          λ _. refl
+    performed ldar is_kind =
+        still _
+          (acts id is_code goes
+            (subst⁻¹
+              (λ k. Performs k op.place (acquires (one op.place (bytes op.place))) (bytes op.place))
+              is_kind by_ldar)
+            (can_acquire op.place (bytes op.place) refl))
+          λ _. refl
+    performed (str value) is_kind =
+        buffered value true
+          (subst⁻¹
+            (λ k.
+              Performs k op.place (stores (record { patch = one op.place value; is_unordered = true }))
+                0)
+            is_kind by_str)
+    performed (stlr value) is_kind =
+        buffered value false
+          (subst⁻¹
+            (λ k.
+              Performs k op.place
+                (stores (record { patch = one op.place value; is_unordered = false }))
+                0)
+            is_kind by_stlr)
+    performed (swpal value) is_kind =
+        updated value
+          (subst⁻¹
+            (λ k.
+              Performs k op.place (locks (one op.place (bytes op.place)) (one op.place value))
+                (bytes op.place))
+            is_kind by_swpal)
+    performed (ldaddal value) is_kind =
+        updated (bytes op.place + value)
+          (subst⁻¹
+            (λ k.
+              Performs k op.place
+                (locks (one op.place (bytes op.place)) (one op.place (bytes op.place + value)))
+                (bytes op.place))
+            is_kind by_ldaddal)
+    performed (casal value) is_kind = by_test (eqb (bytes op.place) 0) refl
+      where
+        by_test : (test : Bool) → eqb (bytes op.place) 0 ≡ test → Option (Next now)
+        by_test false fails =
+            still _
+              (acts id is_code goes
+                (subst⁻¹
+                  (λ k.
+                    Performs k op.place (acquires (one op.place (bytes op.place))) (bytes op.place))
+                  is_kind (by_failure fails))
+                (can_acquire op.place (bytes op.place) refl))
+              λ _. refl
+        by_test true hits = elim (small value) [
+          | none ↦ none
+          | some is_small ↦ elim drained [
+            | none ↦ none
+            | some is_drained ↦
+                still _
+                  (acts id is_code goes
+                    (subst⁻¹
+                      (λ k. Performs k op.place (locks (one op.place 0) (one op.place value)) 0)
+                      is_kind by_casal)
+                    (can_lock op.place 0 value ((eqb-eq-true_iff (bytes op.place) 0).0 hits)
+                      is_small is_drained))
+                  λ _. refl
+          ]
+        ]
+
+    abbrev pub is_buffered : (place : ℕ) → Bool
+    is_buffered place = any (λ (it : Store). is_some (it.patch place)) (now.memory.buffers id)
+
+    pub may_recall : (value : ℕ)
+        → now.memory.older id op.place value ≡ true
+        → is_buffered op.place ≡ false
+        → MayRecall now.memory id (one op.place value)
+    may_recall value is_older is_free address n finds = by_place (eqb address op.place) refl finds
+      where
+        by_place : (test : Bool)
+            → eqb address op.place ≡ test
+            → cond test (some value) none ≡ some n
+            → (seen_by now.memory id address ≡ n)
+              ⊎ ((now.memory.older id address n ≡ true) × (is_buffered address ≡ false))
+        by_place true is_place is_n =
+            let same : address ≡ op.place = (eqb-eq-true_iff address op.place).0 is_place in
+            let is_value : value ≡ n = some_inj.0 is_n in
+            inr
+              (ap (λ a. now.memory.older id a n) same
+                  ∙ ap (now.memory.older id op.place) (sym is_value)
+                  ∙ is_older,
+                ap is_buffered same ∙ is_free)
+        by_place false _ never = absurd (cc only never)
+
+    abbrev pub recalled : (value : ℕ) (kind : Kind) → op.kind ≡ kind → Option (Next now)
+    recalled value ldr is_kind =
+        go (now.memory.older id op.place value) refl (is_buffered op.place) refl
+      where
+        go : (a : Bool)
+            → now.memory.older id op.place value ≡ a
+            → (b : Bool) → is_buffered op.place ≡ b
+            → Option (Next now)
+        go true is_older false is_free =
+            still _
+              (recalls id is_code goes
+                (subst⁻¹ (λ k. Performs k op.place (loads (one op.place value)) value) is_kind
+                  by_ldr)
+                (may_recall value is_older is_free))
+              λ _. refl
+        go _ _ _ _ = none
+    recalled _ _ _ = none
+
+  -- The next operation, or the end of the thread.
+  abbrev pub ran : (older : Option ℕ) → Option (Next now)
+  ran older = go (now.threads id).code refl
+    where
+      by_test : {op : Op} {rest : List Op}
+          → (now.threads id).code ≡ op ∷ rest
+          → (test : Bool) → goes_on op.needs (now.threads id).found ≡ test
+          → Option (Next now)
+      by_test is_code false ends = still _ (stops id is_code ends) λ _. refl
+      by_test {op} is_code true goes = elim older [
+        | none ↦ performed is_code goes op.kind refl
+        | some value ↦ recalled is_code goes value op.kind refl
+      ]
+
+      go : (code : List Op) → (now.threads id).code ≡ code → Option (Next now)
+      go [] _ = none
+      go (op ∷ rest) is_code = by_test is_code (goes_on op.needs (now.threads id).found) refl
+
+  abbrev pub landed : Option (Next now)
+  landed = go (known.pending id) (known.is_pending id)
+    where
+      go : (pending : Pending) → now.memory.buffers id ≡ map store_of pending → Option (Next now)
+      go [] _ = none
+      go (oldest ∷ rest) is_buffer = some (record {
+        after = record now {
+          memory = with_landed now.memory id (store_of oldest).patch (map store_of rest);
+        };
+        step = flushes id (store_of oldest) (map store_of rest) is_buffer;
+        known = record {
+          pending = assigned known.pending id rest;
+          is_pending =
+              changed now.memory.buffers known.pending known.is_pending id (map store_of rest) rest
+                refl;
+        };
+      })
+
+  -- No older store has this place.
+  abbrev pub is_apart : Pending → (place : ℕ) → Bool
+  is_apart [] _ = true
+  is_apart (none ∷ rest) place = is_apart rest place
+  is_apart (some it ∷ rest) place = not (eqb place it.place) && is_apart rest place
+
+  pub free : (place : ℕ) (older : Pending)
+      → is_apart older place ≡ true
+      → not (any (λ (it : Store). is_some (it.patch place)) (map store_of older)) ≡ true
+  free _ [] _ = refl
+  free place (none ∷ rest) apart = free place rest apart
+  free place (some it ∷ rest) apart = by_test (free place rest) (eqb place it.place) apart
+    where
+      by_test :
+          (is_apart rest place ≡ true
+            → not (any (λ (it : Store). is_some (it.patch place)) (map store_of rest)) ≡ true)
+          → (test : Bool) → not test && is_apart rest place ≡ true
+          → not (
+              is_some (cond test (some it.value) none)
+              || any (λ (it : Store). is_some (it.patch place)) (map store_of rest))
+            ≡ true
+      by_test _ true never = absurd (cc only never)
+      by_test rest_free false is_free = rest_free is_free
+
+  pub is_ahead : (older : Pending) (place value : ℕ)
+      → is_apart older place ≡ true
+      → IsWithin
+          (one place value)
+          λ address. not (any (λ (it : Store). is_some (it.patch address)) (map store_of older))
+  is_ahead older place value apart address has = by_place (eqb address place) refl has
+    where
+      by_place : (test : Bool)
+          → eqb address place ≡ test
+          → is_some (cond test (some value) none) ≡ true
+          → not (any (λ (it : Store). is_some (it.patch address)) (map store_of older)) ≡ true
+      by_place true is_place _ =
+          subst⁻¹
+            (λ a. not (any (λ (it : Store). is_some (it.patch a)) (map store_of older)) ≡ true)
+            ((eqb-eq-true_iff address place).0 is_place) (free place older apart)
+      by_place false _ never = absurd (cc only never)
+
+  abbrev pub landed_early : (skipped : ℕ) → Option (Next now)
+  landed_early skipped = go skipped [] (known.pending id) (known.is_pending id)
+    where
+      -- Only an unordered store can land early.
+      lands_now : (older : Pending) (it : Held) (newer : Pending)
+          → now.memory.buffers id ≡ map store_of (older ++ some it ∷ newer)
+          → (loose : Bool) → it.is_unordered ≡ loose
+          → (test : Bool) → is_apart older it.place ≡ test
+          → Option (Next now)
+      lands_now _ _ _ _ false _ _ _ = none
+      lands_now _ _ _ _ true _ false _ = none
+      lands_now older it newer is_buffer true is_loose true apart = some (record {
+        after = record now {
+          memory =
+              with_landed now.memory id (one it.place it.value)
+                (map store_of older ++ store_of none ∷ map store_of newer);
+        };
+        step =
+            flushes_early id (map store_of older) (one it.place it.value) (map store_of newer)
+              (is_buffer ∙ map-append store_of older (some it ∷ newer)
+                ∙ ap
+                  (λ u.
+                    map store_of older
+                    ++ record { patch = one it.place it.value; is_unordered = u }
+                      ∷ map store_of newer)
+                  is_loose)
+              (is_ahead older it.place it.value apart);
+        known = record {
+          pending = assigned known.pending id (older ++ none ∷ newer);
+          is_pending =
+              changed now.memory.buffers known.pending known.is_pending id
+                (map store_of older ++ store_of none ∷ map store_of newer) (older ++ none ∷ newer)
+                (sym (map-append store_of older (none ∷ newer)));
+        };
+      })
+
+      go :
+          ℕ
+          → (older left : Pending) → now.memory.buffers id ≡ map store_of (older ++ left)
+          → Option (Next now)
+      go _ _ [] _ = none
+      go zero _ (none ∷ _) _ = none
+      go zero older (some it ∷ newer) is_buffer =
+          lands_now older it newer is_buffer it.is_unordered refl (is_apart older it.place) refl
+      go (suc skipped) older (first ∷ rest) is_buffer =
+          go skipped (older ++ [ first ]) rest
+            (is_buffer ∙ ap (map store_of) (sym (append_assoc older [ first ] rest)))
+
+abbrev pub moved : (now : State) → Known now → Move → Option (Next now)
+moved now known (runs id) = ran now known id none
+moved now known (finds_older id value) = ran now known id (some value)
+moved now known (lands id) = landed now known id
+moved now known (lands_early id skipped) = landed_early now known id skipped
+
+pub data Steps : State → State → Type 0 where
+  done : {now : State} → Steps now now
+  then : {now next after : State} → Step now next → Steps next after → Steps now after
+
+pub record Outcome (now : State) : Type 0 where
+  pub after : State
+  pub steps : Steps now after
+
+abbrev pub after_moves : (now : State) → Known now → List Move → Option (Outcome now)
+after_moves now _ [] = some (record { after = now; steps = done })
+after_moves now known (first ∷ rest) = elim (moved now known first) [
+  | none ↦ none
+  | some it ↦ elim (after_moves it.after it.known rest) [
+    | none ↦ none
+    | some last ↦ some (record { after = last.after; steps = then it.step last.steps })
+  ]
+]
+
+abbrev pub code_of : List (List Op) → ThreadId → List Op
+code_of [] _ = []
+code_of (first ∷ _) zero = first
+code_of (_ ∷ rest) (suc id) = code_of rest id
+
+abbrev pub begun : List (List Op) → State
+begun programs = record {
+  threads = λ id. record { code = code_of programs id; found = [] };
+  memory = record { ram = λ _. 0; buffers = λ _. []; older = λ _ _ _. false };
+}
+
+abbrev pub is_same : (a b : List ℕ) → Bool
+is_same [] [] = true
+is_same (a ∷ x) (b ∷ y) = eqb a b && is_same x y
+is_same _ _ = false
+
+-- Every thread is at its end with these results, and has nothing left to land.
+abbrev pub are_done : State → (id : ThreadId) → List (List ℕ) → Bool
+are_done _ _ [] = true
+are_done now id (found ∷ rest) =
+    elim (now.threads id).code [ [] ↦ true | _ ∷ _ ↦ false ]
+    && elim (now.memory.buffers id) [ [] ↦ true | _ ∷ _ ↦ false ]
+    && is_same (now.threads id).found found
+    && are_done now (suc id) rest
+
+abbrev pub holds_last : State → (place : ℕ) → List ℕ → Bool
+holds_last _ _ [] = true
+holds_last now place (value ∷ rest) =
+    eqb (now.memory.ram place) value && holds_last now (suc place) rest
+
+-- The machine lets the programs end with these results for each thread, and these last values.
+pub record Allows (programs : List (List Op)) (found : List (List ℕ)) (last : List ℕ) : Type 0 where
+  pub after : State
+  pub steps : Steps (begun programs) after
+  pub is_done : are_done after 0 found && holds_last after 0 last ≡ true
+
+abbrev pub passes :
+    (programs : List (List Op)) (found : List (List ℕ)) (last : List ℕ) → List Move → Bool
+passes programs found last moves = elim (after_moves (begun programs) start moves) [
+  | none ↦ false
+  | some it ↦ are_done it.after 0 found && holds_last it.after 0 last
+]
+  where
+    start : Known (begun programs)
+    start = record { pending = λ _. []; is_pending = λ _. refl }
+
+pub allowed :
+    {programs : List (List Op)} {found : List (List ℕ)} {last : List ℕ} (moves : List Move)
+    → passes programs found last moves ≡ true
+    → Allows programs found last
+allowed {programs} {found} {last} moves =
+    go (after_moves (begun programs) (record { pending = λ _. []; is_pending = λ _. refl }) moves)
+  where
+    go : (it : Option (Outcome (begun programs)))
+        → elim it [
+          | none ↦ false
+          | some it ↦ are_done it.after 0 found && holds_last it.after 0 last
+        ]
+          ≡ true
+        → Allows programs found last
+    go none never = absurd (cc only never)
+    go (some it) is_done = record { after = it.after; steps = it.steps; is_done = is_done }
+
+-- ## Races
+
+abbrev pub next_op : State → ThreadId → Option Op
+next_op now id = elim (now.threads id).code [
+  | [] ↦ none
+  | op ∷ _ ↦ cond (goes_on op.needs (now.threads id).found) (some op) none
+]
+
+abbrev pub has_store : State → ThreadId → (place : ℕ) → Bool
+has_store now id place = any (λ (it : Store). is_some (it.patch place)) (now.memory.buffers id)
+
+-- The value that an update would write.
+abbrev pub updates_to : Kind → (before : ℕ) → Option ℕ
+updates_to (swpal value) _ = some value
+updates_to (ldaddal value) before = some (before + value)
+updates_to (casal value) before = cond (eqb before 0) (some value) none
+updates_to _ _ = none
+
+abbrev pub is_store : Kind → Bool
+is_store (str _) = true
+is_store _ = false
+
+abbrev pub is_plain : Kind → Bool
+is_plain ldr = true
+is_plain (str _) = true
+is_plain _ = false
+
+-- The other thread disturbs this plain access, as `IsApart` in `RattleThreads.Runs` says that none can.
+abbrev pub disturbs : State → (id other : ThreadId) → Op → Option Op → Bool
+disturbs now id other mine theirs = has_store now other mine.place || elim theirs [
+  | none ↦ false
+  | some op ↦
+      eqb op.place mine.place
+      && (is_store mine.kind || elim (updates_to op.kind (now.memory.ram mine.place)) [
+        | none ↦ false
+        | some value ↦
+            not (eqb value (now.memory.ram mine.place))
+            && not (has_store now id mine.place)
+            && elim (now.memory.buffers other) [ [] ↦ true | _ ∷ _ ↦ false ]
+      ])
+]
+
+abbrev pub is_race : State → (id other : ThreadId) → Bool
+is_race now id other = not (eqb id other) && elim (next_op now id) [
+  | none ↦ false
+  | some mine ↦ is_plain mine.kind && disturbs now id other mine (next_op now other)
+]
+
+-- Some run of the machine gets to a race.
+pub record Races (programs : List (List Op)) : Type 0 where
+  pub after : State
+  pub steps : Steps (begun programs) after
+  pub id : ThreadId
+  pub other : ThreadId
+  pub is_there : is_race after id other ≡ true
+
+pub races : {programs : List (List Op)} (moves : List Move) (id other : ThreadId)
+    → elim (after_moves
+        (begun programs)
+        (record { pending = λ _. []; is_pending = λ _. refl })
+        moves) [ none ↦ false | some it ↦ is_race it.after id other ]
+      ≡ true
+    → Races programs
+races {programs} moves id other =
+    go (after_moves (begun programs) (record { pending = λ _. []; is_pending = λ _. refl }) moves)
+  where
+    go : (it : Option (Outcome (begun programs)))
+        → elim it [ none ↦ false | some it ↦ is_race it.after id other ] ≡ true
+        → Races programs
+    go none never = absurd (cc only never)
+    go (some it) is_there = record {
+      after = it.after;
+      steps = it.steps;
+      id = id;
+      other = other;
+      is_there = is_there;
+    }
