@@ -2,7 +2,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 module
 
-/-! The system calls of Linux on x86-64 that the model or the runner knows. -/
+/-! The system calls of Linux on x86-64 that the model or the runner knows.
+
+AArch64 has these calls with other structs: its `epoll_event` has 16 bytes, and some bits of
+an `open_how` differ. So they are calls of their own. A kernel for AArch64 gives them other numbers.
+These are among the numbers that x86-64 skips, where Linux answers `ENOSYS`. Their rows allow that. -/
 
 @[expose] public section
 namespace X86.User
@@ -49,6 +53,7 @@ inductive Sysno
   | cachestat | fchmodat2
   | statmount | listmount | lsm_get_self_attr | lsm_list_modules | mseal | setxattrat | getxattrat
   | listxattrat | removexattrat | open_tree_attr | file_getattr | file_setattr
+  | a64_openat2 | a64_epoll_ctl | a64_epoll_pwait | a64_epoll_pwait2
   deriving DecidableEq
 
 def Sysno.numbers : List (Nat × Sysno) := [
@@ -109,7 +114,9 @@ def Sysno.numbers : List (Nat × Sysno) := [
   (314, .sched_setattr), (315, .sched_getattr), (316, .renameat2), (317, .seccomp),
   (318, .getrandom), (319, .memfd_create), (322, .execveat), (324, .membarrier), (325, .mlock2),
   (326, .copy_file_range), (327, .preadv2), (328, .pwritev2), (330, .pkey_alloc), (332, .statx),
-  (334, .rseq), (424, .pidfd_send_signal), (428, .open_tree), (429, .move_mount), (430, .fsopen),
+  (334, .rseq), (400, .a64_openat2), (401, .a64_epoll_ctl), (402, .a64_epoll_pwait),
+  (403, .a64_epoll_pwait2),
+  (424, .pidfd_send_signal), (428, .open_tree), (429, .move_mount), (430, .fsopen),
   (431, .fsconfig), (432, .fsmount), (433, .fspick), (434, .pidfd_open), (435, .clone3),
   (436, .close_range), (437, .openat2), (438, .pidfd_getfd), (439, .faccessat2),
   (441, .epoll_pwait2), (442, .mount_setattr), (443, .quotactl_fd), (444, .landlock_create_ruleset),

@@ -124,8 +124,10 @@ def doSyscall (i : Nat) (u : UserRegs) (call : Sysno) : M U64 :=
     pselect i (arg 4) (arg 5) (select i call (low 0) (arg 4) args mark)
   | .ppoll => withTimeLeft i (arg 2) fun mark =>
     withMaskAt i (arg 2) (arg 3) (arg 4) (external i call (args.set 3 mark))
-  | .epoll_pwait => withMaskAt i 0#64 (arg 4) (arg 5) (external i call (args.set 4 0#64))
-  | .epoll_pwait2 => withMaskAt i (arg 3) (arg 4) (arg 5) (external i call (args.set 4 0#64))
+  | .epoll_pwait | .a64_epoll_pwait =>
+    withMaskAt i 0#64 (arg 4) (arg 5) (external i call (args.set 4 0#64))
+  | .epoll_pwait2 | .a64_epoll_pwait2 =>
+    withMaskAt i (arg 3) (arg 4) (arg 5) (external i call (args.set 4 0#64))
   -- The outside world
   | .prctl => changingSpace (prctl i (int 0) (arg 1) (arg 2) (arg 3) world)
   | .seccomp => seccomp i (int 0) (low 1) (arg 2)
