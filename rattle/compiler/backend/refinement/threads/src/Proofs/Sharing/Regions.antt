@@ -12,20 +12,23 @@ from RattleLanguage.Options use any, is_some
 from RattleLanguage.Value use BlockId
 from RattleMemory.Memory use
     Block, BlockKind, Memory, ThreadId, has_address, pages, stack, static, thread_local
-from RattleThreads.Buffers use Store
+from RattleThreads.Buffers use Store, with_zeroed, without_older
 from RattleThreads.Build use ArePages, Build, Region, in_region, setting_of
 from RattleThreads.Kernel use whole_pages
+from RattleThreads.Proofs.Landing.Ghost use lands_outdated
 from RattleThreads.Proofs.Landing.Laws use lands_zeroed
 from RattleThreads.Proofs.Protocol use Reserve
 from RattleThreads.Proofs.Sharing.Aside use Aside, aside_along
 from RattleThreads.Proofs.Sharing.Blocks use Becomes, becomes_itself, becomes_then, block_at
-from RattleThreads.Proofs.Sharing.Invariant use Core, Global, Others, Present, Settled, ledger_of
+from RattleThreads.Proofs.Sharing.Effect use same_knows
+from RattleThreads.Proofs.Sharing.Invariant use
+    Core, Global, Knows, NoneOlder, Others, Present, Settled, ledger_of
 from RattleThreads.Proofs.Sharing.Space use
     IsRegionOf, LiesAs, Map, Owner, Regions, Space, both_true, byte_is_seen, byte_of, executable,
     is_backed, is_empty_mapping, is_outside, is_unseen, locals_owner, nobody, of_local, of_pages,
     of_stack, of_static, owns_own_stack, pages_of, region_of, slots, spare_of, stack_owner
 from RattleThreads.Proofs.SharingLaws use Local, cache_of, without_pages
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use []
 from std.Logic use inl, inr, ◌⊎◌
@@ -67,6 +70,7 @@ mod _ {processor : Processor} (build : Build processor) where
     history = g.history;
     tables = g.tables;
     held = g.held;
+    seen = g.seen;
   }
 
   mod _ (g after : Global processor) (space : Space build g.memory g.chart g.mapped g.count)
@@ -112,6 +116,7 @@ mod _ {processor : Processor} (build : Build processor) where
     rehoused_present id own spare same_region has_spare before = record {
       settled = rehoused_settled id own.region own.spare spare same_region has_spare before.settled;
       has_held = before.has_held;
+      has_seen = before.has_seen;
       well_formed = before.well_formed;
       holds_tables = before.holds_tables;
       others_update = before.others_update;
@@ -159,7 +164,7 @@ mod _ {processor : Processor} (build : Build processor) where
           λ outside. rw outside
 
     pub core_zeroed :
-        Core build (record g { real.ram = zeroed area g.real.ram; flat = zeroed area g.flat })
+        Core build (record g { real = with_zeroed area g.real; flat = zeroed area g.flat })
     core_zeroed =
         let in_image : (address : ℕ)
             → is_outside build address ≡ true
@@ -169,18 +174,20 @@ mod _ {processor : Processor} (build : Build processor) where
         record {
           space = core.space;
           landing =
-              lands_zeroed g.real g.tags (ledger_of build g) core.landing area λ address inside.
-                (λ thread waiting. elim (core.buffered thread address waiting) [
-                  | inl (block, has, _) ↦
-                      block_is_owned core.space block address has (is_free address inside)
-                  | inr (region, has_region, inl on_stack) ↦
-                      grind_qf only
-                        (stack_owner core.space thread region address has_region on_stack,
-                          is_free address inside)
-                  | inr (_, _, inr owned) ↦ grind_qf only (owned, is_free address inside)
-                ],
-                  λ block has.
-                    block_is_owned core.space block address has (is_free address inside));
+              lands_outdated
+                (lands_zeroed g.real g.tags (ledger_of build g) core.landing area λ address inside.
+                  (λ thread waiting. elim (core.buffered thread address waiting) [
+                    | inl (block, has, _) ↦
+                        block_is_owned core.space block address has (is_free address inside)
+                    | inr (region, has_region, inl on_stack) ↦
+                        grind_qf only
+                          (stack_owner core.space thread region address has_region on_stack,
+                            is_free address inside)
+                    | inr (_, _, inr owned) ↦ grind_qf only (owned, is_free address inside)
+                  ],
+                    λ block has.
+                      block_is_owned core.space block address has (is_free address inside)))
+                (without_older area g.real.older);
           encodes = λ block address has. elim (core.encodes block address has) [
             | inl dirty ↦ inl dirty
             | inr clean ↦ inr (
@@ -205,6 +212,27 @@ mod _ {processor : Processor} (build : Build processor) where
           };
           held_writable = core.held_writable;
           unborn = core.unborn;
+          forgotten =
+              λ id address value born old. core.forgotten id address value born (grind_qf only old);
+          knows = λ id born.
+              let before = core.knows id born in
+              record {
+                grows = before.grows;
+                are_bytes = before.are_bytes;
+                known = λ block address has. elim (before.known block address has) [
+                  | inl missed ↦ inl missed
+                  | inr (inl wrote) ↦ inr (inl wrote)
+                  | inr (inr clean) ↦ inr (inr (
+                        subst
+                          (Encodes ((cache_of build).Describes (g.seen id)) g.memory
+                            ((block_at g.memory block).contents address))
+                          (sym
+                            (zeroing_spares address (block_is_owned core.space block address has)))
+                          clean))
+                ];
+              };
+          none_older = λ id born address value cached is_fixed.
+              grind_qf only (core.none_older id born address value cached is_fixed);
         }
 
   -- ## Handing pages over
@@ -234,6 +262,10 @@ mod _ {processor : Processor} (build : Build processor) where
     pub is_vacant :
         (block : BlockId) → giver ≡ pages_of block → HasLeft area (block_at g.memory block)
     pub more_threads : g.count ≤ count
+    pub newcomers : (id : ThreadId)
+        → g.count ≤ id
+        → id < count
+        → Knows build g id (g.seen id) × NoneOlder build g id (g.seen id)
     pub mapped_outside : (address : ℕ) → area address ≡ false → mapped address ≡ g.mapped address
     pub mapped_inside : (address : ℕ)
         → area address ≡ true
@@ -258,6 +290,14 @@ mod _ {processor : Processor} (build : Build processor) where
           ⊎ (ArePages build spare.pages
               × (heir ≡ spare_of id)
               × (area ≡ in_range (whole_pages spare.pages)))
+    pub region_is_fresh : (id : ThreadId) (region : Region)
+        → regions id ≡ some region
+        → (g.chart.regions id ≡ some region)
+          ⊎ ((other : ThreadId) (address value : ℕ) → g.real.older other address value ≡ false)
+    pub had_started : (id : ThreadId) (address value : ℕ)
+        → id < count
+        → g.real.older id address value ≡ true
+        → id < g.count
     -- A thread loses its region only once it has nothing left there.
     pub keeps_region : (id : ThreadId) (region : Region)
         → g.chart.regions id ≡ some region
@@ -458,6 +498,40 @@ mod _ {processor : Processor} (build : Build processor) where
       real_bytes = core.real_bytes;
       held_writable = core.held_writable;
       unborn = λ id late. core.unborn id (omega (late, it.more_threads));
+      forgotten = λ id address value born old.
+          let before =
+            core.forgotten id address value (it.had_started id address value born old) old in
+          let had : (other : ThreadId) (region : Region)
+              → regions other ≡ some region
+              → g.chart.regions other ≡ some region =
+            λ other region found. elim (it.region_is_fresh other region found) [
+              | inl had ↦ had
+              | inr fresh ↦ absurd (false≢true (sym (fresh id address value) ∙ old))
+            ] in
+          record {
+            in_block = before.in_block;
+            off_stack = λ region found. before.off_stack region (had id region found);
+            in_locals =
+                λ other region found. before.in_locals other region (had other region found);
+            is_inside = before.is_inside;
+          };
+      knows = λ id born.
+          let after = record g {
+            chart = record {
+              owner = handed_to heir area g.chart.owner;
+              regions = regions;
+              spares = spares;
+              kept = g.chart.kept;
+            };
+            mapped = mapped;
+            count = count;
+          } in
+          by_test (ltb id g.count)
+            (λ old. same_knows build g after (core.knows id (grind_qf only old)))
+            λ new. same_knows build g after (it.newcomers id (grind_qf only new) born).0;
+      none_older = λ id born.
+          by_test (ltb id g.count) (λ old. core.none_older id (grind_qf only old))
+            λ new. (it.newcomers id (grind_qf only new) born).1;
     }
 
   -- ## Mapping and unmapping
@@ -474,7 +548,7 @@ mod _ {processor : Processor} (build : Build processor) where
   abbrev pub granted :
       Global processor → Range → Owner → (spares : ThreadId → Option Reserve) → Global processor
   granted g part heir spares = record g {
-    real.ram = zeroed (in_range (whole_pages part)) g.real.ram;
+    real = with_zeroed (in_range (whole_pages part)) g.real;
     flat = zeroed (in_range (whole_pages part)) g.flat;
     chart = record {
       owner = handed_to heir (in_range (whole_pages part)) g.chart.owner;
@@ -527,7 +601,7 @@ mod _ {processor : Processor} (build : Build processor) where
         → Core build (granted g part heir spares)
     core_granted heir spares free is_dynamic each_spare keeps_kept =
         let area = in_range (whole_pages part) in
-        core_handed_over (record g { real.ram = zeroed area g.real.ram; flat = zeroed area g.flat })
+        core_handed_over (record g { real = with_zeroed area g.real; flat = zeroed area g.flat })
           (core_zeroed g core area (free_is_nobodys free)) area nobody heir g.chart.regions spares
           (λ address. area address || g.mapped address) g.count
           (record {
@@ -547,6 +621,9 @@ mod _ {processor : Processor} (build : Build processor) where
               | inr (is_region, is_heir, is_part) ↦
                   inr (is_region, is_heir, λ i. in_range (whole_pages (is_part i)))
             ];
+            region_is_fresh = λ _ _ had. inl had;
+            had_started = λ _ _ _ born _. born;
+            newcomers = λ _ late born. absurd (omega (late, born));
             keeps_region = λ _ _ had. inl had;
             spare_is_drained = λ _ _ _ never. absurd (grind_qf only never);
             keeps_kept = keeps_kept;
@@ -596,6 +673,9 @@ mod _ {processor : Processor} (build : Build processor) where
             is_zero = λ _ _ _ never _ _ _. absurd (grind_qf only never);
             each_region = λ id region found. inl (each_region id region found);
             each_spare = λ id region found. inl (each_spare id region found);
+            region_is_fresh = λ id region found. inl (each_region id region found).0;
+            had_started = λ _ _ _ born _. born;
+            newcomers = λ _ late born. absurd (omega (late, born));
             keeps_region = keeps_region;
             spare_is_drained = spare_is_drained;
             keeps_kept = keeps_kept;

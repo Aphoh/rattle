@@ -20,11 +20,13 @@ from RattleMemory.Memory use
     Block, Memory, ThreadId, find_block, is_stack, new_block, pointer_into, stack, thread_local
 from RattleMemory.Result use Result, done, ◌>>=◌
 from RattleMemory.ThreadLocals use is_copy_of, own_copy
-from RattleThreads.Buffers use assigned
+from RattleThreads.Buffers use all_synchronized, assigned
 from RattleThreads.Build use ArePages, Build, in_region, region_in, setting_of
 from RattleThreads.Kernel use whole_pages
 from RattleThreads.Loaded use local_place
+from RattleThreads.Proofs.Landing.Ghost use lands_outdated
 from RattleThreads.Proofs.Landing.Laws use lands_spawned
+from RattleThreads.Proofs.Landing.Ledger use Misses
 from RattleThreads.Proofs.Protocol use IsClean, Reserve
 from RattleThreads.Proofs.Sharing.Births use
     Birth, birth_becomes, core_born, local_byte, others_after_birth, replaced_here,
@@ -32,9 +34,9 @@ from RattleThreads.Proofs.Sharing.Births use
 from RattleThreads.Proofs.Sharing.Blocks use
     Becomes, append_replaces, becomes_real, becomes_then, block_at, block_cases, block_found_at,
     own_part_at, own_view, real_at
-from RattleThreads.Proofs.Sharing.Effect use is_untouched, others_stay
+from RattleThreads.Proofs.Sharing.Effect use is_untouched, knows_latest, others_stay
 from RattleThreads.Proofs.Sharing.Invariant use
-    Core, Global, Others, Present, Shared, ghost_of, global_of, ledger_of
+    Core, Global, Knows, NoneOlder, Others, Present, Shared, ghost_of, global_of, ledger_of
 from RattleThreads.Proofs.Sharing.Pages use allocate_succeeds, goes_away, still_assigned
 from RattleThreads.Proofs.Sharing.Regions use
     core_handed_over, handed_to, rehoused_others, rehoused_settled
@@ -42,7 +44,7 @@ from RattleThreads.Proofs.Sharing.Space use
     IsRegionOf, both_true, is_backed, lies_as, one_stack, owns_own_stack, pages_hold_region,
     region_bounds, region_of, spare_of
 from RattleThreads.Proofs.Sharing.Sync use
-    Away, acquire, assigned_cases, assigned_elsewhere, assigned_here, picture_agrees,
+    Away, acquire, assigned_cases, assigned_elsewhere, assigned_here, picture_agrees, picture_bytes,
     picture_is_present, picture_is_real, picture_of, picture_view, released, same_settled
 from RattleThreads.Proofs.SharingLaws use
     Agrees, Local, OnceRenewed, Performs, Whole, cache_of, with_local
@@ -130,7 +132,7 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
         × (pointer.address ≡ (own.region.first_local + build.thread_pointer_offset + offset)
               % 2 ^ 64)
         × OnceRenewed build (Shared build) (record whole { world = world }) id own
-            λ memory. IsPublic ((cache_of build).Describes whole.tables) memory pointer.provenance
+            λ memory. IsPublic ((cache_of build).Describes own.tables) memory pointer.provenance
 
     finds_in : (block : BlockId) (after : Memory)
         → own_copy x86_64 id item size align place g.memory ≡ done (pointer_into block place, after)
@@ -149,7 +151,8 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
             λ _ write never. absurd (none-ne-some write never)),
           place_wraps,
           acquire build (record whole { world = world }) (ghost_of g) id own
-            (λ memory. block_is is_real memory block ≡ true) still_away becomes
+            (λ memory. block_is is_real memory block ≡ true)
+            (shared.present id own is_local).has_seen still_away becomes
             λ memory keeps. real_at memory block ∙ keeps block real)
 
     finds_again : (block : BlockId)
@@ -236,6 +239,16 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
                     absurd (place_is_clear has_none other address (inside address has) had)
                 | inr is_zero ↦ inr (refl, λ i. byte (sym is_zero i) no_provenance)
               ];
+          hides = λ other address value has born old.
+              let within : place ≤ address × address < place + size =
+                grind_qf only (inside address has) in
+              let (home, held, is_kind, there) =
+                (away.core.forgotten other address value born old).in_locals id own.region
+                  has_region (grind_qf only (within, place_fits)) in
+              let live = away.settled.locals_live home held is_kind in
+              absurd (
+                place_is_clear has_none home address (inside address has)
+                  (grind_qf only (is_kind, there, live, away.core.space.sane home)));
         } in
         finds_in block after
           (rw found (
@@ -269,7 +282,7 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
             (Shared build)
             (record whole { world = world })
             id own
-            λ memory. IsPublic ((cache_of build).Describes whole.tables) memory pointer.provenance
+            λ memory. IsPublic ((cache_of build).Describes own.tables) memory pointer.provenance
     on_find_thread_local = elim (search_blocks (is_copy_of item id) 0 g.memory) [
       | inr (has_none, found) ↦ finds_new has_none found
       | inl (block, _, is_there, is_copy, found) ↦
@@ -287,7 +300,11 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
     part = spare.pages
 
     abbrev shown : Global processor
-    shown = record g { history = learn g.count (g.history.views id) g.history }
+    shown = record g {
+      history = learn g.count (g.history.views id) g.history;
+      real = all_synchronized g.real;
+      seen = assigned g.seen g.count g.tables;
+    }
 
     abbrev spawned : Global processor
     spawned = record shown {
@@ -300,24 +317,54 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
       };
     }
 
+    -- The new thread learns all that this one knows, but no other thread learns anything.
+    still_missed : (other : ThreadId) (block : BlockId) (address : ℕ)
+        → other < g.count
+        → Misses g.history other block address
+        → Misses shown.history other block address
+    still_missed other _ _ started missed =
+        let not_child : eqb other g.count ≡ false = grind_qf only started in
+        (missed.0, missed.1, missed.2, missed.3, missed.4, rw not_child missed.5)
+
+    same_seen : (other : ThreadId) → other < g.count → shown.seen other ≡ g.seen other
+    same_seen other started =
+        assigned_elsewhere g.seen g.count g.tables other λ same. omega (same, started)
+
     shown_core : Core build shown
     shown_core = record {
       space = away.core.space;
       landing =
-          lands_spawned g.real g.tags (ledger_of build g) away.core.landing id
-            (λ it found.
-              none-ne-some it
-                (sym (ap (λ list. get_elem? list found.0) away.holds_nothing) ∙ found.1))
-            g.count drained;
+          lands_outdated
+            (lands_spawned g.real g.tags (ledger_of build g) away.core.landing id
+              (λ it found.
+                none-ne-some it
+                  (sym (ap (λ list. get_elem? list found.0) away.holds_nothing) ∙ found.1))
+              g.count drained)
+            shown.real.older;
       encodes = away.core.encodes;
       has_bytes = away.core.has_bytes;
       has_image = away.core.has_image;
       has_cache = away.core.has_cache;
       aside = away.core.aside;
       buffered = away.core.buffered;
-      real_bytes = away.core.real_bytes;
+      real_bytes = record {
+        in_ram = away.core.real_bytes.in_ram;
+        in_buffers = away.core.real_bytes.in_buffers;
+      };
       held_writable = away.core.held_writable;
       unborn = away.core.unborn;
+      forgotten = λ _ _ _ _ never. absurd (false≢true never);
+      knows = λ other started.
+          let before = away.core.knows other started in
+          subst (Knows build shown other) (sym (same_seen other started)) (record {
+            grows = before.grows;
+            are_bytes = before.are_bytes;
+            known = λ block address has. elim (before.known block address has) [
+              | inl missed ↦ inl (still_missed other block address started missed.0, missed.1)
+              | inr rest ↦ inr rest
+            ];
+          });
+      none_older = λ _ _ _ _ _ _. refl;
     }
 
     shown_others : Others build shown whole.locals id
@@ -325,12 +372,10 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
         others_stay build {id = id} {region = own.region} {g = g} {after = shown} away.core.space
           (record {
             has_region = away.settled.has_region;
-            others = λ _ _ _. (refl, refl, refl);
+            others = λ other _ started. (refl, refl, refl, same_seen other started);
             grows = omega;
             blocks = λ _. is_untouched refl;
-            misses = λ other _ _ _ started missed.
-                let not_child : eqb other g.count ≡ false = grind_qf only started in
-                (missed.0, missed.1, missed.2, missed.3, missed.4, rw not_child missed.5);
+            misses = λ other block address _ started. still_missed other block address started;
             in_blocks = λ _ _ has. inl (has, refl, refl);
             elsewhere = λ _. inl refl;
             tables = inl refl;
@@ -378,12 +423,23 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
                         λ address inside.
                           holds.1 address (ap (λ it. in_region build it address) is_part ∙ inside))
                 ];
+            newcomers = λ other late soon.
+                let same : g.count ≡ other = omega (late, soon) in
+                subst
+                  (λ it.
+                    Knows build shown it (shown.seen it) × NoneOlder build shown it (shown.seen it))
+                  same
+                  (subst (Knows build shown g.count) (sym (assigned_here g.seen g.count g.tables))
+                      (knows_latest build shown shown_core g.count),
+                    λ _ _ _ _. refl);
             each_spare = λ other region found.
                 let old =
                   still_assigned g.chart.spares id other region
                     (still_assigned (assigned g.chart.spares id none) g.count other region
                       found).1 in
                 inl (old.1, λ same. old.0 (grind_qf only same));
+            region_is_fresh = λ _ _ _. inr λ _ _ _. refl;
+            had_started = λ _ _ _ _ never. absurd (false≢true never);
             keeps_region = λ other region had.
                 let started = (away.core.space.regions.has_region other region had).1 in
                 inl (
@@ -403,16 +459,31 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
                         (sym ended ∙ ap g.chart.regions same ∙ away.settled.has_region));
           })
 
+    child_knows : Knows build spawned g.count g.tables
+    child_knows = knows_latest build spawned spawned_core g.count
+
+    child_holds_nothing : g.held g.count ≡ []
+    child_holds_nothing = away.core.unborn g.count omega
+
+    abbrev child_memory : Memory
+    child_memory =
+        picture_of build spawned spawned_core g.count g.tables child_knows child_holds_nothing
+
+    abbrev child_bytes : (address : ℕ) → ℕ
+    child_bytes =
+        picture_bytes build spawned spawned_core g.count g.tables child_knows child_holds_nothing
+
     child_is_present : Present build spawned g.count (record {
       region = region_in build part;
       spare = none;
-      memory = picture_of build spawned spawned_core;
+      memory = child_memory;
       touched = [];
-      bytes = g.flat;
+      bytes = child_bytes;
       tables = g.tables;
     })
     child_is_present =
-        picture_is_present build spawned spawned_core g.count (region_in build part) none
+        picture_is_present build spawned spawned_core g.count g.tables child_knows
+          child_holds_nothing (region_in build part) none
           (record {
             has_region = assigned_here g.chart.regions g.count (some (region_in build part));
             has_spare = assigned_here (assigned g.chart.spares id none) g.count none;
@@ -424,7 +495,7 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
                     (grind_qf only among))
                   (is_clean address among));
           })
-          (away.core.unborn g.count omega)
+          (assigned_here g.seen g.count g.tables)
 
     child_owns_nothing : (block : BlockId)
         → own_view (setting_of build (region_in build part)) (block_at g.memory block) ≡ none
@@ -465,6 +536,7 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
                 count = suc whole.count;
                 world.history =
                     learn whole.count (whole.world.history.views id) whole.world.history;
+                real = all_synchronized whole.real;
               })
               whole.count
               (record {
@@ -479,14 +551,14 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
             (record own { spare = none })
             λ _. Unit
     on_spawn =
-        let memory = picture_of build spawned spawned_core in
+        let memory = child_memory in
         let setting = setting_of build (region_in build part) in
         let child : Local processor = record {
           region = region_in build part;
           spare = none;
           memory = memory;
           touched = [];
-          bytes = g.flat;
+          bytes = child_bytes;
           tables = g.tables;
         } in
         let not_child : (other : ThreadId) → other < g.count → ¬ (other ≡ g.count) =
@@ -503,21 +575,30 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
           λ other started.
             assigned_elsewhere (assigned g.chart.spares id none) g.count none other
               (not_child other started) in
-        (memory, g.flat, picture_agrees build spawned spawned_core,
+        (memory, child_bytes,
+          picture_agrees build spawned spawned_core g.count g.tables child_knows
+            child_holds_nothing,
           λ block.
             own_part_at setting memory block
-            ∙ picture_view build spawned spawned_core setting block
+            ∙ picture_view build spawned spawned_core g.count g.tables child_knows
+                child_holds_nothing setting block
             ∙ child_owns_nothing block,
           λ block real.
             real_at memory block
-            ∙ picture_is_real build spawned spawned_core block (
-                becomes_real (setting_of build own.region) anchored block
+            ∙ picture_is_real build spawned spawned_core g.count g.tables child_knows
+                child_holds_nothing block
+                (becomes_real (setting_of build own.region) anchored block
                   (sym (real_at own.memory block) ∙ real)),
           acquire build
             (with_local build
-              (record whole { count = suc whole.count; world.history = shown.history }) whole.count
-              child)
+              (record whole {
+                count = suc whole.count;
+                world.history = shown.history;
+                real = shown.real;
+              })
+              whole.count child)
             (ghost_of spawned) id (record own { spare = none }) (λ _. Unit)
+            (same_seen id parent_has_started ∙ (shared.present id own is_local).has_seen)
             (record {
               core = spawned_core;
               others = λ other theirs differs found.

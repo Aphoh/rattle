@@ -4,9 +4,9 @@
 -- Synchronizing: a thread lets go of what it has touched, and later takes a new picture.
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌<◌, ◌^◌
-from RattleFunction.Agreement use Agree, Encodes, has_byte, is_real, is_visible
+from RattleFunction.Agreement use Agree, Encodes, IsWellFormed, has_byte, is_real, is_visible
 from RattleFunction.Cache use Purpose, Updates, no_updates, then_update
-from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Processor use Processor, Setting, in_cache
 from RattleFunction.Proofs.Blocks use by_equality, by_test
 from RattleLanguage.Bytes use Range, in_range
 from RattleLanguage.Options use any
@@ -15,6 +15,7 @@ from RattleMachine.History use Access
 from RattleMemory.Memory use Block, Memory, ThreadId, holds_static, new_block, pages
 from RattleThreads.Buffers use assigned
 from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Proofs.Landing.Facts use is_false
 from RattleThreads.Proofs.Landing.Laws use lands_reshaped
 from RattleThreads.Proofs.Landing.Ledger use Misses
 from RattleThreads.Proofs.Protocol use Reserve
@@ -22,13 +23,13 @@ from RattleThreads.Proofs.Sharing.Blocks use
     Becomes, KeepsReal, SameShape, agree_at, agree_each, becomes_each, becomes_place, becomes_real,
     becomes_then, block_at, block_cases, block_mapped, encodes_grows, in_holes, own_view, real_at,
     same_own_view, shape_has, some_has, which_has
-from RattleThreads.Proofs.Sharing.Effect use
-    Effect, held_write_is_taken, is_untouched, others_stay, write_touches
+from RattleThreads.Proofs.Sharing.Effect use Effect, is_untouched, others_stay, write_touches
 from RattleThreads.Proofs.Sharing.Invariant use
-    Core, Ghost, Global, IsCurrent, Others, Present, Settled, Shared, ghost_of, global_of,
+    Core, Ghost, Global, IsCurrent, Knows, Others, Present, Settled, Shared, ghost_of, global_of,
     ledger_of, shared_with, touches, writes_to
 from RattleThreads.Proofs.Sharing.Space use
-    Space, owns_own_stack, space_is_well_formed, space_reshaped
+    Space, both_true, byte_is_mapped, owns_own_stack, space_is_well_formed, space_reshaped,
+    stack_owner
 from RattleThreads.Proofs.SharingLaws use
     Agrees, HoldsMapping, Local, OnceMapped, OnceRenewed, Whole, cache_of, with_local
 from native.Bool use eqb
@@ -96,7 +97,9 @@ mod _ {processor : Processor} (build : Build processor) where
   -- A step that changes no byte of memory.
   pub quiet_effect : (g after : Global processor) (id : ThreadId) (region : Region)
       → g.chart.regions id ≡ some region
-      → ((other : ThreadId) → ¬ (other ≡ id) → after.held other ≡ g.held other)
+      → ((other : ThreadId)
+          → ¬ (other ≡ id)
+          → (after.held other ≡ g.held other) × (after.seen other ≡ g.seen other))
       → ((other : ThreadId) (block : BlockId) (address : ℕ)
           → ¬ (other ≡ id)
           → Misses g.history other block address
@@ -105,7 +108,7 @@ mod _ {processor : Processor} (build : Build processor) where
           (record after { memory = g.memory; flat = g.flat; chart = g.chart; tables = g.tables })
   quiet_effect _ _ _ _ has_region held misses = record {
     has_region = has_region;
-    others = λ other differs _. (refl, refl, held other differs);
+    others = λ other differs _. (refl, refl, (held other differs).0, (held other differs).1);
     grows = omega;
     blocks = λ _. is_untouched refl;
     misses = λ other block address differs _. misses other block address differs;
@@ -114,18 +117,28 @@ mod _ {processor : Processor} (build : Build processor) where
     tables = inl refl;
   }
 
+  pub still_described : {by : Purpose → Bool} {old new : processor.Tables}
+      → Updates (cache_of build) by old new
+      → (it : Provenance) → (cache_of build).Describes old it
+      → (cache_of build).Describes new it
+  still_described no_updates _ described = described
+  still_described (then_update earlier purpose _ updated) it described =
+      (cache_of build).stays_described purpose _ _ it updated (still_described earlier it described)
+
   mod _ (g : Global processor) (id : ThreadId) (core : Core build g) where
+    -- What the thread wrote needs no tables that it doesn't know.
     pub core_released :
-        ((block : BlockId) (address : ℕ)
-          → has_byte address (block_at g.memory block) ≡ true
-          → writes_to (g.held id) block address ≡ true
-          → Encodes
-              ((cache_of build).Describes g.tables)
-              g.memory
-              ((block_at g.memory block).contents address)
-              (g.flat address))
+        id < g.count
+        → ((block : BlockId) (address : ℕ)
+            → has_byte address (block_at g.memory block) ≡ true
+            → writes_to (g.held id) block address ≡ true
+            → Encodes
+                ((cache_of build).Describes (g.seen id))
+                g.memory
+                ((block_at g.memory block).contents address)
+                (g.flat address))
         → Core build (released g id)
-    core_released caught_up = record {
+    core_released started caught_up = record {
       space = core.space;
       landing =
           lands_reshaped g.real g.tags (ledger_of build g) core.landing
@@ -149,8 +162,11 @@ mod _ {processor : Processor} (build : Build processor) where
         | inr encodes ↦ inr encodes
         | inl (other, wrote) ↦ elim (assigned_cases g.held id [] other) [
           | inl (same, _) ↦ inr (
-              caught_up block address has
-                (sym (ap (λ it. writes_to (g.held it) block address) same) ∙ wrote))
+              encodes_grows {Old = (cache_of build).Describes (g.seen id)}
+                {New = (cache_of build).Describes g.tables} g.memory g.memory
+                (still_described (core.knows id started).grows) (λ _ it. it) _ _
+                (caught_up block address has
+                  (sym (ap (λ it. writes_to (g.held it) block address) same) ∙ wrote)))
           | inr (_, same) ↦ inl (other, ap (λ list. writes_to list block address) same ∙ wrote)
         ]
       ];
@@ -171,6 +187,42 @@ mod _ {processor : Processor} (build : Build processor) where
         | inl (_, empty) ↦ empty
         | inr (_, same) ↦ same ∙ core.unborn other late
       ];
+      forgotten = λ other address value born old.
+          let before = core.forgotten other address value born old in
+          record {
+            in_block = λ block has.
+                let it = before.in_block block has in
+                (it.0, it.1,
+                  elim (assigned_cases g.held id [] other) [
+                    | inl (_, empty) ↦ ap (λ list. touches list block address) empty
+                    | inr (_, same) ↦ ap (λ list. touches list block address) same ∙ it.2
+                  ]);
+            off_stack = before.off_stack;
+            in_locals = before.in_locals;
+            is_inside = before.is_inside;
+          };
+      knows = λ other born.
+          let before = core.knows other born in
+          record {
+            grows = before.grows;
+            are_bytes = before.are_bytes;
+            known = λ block address has. elim (before.known block address has) [
+              | inl missed ↦ inl missed
+              | inr (inr clean) ↦ inr (inr clean)
+              | inr (inl wrote) ↦ inr (elim (assigned_cases g.held id [] other) [
+                | inr (_, same) ↦ inl (ap (λ list. writes_to list block address) same ∙ wrote)
+                | inl (same, _) ↦ inr (
+                    subst
+                      (λ it.
+                        Encodes ((cache_of build).Describes (g.seen it)) g.memory
+                          ((block_at g.memory block).contents address) (g.flat address))
+                      (sym same)
+                      (caught_up block address has
+                        (sym (ap (λ it. writes_to (g.held it) block address) same) ∙ wrote)))
+              ])
+            ];
+          };
+      none_older = core.none_older;
     }
 
     pub others_released : (locals : ThreadId → Option (Local processor)) (region : Region)
@@ -179,17 +231,10 @@ mod _ {processor : Processor} (build : Build processor) where
         → Others build (released g id) locals id
     others_released locals region has_region =
         others_stay build core.space
-          (quiet_effect g (released g id) id region has_region (assigned_elsewhere g.held id [])
+          (quiet_effect g (released g id) id region has_region
+            (λ other differs. (assigned_elsewhere g.held id [] other differs, refl))
             λ _ _ _ _ missed. missed)
           locals
-
-  pub still_described : {by : Purpose → Bool} {old new : processor.Tables}
-      → Updates (cache_of build) by old new
-      → (it : Provenance) → (cache_of build).Describes old it
-      → (cache_of build).Describes new it
-  still_described no_updates _ described = described
-  still_described (then_update earlier purpose _ updated) it described =
-      (cache_of build).stays_described purpose _ _ it updated (still_described earlier it described)
 
   mod _ {g : Global processor} {id : ThreadId} {own : Local processor}
       (present : Present build g id own) where
@@ -213,25 +258,35 @@ mod _ {processor : Processor} (build : Build processor) where
               | inr current ↦ current
             ]
 
+    is_running : Core build g → id < g.count
+    is_running core = (core.space.regions.has_region id own.region present.settled.has_region).1
+
     pub release : (locals : ThreadId → Option (Local processor))
         → Core build g
         → Others build g locals id
         → Agrees build own
         → Away (released g id) locals id own.region own.spare
     release locals core others agrees = record {
-      core = core_released g id core λ block address has wrote.
+      core = core_released g id core (is_running core) λ block address has wrote.
           let touched =
             write_touches _ block address
               (sym (ap (λ list. writes_to list block address) present.has_held) ∙ wrote) in
           let current = touched_is_current block address touched has in
-          transport
-            (λ i.
-              Encodes ((cache_of build).Describes g.tables) g.memory (current.0 i) (current.1 i))
-            (encodes_grows own.memory g.memory (still_described present.others_update)
-              (becomes_real _ present.becomes) _ _
-              (agree_at ((cache_of build).Describes own.tables) own.memory own.bytes agrees block
-                address
-                (pictured block address (present.touched_visible block address touched) has)));
+          subst
+            (λ tables.
+              Encodes ((cache_of build).Describes tables) g.memory
+                ((block_at g.memory block).contents address) (g.flat address))
+            (sym present.has_seen)
+            (transport
+              (λ i.
+                Encodes ((cache_of build).Describes own.tables) g.memory (current.0 i)
+                  (current.1 i))
+              (encodes_grows {Old = (cache_of build).Describes own.tables}
+                {New = (cache_of build).Describes own.tables} own.memory g.memory (λ _ it. it)
+                (becomes_real _ present.becomes) _ _
+                (agree_at ((cache_of build).Describes own.tables) own.memory own.bytes agrees block
+                  address
+                  (pictured block address (present.touched_visible block address touched) has))));
       others = others_released g id core locals own.region present.settled.has_region others;
       settled = same_settled g (released g id) present.settled;
       holds_nothing = assigned_here g.held id [];
@@ -242,6 +297,7 @@ mod _ {processor : Processor} (build : Build processor) where
     present_released = record {
       settled = same_settled g (released g id) present.settled;
       has_held = assigned_here g.held id [];
+      has_seen = present.has_seen;
       well_formed = present.well_formed;
       holds_tables = present.holds_tables;
       others_update = present.others_update;
@@ -273,31 +329,53 @@ mod _ {processor : Processor} (build : Build processor) where
 
   -- ## A new picture is memory as it is, but for the bytes that other threads are still writing.
 
-  mod _ (g : Global processor) (core : Core build g) where
+  -- The thread may miss some of those bytes, or need newer tables for them. Its picture has them
+  -- blank.
+  mod _ (g : Global processor) (core : Core build g) (id : ThreadId) (tables : processor.Tables)
+      (knows : Knows build g id tables) (holds_nothing : g.held id ≡ []) where
+    abbrev Missed : BlockId → (address : ℕ) → Type 0
+    Missed block address =
+        Misses g.history id block address × ((block_at g.memory block).writable ≡ true)
+
+    known_byte : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → Missed block address
+          ⊎ Encodes
+              ((cache_of build).Describes tables)
+              g.memory
+              ((block_at g.memory block).contents address)
+              (g.flat address)
+    known_byte block address has = elim (knows.known block address has) [
+      | inl missed ↦ inl missed
+      | inr (inl wrote) ↦ absurd (false≢true
+            (ap (λ list. writes_to list block address) (sym holds_nothing) ∙ wrote))
+      | inr (inr clean) ↦ inr clean
+    ]
+
     sort_byte : (address : ℕ)
         → (is_clean : Bool) × ((block : BlockId)
             → has_byte address (block_at g.memory block) ≡ true
             → cond is_clean
                 (Encodes
-                  ((cache_of build).Describes g.tables)
+                  ((cache_of build).Describes tables)
                   g.memory
                   ((block_at g.memory block).contents address)
                   (g.flat address))
-                ((id : ThreadId) × (writes_to (g.held id) block address ≡ true)))
+                (Missed block address))
     sort_byte address =
         by_test (any (has_byte address) g.memory)
           (λ has.
             let found = which_has g.memory address has in
-            elim (core.encodes found.0 address found.1) [
+            elim (known_byte found.0 address found.1) [
               | inl dirty ↦ (false,
                   λ block also.
-                    subst (λ it. (id : ThreadId) × (writes_to (g.held id) it address ≡ true))
+                    subst (λ it. Missed it address)
                       (core.space.disjoint found.0 block address found.1 also) dirty)
               | inr clean ↦ (true,
                   λ block also.
                     subst
                       (λ it.
-                        Encodes ((cache_of build).Describes g.tables) g.memory
+                        Encodes ((cache_of build).Describes tables) g.memory
                           ((block_at g.memory it).contents address) (g.flat address))
                       (core.space.disjoint found.0 block address found.1 also) clean)
             ])
@@ -346,12 +424,11 @@ mod _ {processor : Processor} (build : Build processor) where
         → (((block_at picture_of block).contents address
               ≡ (block_at g.memory block).contents address)
             × Encodes
-                ((cache_of build).Describes g.tables)
+                ((cache_of build).Describes tables)
                 g.memory
                 ((block_at g.memory block).contents address)
                 (g.flat address))
-          ⊎ (((block_at picture_of block).contents address ≡ uninit)
-              × (id : ThreadId) × (writes_to (g.held id) block address ≡ true))
+          ⊎ (((block_at picture_of block).contents address ≡ uninit) × Missed block address)
     picture_byte block address has =
         let real : is_real (block_at g.memory block) ≡ true = grind_qf only has in
         by_cases (sort_byte address).0 ((λ i. (picture_at block i).contents address) ∙ rw real)
@@ -360,26 +437,58 @@ mod _ {processor : Processor} (build : Build processor) where
         by_cases : {Clean : Type 0} (is_clean : Bool)
             → (block_at picture_of block).contents address
               ≡ cond is_clean ((block_at g.memory block).contents address) uninit
-            → cond is_clean Clean ((id : ThreadId) × (writes_to (g.held id) block address ≡ true))
+            → cond is_clean Clean (Missed block address)
             → (((block_at picture_of block).contents address
                   ≡ (block_at g.memory block).contents address)
                 × Clean)
-              ⊎ (((block_at picture_of block).contents address ≡ uninit)
-                  × (id : ThreadId) × (writes_to (g.held id) block address ≡ true))
+              ⊎ (((block_at picture_of block).contents address ≡ uninit) × Missed block address)
         by_cases true same clean = inl (same, clean)
-        by_cases false blank dirty = inr (blank, dirty.0, dirty.1)
+        by_cases false blank missed = inr (blank, missed)
 
-    pub picture_agrees : Agree ((cache_of build).Describes g.tables) picture_of g.flat
+    -- Memory, with the cache as the thread knows it.
+    abbrev pub picture_bytes : (address : ℕ) → ℕ
+    picture_bytes address =
+        cond (in_cache build.host.image address) ((cache_of build).bytes tables address)
+          (g.flat address)
+
+    pub uncached : (address : ℕ)
+        → in_cache build.host.image address ≡ false
+        → picture_bytes address ≡ g.flat address
+    uncached address outside =
+        ap (λ test. cond test ((cache_of build).bytes tables address) (g.flat address)) outside
+
+    pub picture_in_block : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → picture_bytes address ≡ g.flat address
+    picture_in_block block address has =
+        uncached address (byte_is_mapped core.space block address has).1
+
+    picture_is_private : (region : Region)
+        → g.chart.regions id ≡ some region
+        → (address : ℕ) → in_range region.stack address ≡ true
+        → picture_bytes address ≡ g.flat address
+    picture_is_private region has_region address on_stack = uncached address (
+        is_false _ λ cached.
+          grind_qf only (stack_owner core.space id region address has_region on_stack,
+            core.space.regions.has_image address (grind_qf only cached)))
+
+    pub picture_agrees : Agree ((cache_of build).Describes tables) picture_of picture_bytes
     picture_agrees =
-        agree_each ((cache_of build).Describes g.tables) picture_of g.flat λ block address has.
-          let Means : Byte → Type 0 =
-            λ it. Encodes ((cache_of build).Describes g.tables) picture_of it (g.flat address) in
-          elim (picture_byte block address (sym (shape_has (picture_shape block) address) ∙ has)) [
-            | inl (same, clean) ↦ subst Means (sym same) (
-                encodes_grows {Old = (cache_of build).Describes g.tables} g.memory picture_of
-                  (λ _ it. it) picture_is_real _ _ clean)
-            | inr (blank, _, _) ↦ subst Means (sym blank) tt
-          ]
+        agree_each ((cache_of build).Describes tables) picture_of picture_bytes
+          λ block address placed.
+            let has = sym (shape_has (picture_shape block) address) ∙ placed in
+            let Means : Byte → Type 0 =
+              λ it. Encodes ((cache_of build).Describes tables) picture_of it (g.flat address) in
+            subst
+              (Encodes ((cache_of build).Describes tables) picture_of
+                ((block_at picture_of block).contents address))
+              (sym (picture_in_block block address has))
+              elim (picture_byte block address has) [
+                | inl (same, clean) ↦ subst Means (sym same) (
+                    encodes_grows {Old = (cache_of build).Describes tables} g.memory picture_of
+                      (λ _ it. it) picture_is_real _ _ clean)
+                | inr (blank, _) ↦ subst Means (sym blank) tt
+              ]
 
     picture_length : length picture_of ≡ length g.memory
     unfolding picture_of
@@ -389,77 +498,133 @@ mod _ {processor : Processor} (build : Build processor) where
         go [] = refl
         go (_ ∷ rest) = ap suc (go rest)
 
-    pub becomes_picture : (setting : Setting) → Becomes setting g.memory g.flat picture_of g.flat
-    becomes_picture setting =
-        becomes_each setting
+    pub becomes_picture : (region : Region)
+        → g.chart.regions id ≡ some region
+        → Becomes (setting_of build region) g.memory g.flat picture_of picture_bytes
+    becomes_picture region has_region =
+        becomes_each (setting_of build region)
           (λ block _. ((picture_shape block).kind, (picture_shape block).addresses))
-          (picture_view setting) λ _ _. refl
+          (picture_view (setting_of build region))
+          λ address private.
+            picture_is_private region has_region address
+              (both_true (in_range region.stack address) _ private).0
 
-    pub picture_becomes : (setting : Setting) → Becomes setting picture_of g.flat g.memory g.flat
-    picture_becomes setting =
-        becomes_each setting
+    pub picture_becomes : (region : Region)
+        → g.chart.regions id ≡ some region
+        → Becomes (setting_of build region) picture_of picture_bytes g.memory g.flat
+    picture_becomes region has_region =
+        becomes_each (setting_of build region)
           (λ block _. (sym (picture_shape block).kind, sym (picture_shape block).addresses))
-          (λ block. sym (picture_view setting block)) λ _ _. refl
+          (λ block. sym (picture_view (setting_of build region) block))
+          λ address private. sym (
+            picture_is_private region has_region address
+              (both_true (in_range region.stack address) _ private).0)
 
-    pub picture_is_present : (id : ThreadId) (region : Region) (spare : Option Reserve)
+    pub picture_is_formed : (region : Region)
+        → g.chart.regions id ≡ some region
+        → IsWellFormed (setting_of build region) picture_of picture_bytes
+    picture_is_formed region has_region =
+        space_is_well_formed picture_space id region has_region picture_bytes
+          (λ address.
+            by_test (in_cache build.host.image address)
+              (λ cached. grind_qf only (cached, knows.are_bytes address cached))
+              λ outside. omega (uncached address outside, core.has_bytes address))
+          λ address n found.
+            uncached address (
+              is_false _ λ cached.
+                grind_qf only (found, (core.space.laid_out.cache_is_loaded address cached).1))
+            ∙ core.has_image address n found
+
+    unmissed : (block : BlockId) (address : ℕ)
+        → Missed block address
+        → Misses g.history id block address
+          × ((block_at g.memory block).writable ≡ true)
+          × (touches [] block address ≡ false)
+    unmissed _ _ missed = (missed.0, missed.1, refl)
+
+    pub picture_is_present : (region : Region) (spare : Option Reserve)
         → Settled build g id region spare
-        → g.held id ≡ []
+        → g.seen id ≡ tables
         → Present build g id (record {
           region = region;
           spare = spare;
           memory = picture_of;
           touched = [];
-          bytes = g.flat;
-          tables = g.tables;
+          bytes = picture_bytes;
+          tables = tables;
         })
-    picture_is_present id region _ settled holds_nothing = record {
+    picture_is_present region _ settled has_seen = record {
       settled = settled;
       has_held = holds_nothing;
-      well_formed =
-          space_is_well_formed picture_space id region settled.has_region g.flat core.has_bytes
-            core.has_image;
-      holds_tables = core.has_cache;
-      others_update = no_updates;
-      becomes = picture_becomes _;
+      has_seen = has_seen;
+      well_formed = picture_is_formed region settled.has_region;
+      holds_tables = λ address cached.
+          ap (λ test. cond test ((cache_of build).bytes tables address) (g.flat address)) cached;
+      others_update = knows.grows;
+      becomes = picture_becomes region settled.has_region;
       shorter = omega picture_length;
       flags = λ block _. (sym (picture_shape block).writable,
           λ live. (picture_shape block).live ∙ live,
           λ address it. (λ i. in_holes ((picture_shape block).holes i) address) ∙ it);
       statics = λ block item. ap (holds_static item) (picture_at block);
       contents = λ block address has _. elim (picture_byte block address has) [
-        | inl (same, _) ↦ inr (same, refl)
-        | inr (_, other, wrote) ↦
-            let differs : ¬ (id ≡ other) = λ same. false≢true (
-              ap (λ list. writes_to list block address) (sym holds_nothing ∙ ap g.held same)
-              ∙ wrote) in
-            inl ((held_write_is_taken build g other block address core.landing wrote id differs).0,
-              core.held_writable other block address wrote, refl)
+        | inl (same, _) ↦ inr (same, picture_in_block block address has)
+        | inr (_, missed) ↦ inl (unmissed block address missed)
       ];
       claimed = λ _ _ _ never. absurd (false≢true never);
       touched_visible = λ _ _ never. absurd (false≢true never);
     }
 
-  pub acquire :
-      (whole : Whole processor) (ghost : Ghost) (id : ThreadId) (own : Local processor)
+  mod _ {g : Global processor} {locals : ThreadId → Option (Local processor)} {id : ThreadId}
+      {region : Region} {spare : Option Reserve} (away : Away g locals id region spare)
+      {tables : processor.Tables} (has_seen : g.seen id ≡ tables) where
+    pub knows_own : Knows build g id tables
+    knows_own = subst (Knows build g id) has_seen (
+        away.core.knows id (away.core.space.regions.has_region id region away.settled.has_region).1)
+
+    abbrev pub own_picture : Memory
+    own_picture = picture_of g away.core id tables knows_own away.holds_nothing
+
+    abbrev pub own_bytes : (address : ℕ) → ℕ
+    own_bytes = picture_bytes g away.core id tables knows_own away.holds_nothing
+
+    pub own_is_present : Present build g id (record {
+      region = region;
+      spare = spare;
+      memory = own_picture;
+      touched = [];
+      bytes = own_bytes;
+      tables = tables;
+    })
+    own_is_present =
+        picture_is_present g away.core id tables knows_own away.holds_nothing region spare
+          away.settled has_seen
+
+  -- The thread keeps the tables that it knew. It learns newer ones only from instructions that
+  -- synchronize, and those change `seen`.
+  abbrev pub acquire :
+      (whole : Whole processor) (ghost : Ghost processor) (id : ThreadId) (own : Local processor)
       (Also : Memory → Type 0)
+      → ghost.seen id ≡ own.tables
       → Away (global_of whole ghost) whole.locals id own.region own.spare
       → Becomes (setting_of build own.region) own.memory own.bytes whole.world.memory ghost.flat
       → ((memory : Memory) → KeepsReal whole.world.memory memory → Also memory)
       → OnceRenewed build (Shared build) whole id own Also
-  acquire whole ghost id own _ away becomes also =
+  acquire whole ghost id own _ has_seen away becomes also =
       let g = global_of whole ghost in
+      let knows = knows_own away has_seen in
       (record {
-        memory = picture_of g away.core;
-        bytes = ghost.flat;
+        memory = own_picture away has_seen;
+        bytes = own_bytes away has_seen;
         may_become =
             becomes_then _ becomes
               (owns_own_stack away.core.space id own.region away.settled.has_region)
-              (becomes_picture g away.core _);
-        agree = picture_agrees g away.core;
+              (becomes_picture g away.core id own.tables knows away.holds_nothing own.region
+                away.settled.has_region);
+        agree = picture_agrees g away.core id own.tables knows away.holds_nothing;
       },
-        shared_with build whole ghost id _ away.core away.others
-          (picture_is_present g away.core id own.region own.spare away.settled away.holds_nothing),
-        also _ (picture_is_real g away.core))
+        shared_with build whole ghost id _ away.core away.others (own_is_present away has_seen),
+        also _ (picture_is_real g away.core id own.tables knows away.holds_nothing))
 
   -- ## A thread may keep its write of a new mapping to itself
 
@@ -474,19 +639,25 @@ mod _ {processor : Processor} (build : Build processor) where
     pub is_low : 0 < part.start × part.start < 2 ^ 63
     pub is_aligned : part.start % 4096 ≡ 0
     pub holds : g.held id ≡ [ whole_write block part ]
+    pub is_seen :
+        (address : ℕ) → in_range part address ≡ true → ¬ (Misses g.history id block address)
 
   mod _ {g : Global processor} {locals : ThreadId → Option (Local processor)} {id : ThreadId}
       {region : Region} {spare : Option Reserve} {block : BlockId} {part : Range}
       (made : HasMade g locals id region spare block part)
-      (away : Away (released g id) locals id region spare) where
+      (away : Away (released g id) locals id region spare) {tables : processor.Tables}
+      (has_seen : g.seen id ≡ tables) where
+    abbrev knows : Knows build (released g id) id tables
+    knows = knows_own away has_seen
+
     abbrev holder : Local processor
     holder = record {
       region = region;
       spare = spare;
-      memory = picture_of (released g id) away.core;
+      memory = own_picture away has_seen;
       touched = [ whole_write block part ];
-      bytes = g.flat;
-      tables = g.tables;
+      bytes = own_bytes away has_seen;
+      tables = tables;
     }
 
     made_is_real : is_real (block_at g.memory block) ≡ true
@@ -502,12 +673,11 @@ mod _ {processor : Processor} (build : Build processor) where
 
     holder_is_present : Present build g id holder
     holder_is_present =
-        let idle =
-          picture_is_present (released g id) away.core id region spare away.settled
-            away.holds_nothing in
+        let idle = own_is_present away has_seen in
         record {
           settled = made.settled;
           has_held = made.holds;
+          has_seen = has_seen;
           well_formed = idle.well_formed;
           holds_tables = idle.holds_tables;
           others_update = idle.others_update;
@@ -516,30 +686,34 @@ mod _ {processor : Processor} (build : Build processor) where
           flags = idle.flags;
           statics = idle.statics;
           contents = λ it address has _.
-              elim (picture_byte (released g id) away.core it address has) [
-                | inl (same, _) ↦ inr (same, refl)
-                | inr (_, other, wrote) ↦ elim (assigned_cases g.held id [] other) [
-                  | inl (_, empty) ↦ absurd (false≢true
-                        (sym (ap (λ list. writes_to list it address) empty) ∙ wrote))
-                  | inr (differs, same) ↦
-                      let theirs = sym (ap (λ list. writes_to list it address) same) ∙ wrote in
-                      let taken =
-                        held_write_is_taken build g other it address made.core.landing theirs id
-                          λ is_other. differs (sym is_other) in
-                      inl (taken.0, made.core.held_writable other it address theirs,
-                        sym (ap (λ list. touches list it address) made.holds) ∙ taken.1)
-                ]
-              ];
+              elim (picture_byte (released g id) away.core id tables knows away.holds_nothing it
+                address has) [
+                  | inl (same, _) ↦ inr (same,
+                      picture_in_block (released g id) away.core id tables knows away.holds_nothing
+                        it address has)
+                  | inr (_, missed) ↦ inl (missed.0, missed.1,
+                      by_test (touches [ whole_write block part ] it address)
+                        (λ touched.
+                          let same : it ≡ block = grind_qf only touched in
+                          absurd (
+                            made.is_seen address (grind_qf only touched)
+                              (subst (λ other. Misses g.history id other address) same missed.0)))
+                        λ untouched. untouched)
+                ];
           claimed = λ it address has touched.
               let really =
-                sym (shape_has (picture_shape (released g id) away.core it) address) ∙ has in
+                sym (
+                  shape_has
+                    (picture_shape (released g id) away.core id tables knows away.holds_nothing it)
+                    address)
+                ∙ has in
               let inside : in_range part address ≡ true = grind_qf only touched in
               let same = only_made it address really inside in
               (really, grind_qf only (same, inside), λ _. grind_qf only (same, inside));
           touched_visible = λ it address touched.
               let same : it ≡ block = grind_qf only touched in
               let real =
-                picture_is_real (released g id) away.core it
+                picture_is_real (released g id) away.core id tables knows away.holds_nothing it
                   (ap (λ other. is_real (block_at g.memory other)) same ∙ made_is_real) in
               rw real;
         }
@@ -547,7 +721,8 @@ mod _ {processor : Processor} (build : Build processor) where
     holder_holds : HoldsMapping holder block part
     holder_holds =
         let it = block_at holder.memory block in
-        let shape = picture_shape (released g id) away.core block in
+        let shape =
+          picture_shape (released g id) away.core id tables knows away.holds_nothing block in
         let live : it.live ≡ true = shape.live ∙ λ i. (made.is_new i).live in
         let is_whole : it ≡ record (new_block pages part it.contents) { exposed = it.exposed } =
           λ i. record {
@@ -572,27 +747,21 @@ mod _ {processor : Processor} (build : Build processor) where
         }
 
   pub acquire_holding :
-      (whole : Whole processor) (ghost : Ghost) (id : ThreadId) (own : Local processor)
+      (whole : Whole processor) (ghost : Ghost processor) (id : ThreadId) (own : Local processor)
       (block : BlockId) (part : Range)
+      → ghost.seen id ≡ own.tables
       → HasMade (global_of whole ghost) whole.locals id own.region own.spare block part
       → Away (released (global_of whole ghost) id) whole.locals id own.region own.spare
       → Becomes (setting_of build own.region) own.memory own.bytes whole.world.memory ghost.flat
       → OnceMapped build (Shared build) whole id own block part
-  acquire_holding whole ghost id own block part made away becomes =
+  acquire_holding whole ghost id own block part has_seen made away becomes =
       let g = released (global_of whole ghost) id in
-      (record {
-        memory = picture_of g away.core;
-        bytes = ghost.flat;
-        may_become =
-            becomes_then _ becomes
-              (owns_own_stack away.core.space id own.region away.settled.has_region)
-              (becomes_picture g away.core _);
-        agree = picture_agrees g away.core;
-      },
-        shared_with build whole (ghost_of g) id _ away.core away.others
-          (picture_is_present g away.core id own.region own.spare away.settled away.holds_nothing),
-        real_at (picture_of g away.core) block
-          ∙ picture_is_real g away.core block (made_is_real made away),
+      let once = acquire whole (ghost_of g) id own (λ _. Unit) has_seen away becomes λ _ _. tt in
+      (once.0, once.1,
+        real_at (own_picture away has_seen) block
+          ∙ picture_is_real g away.core id own.tables (knows_own away has_seen) away.holds_nothing
+              block (made_is_real made away has_seen),
         [ whole_write block part ],
-        (shared_with build whole ghost id _ made.core made.others (holder_is_present made away),
-        holder_holds made away))
+        (shared_with build whole ghost id _ made.core made.others
+          (holder_is_present made away has_seen),
+        holder_holds made away has_seen))
