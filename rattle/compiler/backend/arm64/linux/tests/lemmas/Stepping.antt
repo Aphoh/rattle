@@ -1,0 +1,401 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps of the detailed machine for the process of `Hello.antt`, with one thread: an instruction that
+-- changes registers only, a `svc`, and a step in the kernel, which the model's interpreter computes.
+
+use AArch64.Memory.{vmMetaUnit}
+use AArch64.Syntax.{Instr}
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.a64_chip.specs.Lemmas.Line use Gives, HasInstr
+from Rattle.a64_chip.specs.Lemmas.Steps use Model, fetches, same_bytes
+from Rattle.a64_chip.specs.Processor use
+    HasImage, Registers, Step as ChipStep, access_of, fetched, grants_write, has_bytes,
+    is_request_at, lift, lower, svc_0
+use Rattle.a64_linux.specs.Machine
+from Rattle.a64_linux.specs.Machine use
+    IsAlone, Performs, Reaches, RealMachine, RealThread, User, UserStep, by_both, by_machine,
+    calling_with, returned, running, stopped, stopped_at, users_after
+from Rattle.a64_linux_tests.specs.Lemmas.Hello use config, image
+from Rattle.a64_linux_tests.specs.Lemmas.Starts use start
+from Rattle.linux.specs.Executable use
+    Subscription, hear, is_at_most_sigpipe, linux_with, may_dump, outside
+from Rattle.linux.specs.Observe use LinuxEvent
+from RattleBehavior.Behavior use HangingCalls
+from RattleFunction.Processor use Cpu, Rights, atomic, compares, plain, reads, updates, writes
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use
+    Log, Permits, Replays, assigned, lets_write, loads, no_patch, replayed
+from RattleThreads.Machine use code_bytes
+from RattleX86Words.Proofs.Lists use not-mem-nil
+from X86.Base.Address use Bytes-loc, Contents-holds
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+use X86.Base.Lts
+from X86.Init use ◌#◌
+from X86.Isa use x86Isa
+from X86.Machine.Memory use Memory
+from X86.Proofs.Basics use by_cases
+from X86.State.Regs use UserRegs
+from X86User.Abi.Errno use ENOMEM
+from X86User.Abi.Sysno use Sysno
+use X86User.Exec.Interp
+from X86User.Linux.Interface use
+    AllocVerdict, Chance, KernelChoice, KernelChoice-Ans, Request, Request-Reply, interface
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.Monad use M
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use AddressSpace
+from X86User.Machine.Interface use OrError, notice, reply, request
+from X86User.Machine.Kernel use Kernel, KernelEntry
+from X86User.Machine.Step use Activity
+from X86User.Machine.UserMachine use
+    Pins, Pins-empty, Thread, Threads-get, Threads-set, seenBy, setThread
+use X86User.Machine.World
+from X86User.Proofs.Interp use work_sound
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The world and the kernel's choices
+
+-- The world hears these, and `write` gets the answer 3.
+abbrev is_heard : Subscription → LinuxEvent → Bool
+is_heard _ (notice _ _) = true
+is_heard _ (request _ _) = true
+is_heard _ (reply _ (Request.syscall _ _ _) answer) = is_at_most_sigpipe answer.signal
+is_heard it (reply _ Request.threadId (OrError.ok _)) = not (may_dump it)
+is_heard _ (reply _ Request.threadId _) = true
+is_heard _ _ = false
+
+hears : (may_hang : HangingCalls) {before : Subscription} (event : LinuxEvent)
+    → is_heard before event ≡ true
+    → World.Step (outside may_hang) before (none, some event) (hear before event)
+hears _ (notice _ _) _ = World.Step.notice
+hears _ (request _ _) _ = World.Step.request
+hears _ (reply _ (Request.syscall _ _ _) _) may_reply = World.Step.reply (may_reply, refl, tt)
+hears _ (reply _ Request.threadId (OrError.ok _)) may =
+    World.Step.reply (tt, refl, grind_qf only may)
+hears _ (reply _ Request.threadId _) _ = World.Step.reply (tt, refl, tt)
+hears _ _ never = absurd (false≢true never)
+
+abbrev answers : (asked : Request) → Option (Request-Reply asked)
+answers (Request.syscall Sysno.write _ _) =
+    some (record { result = 3 # 64; outputs = []; signal = none })
+answers _ = none
+
+abbrev first_answer : (it : KernelChoice) → Option (KernelChoice-Ans it)
+first_answer (KernelChoice.chance Chance.endHeard) = some true
+first_answer (KernelChoice.chance _) = some false
+first_answer KernelChoice.retries = some 0
+first_answer (KernelChoice.upTo _) = some 0
+first_answer KernelChoice.uid = some (0 # 32)
+first_answer (KernelChoice.faultCode _) = some (0 # 64)
+first_answer (KernelChoice.bits width) = some (Bits.ofNat width 0)
+first_answer (KernelChoice.verdict _ _ _) = some (AllocVerdict.refuse ENOMEM)
+first_answer _ = none
+
+abbrev oracle : Interp.KernelOracle interface
+oracle = record { choice = first_answer; number = 0; reply = answers; pieces = none; junk = [] }
+
+set_get : (threads : List RealThread) (thread : RealThread)
+    → Threads-get (Threads-set threads 0 thread) 0 ≡ thread
+unfolding Threads-get Threads-set
+set_get [] _ = refl
+set_get (_ ∷ _) _ = refl
+
+pub thread_is : (machine : RealMachine) (thread : RealThread)
+    → Threads-get (setThread machine 0 thread).threads 0 ≡ thread
+unfolding setThread
+thread_is machine thread = set_get machine.threads thread
+
+mod _ (allocator : Allocator) (may_hang : HangingCalls) where
+  abbrev pub linux : Kernel interface State
+  linux = linux_with allocator
+
+  abbrev pub Reached : Machine.Process → Type 0
+  Reached = Reaches config linux image may_hang start
+
+  abbrev pub seen_of : Machine.Process → RealMachine
+  seen_of now = seenBy linux now.seen.machine 0
+
+  -- ## A step in the kernel
+
+  abbrev with_result : Machine.Process → Option (Option LinuxEvent × RealMachine) → Machine.Process
+  with_result now (some (none, after)) = record {
+    seen = record now.seen { machine = after };
+    users = users_after now.seen.machine after 0 now.users;
+    older = Machine.none_older;
+  }
+  with_result now (some (some event, after)) =
+      cond (is_heard now.seen.world event)
+        (record {
+          seen = record {
+            machine = after;
+            world = hear now.seen.world event;
+            trace = now.seen.trace ++ [ event ];
+          };
+          users = users_after now.seen.machine after 0 now.users;
+          older = Machine.none_older;
+        })
+        now
+  with_result now none = now
+
+  abbrev at_thread : Machine.Process → RealThread → Machine.Process
+  at_thread now (Thread.inKernel pins rest) =
+      with_result now (Interp.kernelStep config linux (seen_of now) 0 pins oracle rest)
+  at_thread now _ = now
+
+  unfoldable pub drive : Machine.Process → Machine.Process
+  drive now = at_thread now (Threads-get now.seen.machine.threads 0)
+
+  abbrev pub drives : Machine.Process → ℕ → Machine.Process
+  drives now zero = now
+  drives now (suc n) = drive (drives now n)
+
+  works : (now : Machine.Process) (pins : Pins) (rest : M UserRegs)
+      → Reached now
+      → Threads-get now.seen.machine.threads 0 ≡ Thread.inKernel pins rest
+      → (result : Option (Option LinuxEvent × RealMachine))
+      → Interp.kernelStep config linux (seen_of now) 0 pins oracle rest ≡ result
+      → Reached (with_result now result)
+  works now pins rest reached is_here (some (none, after)) found = Lts.Reachable.step reached (
+      by_machine (
+        Machine.Step.kernel is_here (
+          (work_sound x86Isa config linux (seen_of now) 0 pins oracle rest).holds (none, after)
+            found)))
+  works now pins rest reached is_here (some (some event, after)) found =
+      by_cases (is_heard now.seen.world event)
+        (λ heard. rw heard (
+          Lts.Reachable.step reached (
+            by_both
+              (Machine.Step.kernel is_here (
+                (work_sound x86Isa config linux (seen_of now) 0 pins oracle rest).holds
+                  (some event, after) found))
+              (hears may_hang event heard))))
+        λ unheard. rw unheard reached
+  works _ _ _ reached _ none _ = reached
+
+  works_at : (now : Machine.Process) (thread : RealThread)
+      → Reached now
+      → Threads-get now.seen.machine.threads 0 ≡ thread
+      → Reached (at_thread now thread)
+  works_at now (Thread.inKernel pins rest) reached is_here =
+      works now pins rest reached is_here _ refl
+  works_at _ (Thread.ready _) reached _ = reached
+  works_at _ (Thread.running _ _ _) reached _ = reached
+  works_at _ Thread.absent reached _ = reached
+
+  pub drives_reached : (now : Machine.Process) → Reached now → (n : ℕ) → Reached (drives now n)
+  unfolding drive
+  drives_reached _ reached zero = reached
+  drives_reached now reached (suc n) = works_at (drives now n) _ (drives_reached now reached n) refl
+
+  -- ## User mode
+
+  pub record IsAt (now : Machine.Process) (context : UserRegs) (own : Registers) : Type 0 where
+    pub reached : Reached now
+    pub is_here : Threads-get now.seen.machine.threads 0 ≡ Thread.ready context
+    pub waits :
+        (waiting : Registers) × (now.users 0 ≡ stopped waiting) × (returned waiting context ≡ own)
+
+  loads_nothing : (space : AddressSpace) (memory : Memory ℕ)
+      → Performs config space memory 0 (loads no_patch) memory
+  unfolding Bytes-loc Contents-holds
+  loads_nothing _ _ =
+      Performs.by_load []
+        (record {
+          has_all = λ _ listed. absurd (not-mem-nil listed);
+          has_only = λ _ _ never. absurd (none-ne-some _ never);
+        })
+        refl
+
+  -- What a step that leaves memory as it was does to what a thread may still find.
+  abbrev still : Memory ℕ → Machine.Older → Machine.Older
+  still memory older = Machine.with_replaced memory memory 0 (older 0) older
+
+  abbrev pub after_instruction :
+      Machine.Process → UserRegs → (own next : Registers) → Machine.Process
+  after_instruction now context own next = record {
+    seen = record now.seen {
+      machine =
+          setThread (setThread now.seen.machine 0 (Thread.ready context)) 0
+            (Thread.ready (stopped_at next context));
+    };
+    users = assigned (assigned now.users 0 (running own [])) 0 (stopped next);
+    older = still now.seen.machine.mem (still now.seen.machine.mem now.older);
+  }
+
+  mod _ {now : Machine.Process} {older : Machine.Older} {start_of : Registers} {log : Log}
+      {rights : Rights} {bytes : ℕ → ℕ}
+      (alone : IsAlone config linux image (seen_of now) older 0 start_of log rights bytes) where
+    abbrev cpu : Cpu Registers
+    cpu = record { registers = start_of; bytes = bytes }
+
+    has_image : HasImage image rights cpu
+    has_image address n is_byte in_code =
+        let found : code_bytes image address ≡ some n = rw in_code is_byte in
+        (alone.has_image address n found,
+          sym (same rights) ∙ alone.keeps_code address (ap is_some found))
+      where
+        same : (it : Rights) → lets_write it address ≡ grants_write it address
+        same (plain _ _) = refl
+        same (atomic (reads _)) = refl
+        same (atomic (writes _)) = refl
+        same (atomic (updates _)) = refl
+        same (atomic (compares _ _)) = refl
+
+  -- An instruction that changes registers only does, whatever else is so.
+  pub computes : (now : Machine.Process) (context : UserRegs) (own next : Registers)
+      → IsAt now context own
+      → (i : Instr) (pc : ℕ) → toNat own.pc ≡ pc
+      → pc % 4 ≡ 0
+      → pc + 4 < 2 ^ 47
+      → is_request_at image pc ≡ false
+      → HasInstr image pc i
+      → Gives i own next
+      → ((s : Model) → access_of i s ≡ none)
+      → IsAt (after_instruction now context own next) (stopped_at next context) next
+  unfolding lift setThread Threads-set seenBy
+  computes now context own next at i pc is_at aligned low no_request has gives plainly = record {
+    reached = second;
+    is_here = thread_is (setThread now.seen.machine 0 (Thread.ready context)) _;
+    waits = (next, refl, goes_on);
+  }
+    where
+      began : Machine.Process
+      began = record {
+        seen = record now.seen { machine = setThread now.seen.machine 0 (Thread.ready context) };
+        users = assigned now.users 0 (running own []);
+        older = still now.seen.machine.mem now.older;
+      }
+
+      first : Reached began
+      first =
+          let (waiting, is_waiting, goes) = at.waits in
+          let step : UserStep config linux image (seen_of now) now.older 0 context (stopped waiting)
+              (Activity.progress 0) (running (returned waiting context) []) (Thread.ready context)
+              (seen_of now).mem false =
+            UserStep.begins (rw (goes, is_at) no_request) in
+          Lts.Reachable.step at.reached (
+            by_machine (
+              Machine.Step.user at.is_here (
+                subst
+                  (λ (user : User).
+                    UserStep config linux image (seen_of now) now.older 0 context user
+                      (Activity.progress 0) (running own []) (Thread.ready context)
+                      (seen_of now).mem false)
+                  (sym is_waiting)
+                  (subst
+                    (λ r.
+                      UserStep config linux image (seen_of now) now.older 0 context
+                        (stopped waiting) (Activity.progress 0) (running r [])
+                        (Thread.ready context) (seen_of now).mem false)
+                    goes step))))
+
+      is_the :
+          (rights : Rights) (bytes : ℕ → ℕ)
+          (has : HasImage image rights (record { registers = own; bytes = bytes }))
+          → fetched image rights (record { registers = own; bytes = bytes }) ≡ some i
+      is_the rights bytes has_it =
+          fetches image rights _ is_at (omega only low) has.has_word has_it aligned has.is_small
+            has.decodes
+
+      retired : (rights : Rights) (bytes : ℕ → ℕ)
+          → IsAlone config linux image (seen_of began) began.older 0 own [] rights bytes
+          → Permits rights (loads no_patch)
+            × (Replays [ loads no_patch ] bytes
+                → ChipStep image rights
+                    (record { registers = own; bytes = bytes })
+                    (record { registers = next; bytes = replayed [ loads no_patch ] bytes }))
+      retired (plain readable writable) bytes alone = ((λ _ never. absurd (false≢true never),
+            λ _ never. absurd (false≢true never)),
+          λ _.
+            let has_it = has_image {now = began} {older = began.older} alone in
+            (has_it, i, is_the _ bytes has_it, gives.0, [],
+              ap (λ (s : Model). s.status)
+                (gives.1
+                  (lift image (plain readable writable) (record { registers = own; bytes = bytes })
+                    [])
+                  refl),
+              sym (
+                ap
+                  (lower image (plain readable writable)
+                    (record { registers = own; bytes = bytes }))
+                  (gives.1
+                    (lift image (plain readable writable)
+                      (record { registers = own; bytes = bytes }) [])
+                    refl)
+                ∙ same_bytes image (plain readable writable)
+                    (record { registers = own; bytes = bytes }) next [] alone.has_bytes)))
+      retired (atomic access) bytes alone =
+          let has_it = has_image {now = began} {older = began.older} alone in
+          let (inst, found, _, _, fits) = alone.may_run.1 has_it in
+          let same : inst ≡ i = some-injective inst i (sym found ∙ is_the _ bytes has_it) in
+          absurd (
+            none-ne-some access (
+              sym (plainly
+                (lift image (atomic access) (record { registers = own; bytes = bytes }) []))
+              ∙ rw same at fits))
+
+      second : Reached (after_instruction now context own next)
+      second = Lts.Reachable.step first (
+          by_machine (
+            Machine.Step.user (thread_is now.seen.machine (Thread.ready context))
+              (UserStep.retires (loads no_patch) next (loads_nothing _ _) retired)))
+
+      goes_on : returned next (stopped_at next context) ≡ next
+      goes_on =
+          let differs : eqb (toNat next.pc) (toNat next.pc + 2) ≡ false = grind_qf in
+          rw differs refl
+
+  abbrev pub after_call : Machine.Process → UserRegs → (own : Registers) → Machine.Process
+  after_call now context own = record {
+    seen = record now.seen {
+      machine = setThread now.seen.machine 0 (
+          Thread.inKernel Pins-empty
+            (linux.enter 0 (calling_with own context) KernelEntry.syscall));
+    };
+    users = assigned now.users 0 (stopped own);
+    older = still now.seen.machine.mem now.older;
+  }
+
+  -- `svc #0` enters the kernel.
+  pub enters : (now : Machine.Process) (context : UserRegs) (own : Registers)
+      → IsAt now context own
+      → has_bytes image (toNat own.pc) svc_0 ≡ true
+      → Reached (after_call now context own)
+  unfolding setThread Threads-set seenBy
+  enters now context own at is_svc =
+      let (waiting, is_waiting, goes) = at.waits in
+      let step : UserStep config linux image (seen_of now) now.older 0 context (stopped waiting)
+          (Activity.commit 0) (stopped (returned waiting context))
+          (Thread.inKernel Pins-empty
+            (linux.enter 0 (calling_with (returned waiting context) context) KernelEntry.syscall))
+          (seen_of now).mem false =
+        UserStep.calls (rw goes is_svc) in
+      let same : UserStep config linux image (seen_of now) now.older 0 context (stopped waiting)
+          (Activity.commit 0) (stopped own)
+          (Thread.inKernel Pins-empty
+            (linux.enter 0 (calling_with own context) KernelEntry.syscall))
+          (seen_of now).mem false =
+        subst
+          (λ r.
+            UserStep config linux image (seen_of now) now.older 0 context (stopped waiting)
+              (Activity.commit 0) (stopped r)
+              (Thread.inKernel Pins-empty
+                (linux.enter 0 (calling_with r context) KernelEntry.syscall))
+              (seen_of now).mem false)
+          goes step in
+      Lts.Reachable.step at.reached (
+        by_machine (
+          Machine.Step.user at.is_here (
+            subst
+              (λ (user : User).
+                UserStep config linux image (seen_of now) now.older 0 context user
+                  (Activity.commit 0) (stopped own)
+                  (Thread.inKernel Pins-empty
+                    (linux.enter 0 (calling_with own context) KernelEntry.syscall))
+                  (seen_of now).mem false)
+              (sym is_waiting) same)))

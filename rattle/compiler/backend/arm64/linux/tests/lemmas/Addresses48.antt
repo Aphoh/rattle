@@ -1,0 +1,837 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process with 48-bit addresses meets the start conditions of the theorem for AArch64.
+-- `it_starts_at_48_bits` is what shows that those conditions are not empty. A theorem over conditions
+-- that no process meets says nothing, and no proof of the theorem itself can show this.
+--
+-- The process has the file in memory as it is, with 183 at byte 18. The program is at
+-- 0xaaaac1b00000, the stack ends at 2 ^ 48, and a vDSO lies below the stack. So the stack is in the
+-- last page of user space, as it is in a start without address randomization. Pages have 4 KiB, as
+-- `IsStartImage` says. A kernel with pages of another size is outside the theorem.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.a64_chip.specs.Processor use Registers, brk_0
+from Rattle.a64_linux.specs.Executable use IsForA64, as_x86
+from Rattle.a64_linux.specs.Platform use a64_platform_at
+from Rattle.a64_linux_tests.specs.Lemmas.Hello use launch, little_endian, plain_host
+from Rattle.a64_linux_tests.specs.Lemmas.Starts use it_starts
+from Rattle.link.specs.Loading use IsStartImage
+from Rattle.link.specs.Placement use user_end
+from Rattle.linux.specs.Executable use IsUnfilteredFor
+use Rattle.runtime_theory.specs.Lemmas.Executable as Started
+from RattleBehavior.Behavior use Source
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+from X86.Base.Bits use ofNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+use X86.Base.Table
+from X86.Init use List, eqBits, none, some, if◌then◌else◌, ◌#◌, ◌++◌, ◌∈◌, ◌≢◌
+use X86.Machine.Memory
+from X86.Proofs.Basics use by_cases
+from X86.State.Regs use UserRegs, eqGpr
+use X86.State.Regs.Gpr.{rsp}
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Std.Option use isSome
+from X86User.Abi.Elf use
+    Elf, File, File-get, File-ofList, Kind, Segment, Segment-byte, Segment-contains,
+    Segment-pageEnd, Segment-pageStart, parse
+from X86User.Abi.ElfNumbers use
+    AT_EXECFN, AT_NULL, AT_PAGESZ, AT_PLATFORM, AT_RANDOM, AT_SYSINFO_EHDR
+from X86User.Linux.Execve.Loaded use
+    EntryRegs, Launch-aboveRsp, Launch-loose, Launch-mappedPages, Launch-stackPages, ProcessImage,
+    ProcessImage-HasVdso, ProcessImage-MappedAs, ProcessImage-byteAt, ProcessImage-imagePages,
+    ProcessImage-machine, ProcessImage-rsp, ProcessImage-state, Vdso-entriesAt, WellFormed, loadable
+use X86User.Linux.Execve.Stack
+from X86User.Linux.Host use Host, Vdso-valid, boot
+from X86User.Linux.Interface use Auxv
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.PageRange use pagesFor
+use X86User.Linux.Settings
+from X86User.Linux.State use PageMap-space, UserPage, UserPage-promised, Vdso, Vdso-image, normal
+from X86User.Machine.AddressSpace use Mapping-allows, lookup
+from X86User.Machine.Entry use nullDataSegments
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Load use State-pageIn_lone
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb,
+    ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none-ne-some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The file
+
+-- One `brk #0`, as a linker makes it: it may lie at any address, and it says that the stack is not
+-- executable.
+abbrev pub pie_contents : List ℕ
+pie_contents =
+    [ 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1 ]
+    ++ little_endian 9 0
+    ++ [ 3, 0, 183, 0, 1, 0, 0, 0 ]
+    ++ little_endian 8 0xb0
+    ++ little_endian 8 64
+    ++ little_endian 12 0
+    ++ [ 64, 0, 56, 0, 2, 0 ]
+    ++ little_endian 6 0
+    ++ [ 1, 0, 0, 0, 5, 0, 0, 0 ]  -- a segment to load, to read and execute
+    ++ little_endian 8 0
+    ++ little_endian 8 0
+    ++ little_endian 8 0
+    ++ little_endian 8 180
+    ++ little_endian 8 180
+    ++ little_endian 8 4096
+    ++ [ 0x51, 0xe5, 0x74, 0x64, 6, 0, 0, 0 ]  -- the stack, to read and write
+    ++ little_endian 48 0
+    ++ brk_0
+
+abbrev pub pie : File
+pie = File-ofList (map (ofNat 8) pie_contents)
+
+pub pie_is_for_a64 : IsForA64 pie
+unfolding x86_user-specs-Proofs-Unfold-all
+pie_is_for_a64 = (refl, refl)
+
+abbrev pub load_segment : Segment
+load_segment = record {
+  addr = 0;
+  memSize = 180;
+  offset = 0;
+  fileSize = 180;
+  readable = true;
+  writable = false;
+  executable = true;
+}
+
+abbrev pub pie_elf : Elf
+pie_elf = record {
+  kind = Kind.dyn;
+  entry = 0xb0;
+  segments = [ load_segment ];
+  emptySegments = [];
+  alignments = [ 4096 ];
+  phdr = 64;
+  phnum = 2;
+  executableStack = false;
+  interpreter = none;
+}
+
+-- The proof reads the file with 62 at byte 18.
+pub parses : parse (as_x86 pie) ≡ some pie_elf
+unfolding x86_user-specs-Proofs-Unfold-all
+parses = refl
+
+-- ## The addresses
+
+abbrev base : ℕ
+base = 0xaaaac1b00000
+
+abbrev top : ℕ
+top = 2 ^ 48
+
+-- The stack has 33 pages, as many as `execve` is sure to map.
+abbrev stack_low : ℕ
+stack_low = 0xfffffffdf
+
+abbrev top_page : ℕ
+top_page = 2 ^ 36
+
+abbrev pointer : ℕ
+pointer = 0xfffffffffe00
+
+abbrev random_at : ℕ
+random_at = 0xffffffffffc0
+
+abbrev strings_at : ℕ
+strings_at = 0xfffffffffff0
+
+abbrev code_page : ℕ
+code_page = 0xaaaac1b00
+
+abbrev vdso_page : ℕ
+vdso_page = 0xffffff000
+
+-- ## The stack
+
+abbrev auxv : Auxv
+auxv = [
+  (AT_PAGESZ, ofNat 64 4096),
+  (AT_PLATFORM, ofNat 64 (random_at + 16)),
+  (AT_RANDOM, ofNat 64 random_at),
+  (AT_EXECFN, ofNat 64 (strings_at + 1)),
+  (AT_SYSINFO_EHDR, ofNat 64 (vdso_page * 4096)),
+]
+
+-- "aarch64"
+abbrev aarch64 : List Byte
+aarch64 = [ 0x61 # 8, 0x61 # 8, 0x72 # 8, 0x63 # 8, 0x68 # 8, 0x36 # 8, 0x34 # 8 ]
+
+abbrev layout : Stack.Layout
+layout = record { random = ofNat 128 0x5eed; randomAddr = random_at; stringsAddr = strings_at }
+
+abbrev block : List Byte
+block = Stack.argBlock strings_at launch.args launch.env auxv
+
+abbrev extras : List Byte
+extras = Bits.toBytes layout.random ++ Stack.cStrings [ aarch64 ]
+
+abbrev byte_or : List Byte → ℕ → Byte
+byte_or [] _ = 0 # 8
+byte_or (first ∷ _) zero = first
+byte_or (_ ∷ rest) (suc i) = byte_or rest i
+
+-- The two strings of this launch are empty, so they are zeros, as is all that is left.
+abbrev stack_byte : ℕ → Byte
+stack_byte a =
+    cond (leb pointer a)
+      (cond (ltb a (pointer + 128)) (byte_or block (a - pointer)) (
+        cond (leb random_at a)
+          (cond (ltb a (random_at + 24)) (byte_or extras (a - random_at)) (0 # 8)) (0 # 8)))
+      (0 # 8)
+
+-- ## Memory
+
+-- Frame 0 holds the file, 1 to 33 the stack, 34 the vDSO, and 35 to 38 the data of the vDSO.
+abbrev page : (frame : ℕ) (readable writable executable : Bool) → UserPage
+page frame readable writable executable = record {
+  frame = frame;
+  readable = readable;
+  writable = writable;
+  executable = executable;
+  state = normal;
+}
+
+abbrev pages_at : ℕ → Option UserPage
+pages_at p = cond (eqb p code_page) (some (page 0 true false true)) (
+    cond (leb stack_low p)
+      (cond (ltb p top_page) (some (page (1 + (p - stack_low)) true true false)) none)
+      (cond (eqb p vdso_page) (some (page 34 true false false)) (
+        cond (leb (vdso_page - 4) p)
+          (cond (ltb p vdso_page) (some (page (35 + (p - (vdso_page - 4))) false false false)) none)
+          none)))
+
+abbrev contents_at : ℕ → Byte
+contents_at a =
+    cond (eqb (a / 4096) 0) (File-get pie a)
+      (cond (ltb (a / 4096) 34) (stack_byte ((stack_low + a / 4096 - 1) * 4096 + a % 4096)) (0 # 8))
+
+abbrev vdso : Vdso
+vdso = record { size = ofNat 30 4096; byte = λ _. 0 # 8; entries = []; aboveStack = false }
+
+abbrev pub host_with_vdso : Host
+host_with_vdso = record plain_host { vdsoFile = some vdso }
+
+abbrev registers_of_x86 : UserRegs
+registers_of_x86 = record it_starts.process.regs {
+  rip = ofNat 64 (base + 0xb0);
+  gpr = Table.set it_starts.process.regs.gpr rsp (ofNat 64 pointer);
+}
+
+abbrev pub process_at_48_bits : ProcessImage
+process_at_48_bits = record {
+  program = record { file = as_x86 pie; elf = pie_elf; base = base };
+  interpreter = none;
+  pages = Table.ofFn pages_at;
+  frames = 39;
+  contents = Table.ofFn contents_at;
+  regs = registers_of_x86;
+  auxv = auxv;
+  stackTop = top;
+  stackLow = stack_low;
+  brk = base + 4096;
+  mmapBase = 0;
+  legacyBase = 0;
+  vdso = record { first = vdso_page - 4; count = 5 };
+  vdsoEntries = [];
+  pid = ofNat 64 2;
+  altStackFlags = ofNat 32 0;
+  xsaveSize = 512;
+}
+
+abbrev pub registers_at_48_bits : Registers
+registers_at_48_bits = record {
+  regs = λ _. 0 # 64;
+  vregs = λ _. 0 # 128;
+  sp = ofNat 64 pointer;
+  pc = ofNat 64 (base + 0xb0);
+  pstate = record { n = false; z = false; c = false; v = false };
+  tpidr = 0 # 64;
+  fpsr = 0 # 32;
+  dit = false;
+}
+
+-- ## What is mapped
+
+abbrev page_of : ℕ → ℕ
+page_of frame = cond (eqb frame 0) code_page (
+    cond (ltb frame 34) (stack_low + (frame - 1))
+      (cond (eqb frame 34) vdso_page (vdso_page - 4 + (frame - 35))))
+
+record IsPage (p : ℕ) (m : UserPage) : Type 0 where
+  place :
+      (p ≡ code_page)
+      ⊎ (((stack_low ≤ p) × (p < top_page)) ⊎ ((vdso_page - 4 ≤ p) × (p ≤ vdso_page)))
+  back : p ≡ page_of m.frame
+  frame : m.frame < 39
+
+is_no : (p q : ℕ) → p ≢ q → eqb p q ≡ false
+is_no p q = (eqb-eq-false_iff p q).1
+
+stack_page : (p : ℕ)
+    → stack_low ≤ p
+    → p < top_page
+    → pages_at p ≡ some (page (1 + (p - stack_low)) true true false)
+stack_page p above below =
+    rw (is_no p code_page λ same. omega only (same, above), (leb-eq-true_iff stack_low p).1 above,
+        (ltb-eq-true_iff p top_page).1 below)
+      refl
+
+vdso_image_page : pages_at vdso_page ≡ some (page 34 true false false)
+vdso_image_page = refl
+
+data_page : (p : ℕ)
+    → vdso_page - 4 ≤ p
+    → p < vdso_page
+    → pages_at p ≡ some (page (35 + (p - (vdso_page - 4))) false false false)
+data_page p above below =
+    rw (is_no p code_page λ same. omega only (same, above),
+        (leb-eq-false_iff stack_low p).1 (omega only below),
+        is_no p vdso_page λ same. omega only (same, below),
+        (leb-eq-true_iff (vdso_page - 4) p).1 above, (ltb-eq-true_iff p vdso_page).1 below)
+      refl
+
+stack_is_page : (p : ℕ) (m : UserPage)
+    → stack_low ≤ p
+    → p < top_page
+    → page (1 + (p - stack_low)) true true false ≡ m
+    → IsPage p m
+stack_is_page p m above below same = subst (IsPage p) same record {
+  place = inr (inl (above, below));
+  back =
+      let small : ltb (1 + (p - stack_low)) 34 ≡ true =
+        (ltb-eq-true_iff _ _).1 (omega only (above, below)) in
+      let is_one : eqb (1 + (p - stack_low)) 0 ≡ false = is_no _ _ λ z. omega only z in
+      rw (is_one, small) (omega only above);
+  frame = omega only (above, below);
+}
+
+data_is_page : (p : ℕ) (m : UserPage)
+    → vdso_page - 4 ≤ p
+    → p < vdso_page
+    → page (35 + (p - (vdso_page - 4))) false false false ≡ m
+    → IsPage p m
+data_is_page p m above below same = subst (IsPage p) same record {
+  place = inr (inr (above, omega only below));
+  back =
+      let is_not : eqb (35 + (p - (vdso_page - 4))) 0 ≡ false = is_no _ _ λ z. omega only z in
+      let large : ltb (35 + (p - (vdso_page - 4))) 34 ≡ false = (ltb-eq-false_iff _ _).1 omega in
+      let other : eqb (35 + (p - (vdso_page - 4))) 34 ≡ false = is_no _ _ λ z. omega only z in
+      rw (is_not, large, other) (omega only above);
+  frame = omega only (above, below);
+}
+
+code_is_page : pages_at code_page ≡ some (page 0 true false true)
+code_is_page = refl
+
+each_page : (p : ℕ) (m : UserPage) → pages_at p ≡ some m → IsPage p m
+each_page p m found =
+    by_cases (eqb p code_page)
+      (λ is_code.
+        let same = (eqb-eq-true_iff _ _).0 is_code in
+        subst (IsPage p) (some-injective _ _ (sym code_is_page ∙ sym (ap pages_at same) ∙ found))
+          record { place = inl same; back = same; frame = omega })
+      λ not_code.
+        by_cases (leb stack_low p)
+          (λ in_stack.
+            by_cases (ltb p top_page)
+              (λ below.
+                let low = (leb-eq-true_iff _ _).0 in_stack in
+                let high = (ltb-eq-true_iff _ _).0 below in
+                stack_is_page p m low high
+                  (some-injective _ _ (sym (stack_page p low high) ∙ found)))
+              λ above.
+                let gone : pages_at p ≡ none = rw (not_code, in_stack, above) refl in
+                absurd (none-ne-some m (sym gone ∙ found)))
+          λ under.
+            by_cases (eqb p vdso_page)
+              (λ is_vdso.
+                let same = (eqb-eq-true_iff _ _).0 is_vdso in
+                subst (IsPage p)
+                  (some-injective _ _ (sym vdso_image_page ∙ sym (ap pages_at same) ∙ found))
+                  record {
+                    place = inr (inr (omega only same, omega only same));
+                    back = same;
+                    frame = omega;
+                  })
+              λ not_vdso.
+                by_cases (leb (vdso_page - 4) p)
+                  (λ in_data.
+                    by_cases (ltb p vdso_page)
+                      (λ before.
+                        let low = (leb-eq-true_iff _ _).0 in_data in
+                        let high = (ltb-eq-true_iff _ _).0 before in
+                        data_is_page p m low high
+                          (some-injective _ _ (sym (data_page p low high) ∙ found)))
+                      λ after.
+                        let gone : pages_at p ≡ none =
+                          rw (not_code, under, not_vdso, in_data, after) refl in
+                        absurd (none-ne-some m (sym gone ∙ found)))
+                  λ low.
+                    let gone : pages_at p ≡ none = rw (not_code, under, not_vdso, low) refl in
+                    absurd (none-ne-some m (sym gone ∙ found))
+
+some_one : (found : Option UserPage) → isSome found ≡ true → (m : UserPage) × (found ≡ some m)
+unfolding isSome
+some_one (some m) _ = (m, refl)
+some_one none never = absurd (cc never)
+
+mapped :
+    (p : ℕ) → isSome (Table.get process_at_48_bits.pages p) ≡ true → (m : UserPage) × IsPage p m
+mapped p is_there =
+    let (m, found) = some_one (Table.get process_at_48_bits.pages p) is_there in
+    (m, each_page p m (rw Table.get_ofFn at found))
+
+-- ## The fields of the start condition
+
+-- The model's loader gave the registers that `it_starts` starts with, and these differ in the place
+-- of the first instruction and of the stack only.
+enters : EntryRegs (base + 0xb0) registers_of_x86
+unfolding nullDataSegments
+enters =
+    let old = it_starts.by_loader.is_loaded.regs in
+    record {
+      rip = refl;
+      zeroed = λ g other.
+          grind_qf only (Table.get_set it_starts.process.regs.gpr rsp g (ofNat 64 pointer), other,
+            old.zeroed g other);
+      flags = old.flags;
+      systemFlags = old.systemFlags;
+      cs = old.cs;
+      ss = old.ss;
+      «data» = old.«data»;
+      floats = old.floats;
+      vectors = old.vectors;
+      pkru = old.pkru;
+    }
+
+rsp_is : ProcessImage-rsp process_at_48_bits ≡ pointer
+unfolding ProcessImage-rsp x86_user-specs-Proofs-Unfold-all
+rsp_is = refl
+
+contained : (a : ℕ) → Segment-contains load_segment a ≡ true → a < 4096
+unfolding Segment-contains Segment-pageStart Segment-pageEnd x86_user-specs-Proofs-Unfold-all
+contained a inside = grind_qf only ((ltb-eq-true_iff a 4096).0, inside)
+
+-- `as_x86` of the file differs from the file at byte 18 only.
+same_bytes : (a : ℕ) → a ≢ 18 → File-get (as_x86 pie) a ≡ File-get pie a
+unfolding File-get
+same_bytes a other = rw (is_no a 18 other) refl
+
+segment_bytes : (a : ℕ) → Segment-byte load_segment (as_x86 pie) a ≡ File-get (as_x86 pie) a
+unfolding Segment-byte
+segment_bytes a = let there : 0 + a - 0 ≡ a = omega in rw there refl
+
+-- Memory holds the file as it is.
+shows : (a : ℕ) → a < 4096 → a ≢ 18 → contents_at a ≡ Segment-byte load_segment (as_x86 pie) a
+shows a small other =
+    let in_frame : eqb (a / 4096) 0 ≡ true = (eqb-eq-true_iff _ _).1 (omega only small) in
+    let held : contents_at a ≡ File-get pie a = rw in_frame refl in
+    held ∙ sym (same_bytes a other) ∙ sym (segment_bytes a)
+
+-- The segment of the file is where the file says, and shows the file, but for byte 18.
+segments : (g : Segment) (a : ℕ)
+    → g ∈ process_at_48_bits.program.elf.segments
+    → Segment-contains g a ≡ true
+    → (frame : ℕ) × (Table.get process_at_48_bits.pages
+          ((process_at_48_bits.program.base + a) / 4096)
+        ≡ some (record {
+          frame = frame;
+          readable = g.readable;
+          writable = g.writable;
+          executable = g.executable;
+          state = normal;
+        }))
+      × (g.offset + a - g.addr ≢ 18
+          → Table.get process_at_48_bits.contents
+              (frame * 4096 + (process_at_48_bits.program.base + a) % 4096)
+            ≡ Segment-byte g process_at_48_bits.program.file a)
+      × (process_at_48_bits.program.base + a < process_at_48_bits.stackLow * 4096)
+unfolding Segment-contains
+segments _ a ◌∈◌.head inside =
+    let small : a < 4096 = contained a inside in
+    let at_page : (base + a) / 4096 ≡ code_page = omega only small in
+    let in_frame : 0 * 4096 + (base + a) % 4096 ≡ a = omega only small in
+    (0, rw (Table.get_ofFn, at_page) refl,
+      λ other. rw (in_frame, Table.get_ofFn) (shows a small (omega only other)), omega only small)
+segments _ _ (◌∈◌.tail never) _ = elim never [ ]
+
+pub is_loadable : loadable (as_x86 pie) launch ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+is_loadable = refl
+
+settings_valid : Settings.valid (boot host_with_vdso).settings ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+settings_valid = refl
+
+guard_is : (boot host_with_vdso).guard ≡ 256
+unfolding x86_user-specs-Proofs-Unfold-all
+guard_is = refl
+
+stack_pages_are : Launch-stackPages launch (boot host_with_vdso).settings ≡ 2048
+unfolding x86_user-specs-Proofs-Unfold-all
+stack_pages_are = refl
+
+mapped_pages_are : Launch-mappedPages launch ≡ 33
+unfolding x86_user-specs-Proofs-Unfold-all
+mapped_pages_are = refl
+
+above_is : Launch-aboveRsp launch ≡ 8462
+unfolding x86_user-specs-Proofs-Unfold-all
+above_is = refl
+
+stack :
+    (a : ℕ) → stack_low * 4096 ≤ a → a < top → ProcessImage-MappedAs process_at_48_bits a true false
+stack a above below = (1 + (a / 4096 - stack_low),
+    rw Table.get_ofFn (stack_page (a / 4096) (omega only above) (omega only below)))
+
+low : (p : ℕ)
+    → isSome (Table.get process_at_48_bits.pages p) ≡ true
+    → p + 1 < user_end (2 ^ 48) / 4096
+low p is_there =
+    let (_, it) = mapped p is_there in
+    elim it.place [
+      | inl code ↦ omega only code
+      | inr (inl stack) ↦ omega only stack
+      | inr (inr vdso) ↦ omega only vdso
+    ]
+
+stack_room : (p : ℕ)
+    → isSome (Table.get process_at_48_bits.pages p) ≡ true
+    → p < stack_low
+    → p + (boot host_with_vdso).guard + Launch-stackPages launch (boot host_with_vdso).settings
+      < top / 4096
+stack_room p is_there under =
+    let (_, it) = mapped p is_there in
+    elim it.place [
+      | inl code ↦ omega only (guard_is, stack_pages_are, code)
+      | inr (inl stack) ↦ omega only (stack, under)
+      | inr (inr vdso) ↦ omega only (guard_is, stack_pages_are, vdso)
+    ]
+
+-- ## The first stack
+
+abbrev view : Stack.ByteView
+view =
+    λ a. if Bits.toNat a <ᵇ top then ProcessImage-byteAt process_at_48_bits (Bits.toNat a) else none
+
+stack_reads : (a : ℕ)
+    → stack_low * 4096 ≤ a
+    → a < top
+    → ProcessImage-byteAt process_at_48_bits a ≡ some (stack_byte a)
+unfolding ProcessImage-byteAt PageMap-space lookup Mapping-allows UserPage-promised
+stack_reads a above below =
+    let found = stack_page (a / 4096) (omega only above) (omega only below) in
+    let physical = (1 + (a / 4096 - stack_low)) * 4096 + a % 4096 in
+    let back : (stack_low + physical / 4096 - 1) * 4096 + physical % 4096 ≡ a = omega only above in
+    let first : eqb (physical / 4096) 0 ≡ false = is_no _ _ λ z. omega only z in
+    let second : ltb (physical / 4096) 34 ≡ true = (ltb-eq-true_iff _ _).1 (omega only below) in
+    rw (Table.get_ofFn, Table.get_ofFn, found, Table.get_ofFn, first, second, back) refl
+
+reads : (a : ℕ) → stack_low * 4096 ≤ a → a < top → view (ofNat 64 a) ≡ some (stack_byte a)
+reads a above below =
+    let small : a < 2 ^ 64 = omega only below in
+    let same : Bits.toNat (ofNat 64 a) ≡ a = BitVec.toNat_ofNat 64 a ∙ mod-eq_of_lt small in
+    let inside : a <ᵇ top ≡ true = (ltb-eq-true_iff a top).1 below in
+    rw (same, inside) (stack_reads a above below)
+
+listed :
+    (bytes : List Byte) (i : ℕ) → i < List.length bytes → some (byte_or bytes i) ≡ List.get? bytes i
+unfolding List.length List.get?
+listed [] i never = absurd (omega only never)
+listed (_ ∷ _) zero _ = refl
+listed (_ ∷ rest) (suc i) inside = listed rest i (omega only inside)
+
+shows_at : (start : ℕ) (bytes : List Byte)
+    → stack_low * 4096 ≤ start
+    → start + List.length bytes ≤ top
+    → ((i : ℕ) → i < List.length bytes → stack_byte (start + i) ≡ byte_or bytes i)
+    → Stack.ByteView-Contains view start bytes
+shows_at start bytes above below same = (omega only below,
+    λ i inside.
+      reads (start + i) (omega only above) (omega only (below, inside))
+      ∙ ap some (same i inside)
+      ∙ listed bytes i inside)
+
+block_length : List.length block ≡ 128
+unfolding x86_user-specs-Proofs-Unfold-all
+block_length = refl
+
+extras_length : List.length extras ≡ 24
+unfolding x86_user-specs-Proofs-Unfold-all
+extras_length = refl
+
+strings_are : Stack.cStrings ((launch.args ++ launch.env) ++ [ launch.path ]) ≡ [ 0 # 8, 0 # 8 ]
+unfolding x86_user-specs-Proofs-Unfold-all
+strings_are = refl
+
+in_block : (i : ℕ) → i < 128 → stack_byte (pointer + i) ≡ byte_or block i
+in_block i inside =
+    let first : leb pointer (pointer + i) ≡ true = (leb-eq-true_iff _ _).1 omega in
+    let second : ltb (pointer + i) (pointer + 128) ≡ true =
+      (ltb-eq-true_iff _ _).1 (omega only inside) in
+    let back : pointer + i - pointer ≡ i = omega in rw (first, second, back) refl
+
+in_extras : (i : ℕ) → i < 24 → stack_byte (random_at + i) ≡ byte_or extras i
+in_extras i inside =
+    let first : leb pointer (random_at + i) ≡ true = (leb-eq-true_iff _ _).1 (omega only inside) in
+    let past : ltb (random_at + i) (pointer + 128) ≡ false = (ltb-eq-false_iff _ _).1 omega in
+    let second : leb random_at (random_at + i) ≡ true = (leb-eq-true_iff _ _).1 omega in
+    let third : ltb (random_at + i) (random_at + 24) ≡ true =
+      (ltb-eq-true_iff _ _).1 (omega only inside) in
+    let back : random_at + i - random_at ≡ i = omega in rw (first, past, second, third, back) refl
+
+both_zero : (j : ℕ) → j < 2 → byte_or [ 0 # 8, 0 # 8 ] j ≡ 0 # 8
+both_zero zero _ = refl
+both_zero (suc zero) _ = refl
+both_zero (suc (suc k)) small = absurd (omega only small)
+
+in_strings : (i : ℕ) → i < 2 → stack_byte (strings_at + i) ≡ byte_or [ 0 # 8, 0 # 8 ] i
+in_strings i inside =
+    let first : leb pointer (strings_at + i) ≡ true = (leb-eq-true_iff _ _).1 (omega only inside) in
+    let past : ltb (strings_at + i) (pointer + 128) ≡ false = (ltb-eq-false_iff _ _).1 omega in
+    let second : leb random_at (strings_at + i) ≡ true = (leb-eq-true_iff _ _).1 omega in
+    let third : ltb (strings_at + i) (random_at + 24) ≡ false = (ltb-eq-false_iff _ _).1 omega in
+    rw (first, past, second, third, both_zero i inside) refl
+
+not_null : (key : U64) → 0 < Bits.toNat key → key ≢ AT_NULL
+unfolding x86_user-specs-Proofs-Unfold-all
+not_null key some_bit same = absurd (omega only (some_bit, ap Bits.toNat same))
+
+no_zero_byte : (s : List Byte)
+    → s ∈ (launch.args ++ launch.env) ++ [ launch.path ]
+    → List.contains s (0 # 8) ≡ false
+unfolding x86_user-specs-Proofs-Unfold-all
+no_zero_byte _ ◌∈◌.head = refl
+no_zero_byte _ (◌∈◌.tail ◌∈◌.head) = refl
+no_zero_byte _ (◌∈◌.tail (◌∈◌.tail never)) = elim never [ ]
+
+no_zero_key : (x : U64 × U64) → x ∈ auxv → x.0 ≢ AT_NULL
+unfolding x86_user-specs-Proofs-Unfold-all
+no_zero_key _ ◌∈◌.head = not_null _ omega
+no_zero_key _ (◌∈◌.tail ◌∈◌.head) = not_null _ omega
+no_zero_key _ (◌∈◌.tail (◌∈◌.tail ◌∈◌.head)) = not_null _ omega
+no_zero_key _ (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail ◌∈◌.head))) = not_null _ omega
+no_zero_key _ (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail ◌∈◌.head)))) = not_null _ omega
+no_zero_key _ (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail (◌∈◌.tail never))))) = elim never [ ]
+
+shown_platform : Stack.Auxv-Maps auxv AT_PLATFORM (random_at + 16)
+unfolding x86_user-specs-Proofs-Unfold-all
+shown_platform = refl
+
+shown_random : Stack.Auxv-Maps auxv AT_RANDOM random_at
+unfolding x86_user-specs-Proofs-Unfold-all
+shown_random = refl
+
+shown_execfn :
+    Stack.Auxv-Maps auxv AT_EXECFN
+      (strings_at + List.length (Stack.cStrings (launch.args ++ launch.env)))
+unfolding x86_user-specs-Proofs-Unfold-all
+shown_execfn = refl
+
+start_stack :
+    Stack.LaidOut extras view (ofNat 64 pointer) launch.path launch.args launch.env auxv layout
+start_stack =
+    let small : pointer < 2 ^ 64 = omega in
+    let at_pointer : Bits.toNat (ofNat 64 pointer) ≡ pointer =
+      BitVec.toNat_ofNat 64 pointer ∙ mod-eq_of_lt small in
+    record {
+      aligned = rw at_pointer refl;
+      holdsArgBlock = rw at_pointer (
+          shows_at pointer block omega (rw block_length omega)
+            λ i inside. in_block i (rw block_length at inside));
+      holdsExtras =
+          shows_at random_at extras omega (rw extras_length omega)
+            λ i inside. in_extras i (rw extras_length at inside);
+      holdsStrings =
+          rw strings_are
+            (shows_at strings_at [ 0 # 8, 0 # 8 ] omega omega λ i inside. in_strings i inside);
+      argBlockFirst = rw (at_pointer, block_length) omega;
+      stringsLast = rw extras_length omega;
+      noZeroByte = no_zero_byte;
+      noZeroKey = no_zero_key;
+      platform = shown_platform;
+      random = shown_random;
+      execfn = shown_execfn;
+    }
+
+-- ## The vDSO
+
+vvar_is : (boot host_with_vdso).vvar ≡ 6
+unfolding x86_user-specs-Proofs-Unfold-all
+vvar_is = refl
+
+shown_vdso : Stack.Auxv-Maps auxv AT_SYSINFO_EHDR (vdso_page * 4096)
+unfolding x86_user-specs-Proofs-Unfold-all
+shown_vdso = refl
+
+vdso_size_is : (i : ℕ) → i < Bits.toNat vdso.size → i < 4096
+unfolding x86_user-specs-Proofs-Unfold-all
+vdso_size_is i inside = omega only inside
+
+pages_of_vdso : pagesFor (Bits.toNat vdso.size) ≡ 1
+unfolding x86_user-specs-Proofs-Unfold-all
+pages_of_vdso = refl
+
+at_vdso : (i : ℕ) → i < 4096 → (vdso_page * 4096 + i) / 4096 ≡ vdso_page
+at_vdso i small = omega only small
+
+vdso_reads : (i : ℕ)
+    → i < 4096
+    → ProcessImage-byteAt process_at_48_bits (vdso_page * 4096 + i) ≡ some (0 # 8)
+unfolding ProcessImage-byteAt PageMap-space lookup Mapping-allows UserPage-promised Table.get
+    Table.ofFn
+vdso_reads i small =
+    let physical = 34 * 4096 + (vdso_page * 4096 + i) % 4096 in
+    let first : eqb (physical / 4096) 0 ≡ false = is_no _ _ λ z. omega only z in
+    let second : ltb (physical / 4096) 34 ≡ false = (ltb-eq-false_iff _ _).1 omega in
+    let held : contents_at physical ≡ 0 # 8 = rw (first, second) refl in
+    rw (at_vdso i small) (ap some held)
+
+no_entries : process_at_48_bits.vdsoEntries ≡ Vdso-entriesAt vdso (vdso_page * 4096)
+unfolding x86_user-specs-Proofs-Unfold-all
+no_entries = refl
+
+has_vdso :
+    ProcessImage-HasVdso process_at_48_bits (boot host_with_vdso) (boot host_with_vdso).vdsoFile
+unfolding boot Vdso-image Stack.Auxv-Maps PageRange.stop
+has_vdso = (vdso_page,
+    record {
+      told = shown_vdso;
+      image = λ i inside.
+          let small : i < 4096 = vdso_size_is i inside in
+          ((34, rw (Table.get_ofFn, at_vdso i small) vdso_image_page), vdso_reads i small);
+      pages = (omega, rw pages_of_vdso omega);
+      placed = (omega only vvar_is, inl omega);
+      «data» = λ p above below.
+          (35 + (p - (vdso_page - 4)), rw Table.get_ofFn (data_page p above below));
+      entries = no_entries;
+    })
+
+apart : (p : ℕ)
+    → PageRange.contains process_at_48_bits.vdso p ≡ true
+    → Table.get (ProcessImage-imagePages process_at_48_bits) p ≡ false
+unfolding ProcessImage-imagePages PageRange.contains PageRange.stop x86_user-specs-Proofs-Unfold-all
+apart p inside =
+    let above : vdso_page - 4 ≤ p = grind_qf only inside in
+    let past : (p * 4096 - base) <ᵇ 4096 ≡ false = (ltb-eq-false_iff _ _).1 (omega only above) in
+    rw Table.get_ofFn (grind_qf only past)
+
+-- ## The frames
+
+-- No two pages share a frame, and the frames past those that are listed hold zeros.
+unused_pages : (p : ℕ) (m : UserPage)
+    → Table.get process_at_48_bits.pages p ≡ some m
+    → m.frame < process_at_48_bits.frames
+unused_pages p m found = (each_page p m (rw Table.get_ofFn at found)).frame
+
+zeros_from : (a : ℕ) → 39 * 4096 ≤ a → Table.get process_at_48_bits.contents a ≡ 0 # 8
+zeros_from a above =
+    let first : eqb (a / 4096) 0 ≡ false = is_no _ _ λ z. omega only (z, above) in
+    let second : ltb (a / 4096) 34 ≡ false = (ltb-eq-false_iff _ _).1 (omega only above) in
+    rw (Table.get_ofFn, first, second) refl
+
+valid_page :
+    (p : ℕ) {m : UserPage} → IsPage p m → PageRange.valid (record { first = p; count = 1 }) ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+valid_page p it =
+    let bounds : (0 < p) × (p + 1 < 2 ^ 44) = elim it.place [
+      | inl code ↦ (omega only code, omega only code)
+      | inr (inl stack) ↦ (omega only stack, omega only stack)
+      | inr (inr vdso) ↦ (omega only vdso, omega only vdso)
+    ] in
+    grind_qf only ((ltb-eq-true_iff 0 p).1 bounds.0, (ltb-eq-true_iff (p + 1) (2 ^ 44)).1 bounds.1)
+
+pub process_is_formed :
+    WellFormed (ProcessImage-machine process_at_48_bits (boot host_with_vdso) launch)
+unfolding ProcessImage-machine ProcessImage-state Memory.initial PageRange.valid
+process_is_formed = record {
+  pages = λ k p m found.
+      let (_, there) = State-pageIn_lone _ k p refl found in
+      let it = each_page p m (rw Table.get_ofFn at there) in (valid_page p it, omega only it.frame);
+  privateApart = λ k l p q m m' found found' same.
+      let (first, there) = State-pageIn_lone _ k p refl found in
+      let (second, there') = State-pageIn_lone _ l q refl found' in
+      let it = each_page p m (rw Table.get_ofFn at there) in
+      let it' = each_page q m' (rw Table.get_ofFn at there') in
+      inl (first ∙ sym second, it.back ∙ ap page_of same ∙ sym it'.back);
+  zeros = λ a above. (zeros_from a (omega only above), λ i. unfold X86.Proofs.Unfold.all in refl);
+}
+
+-- ## The start
+
+pub process_is_loaded :
+    IsStartImage (2 ^ 48) process_at_48_bits (boot host_with_vdso) (as_x86 pie) launch
+unfolding x86_user-specs-Proofs-Unfold-all
+process_is_loaded = record {
+  started = record {
+    loads = is_loadable;
+    settings = settings_valid;
+    parsed = (refl, parses);
+    interpreter = refl;
+    placed = (refl, λ never. absurd (cc never));
+    aligned = λ _. refl;
+    stack = stack;
+    stackAbove = omega only (rsp_is, above_is);
+    stackSize = (refl, omega only rsp_is, omega only mapped_pages_are, omega only stack_pages_are,
+        inr (omega only mapped_pages_are));
+    stackRoom = stack_room;
+    vdso = has_vdso;
+    vdsoApart = apart;
+    regs = enters;
+    pid = refl;
+    unused = (unused_pages, zeros_from);
+  };
+  segments = segments;
+  low = low;
+  stackRoomFits = omega only (guard_is, stack_pages_are);
+  processorName = aarch64;
+  argBlock = (layout, start_stack);
+}
+
+vdso_valid : Vdso-valid vdso ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+vdso_valid = refl
+
+rsp_is_entry : Bits.toNat registers_at_48_bits.sp ≡ ProcessImage-rsp process_at_48_bits
+rsp_is_entry =
+    let small : pointer < 2 ^ 64 = omega in
+    BitVec.toNat_ofNat 64 pointer ∙ mod-eq_of_lt small ∙ sym rsp_is
+
+-- A start of the theorem about the thread machine, on a kernel with 48 bits of addresses. With it,
+-- the conditions of that theorem are not empty.
+pub it_starts_at_48_bits :
+    Started.IsStart
+      (a64_platform_at (2 ^ 48))
+      (as_x86 pie)
+      launch process_at_48_bits registers_at_48_bits
+unfolding x86_user-specs-Proofs-Unfold-all
+it_starts_at_48_bits = record {
+  linux = host_with_vdso;
+  has_vdso = λ it same. subst (λ v. Vdso-valid v ≡ true) (some-injective _ _ same) vdso_valid;
+  is_loaded = process_is_loaded;
+  is_formed = process_is_formed;
+  is_entry = (refl, rsp_is_entry);
+}
+
+-- ## The launch
+
+pub launch_is_loose : Launch-loose launch ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+launch_is_loose = refl
+
+pub launch_is_unfiltered : (source : Source) → IsUnfilteredFor source launch.seccomp
+launch_is_unfiltered _ _ _ _ _ = refl

@@ -1,0 +1,617 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process on AArch64 Linux, in detail. Nothing here is proved.
+--
+-- The kernel is the model of x86-64 Linux, with its pages, threads, signals, futexes and system
+-- calls. Two things in it are for AArch64: `Boot.taskPages`, where user space ends, and the calls
+-- whose names start with `a64_`, which take another struct. This file supplies the processor: what a
+-- thread does in user mode, how it enters the kernel, how it comes back, and how its stores reach
+-- memory.
+--
+-- The kernel model names registers as x86-64 does. So `view` gives a call of AArch64 the number and
+-- the registers that the same call has there, by the tables of `Kernel.antt`, and `returned` puts
+-- the result in x0. The kernel model never holds the other registers. They wait here, in `User`.
+--
+-- What this doesn't cover:
+-- * A plain load may find what another thread has replaced, but only since the last step of any
+--   thread's kernel code. On Arm a load can be later than that. The thread machine allows for it.
+-- * The code is the image's. Nothing fetches it from memory, which the proof shows to hold the
+--   same.
+-- * The word that the kernel clears for a thread that ends waits for the thread's older stores. All
+--   other stores of the kernel are copies, whose pieces may land in any order.
+-- * A signal handler. The kernel model can start one, but no thread here runs it. `runs_no_handler`
+--   of `Runs.antt` says that no signal of a process of the theorem has one, so the kernel model
+--   builds no signal frame. For that reason it doesn't matter that a `udf` or `brk` raises its
+--   signal without the kernel model's `enter`, which grows the stack for what the kernel copies, or
+--   that the kernel gets the trap number of x86-64 for it. Only a frame shows either.
+-- * `stat` and its kin fill the struct of x86-64, which is longer. See `Kernel.antt`.
+-- * AArch64 Linux ignores the top byte of the address in `munmap`, `mremap` and `madvise`. The
+--   kernel model doesn't. `Kernel.antt` gives such a call no service, so no process of the theorem
+--   makes one.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.a64_chip.specs.Chip use put
+from Rattle.a64_chip.specs.Processor use
+    MayRun, Registers, Step as ChipStep, brk_0, has_bytes, is_code, is_request_at, svc_0, udf_1
+from Rattle.a64_linux.specs.Kernel use argument, arranged_call, read_back, word, words_of
+from Rattle.linux.specs.Executable use
+    Process as LinuxProcess, Subscription, outside as world_outside
+from Rattle.linux.specs.Lemmas.Services use services
+from Rattle.linux.specs.Observe use LinuxEvent
+from Rattle.runtime.specs.Processor use arrangement, renumber
+from Rattle.x86_processor.specs.Instruction use Registers as Viewed
+from RattleBehavior.Behavior use HangingCalls
+from RattleFunction.Processor use Image, Rights
+from RattleLanguage.Options use find, is_some
+from RattleThreads.Buffers use
+    Action, Holds, IsPlain, Log, Patch, Permits, Replays, Store, acquires, assigned, lets_read,
+    lets_write, loads, locks, replayed, stores
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use code_bytes
+from X86.Base.Address use
+    ByteUpdate, Bytes, Bytes-loc, Contents-holds, byteAfter, newBytes, oldBytes
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Lts
+from X86.Base.Size use Size32Up
+use X86.Base.Table
+from X86.Init use eqNat, ◌#◌, ◌∈◌
+from X86.Isa use x86Isa
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, BufferEntry, BufferEntry-bytes, Memory, StoreKind, eqAgent
+from X86.State.Control use Flags
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Gpr, UserRegs, eqGpr, rax, rsp
+from X86.State.Translation use Access, AccessKind, PageFaultCause, Privilege
+use X86.Std.List
+from X86User.Abi.Signal use ILL_ILLOPC, SIGILL, SIGTRAP
+from X86User.Linux.Interface use interface
+from X86User.Linux.Monad use M
+from X86User.Linux.Signal.Fault use signalFault
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use AddressSpace, lookup
+use X86User.Machine.Closed
+from X86User.Machine.Interface use U64
+from X86User.Machine.Kernel use Kernel, KernelEntry
+from X86User.Machine.Properties use Closed-Fair
+from X86User.Machine.Step use Activity, KernelStep, Step as LinuxStep, StepLabel
+from X86User.Machine.UserConfig use UserConfig
+from X86User.Machine.UserMachine use
+    Pins, Pins-empty, Thread, Threads-get, UserMachine, seenBy, setThread
+use X86User.Machine.World
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Registers
+
+-- No call has this number.
+abbrev pub unknown_call : ℕ
+unknown_call = 1000
+
+-- The number that this call has on x86-64, if its arguments are the same there.
+abbrev pub number_for : (number : ℕ) → List ℕ → ℕ
+number_for number words =
+    elim (find (λ (row : ℕ × Option Service). eqb (renumber row.0) number)
+      (services (argument words))) [ some row ↦ row.0 | none ↦ unknown_call ]
+
+-- The number and the arguments of this call on x86-64.
+abbrev pub on_x86_if : (arranged : Option ℕ) (number : ℕ) → List ℕ → ℕ × List ℕ
+on_x86_if (some old) _ words = (old, read_back (arrangement old).1 words)
+on_x86_if none number words = (number_for number words, words)
+
+abbrev pub on_x86_64 : Registers → ℕ × List ℕ
+on_x86_64 own =
+    let words = words_of own in
+    let number = word own 8 in on_x86_if (arranged_call number words) number words
+
+abbrev pub viewed_gpr : (call : ℕ × List ℕ) (sp : Bits 64) → Gpr → Bits 64
+viewed_gpr call _ rax = Bits.ofNat 64 call.0
+viewed_gpr _ sp rsp = sp
+viewed_gpr call _ name = Bits.ofNat 64 (argument call.1 name)
+
+-- A `svc` takes 4 bytes and a `syscall` takes 2, so `Kernel.antt` and the kernel model say what
+-- comes next in two ways. An address with no room for the 4 is never that of a `svc`.
+abbrev pub viewed_pc : Bits 64 → Bits 64
+viewed_pc pc = cond (ltb (toNat pc + 4) (2 ^ 64)) pc (Bits.ofNat 64 (2 ^ 64 - 1))
+
+abbrev pub no_flags : Flags
+no_flags = record {
+  cf = false;
+  pf = false;
+  af = false;
+  zf = false;
+  sf = false;
+  of = false;
+  df = false;
+}
+
+abbrev pub view : Registers → Viewed
+view own = record {
+  rip = viewed_pc own.pc;
+  gpr = Table.ofFn (viewed_gpr (on_x86_64 own) own.sp);
+  flags = no_flags;
+  vec = Table.const (0 # 512);
+  mask = Table.const (0 # 64);
+  resumes = false;
+}
+
+-- What the kernel model gets with a system call. What user code on x86-64 can't change, such as the
+-- segments, is as the kernel model left it.
+abbrev pub calling_with : Registers → UserRegs → UserRegs
+calling_with own context = record context {
+  rip = Bits.ofNat 64 (toNat own.pc + 2);
+  gpr = (view own).gpr;
+  vec = (view own).vec;
+  mask = (view own).mask;
+}
+
+-- What it gets with an interrupt, a fault or a signal.
+abbrev pub stopped_at : Registers → UserRegs → UserRegs
+stopped_at own context = record context { rip = own.pc }
+
+-- The kernel model goes on after the call, or where the thread was.
+abbrev pub returned : Registers → UserRegs → Registers
+returned own context =
+    cond (eqb (toNat context.rip) (toNat own.pc + 2))
+      (put 0 (Table.get context.gpr rax) (record own { sp = Table.get context.gpr rsp })) own
+
+-- What a thread holds that the kernel model doesn't.
+pub data User : Type 0 where
+  -- Between two instructions, or in the kernel. If the kernel model has these registers for it,
+  -- then `returned` says what it goes on with.
+  stopped : (own : Registers) → User
+  -- Inside an instruction, with what it did so far.
+  running : (start : Registers) → Log → User
+  -- The same, but an interrupt or a page fault has stopped it. The processor tries it again from
+  -- the start, so what it did before then counts too, as `Retries` says for x86-64.
+  paused : (start : Registers) → Log → User
+
+abbrev pub RealThread : Type 0
+RealThread = Thread interface State
+
+-- What each thread may still find by a late load: values that another thread has replaced.
+abbrev pub Older : Type 0
+Older = (slot place value : ℕ) → Bool
+
+abbrev pub none_older : Older
+none_older _ _ _ = false
+
+abbrev pub RealMachine : Type 0
+RealMachine = UserMachine interface State
+
+pub record Machine : Type 0 where
+  pub real : RealMachine
+  pub users : (slot : ℕ) → User
+  pub older : Older
+
+-- ## Memory
+
+-- The same bytes by virtual address, and by the physical one that this kind of access finds.
+pub record IsPlaced (space : AddressSpace) (kind : AccessKind) (patch : Patch) (bytes : Bytes)
+    : Type 0 where
+  pub has_all : (place : ℕ)
+      → place ∈ Bytes-loc bytes
+      → (address : ℕ) × (lookup space kind address ≡ some place) × (is_some (patch address) ≡ true)
+  pub has_only : (address n : ℕ)
+      → patch address ≡ some n
+      → (place : ℕ) × (lookup space kind address ≡ some place)
+        × place ∈ Bytes-loc bytes
+        × ((old : Byte) → toNat (byteAfter place old bytes) ≡ n)
+
+-- The buffer of the model for x86-64 has two kinds of store. One can pass its like there, and here
+-- it can pass every other store. The other kind waits for all that came before.
+abbrev pub kind_of : Store → StoreKind
+kind_of it = cond it.is_unordered StoreKind.string StoreKind.plain
+
+abbrev pub value_at : Memory ℕ → (place : ℕ) → ℕ
+value_at memory place = toNat (Table.get memory.contents place)
+
+-- The thread in this slot has changed memory, and may itself find `own` from now on. Each other
+-- thread may still find what was there.
+abbrev pub with_replaced :
+    (before after : Memory ℕ) (slot : ℕ) (own : (place value : ℕ) → Bool) → Older → Older
+with_replaced before after slot own older other place value =
+    cond (eqb other slot) (own place value) (
+      older other place value
+      || eqb value (value_at before place) && not (eqb value (value_at after place)))
+
+-- The thread's later loads come after this action.
+abbrev pub is_sync : Action → Bool
+is_sync (acquires _) = true
+is_sync (locks _ _) = true
+is_sync _ = false
+
+-- What a plain load may find: each byte as it is, or as it was. A thread sees its own stores.
+abbrev pub MayRecall : AddressSpace → Memory ℕ → (slot : ℕ) → Older → (old : Patch) → Type 0
+MayRecall space memory slot older old =
+    (address n : ℕ)
+    → old address ≡ some n
+    → (place : ℕ) × (lookup space AccessKind.read address ≡ some place)
+      × ((toNat (Table.get (Memory.view memory (Agent.processor slot)) place) ≡ n)
+          ⊎ ((older slot place n ≡ true)
+              × ((entry : BufferEntry)
+                  → entry ∈ Table.get memory.buffer (Agent.processor slot)
+                  → ¬ (place ∈ Bytes-loc (BufferEntry-bytes entry)))))
+
+mod _ (config : UserConfig) (space : AddressSpace) (memory : Memory ℕ) (slot : ℕ) where
+  abbrev pub Serves : Memory.MemEvent → Memory ℕ → Type 0
+  Serves = Memory.Serve config.cfg.profile memory (Agent.processor slot)
+
+  -- What one action of an instruction does to memory.
+  pub data Performs : Action → Memory ℕ → Type 0 where
+    by_load : {old : Patch} (bytes : Bytes)
+        → IsPlaced space AccessKind.read old bytes
+        → Contents-holds (Memory.view memory (Agent.processor slot)) bytes ≡ true
+        → Performs (loads old) memory
+    by_acquire : {old : Patch} (bytes : Bytes)
+        → IsPlaced space AccessKind.read old bytes
+        → Contents-holds (Memory.view memory (Agent.processor slot)) bytes ≡ true
+        → Performs (acquires old) memory
+    by_store : {it : Store} (bytes : Bytes) {after : Memory ℕ}
+        → IsPlaced space AccessKind.write it.patch bytes
+        → Serves (Memory.MemEvent.store (kind_of it) bytes) after
+        → Performs (stores it) after
+    by_update : {old new : Patch} (changes : List ByteUpdate) {after : Memory ℕ}
+        → IsPlaced space AccessKind.read old (oldBytes changes)
+        → IsPlaced space AccessKind.write new (newBytes changes)
+        → Serves (Memory.MemEvent.rmw Memory.RmwKind.lock changes) after
+        → Performs (locks old new) after
+
+mod _ (memory : Memory ℕ) (slot : ℕ) where
+  -- A store may pass the older ones if it is unordered and writes none of their bytes.
+  abbrev pub MayPass : BufferEntry → (older : List BufferEntry) → Type 0
+  MayPass entry older =
+      (older ≡ [])
+      ⊎ ((Memory.BufferEntry-isWrite StoreKind.string entry ≡ true)
+          × ((it : BufferEntry)
+              → it ∈ older
+              → (place : ℕ) → place ∈ Bytes-loc (BufferEntry-bytes entry)
+              → ¬ (place ∈ Bytes-loc (BufferEntry-bytes it))))
+
+  pub data Lands : BufferEntry → Memory ℕ → Type 0 where
+    lands : (older : List BufferEntry) (entry : BufferEntry) (newer : List BufferEntry)
+        → Table.get memory.buffer (Agent.processor slot) ≡ older ++ entry ∷ newer
+        → MayPass entry older
+        → Lands entry (
+            Memory.setBuffer
+              (Memory.land memory true (BufferEntry-bytes entry))
+              (Agent.processor slot)
+              (older ++ newer))
+
+-- ## User mode
+
+-- The code of a `brk` on AArch64. The model of x86-64 lacks it.
+abbrev pub TRAP_BRKPT : Bits 32
+TRAP_BRKPT = 1 # 32
+
+-- The instruction could be running alone, with these rights, from these bytes. This is `MayBeAlone`
+-- of the thread machine, but for the pages, which are those that the kernel grants now.
+pub record MayBeAlone (image : Image) (space : AddressSpace) (start : Registers) (log : Log)
+    (rights : Rights) (bytes : ℕ → ℕ) : Type 0 where
+  pub may_run : MayRun image rights (record { registers = start; bytes = bytes })
+  pub can_read : (address : ℕ)
+      → lets_read rights address ≡ true
+      → is_some (lookup space AccessKind.read address) ≡ true
+  pub can_write : (address : ℕ)
+      → lets_write rights address ≡ true
+      → is_some (lookup space AccessKind.write address) ≡ true
+  pub reads_enough : (address : ℕ)
+      → IsPlain rights
+      → lets_write rights address || is_some (code_bytes image address) ≡ true
+      → lets_read rights address ≡ true
+  pub has_bytes : (address : ℕ) → bytes address < 256
+  pub has_image : Holds bytes (code_bytes image)
+  -- The kernel grants no write to code, so rights to one are those of no instruction.
+  pub keeps_code :
+      (address : ℕ) → is_some (code_bytes image address) ≡ true → lets_write rights address ≡ false
+  pub replays : Replays log bytes
+
+abbrev pub user_access : AccessKind → Access
+user_access kind = record { kind = kind; privilege = Privilege.user; width = Size32Up.b64 }
+
+-- An instruction with these rights may make this access.
+abbrev pub grants : Image → Rights → AccessKind → (address : ℕ) → Bool
+grants _ rights AccessKind.read = lets_read rights
+grants _ rights AccessKind.write = lets_write rights
+grants image _ AccessKind.execute = is_code image
+grants _ _ _ = λ _. false
+
+mod _ (config : UserConfig) (linux : Kernel interface State) (image : Image) (real : RealMachine)
+    (older : Older) (slot : ℕ) where
+  abbrev pub IsAlone : Registers → Log → Rights → (ℕ → ℕ) → Type 0
+  IsAlone = MayBeAlone image (linux.space real.kernel)
+
+  abbrev pub Acts : Action → Memory ℕ → Type 0
+  Acts = Performs config (linux.space real.kernel) real.mem slot
+
+  abbrev pub entering : UserRegs → KernelEntry → RealThread
+  entering context entry = Thread.inKernel Pins-empty (linux.enter slot context entry)
+
+  -- One step of a thread for which the kernel model has these registers: what it counts as, and
+  -- what becomes of the thread and of memory. The last index is `is_sync`. As in the thread
+  -- machine, an instruction does what it would do alone. If it can't be, then anything may happen,
+  -- and the theorem shows that it always can.
+  pub data UserStep (context : UserRegs)
+      : User → Activity → User → RealThread → Memory ℕ → Bool → Type 0 where
+    begins : {own : Registers}
+        → is_request_at image (toNat (returned own context).pc) ≡ false
+        → UserStep context
+            (stopped own)
+            (Activity.progress slot)
+            (running (returned own context) [])
+            (Thread.ready context)
+            real.mem false
+    acts : {start : Registers} {log : Log} (action : Action) {after : Memory ℕ}
+        → Acts action after
+        → ((rights : Rights) (bytes : ℕ → ℕ)
+            → IsAlone start log rights bytes
+            → IsPlain rights × Permits rights action)
+        → UserStep context
+            (running start log)
+            (Activity.progress slot)
+            (running start (action ∷ log))
+            (Thread.ready context)
+            after
+            (is_sync action)
+    -- As `acts`, but the load is late.
+    recalls : {start : Registers} {log : Log} (old : Patch)
+        → MayRecall (linux.space real.kernel) real.mem slot older old
+        → ((rights : Rights) (bytes : ℕ → ℕ)
+            → IsAlone start log rights bytes
+            → IsPlain rights × Permits rights (loads old))
+        → UserStep context
+            (running start log)
+            (Activity.progress slot)
+            (running start (loads old ∷ log))
+            (Thread.ready context)
+            real.mem false
+    -- An instruction with no last action has `loads no_patch`.
+    retires :
+        {start : Registers} {log : Log} (last : Action) (registers : Registers) {after : Memory ℕ}
+        → Acts last after
+        → ((rights : Rights) (bytes : ℕ → ℕ)
+            → IsAlone start log rights bytes
+            → Permits rights last
+              × (Replays (last ∷ log) bytes
+                  → ChipStep image rights
+                      (record { registers = start; bytes = bytes })
+                      (record { registers = registers; bytes = replayed (last ∷ log) bytes })))
+        → UserStep context
+            (running start log)
+            (Activity.commit slot)
+            (stopped registers)
+            (Thread.ready (stopped_at registers context))
+            after
+            (is_sync last)
+    -- The kernel may have paged out any byte that the instruction is allowed.
+    faults : {start : Registers} {log : Log} (kind : AccessKind) (address : U64)
+        → ((rights : Rights) (bytes : ℕ → ℕ)
+            → IsAlone start log rights bytes
+            → grants image rights kind (toNat address) ≡ true)
+        → UserStep context
+            (running start log)
+            (Activity.delay slot)
+            (paused start log)
+            (entering (stopped_at start context) (
+              KernelEntry.fault
+                (Exception.pageFault address (user_access kind) PageFaultCause.notPresent)))
+            real.mem false
+    breaks_off : {start : Registers} {log : Log}
+        → UserStep context
+            (running start log)
+            (Activity.delay slot)
+            (paused start log)
+            (entering (stopped_at start context) KernelEntry.interrupt)
+            real.mem false
+    tries_again : {start : Registers} {log : Log}
+        → UserStep context
+            (paused start log)
+            (Activity.progress slot)
+            (running start log)
+            (Thread.ready context)
+            real.mem false
+    calls : {own : Registers}
+        → has_bytes image (toNat (returned own context).pc) svc_0 ≡ true
+        → UserStep context
+            (stopped own)
+            (Activity.commit slot)
+            (stopped (returned own context))
+            (entering (calling_with (returned own context) context) KernelEntry.syscall)
+            real.mem false
+    -- `udf #1` gives SIGILL, and `brk #0` gives SIGTRAP, with the code and the address that AArch64
+    -- gives. The frame is that of x86-64, so it keeps the trap number that the signal has there.
+    panics : {own : Registers}
+        → has_bytes image (toNat (returned own context).pc) udf_1 ≡ true
+        → UserStep context
+            (stopped own)
+            (Activity.commit slot)
+            (stopped (returned own context))
+            (Thread.inKernel Pins-empty (
+              signalFault slot
+                (stopped_at (returned own context) context)
+                (6 # 8)
+                [] SIGILL ILL_ILLOPC
+                (returned own context).pc))
+            real.mem false
+    overflows : {own : Registers}
+        → has_bytes image (toNat (returned own context).pc) brk_0 ≡ true
+        → UserStep context
+            (stopped own)
+            (Activity.commit slot)
+            (stopped (returned own context))
+            (Thread.inKernel Pins-empty (
+              signalFault slot
+                (stopped_at (returned own context) context)
+                (3 # 8)
+                [] SIGTRAP TRAP_BRKPT
+                (returned own context).pc))
+            real.mem false
+    interrupted : {own : Registers}
+        → UserStep context
+            (stopped own)
+            (Activity.delay slot)
+            (stopped (returned own context))
+            (entering (stopped_at (returned own context) context) KernelEntry.interrupt)
+            real.mem false
+    signaled : {own : Registers}
+        → linux.signalPending real.kernel slot ≡ true
+        → UserStep context
+            (stopped own)
+            (Activity.signal slot)
+            (stopped (returned own context))
+            (entering (stopped_at (returned own context) context) KernelEntry.signal)
+            real.mem false
+    signaled_inside : {start : Registers} {log : Log}
+        → linux.signalPending real.kernel slot ≡ true
+        → UserStep context
+            (paused start log)
+            (Activity.signal slot)
+            (paused start log)
+            (entering (stopped_at start context) KernelEntry.signal)
+            real.mem false
+
+-- ## The whole machine
+
+-- The world acts, or a call finds that others changed what it reads. These steps of the model for
+-- x86-64 Linux run no instruction, though they take the instruction set as a parameter.
+abbrev pub is_from_outside :
+    {config : UserConfig} {linux : Kernel interface State} {real after : RealMachine}
+    {label : StepLabel interface}
+    → LinuxStep x86Isa config linux real label after
+    → Bool
+is_from_outside (LinuxStep.act _ _ _ _) = true
+is_from_outside (LinuxStep.contest _ _ _) = true
+is_from_outside (LinuxStep.reread _ _ _) = true
+is_from_outside _ = false
+
+-- A new thread is last in the list. It starts with the registers of the thread that asked for it.
+abbrev pub users_after :
+    (before after : RealMachine) (slot : ℕ) → ((slot : ℕ) → User) → (slot : ℕ) → User
+users_after before after slot users =
+    let count = List.length before.threads in
+    cond (ltb count (List.length after.threads)) (assigned users count (users slot)) users
+
+mod _ (config : UserConfig) (linux : Kernel interface State) (image : Image) (now : Machine) where
+  abbrev real : RealMachine
+  real = now.real
+
+  -- What a step counts as, the event that it shows, if any, and the machine after it.
+  pub data Step : StepLabel interface → Machine → Type 0 where
+    user :
+        {slot : ℕ} {context : UserRegs} {activity : Activity} {next : User} {thread : RealThread}
+        {after : Memory ℕ} {syncs : Bool}
+        → Threads-get now.real.threads slot ≡ Thread.ready context
+        → UserStep config linux image
+            (seenBy linux now.real slot)
+            now.older slot context
+            (now.users slot)
+            activity next thread after syncs
+        → Step
+            (activity, none)
+            (record {
+              real = record (setThread now.real slot thread) { mem = after };
+              users = assigned now.users slot next;
+              older =
+                  with_replaced now.real.mem after slot
+                    (cond syncs (λ _ _. false) (now.older slot))
+                    now.older;
+            })
+    -- These two are steps of the model for x86-64 Linux.
+    kernel :
+        {slot : ℕ} {pins : Pins} {rest : M UserRegs} {event : Option LinuxEvent}
+        {after : RealMachine}
+        → Threads-get now.real.threads slot ≡ Thread.inKernel pins rest
+        → KernelStep config linux (seenBy linux now.real slot) slot pins rest event after
+        → Step
+            (Activity.progress slot, event)
+            (record {
+              real = after;
+              users = users_after now.real after slot now.users;
+              older = none_older;
+            })
+    outside :
+        {label : StepLabel interface} {after : RealMachine}
+        (step : LinuxStep x86Isa config linux now.real label after)
+        → is_from_outside step ≡ true
+        → Step label (record { real = after; users = now.users; older = none_older })
+    memory : {slot : ℕ} {entry : BufferEntry} {after : Memory ℕ}
+        → Lands now.real.mem slot entry after
+        → Step
+            (Activity.background, none)
+            (record {
+              real = record now.real { mem = after };
+              users = now.users;
+              older =
+                  with_replaced now.real.mem after slot
+                    (λ place value.
+                      not (List.contains (Bytes-loc (BufferEntry-bytes entry)) place)
+                      && now.older slot place value)
+                    now.older;
+            })
+    stutter : Step (Activity.background, none) now
+
+-- The machine, the world, and what passed between them. `seen` is the process as the model for
+-- x86-64 has it, and all that an observer sees.
+pub record Process : Type 0 where
+  pub seen : LinuxProcess
+  pub users : (slot : ℕ) → User
+  pub older : Older
+
+abbrev pub machine_of : Process → Machine
+machine_of now = record { real = now.seen.machine; users = now.users; older = now.older }
+
+mod _ (config : UserConfig) (linux : Kernel interface State) (image : Image)
+    (may_hang : HangingCalls) where
+  -- As `Closed.Step`, with the same labels.
+  pub data ProcessStep (now : Process) : Closed.Label → Process → Type 0 where
+    by_machine : {activity : Activity} {after : Machine}
+        → Step config linux image (machine_of now) (activity, none) after
+        → ProcessStep now
+            (record { activity = activity; task = none })
+            (record {
+              seen = record now.seen { machine = after.real };
+              users = after.users;
+              older = after.older;
+            })
+    by_world : {task : Option ℕ} {world : Subscription}
+        → now.seen.machine.status ≡ none
+        → World.Step (world_outside may_hang) now.seen.world (task, none) world
+        → ProcessStep now
+            (record { activity = Activity.background; task = task })
+            (record now { seen.world = world })
+    by_both :
+        {activity : Activity} {event : LinuxEvent} {after : Machine} {task : Option ℕ}
+        {world : Subscription}
+        → Step config linux image (machine_of now) (activity, some event) after
+        → World.Step (world_outside may_hang) now.seen.world (task, some event) world
+        → ProcessStep now
+            (record { activity = activity; task = task })
+            (record {
+              seen = record {
+                machine = after.real;
+                world = world;
+                trace = now.seen.trace ++ [ event ];
+              };
+              users = after.users;
+              older = after.older;
+            })
+
+  -- The reachable states of these steps, as `Reachable` of the model for x86-64.
+  abbrev pub Reaches : (start : Process) → Process → Type 0
+  Reaches start = Lts.Reachable ProcessStep start
+
+  -- An endless run, as `Run` and `Run-Fair` of the model for x86-64. If the scheduler is fair, a
+  -- thread that isn't blocked ends instructions again and again, and its stores reach memory. Any
+  -- state may stutter, so a process that has ended has such a run too.
+  pub record Run (start : Process) : Type 0 where
+    pub state : (time : ℕ) → Process
+    pub label : (time : ℕ) → Closed.Label
+    pub step : (time : ℕ) → ProcessStep (state time) (label time) (state (suc time))
+    pub first : state 0 ≡ start
+
+  abbrev pub IsFair : {start : Process} → Run start → Type 0
+  IsFair run = Closed-Fair linux (world_outside may_hang) (λ time. (run.state time).seen) run.label
