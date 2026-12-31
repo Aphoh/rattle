@@ -154,6 +154,8 @@ KEPT = {
     "arm64-model/conformance/thin.py": "thins what Gen.lean writes, on a machine with no Rattle compiler",
     "rattle/compiler/backend/refinement/threads/litmus/generate.py": "drives herd7, a program of the system, and writes the tests that antt checks",
     "rattle/compiler/backend/runtime/generate.sh": "rewrites two tables of the compiler's own runtime, so it runs before there is a compiler",
+    "rattle/bootstrap/isa/a64/generate.sh": "part of the bootstrap, which runs before there is a compiler, like bootstrap/mounts/generate.sh",
+    "rattle/compiler/backend/arm64/check.sh": "checks the bootstrap's proof with antt alone, with no compiler, like reference/check.sh",
     "stack/guide/test.py": "builds and starts the guide's programs through the shell, as a reader of the guide does",
 }
 HIDDEN = '#[cfg(panic = "unwind")]'

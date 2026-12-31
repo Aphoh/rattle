@@ -25,7 +25,7 @@ The `rattle` executable normally checks proofs itself, so a buggy compiler could
 
 - AnTT and the Rust toolchain that builds it.
 - The reference front end, which is not verified.
-- The semantics of MIR and the model of x86 and Linux.
+- The semantics of MIR and the models of the processor and of Linux.
 - The shell scripts that drive the build.
 
 The final `rattle` executable is not verified, since it statically links AnTT (written in Rust) and `bootstrap.sh` builds it without checking proofs. [BACKEND.md](BACKEND.md) has the precise theorem, the full trusted base and the backend's design.

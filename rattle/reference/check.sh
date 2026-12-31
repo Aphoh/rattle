@@ -13,6 +13,7 @@ stage0/check-library.sh
 ../bootstrap/check-steps.sh
 "${ANTT:-antt}" check .
 "${ANTT:-antt}" check --step-limit 400000000000 --memory-limit 256GiB ../bootstrap/proof
+../compiler/backend/arm64/check.sh  # the same theorem for AArch64
 "${ANTT:-antt}" check stage0/src
 "${ANTT:-antt}" check validate/src
 validate/tools/check_loop.sh
