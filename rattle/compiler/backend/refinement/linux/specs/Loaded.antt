@@ -1,0 +1,125 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the process of the thread machine starts: what the loader did, in the terms of that machine,
+-- and its first state. `IsExecutableOn` of the runtime's theorem says that they hold of the process
+-- that Linux makes of a file.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Clock use Clock
+from Rattle.x86_processor.specs.Instruction use is_code
+from RattleFunction.Processor use Image, Processor
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleThreads.Buffers use Holds
+from RattleThreads.Machine use Task, code_bytes
+use RattleThreads.Machine as Middle
+from X86.Base.Bits use Byte, ofNat, toNat
+from X86.Init use eqBits, ◌∈◌
+use X86.Std.List
+from X86User.Abi.Elf use Segment, Segment-byte, Segment-contains
+use X86User.Abi.Elf
+from X86User.Abi.Sysno use clock_gettime
+from X86User.Linux.Execve.Loaded use
+    Launch, Launch-stackPages, ProcessImage, ProcessImage-MappedAs, ProcessImage-byteAt,
+    ProcessImage-rsp
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.State use Boot
+from native.Bool use leb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use []
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- What Linux keeps for the stack below the first stack pointer.
+abbrev pub room_in : ProcessImage → Boot → Launch → Range
+room_in loaded boot launch =
+    let floor = loaded.stackTop - (Launch-stackPages launch boot.settings + boot.guard) * 4096 in
+    range floor (ProcessImage-rsp loaded - floor)
+
+pub record Loading : Type 0 where
+  pub image : Image
+  pub is_loaded : (address : ℕ) → Bool
+  pub is_writable : (address : ℕ) → Bool
+  pub stack_limit : ℕ
+  pub stack_room : Range
+  pub clock : Clock
+
+pub record IsLoading (loading : Loading) : Type 0 where
+  pub writable_is_loaded :
+      (address : ℕ) → loading.is_writable address ≡ true → loading.is_loaded address ≡ true
+  pub image_is_constant : (address : ℕ)
+      → is_code loading.image address ≡ true
+      → (loading.is_loaded address ≡ true) × (loading.is_writable address ≡ false)
+
+abbrev pub InSegment : Loading → (ram : ℕ → ℕ) → Elf.Image → (address : ℕ) → Type 0
+InSegment loading ram program address =
+    (segment : Segment) × (offset : ℕ) × segment ∈ program.elf.segments
+    × (Segment-contains segment offset ≡ true)
+    × (program.base + offset ≡ address)
+    × (toNat (Segment-byte segment program.file offset) ≡ ram address)
+    × (segment.readable ≡ true)
+    × (loading.is_writable address ≡ true → segment.writable ≡ true)
+    × (is_code loading.image address ≡ true → segment.executable ≡ true)
+
+-- A byte that Linux puts on the first stack.
+pub record OnStack (loading : Loading) (ram : ℕ → ℕ) (loaded : ProcessImage) (address : ℕ)
+    : Type 0 where
+  pub is_inside : ProcessImage-rsp loaded ≤ address × address < loaded.stackTop
+  pub has_byte :
+      (byte : Byte) → ProcessImage-byteAt loaded address ≡ some byte → toNat byte ≡ ram address
+  pub is_data : is_code loading.image address ≡ false
+
+-- A byte of the vDSO, which the process only reads too.
+pub record InVdso (loading : Loading) (ram : ℕ → ℕ) (loaded : ProcessImage) (address : ℕ)
+    : Type 0 where
+  pub is_inside : PageRange.contains loaded.vdso (address / 4096) ≡ true
+  pub is_mapped : ProcessImage-MappedAs loaded address false false
+  pub has_byte :
+      (byte : Byte) → ProcessImage-byteAt loaded address ≡ some byte → toNat byte ≡ ram address
+  pub is_only_read : (loading.is_writable address ≡ false) × (is_code loading.image address ≡ false)
+
+-- The part of it that Linux has mapped.
+abbrev pub first_mapped : Loading → ProcessImage → (address : ℕ) → Bool
+first_mapped loading loaded address =
+    in_range loading.stack_room address && leb (loaded.stackLow * 4096) address
+
+-- What the linker proves of its file, wherever Linux puts it. `ram` is the middle machine's first memory.
+pub record IsLoadedAs (loading : Loading) (ram : ℕ → ℕ) (loaded : ProcessImage) (boot : Boot)
+    (launch : Launch) : Type 0 where
+  pub is_loading : IsLoading loading
+  pub has_image : Holds ram (code_bytes loading.image)
+  pub has_place : (address : ℕ)
+      → loading.is_loaded address ≡ true
+      → InSegment loading ram loaded.program address
+        ⊎ OnStack loading ram loaded address
+        ⊎ InVdso loading ram loaded address
+  pub has_clock : (address : ℕ)
+      → loading.clock.is_entry address ≡ true
+      → (PageRange.contains loaded.vdso (address / 4096) ≡ true)
+        × (List.lookup (ofNat 64 address) loaded.vdsoEntries ≡ some clock_gettime)
+        × loading.clock.returns_to + 4096 < 2 ^ 47
+  pub has_limit : loading.stack_limit ≡ toNat launch.stackLimit
+  pub has_room : loading.stack_room ≡ room_in loaded boot launch
+  pub room_has_bytes : (address : ℕ) (byte : Byte)
+      → in_range loading.stack_room address ≡ true
+      → ProcessImage-byteAt loaded address ≡ some byte
+      → toNat byte ≡ ram address
+
+abbrev pub first_process : (processor : Processor)
+    → processor.Registers
+    → (ram : ℕ → ℕ) (mapped : ℕ → Bool) → Middle.Process processor
+first_process _ registers ram mapped = record {
+  tasks = elim [ zero ↦ Task.ready registers | suc _ ↦ Task.absent ];
+  task_count = 1;
+  memory = record { ram = ram; buffers = λ _. [] };
+  mapped = mapped;
+  leaving = λ _. false;
+  stable = λ _ _. false;
+  trace = [];
+  ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+  is_set_up = false;
+  has_stack = false;
+  main_stack = range 0 0;
+  ended = none;
+}
